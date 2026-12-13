@@ -5384,10 +5384,7 @@ impl KernelRuntime {
                 }
                 _ => continue,
             };
-            let target_cpu = self
-                .scheduler
-                .active_cpu(thread_id)
-                .unwrap_or(guest_dpc.desired_cpu_number);
+            let target_cpu = guest_dpc.desired_cpu_number;
             if target_cpu >= XENON_HARDWARE_THREADS {
                 continue;
             }
@@ -9538,6 +9535,104 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn expired_timer_dpc_preserves_guest_requested_processor_affinity() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeDpc",
+                &[0xA000, 0x8400, 0x8500],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let mut guest_dpc = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        guest_dpc.desired_cpu_number = 2;
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xA000),
+                &guest_dpc.encode(),
+            )
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeTimerEx",
+                &[0xC000, 0],
+            ),
+            0
+        );
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0xC100), &0i64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeSetTimerEx",
+                &[0xC000, 0xC100, 0, 0xA000],
+            ),
+            0
+        );
+
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x1000), 4);
+        memory
+            .write_u32_be(GuestAddress(0x1000), 0x6000_0000)
+            .unwrap();
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+        assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(1));
+        let updated = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated.selected_cpu_number, 2);
+        assert_eq!(interpreter.state.pc, 0x1004);
     }
 
     #[test]
