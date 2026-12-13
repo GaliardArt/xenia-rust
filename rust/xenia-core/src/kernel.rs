@@ -15166,18 +15166,20 @@ mod guest_apc_dpc_export_tests {
             .map_memory(
                 process_id,
                 GuestAddress(0xA000),
-                crate::kernel_abi::GUEST_APC_SIZE,
+                crate::kernel_abi::GUEST_APC_SIZE * 2,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
-        kernel
-            .processes
-            .write_guest_bytes(
-                process_id,
-                GuestAddress(0x800),
-                &0x4E80_0020_u32.to_be_bytes(),
-            )
-            .unwrap();
+        for routine in [0x800, 0x804] {
+            kernel
+                .processes
+                .write_guest_bytes(
+                    process_id,
+                    GuestAddress(routine),
+                    &0x4E80_0020_u32.to_be_bytes(),
+                )
+                .unwrap();
+        }
 
         let thread_id = 0x616;
         kernel
@@ -15189,42 +15191,51 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
 
-        let apc_address = 0xA000;
-        let apc_list = apc_address + 8;
-        let guest_apc = GuestApc {
-            object_type: GuestObjectType::Apc as u16,
-            processor_mode: 1,
-            enqueued: 1,
-            thread: 0x9000,
-            list_entry: GuestListEntry {
-                forward: apc_list,
-                backward: apc_list,
-            },
-            kernel_routine: 0,
-            rundown_routine: 0x800,
-            normal_routine: 0,
-            normal_context: 0,
-            argument1: 0,
-            argument2: 0,
-        };
-        kernel
-            .processes
-            .write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())
-            .unwrap();
-        assert_eq!(
-            kernel.scheduler.insert_apc(KernelApc {
-                apc_address,
-                thread_id,
+        let apc_addresses = [
+            0xA000,
+            0xA000 + crate::kernel_abi::GUEST_APC_SIZE as u32,
+        ];
+        for (apc_address, rundown_routine) in apc_addresses.into_iter().zip([0x800, 0x804]) {
+            let apc_list = apc_address + 8;
+            let guest_apc = GuestApc {
+                object_type: GuestObjectType::Apc as u16,
+                processor_mode: 1,
+                enqueued: 1,
+                thread: 0x9000,
+                list_entry: GuestListEntry {
+                    forward: apc_list,
+                    backward: apc_list,
+                },
                 kernel_routine: 0,
-                rundown_routine: 0x800,
+                rundown_routine,
                 normal_routine: 0,
                 normal_context: 0,
                 argument1: 0,
                 argument2: 0,
-                processor_mode: 1,
-            }),
-            Ok(true)
-        );
+            };
+            kernel
+                .processes
+                .write_guest_bytes(
+                    process_id,
+                    GuestAddress(apc_address),
+                    &guest_apc.encode(),
+                )
+                .unwrap();
+            assert_eq!(
+                kernel.scheduler.insert_apc(KernelApc {
+                    apc_address,
+                    thread_id,
+                    kernel_routine: 0,
+                    rundown_routine,
+                    normal_routine: 0,
+                    normal_context: 0,
+                    argument1: 0,
+                    argument2: 0,
+                    processor_mode: 1,
+                }),
+                Ok(true)
+            );
+        }
 
         assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(thread_id)));
         let terminate = kernel
@@ -15250,12 +15261,23 @@ mod guest_apc_dpc_export_tests {
             kernel.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Running
         );
+
         let mut interpreter = PpcInterpreter::default();
-        for _ in 0..4 {
+        for expected_routine in [0x800, 0x804] {
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap();
+            assert_eq!(interpreter.state.pc, expected_routine);
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap();
             kernel
                 .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
                 .unwrap();
         }
+        kernel
+            .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
 
         assert_eq!(
             kernel.scheduler.thread(thread_id).unwrap().state,
@@ -15274,18 +15296,21 @@ mod guest_apc_dpc_export_tests {
                 .threads
                 .contains(&thread_id)
         );
-        let bytes = kernel
-            .processes
-            .read_guest_bytes(
-                process_id,
-                GuestAddress(apc_address),
-                crate::kernel_abi::GUEST_APC_SIZE,
-            )
-            .unwrap();
-        let cleared = GuestApc::decode(&bytes).unwrap();
-        assert_eq!(cleared.enqueued, 0);
-        assert_eq!(cleared.list_entry.forward, apc_list);
-        assert_eq!(cleared.list_entry.backward, apc_list);
+        for apc_address in apc_addresses {
+            let bytes = kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .unwrap();
+            let cleared = GuestApc::decode(&bytes).unwrap();
+            let apc_list = apc_address + 8;
+            assert_eq!(cleared.enqueued, 0);
+            assert_eq!(cleared.list_entry.forward, apc_list);
+            assert_eq!(cleared.list_entry.backward, apc_list);
+        }
     }
 
     #[test]
