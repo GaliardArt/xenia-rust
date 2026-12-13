@@ -17,7 +17,7 @@ use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Handle = u32;
@@ -25,8 +25,6 @@ pub type ThreadId = u32;
 pub type NtStatus = i32;
 
 const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
-
-static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_PENDING: NtStatus = 0x0000_0103;
@@ -2951,15 +2949,6 @@ fn sync_guest_thread_state_for(
     processes.write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
 }
 
-fn kernel_interrupt_time_100ns() -> u64 {
-    KERNEL_BOOT_INSTANT
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_nanos()
-        .saturating_div(100)
-        .min(u64::MAX as u128) as u64
-}
-
 fn abandon_guest_mutants_for_thread(
     objects: &ObjectTable,
     processes: &ProcessTable,
@@ -3666,8 +3655,49 @@ struct KernelPoolAllocation {
     tag: u32,
 }
 
+#[derive(Clone, Debug)]
+struct KernelClock {
+    boot_instant: Instant,
+    system_time_base_100ns: u64,
+    tick_frequency: u64,
+}
+
+impl KernelClock {
+    fn new(tick_frequency: u64) -> Result<Self, KernelError> {
+        if tick_frequency == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
+        let unix_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| KernelError::InvalidParameter)?;
+        let system_time_base_100ns = (unix_time.as_nanos() / 100)
+            .saturating_add(WINDOWS_EPOCH_OFFSET_100NS)
+            .min(u64::MAX as u128) as u64;
+        Ok(Self {
+            boot_instant: Instant::now(),
+            system_time_base_100ns,
+            tick_frequency,
+        })
+    }
+
+    fn interrupt_time_ticks(&self) -> u64 {
+        (self.boot_instant.elapsed().as_nanos()
+            .saturating_mul(self.tick_frequency as u128)
+            / 1_000_000_000)
+            .min(u64::MAX as u128) as u64
+    }
+
+    fn system_time_100ns(&self) -> u64 {
+        self.system_time_base_100ns.saturating_add(
+            (self.boot_instant.elapsed().as_nanos() / 100).min(u64::MAX as u128) as u64,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
+    clock: Arc<KernelClock>,
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pub objects: ObjectTable,
@@ -3687,9 +3717,18 @@ pub struct KernelRuntime {
 
 impl KernelRuntime {
     pub fn new() -> Result<Self, KernelError> {
+        Self::with_tick_frequency(10_000_000)
+    }
+
+    /// Creates a runtime using the host clock frequency exposed to the guest.
+    /// The frequency is shared by KeQueryInterruptTime and
+    /// KeQueryPerformanceFrequency, matching the reference clock contract.
+    pub fn with_tick_frequency(tick_frequency: u64) -> Result<Self, KernelError> {
+        let clock = Arc::new(KernelClock::new(tick_frequency)?);
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
         let runtime = Self {
+            clock,
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
@@ -4953,8 +4992,9 @@ impl KernelRuntime {
             delay_thread,
         )?;
 
+        let clock = self.clock.clone();
         let query_interrupt_time: ContextualKernelCall =
-            Arc::new(|_, _| Ok(kernel_interrupt_time_100ns()));
+            Arc::new(move |_, _| Ok(clock.interrupt_time_ticks()));
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -5174,20 +5214,13 @@ impl KernelRuntime {
         )?;
 
         let processes = self.processes.clone();
+        let clock = self.clock.clone();
         let query_system_time: ContextualKernelCall = Arc::new(move |context, arguments| {
             let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             if address == 0 {
                 return Ok(0);
             }
-            const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
-            let elapsed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let ticks = (elapsed.as_secs() as u128)
-                .saturating_mul(10_000_000)
-                .saturating_add(elapsed.subsec_nanos() as u128 / 100)
-                .saturating_add(WINDOWS_EPOCH_OFFSET_100NS)
-                .min(u64::MAX as u128) as u64;
+            let ticks = clock.system_time_100ns();
             processes
                 .write_guest_bytes(
                     context.process_id,
@@ -5799,7 +5832,9 @@ impl KernelRuntime {
             stall_execution,
         )?;
 
-        let query_performance_frequency: ContextualKernelCall = Arc::new(|_, _| Ok(10_000_000));
+        let clock = self.clock.clone();
+        let query_performance_frequency: ContextualKernelCall =
+            Arc::new(move |_, _| Ok(clock.tick_frequency));
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
