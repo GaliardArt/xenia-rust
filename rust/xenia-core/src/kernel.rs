@@ -2124,6 +2124,25 @@ impl KernelRuntime {
             Err(status) => status as u32 as u64,
         };
     }
+
+    /// Completes a surfaced PPC system-call trap after the host resolves its syscall ID.
+    /// LEV=0 resumes at the following instruction; LEV=2 returns through LR.
+    pub fn complete_ppc_trap(
+        &self,
+        context: &mut PpcState,
+        instruction_pc: u32,
+        level: u8,
+        syscall_id: u32,
+    ) -> Result<(), NtStatus> {
+        let return_pc = match level {
+            0 => instruction_pc.wrapping_add(4),
+            2 => context.lr as u32 & !3,
+            _ => return Err(STATUS_NOT_SUPPORTED),
+        };
+        self.dispatch_ppc_syscall(context, syscall_id);
+        context.pc = return_pc;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3194,6 +3213,56 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_completes_level_zero_ppc_syscalls_and_advances_pc() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(0x1_2347, Arc::new(|args| Ok(args[0] + args[1])))
+            .unwrap();
+        let mut context = PpcState::default();
+        context.gpr[3] = 10;
+        context.gpr[4] = 32;
+
+        kernel
+            .complete_ppc_trap(&mut context, 0x8200_1000, 0, 0x1_2347)
+            .unwrap();
+        assert_eq!(context.gpr[3], 42);
+        assert_eq!(context.pc, 0x8200_1004);
+    }
+
+    #[test]
+    fn kernel_runtime_completes_level_two_import_traps_through_lr() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(0x1_2348, Arc::new(|_| Ok(0xCAFE)))
+            .unwrap();
+        let mut context = PpcState::default();
+        context.lr = 0x8200_2004;
+
+        kernel
+            .complete_ppc_trap(&mut context, 0x8200_1000, 2, 0x1_2348)
+            .unwrap();
+        assert_eq!(context.gpr[3], 0xCAFE);
+        assert_eq!(context.pc, 0x8200_2004);
+    }
+
+    #[test]
+    fn kernel_runtime_rejects_unknown_ppc_trap_levels_without_mutating_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        let mut context = PpcState::default();
+        context.gpr[3] = 0x1234;
+        context.pc = 0x8200_1000;
+
+        assert_eq!(
+            kernel.complete_ppc_trap(&mut context, context.pc, 1, 0x1_2349),
+            Err(STATUS_NOT_SUPPORTED)
+        );
+        assert_eq!(context.gpr[3], 0x1234);
+        assert_eq!(context.pc, 0x8200_1000);
     }
 
     #[test]
