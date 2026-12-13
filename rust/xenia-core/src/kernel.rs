@@ -7799,6 +7799,33 @@ impl KernelRuntime {
         )
     }
 
+    /// Runs one deterministic scheduling round across all six Xenon
+    /// hardware threads. Each processor owns an independent PPC context and
+    /// receives at most one bounded quantum in ascending processor order.
+    pub fn run_guest_quanta_all_processors<R>(
+        &self,
+        interpreters: &mut [PpcInterpreter; XENON_HARDWARE_THREADS as usize],
+        instruction_budget: usize,
+        mut resolve_syscall: R,
+    ) -> Result<[Option<(ThreadId, usize)>; XENON_HARDWARE_THREADS as usize], KernelExecutionError>
+    where
+        R: FnMut(u8, u32, u8) -> Result<u32, NtStatus>,
+    {
+        if instruction_budget == 0 {
+            return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+        let mut results = [None; XENON_HARDWARE_THREADS as usize];
+        for hardware_thread in 0..XENON_HARDWARE_THREADS {
+            results[hardware_thread as usize] = self.run_guest_quantum(
+                hardware_thread,
+                &mut interpreters[hardware_thread as usize],
+                instruction_budget,
+                |pc, level| resolve_syscall(hardware_thread, pc, level),
+            )?;
+        }
+        Ok(results)
+    }
+
     /// Executes one PPC instruction for a running guest thread and routes
     /// surfaced LEV=0/LEV=2 traps through the registered kernel syscall bridge.
     /// The resolver maps the faulting guest PC and trap level to a catalog syscall ID.
