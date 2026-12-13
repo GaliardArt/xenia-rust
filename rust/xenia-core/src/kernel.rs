@@ -196,7 +196,18 @@ fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) -> Option<(u
                 .zip(*process_id)
                 .map(|((dpc, timer), process)| (process, dpc, timer));
             if let Some(period) = period {
-                *due_at = Some(now + *period);
+                let intervals = now
+                    .saturating_duration_since(due_at.expect("expired timer has a deadline"))
+                    .as_nanos()
+                    .checked_div(period.as_nanos())
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let next_due = u32::try_from(intervals)
+                    .ok()
+                    .and_then(|count| due_at.expect("expired timer has a deadline").checked_add(*period * count))
+                    .filter(|deadline| *deadline > now)
+                    .or_else(|| now.checked_add(*period));
+                *due_at = next_due;
             } else {
                 *due_at = None;
             }
@@ -8224,6 +8235,36 @@ impl KernelRuntime {
 mod tests {
     use super::*;
     use std::thread;
+
+
+    #[test]
+    fn periodic_timer_deadline_advances_from_previous_deadline_without_drift() {
+        let now = Instant::now();
+        let period = Duration::from_millis(10);
+        let original_due = now.checked_sub(Duration::from_millis(35)).unwrap();
+        let mut timer = DispatcherObject::Timer {
+            manual_reset: true,
+            signaled: false,
+            due_at: Some(original_due),
+            period: Some(period),
+            dpc_address: None,
+            guest_timer_address: None,
+            process_id: None,
+        };
+
+        assert_eq!(refresh_timer_state(&mut timer, now), None);
+        let DispatcherObject::Timer {
+            due_at: Some(next_due),
+            signaled,
+            ..
+        } = timer
+        else {
+            panic!("periodic timer must remain armed");
+        };
+        assert!(signaled);
+        assert_eq!(next_due, original_due + period * 4);
+        assert!(next_due > now);
+    }
 
     #[test]
     fn equal_priority_threads_rotate_after_each_quantum() {
