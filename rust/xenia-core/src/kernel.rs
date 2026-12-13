@@ -6461,7 +6461,9 @@ impl KernelRuntime {
         {
             Ok(imports) => imports,
             Err(error) => {
-                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
                 return Err(error);
             }
         };
@@ -6506,7 +6508,9 @@ impl KernelRuntime {
         ) {
             Ok(thread) => thread,
             Err(error) => {
-                let _ = self.processes.unmap_memory(process_id, thread_object_address);
+                let _ = self
+                    .processes
+                    .unmap_memory(process_id, thread_object_address);
                 let _ = self.processes.unmap_memory(process_id, stack_base);
                 let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
                 return Err(XexLoadError::Kernel(error));
@@ -8481,11 +8485,20 @@ mod tests {
         for cpu in 0..XENON_HARDWARE_THREADS {
             assert_eq!(results[cpu as usize], Some((expected[cpu as usize], 2)));
             assert_eq!(
-                kernel.scheduler.thread(expected[cpu as usize]).unwrap().context.pc,
+                kernel
+                    .scheduler
+                    .thread(expected[cpu as usize])
+                    .unwrap()
+                    .context
+                    .pc,
                 0x1008
             );
             assert_eq!(
-                kernel.scheduler.thread(expected[cpu as usize]).unwrap().state,
+                kernel
+                    .scheduler
+                    .thread(expected[cpu as usize])
+                    .unwrap()
+                    .state,
                 GuestThreadState::Ready
             );
             assert!(execution.interpreter(cpu).is_some());
