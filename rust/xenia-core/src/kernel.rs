@@ -4679,7 +4679,7 @@ impl KernelRuntime {
             return Err(KernelError::InvalidParameter);
         }
         let previous_irql = self.current_irql(thread_id);
-        if previous_irql > 2 {
+        if previous_irql >= 2 {
             return Ok(false);
         }
         let Some(dpc) = self.scheduler.dequeue_dpc(hardware_thread)? else {
@@ -4771,7 +4771,7 @@ impl KernelRuntime {
             .scheduler
             .thread(thread_id)
             .ok_or(KernelError::InvalidParameter)?;
-        if thread.state != GuestThreadState::Running || self.current_irql(thread_id) > 1 {
+        if thread.state != GuestThreadState::Running || self.current_irql(thread_id) >= 1 {
             return Ok(false);
         }
         let Some(apc) = self.scheduler.dequeue_apc(thread_id)? else {
