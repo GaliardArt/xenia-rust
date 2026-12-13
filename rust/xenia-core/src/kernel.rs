@@ -11985,7 +11985,7 @@ mod guest_apc_dpc_export_tests {
                 descriptor.syscall_id,
                 arguments,
             )
-            .unwrap()
+            .unwrap_or_else(|status| panic!("{name} failed with NTSTATUS {status:#010X}"))
     }
 
     #[test]
