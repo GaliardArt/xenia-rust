@@ -122,7 +122,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   entries remain explicitly unimplemented until a native Rust shim is bound.
 - Thread-safe object/export tables that are independent of the host OS.
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
-  rejection, dequeue/removal and guest-memory field writeback.
+  rejection, dequeue/removal and guest-memory field writeback. Additional tests
+  cover automatic callback delivery, IRQL/nesting behavior, callback cleanup on
+  thread teardown, alertable wait/delay interruption, and lossless APC wake
+  notification around condition-variable waits.
 
 ## Current automated tests
 
