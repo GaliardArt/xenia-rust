@@ -2899,7 +2899,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let wait_single: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 5 || arguments[2] > 1 || arguments[3] != 0 {
+            if arguments.len() < 5 || arguments[2] > 1 || arguments[3] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let address = arguments[0] as u32;
@@ -2916,9 +2916,11 @@ impl KernelRuntime {
                 },
                 GuestAddress(address),
                 timeout,
+                arguments[3] != 0,
             )? {
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
+                WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
             }
         });
         self.exports.bind_contextual_export(
@@ -2943,7 +2945,7 @@ impl KernelRuntime {
                 1 => false,
                 _ => return Err(STATUS_INVALID_PARAMETER),
             };
-            if arguments[4] > 1 || arguments[5] != 0 {
+            if arguments[4] > 1 || arguments[5] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let timeout =
@@ -2977,6 +2979,7 @@ impl KernelRuntime {
                 &addresses,
                 wait_all,
                 timeout,
+                arguments[5] != 0,
             );
             restore_guest_wait_blocks(
                 &processes,
@@ -2987,6 +2990,7 @@ impl KernelRuntime {
             match wait_result? {
                 WaitResult::Signaled(index) => Ok(if wait_all { 0 } else { index as u64 }),
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
+                WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
             }
         });
         self.exports.bind_contextual_export(
@@ -3001,7 +3005,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 3 || arguments[0] > 1 || arguments[1] != 0 {
+            if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let timeout =
@@ -3017,8 +3021,12 @@ impl KernelRuntime {
                     thread_id: context.thread_id,
                 },
                 timeout,
-            )?;
-            Ok(STATUS_SUCCESS as u32 as u64)
+                arguments[1] != 0,
+            )? {
+                WaitResult::Timeout => Ok(STATUS_SUCCESS as u32 as u64),
+                WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
+                WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
+            }
         });
         self.exports.bind_contextual_export(
             &self.modules,
@@ -3693,6 +3701,7 @@ impl KernelRuntime {
                 let _ = scheduler.remove_apc(thread_id, apc_address.0);
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            objects.notify_waiters();
             Ok(1)
         });
         self.exports.bind_contextual_export(
