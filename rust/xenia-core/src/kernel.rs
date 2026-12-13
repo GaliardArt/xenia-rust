@@ -6493,9 +6493,12 @@ impl KernelRuntime {
         let process_id = self
             .create_process(title_id, loaded.layout.load_base, loaded.layout.entry_point)
             .map_err(XexLoadError::Kernel)?;
-        let imports = match self.processes.with_address_space_mut(process_id, |space| {
-            loaded.map_and_resolve_into(space, &self.modules)
-        }).map_err(XexLoadError::Kernel)?
+        let imports = match self
+            .processes
+            .with_address_space_mut(process_id, |space| {
+                loaded.map_and_resolve_into(space, &self.modules)
+            })
+            .map_err(XexLoadError::Kernel)?
         {
             Ok(imports) => imports,
             Err(error) => {
@@ -6560,11 +6563,7 @@ impl KernelRuntime {
                 return Err(XexLoadError::Kernel(error));
             }
         };
-        let thread_handle = match self.create_thread_at(
-            process_id,
-            thread_object_address,
-            thread,
-        ) {
+        let thread_handle = match self.create_thread_at(process_id, thread_object_address, thread) {
             Ok(handle) => handle,
             Err(error) => {
                 let _ = self
