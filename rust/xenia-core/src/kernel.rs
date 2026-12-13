@@ -7859,9 +7859,7 @@ mod tests {
             )
             .unwrap();
         let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
-        memory
-            .write_u32_be(GuestAddress(0x10054), 90)
-            .unwrap();
+        memory.write_u32_be(GuestAddress(0x10054), 90).unwrap();
         let mut context = PpcState::default();
         context.pc = 0x1000;
         context.lr = 0x2000;
@@ -7884,7 +7882,10 @@ mod tests {
 
         assert_eq!(context.gpr[3], 100);
         assert_eq!(context.pc, 0x1004);
-        assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().gpr[3], 100);
+        assert_eq!(
+            kernel.scheduler.load_context(thread_id).unwrap().gpr[3],
+            100
+        );
     }
 
     #[test]
