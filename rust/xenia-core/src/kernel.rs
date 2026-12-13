@@ -3705,6 +3705,12 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeSetBasePriorityThread".to_owned()),
+            set_base_priority.clone(),
+        )?;
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetPriorityThread".to_owned()),
             set_base_priority,
         )?;
 
