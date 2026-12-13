@@ -1439,6 +1439,21 @@ impl GuestKThread {
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn abi_layout_matches_xenia_canary_xthread_reference_offsets() {
+        // Reference: src/xenia/kernel/xthread.h (XAPC and X_KPRCB).
+        assert_eq!(GUEST_APC_SIZE, 0x28);
+        assert_eq!(GUEST_DPC_SIZE, 0x18);
+        assert_eq!(GUEST_KPRCB_CURRENT_THREAD_OFFSET, 0x00);
+        assert_eq!(GUEST_KPRCB_PROCESSOR_MASK_OFFSET, 0x10);
+        assert_eq!(GUEST_KPRCB_DPC_ACTIVE_OFFSET, 0x50);
+        assert_eq!(GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET, 0x168);
+        assert_eq!(GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET, 0x184);
+        assert_eq!(GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET, 0x18C);
+        assert_eq!(GUEST_KPRCB_SIZE, 0x1A8);
+    }
+
     #[test]
     fn dispatcher_header_round_trips_guest_big_endian_fields() {
         let header = GuestDispatcherHeader {
