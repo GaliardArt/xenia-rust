@@ -3,9 +3,9 @@
 
 pub mod address_space;
 pub mod cpu;
+pub mod imports;
 pub mod kernel;
 pub mod kernel_abi;
-pub mod imports;
 pub mod kernel_exports;
 pub mod layout;
 pub mod loader;
@@ -19,6 +19,10 @@ pub use cpu::{
     PPC_FP_UNAVAILABLE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_PROGRAM_EXCEPTION_VECTOR,
     PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError, PpcException, PpcFpExceptionMode,
     PpcInterpreter, PpcState,
+};
+pub use imports::{
+    XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
+    parse_xex_import_table,
 };
 pub use kernel::{
     GuestProcess, GuestProcessState, GuestScheduler, GuestThread, GuestThreadState, Handle,
@@ -56,10 +60,6 @@ pub use kernel_abi::{
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
     GuestKpcr, GuestKprcb, GuestListEntry, GuestObjectHeader, GuestObjectType, GuestWaitType,
     KernelAbiError,
-};
-pub use imports::{
-    XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
-    parse_xex_import_table,
 };
 pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
