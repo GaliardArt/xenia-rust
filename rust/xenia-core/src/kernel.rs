@@ -7359,11 +7359,7 @@ mod tests {
 
         context.gpr[3] = 0x9000;
         context.gpr[4] = 0;
-        kernel.dispatch_ppc_syscall_for_thread(
-            &mut context,
-            923,
-            set_disable_boost.syscall_id,
-        );
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, set_disable_boost.syscall_id);
         assert_eq!(context.gpr[3], 1);
         let guest_thread = GuestKThread::decode(
             &kernel
