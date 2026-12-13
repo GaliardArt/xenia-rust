@@ -3646,6 +3646,7 @@ impl KernelRuntime {
 
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
+        let apc_objects = self.objects.clone();
         let scheduler = self.scheduler.clone();
         let insert_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 4 {
@@ -3702,7 +3703,7 @@ impl KernelRuntime {
                 let _ = scheduler.remove_apc(thread_id, apc_address.0);
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            objects.notify_waiters();
+            apc_objects.notify_waiters();
             Ok(1)
         });
         self.exports.bind_contextual_export(
@@ -8769,7 +8770,7 @@ mod guest_apc_dpc_export_tests {
             .map_memory(
                 process_id,
                 GuestAddress(0xC000),
-                crate::kernel_abi::GUEST_DISPATCHER_HEADER_SIZE,
+                crate::kernel_abi::GUEST_DISPATCH_HEADER_SIZE,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
