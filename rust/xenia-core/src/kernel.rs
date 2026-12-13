@@ -10984,15 +10984,23 @@ mod guest_apc_dpc_export_tests {
             .write_memory(process_id, GuestAddress(0xC004), 0x1000)
             .unwrap();
 
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
+            )
+            .unwrap();
         assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "NtAllocateVirtualMemory",
+            kernel.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                descriptor.syscall_id,
                 &[0xC000, 0xC004, 0x2000, 0x04, 0],
             ),
-            STATUS_NOT_SUPPORTED as u32 as u64
+            Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(
             kernel
