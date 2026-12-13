@@ -8054,84 +8054,6 @@ mod tests {
     }
 
     #[test]
-    fn nt_suspend_resume_thread_shims_resolve_handles_and_rollback_bad_writeback() {
-        let (kernel, process_id, thread_id) = runtime_with_thread();
-        kernel
-            .processes
-            .map_memory(
-                process_id,
-                GuestAddress(0xC000),
-                8,
-                MemoryPermissions::READ_WRITE,
-            )
-            .unwrap();
-        let handle = *kernel
-            .guest_objects
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, binding)| binding.thread_id == Some(thread_id))
-            .unwrap()
-            .0;
-        kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
-
-        assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "NtSuspendThread",
-                &[handle as u64, 0xC000],
-            ),
-            STATUS_SUCCESS as u32 as u64
-        );
-        assert_eq!(
-            kernel
-                .processes
-                .read_memory(process_id, GuestAddress(0xC000)),
-            Ok(0)
-        );
-        let suspended = kernel.scheduler.thread(thread_id).unwrap();
-        assert_eq!(suspended.state, GuestThreadState::Suspended);
-        assert_eq!(suspended.suspend_count, 1);
-
-        assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "NtResumeThread",
-                &[handle as u64, 0xC004],
-            ),
-            STATUS_SUCCESS as u32 as u64
-        );
-        assert_eq!(
-            kernel
-                .processes
-                .read_memory(process_id, GuestAddress(0xC004)),
-            Ok(1)
-        );
-        let resumed = kernel.scheduler.thread(thread_id).unwrap();
-        assert_eq!(resumed.state, GuestThreadState::Ready);
-        assert_eq!(resumed.suspend_count, 0);
-
-        assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "NtSuspendThread",
-                &[handle as u64, 0xDEAD],
-            ),
-            STATUS_INVALID_PARAMETER as u32 as u64
-        );
-        let rolled_back = kernel.scheduler.thread(thread_id).unwrap();
-        assert_eq!(rolled_back.state, GuestThreadState::Ready);
-        assert_eq!(rolled_back.suspend_count, 0);
-    }
-
-    #[test]
     fn kernel_runtime_connects_process_threads_and_scheduler() {
         let kernel = KernelRuntime::new().unwrap();
         let process = kernel
@@ -12064,6 +11986,85 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
+    }
+
+
+    #[test]
+    fn nt_suspend_resume_thread_shims_resolve_handles_and_rollback_bad_writeback() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let handle = *kernel
+            .guest_objects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, binding)| binding.thread_id == Some(thread_id))
+            .unwrap()
+            .0;
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtSuspendThread",
+                &[handle as u64, 0xC000],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC000)),
+            Ok(0)
+        );
+        let suspended = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(suspended.state, GuestThreadState::Suspended);
+        assert_eq!(suspended.suspend_count, 1);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtResumeThread",
+                &[handle as u64, 0xC004],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC004)),
+            Ok(1)
+        );
+        let resumed = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(resumed.state, GuestThreadState::Ready);
+        assert_eq!(resumed.suspend_count, 0);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtSuspendThread",
+                &[handle as u64, 0xDEAD],
+            ),
+            STATUS_INVALID_PARAMETER as u32 as u64
+        );
+        let rolled_back = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(rolled_back.state, GuestThreadState::Ready);
+        assert_eq!(rolled_back.suspend_count, 0);
     }
 
     #[test]
