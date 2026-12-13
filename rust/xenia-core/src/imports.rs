@@ -126,6 +126,19 @@ pub fn parse_xex_import_table(
         if libraries.len() >= MAX_IMPORT_LIBRARIES {
             return Err(XexImportError::InvalidLibraryCount);
         }
+        let size_end = library_offset
+            .checked_add(4)
+            .ok_or(XexImportError::InvalidLibraryRecord)?;
+        if size_end > total_end {
+            return Err(XexImportError::InvalidLibraryRecord);
+        }
+        let entry_size = read_u32_be(file, library_offset) as usize;
+        if entry_size == 0 {
+            if file[library_offset..total_end].iter().any(|byte| *byte != 0) {
+                return Err(XexImportError::InvalidLibraryRecord);
+            }
+            break;
+        }
         let fixed_end = library_offset
             .checked_add(IMPORT_LIBRARY_FIXED_SIZE)
             .ok_or(XexImportError::InvalidLibraryRecord)?;
@@ -133,13 +146,6 @@ pub fn parse_xex_import_table(
             return Err(XexImportError::InvalidLibraryRecord);
         }
         let record = &file[library_offset..fixed_end];
-        let entry_size = read_u32_be(record, 0) as usize;
-        if entry_size == 0 {
-            if file[library_offset..total_end].iter().any(|byte| *byte != 0) {
-                return Err(XexImportError::InvalidLibraryRecord);
-            }
-            break;
-        }
         let name_index = (read_u16_be(record, 0x24) & 0x00FF) as usize;
         let import_count = read_u16_be(record, 0x26) as usize;
         if import_count > MAX_IMPORT_RECORDS_PER_LIBRARY {
