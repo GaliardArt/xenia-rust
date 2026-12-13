@@ -3911,12 +3911,7 @@ fn run_kernel_clock_tick(
         *ticks_until_decay = 0;
         for thread_id in scheduler.take_recently_running_threads() {
             if scheduler.decay_priority(thread_id).is_ok() {
-                let _ = sync_guest_thread_state_for(
-                    processes,
-                    scheduler,
-                    guest_objects,
-                    thread_id,
-                );
+                let _ = sync_guest_thread_state_for(processes, scheduler, guest_objects, thread_id);
             }
         }
     }
