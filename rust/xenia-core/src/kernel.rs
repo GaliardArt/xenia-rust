@@ -2741,6 +2741,60 @@ fn apply_guest_wait_priority_boost(
     Ok(())
 }
 
+fn update_guest_wait_fields(
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+    wait_result: NtStatus,
+    wait_irql: u8,
+    processor_mode: u8,
+    wait_reason: u8,
+    wait_next: bool,
+    alertable: bool,
+    wait_blocks: u32,
+) -> Result<(), NtStatus> {
+    let binding = bindings
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .values()
+        .find(|binding| {
+            binding.process_id == process_id && binding.thread_id == Some(thread_id)
+        })
+        .copied();
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let bytes = processes
+        .read_guest_bytes(
+            process_id,
+            binding.address,
+            GUEST_KTHREAD_SIZE,
+        )
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let mut thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    thread.set_wait_result(wait_result);
+    thread.set_wait_irql(wait_irql);
+    thread.set_processor_mode(processor_mode);
+    thread.set_wait_reason(wait_reason);
+    thread.set_wait_next(wait_next);
+    thread.set_alertable(alertable);
+    thread.set_wait_blocks(wait_blocks);
+    processes
+        .write_guest_bytes(process_id, binding.address, &thread.encode())
+        .map_err(|_| STATUS_INVALID_PARAMETER)
+}
+
+fn wait_result_status(result: WaitResult) -> NtStatus {
+    match result {
+        WaitResult::Signaled(_) => STATUS_SUCCESS,
+        WaitResult::Abandoned(index) => STATUS_ABANDONED_WAIT_0.wrapping_add(index as i32),
+        WaitResult::Timeout => STATUS_TIMEOUT,
+        WaitResult::KernelApc => STATUS_KERNEL_APC,
+        WaitResult::UserApc => STATUS_USER_APC,
+    }
+}
+
 fn wait_guest_objects_at(
     context: GuestWaitContext<'_>,
     addresses: &[GuestAddress],
@@ -2748,6 +2802,9 @@ fn wait_guest_objects_at(
     timeout: Option<Duration>,
     alertable: bool,
     user_mode: bool,
+    wait_reason: u8,
+    wait_irql: u8,
+    wait_block_array: u32,
 ) -> Result<WaitResult, NtStatus> {
     let GuestWaitContext {
         objects,
@@ -2814,6 +2871,19 @@ fn wait_guest_objects_at(
     } else {
         None
     };
+    update_guest_wait_fields(
+        processes,
+        bindings,
+        process_id,
+        thread_id,
+        STATUS_PENDING,
+        wait_irql,
+        u8::from(user_mode),
+        wait_reason,
+        true,
+        alertable,
+        wait_block_array,
+    )?;
     let scheduled_thread = scheduler.thread(thread_id).is_some();
     if scheduled_thread {
         preflight_guest_thread_state_for(processes, bindings, thread_id)
@@ -2864,6 +2934,19 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
+    update_guest_wait_fields(
+        processes,
+        bindings,
+        process_id,
+        thread_id,
+        wait_result_status(result),
+        wait_irql,
+        u8::from(user_mode),
+        wait_reason,
+        false,
+        false,
+        0,
+    )?;
     if matches!(result, WaitResult::Signaled(_) | WaitResult::Abandoned(_)) {
         let acquired_indices = if wait_all {
             (0..guest_objects.len()).collect::<Vec<_>>()
@@ -2991,8 +3074,20 @@ fn wait_guest_object_at(
     timeout: Option<Duration>,
     alertable: bool,
     user_mode: bool,
+    wait_reason: u8,
+    wait_irql: u8,
 ) -> Result<WaitResult, NtStatus> {
-    wait_guest_objects_at(context, &[address], false, timeout, alertable, user_mode)
+    wait_guest_objects_at(
+        context,
+        &[address],
+        false,
+        timeout,
+        alertable,
+        user_mode,
+        wait_reason,
+        wait_irql,
+        0,
+    )
 }
 
 fn delay_guest_thread(
