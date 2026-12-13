@@ -4160,17 +4160,24 @@ impl PpcInterpreter {
                     0b101000 | 0b101100 => {
                         for lane in 0..4 {
                             let offset = lane * 4;
-                            let av = f32::from_bits(u32::from_be_bytes(
-                                a[offset..offset + 4].try_into().unwrap(),
-                            ));
-                            let bv = f32::from_bits(u32::from_be_bytes(
-                                b[offset..offset + 4].try_into().unwrap(),
-                            ));
-                            let value = if shift_operation == 0b101000 {
-                                av.max(bv)
-                            } else {
-                                av.min(bv)
-                            };
+                            let av = flush_vscr_nj_denormal(
+                                f32::from_bits(u32::from_be_bytes(
+                                    a[offset..offset + 4].try_into().unwrap(),
+                                )),
+                                self.state.vscr,
+                            );
+                            let bv = flush_vscr_nj_denormal(
+                                f32::from_bits(u32::from_be_bytes(
+                                    b[offset..offset + 4].try_into().unwrap(),
+                                )),
+                                self.state.vscr,
+                            );
+                            // Use the same Xenon AltiVec min/max semantics as
+                            // the classic VMX instructions: NaNs are quieted
+                            // with operand precedence and signed zero is
+                            // selected by the architectural bitwise rule.
+                            let value = altivec_fp_minmax(av, bv, shift_operation == 0b101000);
+                            let value = flush_vscr_nj_denormal(value, self.state.vscr);
                             result[offset..offset + 4]
                                 .copy_from_slice(&value.to_bits().to_be_bytes());
                         }
@@ -10348,5 +10355,48 @@ mod tests {
             i32::MIN as u32
         );
         assert_ne!(cpu.state.vscr & (1 << 31), 0);
+    } 
+    #[test]
+    fn vmx128_float_minmax_preserves_nan_precedence_signed_zero_and_vscr_nj() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        let encode = |vd: u32, operation: u32| {
+            (6 << 26) | (vd << 21) | (2 << 16) | (3 << 11) | (operation << 6)
+        };
+        put_instruction(&mut memory, 0x1000, encode(1, 0b1010)); // vmaxfp128
+        put_instruction(&mut memory, 0x1004, encode(4, 0b1011)); // vminfp128
+
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.vr[2] = [
+            0x3F, 0x80, 0, 0, 0x7F, 0xA1, 0x23, 0x45, 0, 0, 0, 0, 0x80, 0, 0, 0,
+        ];
+        cpu.state.vr[3] = [
+            0x7F, 0xC1, 0x23, 0x45, 0x40, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            cpu.state.vr[1],
+            [
+                0x7F, 0xC1, 0x23, 0x45, 0x7F, 0xE1, 0x23, 0x45, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            cpu.state.vr[4],
+            [
+                0x7F, 0xC1, 0x23, 0x45, 0x7F, 0xE1, 0x23, 0x45, 0x80, 0, 0, 0, 0x80, 0, 0, 0,
+            ]
+        );
+
+        // VSCR.NJ flushes denormal operands before the comparison operation.
+        cpu.state.pc = 0x1000;
+        cpu.state.vscr = 1 << 15;
+        cpu.state.vr[2] = [0; 16];
+        cpu.state.vr[3] = [0; 12];
+        cpu.state.vr[3][12..16].copy_from_slice(&1_u32.to_be_bytes());
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(&cpu.state.vr[1][12..16], &[0, 0, 0, 0]);
     }
+
 }
