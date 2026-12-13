@@ -6273,6 +6273,9 @@ impl KernelRuntime {
             )?;
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
+        // Serialize notification with the wait table lock so a terminating
+        // process cannot race between a wait's interrupt check and condvar sleep.
+        self.objects.notify_waiters();
         for (handle, binding, mut guest_thread) in guest_threads {
             if let Some(thread_id) = binding.thread_id {
                 let kpcr_address = self
@@ -9855,6 +9858,81 @@ mod tests {
         assert_eq!(
             GuestKThread::decode(&guest_thread).unwrap().thread_state(),
             Some(GuestKThreadState::Terminated)
+        );
+    }
+
+    #[test]
+    fn terminating_guest_process_interrupts_its_blocked_thread_wait() {
+        let kernel = KernelRuntime::new().unwrap();
+        let delay = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
+            )
+            .unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0xA000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &i64::MIN.to_be_bytes())
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(918, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let worker_kernel = kernel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut context = PpcState::default();
+            context.gpr[3] = 0;
+            context.gpr[4] = 0;
+            context.gpr[5] = 0xA000;
+            worker_kernel.dispatch_ppc_syscall_for_thread(&mut context, 918, delay.syscall_id);
+            context.gpr[3]
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_waiting = false;
+        while Instant::now() < deadline {
+            if kernel
+                .scheduler
+                .thread(918)
+                .is_some_and(|thread| thread.state == GuestThreadState::Waiting)
+            {
+                observed_waiting = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            observed_waiting,
+            "guest process thread did not enter the delay wait"
+        );
+        kernel.terminate_process(process, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            worker.join().unwrap(),
+            STATUS_THREAD_IS_TERMINATING as u32 as u64
+        );
+        assert_eq!(
+            kernel.scheduler.thread(918).unwrap().state,
+            GuestThreadState::Terminated
         );
     }
 
