@@ -8613,6 +8613,14 @@ mod guest_apc_dpc_export_tests {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        kernel
+            .attach_thread_kpcr(
+                process_id,
+                thread_id,
+                GuestAddress(0x8000),
+                GuestAddress(0xB000),
+            )
+            .unwrap();
         assert_eq!(
             call_export(
                 &kernel,
@@ -8649,6 +8657,18 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[4], 0x1122);
         assert_eq!(interpreter.state.gpr[5], 0x3344);
         assert_eq!(kernel.current_irql(thread_id), 2);
+        let kpcr_dpc = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr_dpc.current_irql(), 2);
 
         let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
         memory
@@ -8670,6 +8690,18 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.lr, 0x2000);
         assert_eq!(interpreter.state.gpr[10], 0xCAFE);
         assert_eq!(kernel.current_irql(thread_id), 0);
+        let kpcr_restored = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr_restored.current_irql(), 0);
         assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
     }
 }
