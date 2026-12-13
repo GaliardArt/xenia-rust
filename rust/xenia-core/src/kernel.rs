@@ -1830,10 +1830,9 @@ impl KernelRuntime {
             }
             let address = GuestAddress(arguments[0] as u32);
             let mut bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
-            if bindings
-                .values()
-                .any(|binding| binding.process_id == context.process_id && binding.address == address)
-            {
+            if bindings.values().any(|binding| {
+                binding.process_id == context.process_id && binding.address == address
+            }) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let manual_reset = arguments[1] == 0;
@@ -3825,7 +3824,9 @@ mod tests {
             .unwrap();
         assert!(initialize.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
