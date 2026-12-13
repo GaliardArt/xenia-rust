@@ -8520,6 +8520,13 @@ mod guest_apc_dpc_export_tests {
             1
         );
 
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 0x104);
+        memory
+            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
+            .unwrap();
+        memory
+            .write_u32_be(GuestAddress(0x8700), 0x4E80_0020)
+            .unwrap();
         let mut interpreter = PpcInterpreter::default();
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
@@ -8541,13 +8548,7 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[7], (stack_address + 12) as u64);
         assert_eq!(kernel.current_irql(thread_id), 1);
 
-        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 0x104);
-        memory
-            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
-            .unwrap();
-        memory
-            .write_u32_be(GuestAddress(0x8700), 0x4E80_0020)
-            .unwrap();
+
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
@@ -8611,6 +8612,10 @@ mod guest_apc_dpc_export_tests {
             1
         );
 
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 4);
+        memory
+            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
+            .unwrap();
         let mut interpreter = PpcInterpreter::default();
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
@@ -8627,10 +8632,7 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[5], 0x3344);
         assert_eq!(kernel.current_irql(thread_id), 0);
 
-        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 4);
-        memory
-            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
-            .unwrap();
+
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
