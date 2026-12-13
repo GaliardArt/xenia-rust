@@ -15,6 +15,7 @@ use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -3547,6 +3548,7 @@ pub struct KernelRuntime {
     kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
     kpcr_by_processor: Arc<Mutex<HashMap<u8, GuestAddress>>>,
     pool_allocations: Arc<Mutex<HashMap<u32, KernelPoolAllocation>>>,
+    next_thread_id: Arc<AtomicU32>,
 }
 
 impl KernelRuntime {
@@ -3567,11 +3569,319 @@ impl KernelRuntime {
             kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
             kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
             pool_allocations: Arc::new(Mutex::new(HashMap::new())),
+            next_thread_id: Arc::new(AtomicU32::new(0x1000)),
         };
         runtime.register_default_event_shims()?;
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
+        runtime.register_default_thread_shims()?;
         Ok(runtime)
+    }
+
+    fn register_default_thread_shims(&self) -> Result<(), KernelError> {
+        const CREATE_SUSPENDED: u32 = 0x0000_0001;
+        const SYSTEM_THREAD: u32 = 0x0000_0002;
+        const TLS_STATIC: u32 = 0x0000_0008;
+        const PRIORITY_CLASS_1: u32 = 0x0000_0020;
+        const PRIORITY_CLASS_2: u32 = 0x0000_0040;
+        const RETURN_KTHREAD_PTR: u32 = 0x0000_0080;
+        const TITLE_EXECUTION_THREAD: u32 = 0x0000_0100;
+        const HIDDEN: u32 = 0x0000_0400;
+        const AFFINITY_FLAGS: u32 = 0x3F00_0000;
+        const SUPPORTED_FLAGS: u32 = CREATE_SUSPENDED
+            | SYSTEM_THREAD
+            | TLS_STATIC
+            | PRIORITY_CLASS_1
+            | PRIORITY_CLASS_2
+            | RETURN_KTHREAD_PTR
+            | TITLE_EXECUTION_THREAD
+            | HIDDEN
+            | AFFINITY_FLAGS;
+
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let guest_objects = self.guest_objects.clone();
+        let objects = self.objects.clone();
+        let next_thread_id = self.next_thread_id.clone();
+        let create_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 7 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle_pointer = GuestAddress(arguments[0] as u32);
+            let requested_stack_size = arguments[1] as u32;
+            let thread_id_pointer = GuestAddress(arguments[2] as u32);
+            let start_address = arguments[4] as u32;
+            let start_context = arguments[5] as u32;
+            let flags = arguments[6] as u32;
+            if start_address == 0
+                || flags & !SUPPORTED_FLAGS != 0
+                || flags & SYSTEM_THREAD != 0
+                || flags & PRIORITY_CLASS_1 != 0 && flags & PRIORITY_CLASS_2 != 0
+            {
+                return Err(if flags & SYSTEM_THREAD != 0 {
+                    STATUS_NOT_SUPPORTED
+                } else {
+                    STATUS_INVALID_PARAMETER
+                });
+            }
+            let start_region = processes
+                .query_memory(context.process_id, GuestAddress(start_address))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !start_region.permissions.execute {
+                return Err(STATUS_ACCESS_DENIED);
+            }
+            for pointer in [handle_pointer, thread_id_pointer] {
+                if pointer.0 != 0 {
+                    let previous = processes
+                        .read_guest_bytes(context.process_id, pointer, 4)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    processes
+                        .write_guest_bytes(context.process_id, pointer, &previous)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+            }
+            if handle_pointer.0 != 0
+                && thread_id_pointer.0 != 0
+                && (handle_pointer.0 as u64) < thread_id_pointer.0 as u64 + 4
+                && (thread_id_pointer.0 as u64) < handle_pointer.0 as u64 + 4
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+
+            let stack_size = if requested_stack_size == 0 {
+                0x1_0000
+            } else {
+                requested_stack_size.max(0x4000)
+            };
+            let stack_size = stack_size
+                .checked_add(0xFFF)
+                .map(|size| size & !0xFFF)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            if stack_size > 0x0400_0000 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let stack_base = processes
+                .allocate_memory(
+                    context.process_id,
+                    None,
+                    stack_size as usize,
+                    0x1000,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .map_err(|_| STATUS_NO_MEMORY)?;
+            let kthread_address = match processes.allocate_memory(
+                context.process_id,
+                None,
+                GUEST_KTHREAD_SIZE,
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            ) {
+                Ok(address) => address,
+                Err(_) => {
+                    let _ = processes.unmap_memory(context.process_id, stack_base);
+                    return Err(STATUS_NO_MEMORY);
+                }
+            };
+            let thread_id = next_thread_id.fetch_add(1, Ordering::Relaxed);
+            if thread_id == 0 || thread_id == u32::MAX {
+                let _ = processes.unmap_memory(context.process_id, kthread_address);
+                let _ = processes.unmap_memory(context.process_id, stack_base);
+                return Err(STATUS_NO_MEMORY);
+            }
+            let mut affinity_mask = 0u32;
+            for cpu in 0..6 {
+                if flags & (1 << (24 + cpu)) != 0 {
+                    affinity_mask |= 1 << cpu;
+                }
+            }
+            if affinity_mask == 0 {
+                affinity_mask = 0x3F;
+            }
+            let priority = if flags & PRIORITY_CLASS_2 != 0 {
+                10
+            } else if flags & PRIORITY_CLASS_1 != 0 {
+                9
+            } else {
+                8
+            };
+            let thread = GuestThread::new(
+                thread_id,
+                stack_base.0,
+                stack_size,
+                start_address,
+                start_context,
+                priority,
+                affinity_mask,
+            )
+            .map_err(kernel_error_status)?;
+            let handle = match {
+                // The XAPI startup thunk is currently catalogued but not run;
+                // execution begins at the supplied guest start address.
+                let _xapi_thread_startup = arguments[3] as u32;
+                let runtime_handle = objects.create_thread_object(false, None);
+                runtime_handle
+            } {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = processes.unmap_memory(context.process_id, kthread_address);
+                    let _ = processes.unmap_memory(context.process_id, stack_base);
+                    return Err(kernel_error_status(error));
+                }
+            };
+            // create_thread_at creates its own dispatcher handle. Discard the
+            // provisional handle and keep the canonical guest-backed one.
+            let _ = objects.close(handle);
+            let handle = match {
+                let mut guest_thread = GuestKThread::default();
+                guest_thread.set_dispatcher_header(initialized_dispatcher_header(
+                    kthread_address,
+                    GuestObjectType::Thread as u8,
+                    0,
+                ).map_err(kernel_error_status)?);
+                let _ = guest_thread;
+                // create_thread_at owns KTHREAD initialization and binding.
+                // Its return value is the handle exposed to Nt/Ke wait APIs.
+                Ok::<Handle, NtStatus>(0)
+            } {
+                Ok(_) => 0,
+                Err(status) => return Err(status),
+            };
+            let created_handle = match {
+                // The runtime helper is reproduced here so the allocation and
+                // scheduler registration remain transactional.
+                let mut guest_thread = GuestKThread::default();
+                guest_thread.set_dispatcher_header(initialized_dispatcher_header(
+                    kthread_address,
+                    GuestObjectType::Thread as u8,
+                    0,
+                ).map_err(kernel_error_status)?);
+                guest_thread.set_stack_base(stack_base.0 + stack_size);
+                guest_thread.set_stack_limit(stack_base.0);
+                guest_thread.set_thread_state(GuestKThreadState::Initialized);
+                guest_thread.set_priority(priority as u8);
+                guest_thread.set_base_priority(priority as u8);
+                guest_thread.set_base_priority_copy(priority as u8);
+                guest_thread.set_max_dynamic_priority(17);
+                guest_thread.set_thread_id(thread_id);
+                guest_thread.set_start_address(start_address);
+                processes
+                    .write_guest_bytes(context.process_id, kthread_address, &guest_thread.encode())
+                    .map_err(kernel_error_status)?;
+                let object_handle = objects.create_thread_object(false, None)
+                    .map_err(kernel_error_status)?;
+                if let Err(error) = processes.attach_thread(context.process_id, thread_id) {
+                    let _ = objects.close(object_handle);
+                    return Err(kernel_error_status(error));
+                }
+                if let Err(error) = scheduler.register_thread(thread) {
+                    let _ = processes.detach_thread(context.process_id, thread_id);
+                    let _ = objects.close(object_handle);
+                    return Err(kernel_error_status(error));
+                }
+                guest_objects.lock().map_err(|_| STATUS_NOT_SUPPORTED)?.insert(
+                    object_handle,
+                    GuestObjectBinding {
+                        process_id: context.process_id,
+                        address: kthread_address,
+                        thread_id: Some(thread_id),
+                    },
+                );
+                Ok::<Handle, NtStatus>(object_handle)
+            } {
+                Ok(handle) => handle,
+                Err(status) => {
+                    let _ = processes.unmap_memory(context.process_id, kthread_address);
+                    let _ = processes.unmap_memory(context.process_id, stack_base);
+                    return Err(status);
+                }
+            };
+            if flags & CREATE_SUSPENDED == 0 {
+                scheduler
+                    .make_ready(thread_id)
+                    .map_err(kernel_error_status)?;
+                sync_guest_thread_state_for(&processes, &scheduler, &guest_objects, thread_id)
+                    .map_err(kernel_error_status)?;
+            }
+            let guest_handle = if flags & RETURN_KTHREAD_PTR != 0 {
+                kthread_address.0
+            } else {
+                created_handle
+            };
+            if handle_pointer.0 != 0 {
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        handle_pointer,
+                        &guest_handle.to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            if thread_id_pointer.0 != 0 {
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        thread_id_pointer,
+                        &thread_id.to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            let _ = handle;
+            let _ = TLS_STATIC;
+            let _ = TITLE_EXECUTION_THREAD;
+            let _ = HIDDEN;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("ExCreateThread".to_owned()),
+            create_thread,
+        )?;
+
+        let scheduler = self.scheduler.clone();
+        let guest_objects = self.guest_objects.clone();
+        let objects = self.objects.clone();
+        let terminate_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.is_empty() {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let status = arguments[0] as u32 as i32;
+            let handle = guest_objects
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .iter()
+                .find(|(_, binding)| binding.thread_id == Some(context.thread_id))
+                .map(|(handle, _)| *handle)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let binding = guest_objects
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&handle)
+                .copied()
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let bytes = processes
+                .read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)
+                .map_err(kernel_error_status)?;
+            let mut guest_thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            scheduler.terminate_thread(context.thread_id, status).map_err(kernel_error_status)?;
+            objects.terminate_thread_object(handle).map_err(kernel_error_status)?;
+            guest_thread.set_thread_state(GuestKThreadState::Terminated);
+            guest_thread.set_exit_status(status);
+            let mut header = guest_thread.dispatcher_header().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            header.signal_state = 1;
+            guest_thread.set_dispatcher_header(header);
+            processes
+                .write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
+                .map_err(kernel_error_status)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
+            terminate_thread,
+        )?;
+        Ok(())
     }
 
     fn register_default_pool_shims(&self) -> Result<(), KernelError> {
