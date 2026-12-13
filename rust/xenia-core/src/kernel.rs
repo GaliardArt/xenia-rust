@@ -7447,6 +7447,62 @@ mod interpreter_context_tests {
             })
         );
     }
+
+    #[test]
+    fn guest_cpu_step_routes_system_call_and_saves_thread_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread_id = 74;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x8000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
+            )
+            .unwrap();
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x1000), 4);
+        memory
+            .write_u32_be(GuestAddress(0x1000), 0x4400_0002)
+            .unwrap();
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+
+        kernel
+            .step_guest_thread(
+                &mut interpreter,
+                &mut memory,
+                thread_id,
+                |pc, level| {
+                    assert_eq!(pc, 0x1000);
+                    assert_eq!(level, 0);
+                    Ok(descriptor.syscall_id)
+                },
+            )
+            .unwrap();
+
+        assert_eq!(interpreter.state.pc, 0x1004);
+        assert_eq!(interpreter.state.gpr[3], 10_000_000);
+        assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().pc, 0x1004);
+    }
 }
 
 #[cfg(test)]
