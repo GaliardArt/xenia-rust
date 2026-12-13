@@ -3779,6 +3779,17 @@ impl KernelClock {
         self.system_time_base_100ns
             .saturating_add(elapsed_100ns.min(u64::MAX as u128) as u64)
     }
+
+    fn uptime_millis(&self) -> u32 {
+        let elapsed_millis = self
+            .boot_instant
+            .elapsed()
+            .as_nanos()
+            .saturating_mul(self.time_scale_numerator as u128)
+            / self.time_scale_denominator as u128
+            / 1_000_000;
+        elapsed_millis.min(u32::MAX as u128) as u32
+    }
 }
 
 #[derive(Clone)]
@@ -3850,7 +3861,22 @@ impl KernelRuntime {
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
+        runtime.processes.map_shared_kernel_memory_at(
+            KE_TIMESTAMP_BUNDLE_ADDRESS,
+            KE_TIMESTAMP_BUNDLE_SIZE,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        runtime.refresh_ke_timestamp_bundle()?;
         Ok(runtime)
+    }
+
+    fn refresh_ke_timestamp_bundle(&self) -> Result<(), KernelError> {
+        let mut bytes = [0_u8; KE_TIMESTAMP_BUNDLE_SIZE];
+        bytes[0..8].copy_from_slice(&self.clock.interrupt_time_ticks().to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.clock.system_time_100ns().to_be_bytes());
+        bytes[16..20].copy_from_slice(&self.clock.uptime_millis().to_be_bytes());
+        self.processes
+            .write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
     }
 
     fn register_default_thread_shims(&self) -> Result<(), KernelError> {
