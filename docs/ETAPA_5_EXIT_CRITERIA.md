@@ -103,8 +103,13 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   a Clock::ScaleGuestDuration*, timestamp bundle compartilhado com KPCR/PRCB,
   regras completas de boosts/decay por wait reason, quantum em tempo real,
   transições IRQL e comparação diferencial das APIs de tempo com Canary.
-- Diferencial/boot: a fixture XEX sintética agora percorre parsing, mapeamento,
+- Diferencial/boot: há agora uma verificação ABI explícita contra as
+  definições C++ de Xenia Canary em src/xenia/kernel/xthread.h: tamanhos XAPC
+  e XDPC e offsets/tamanho de X_KPRCB. A auditoria temporal também consultou
+  src/xenia/base/clock.{cc,h}, clock_posix.cc, clock_win.cc e
+  src/xenia/kernel/xtimer.cc, identificando diferenças ainda abertas em
+  timestamp bundle, frequência/escala temporal e relógio absoluto. A fixture
+  XEX sintética percorre parsing, mapeamento, resolução/patch de import,
   criação do processo/thread e execução PPC no entry point através de um
-  quantum do kernel. O teste verifica o resultado do código convidado e o PC
-  salvo. Ainda não há suíte diferencial executada contra Xenia Canary nem
-  evidência reproduzível de inicialização de títulos reais.
+  quantum. Ainda não há suíte diferencial comportamental executada contra
+  Xenia Canary nem evidência reproduzível de inicialização de títulos reais.
