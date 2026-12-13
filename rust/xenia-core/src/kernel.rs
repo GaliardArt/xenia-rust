@@ -2777,14 +2777,52 @@ fn wait_guest_objects_at(
             .map_err(kernel_error_status)?;
     }
     if matches!(result, WaitResult::Signaled(_) | WaitResult::Abandoned(_)) {
-        for (handle, binding) in guest_objects {
+        let acquired_indices = if wait_all {
+            (0..guest_objects.len()).collect::<Vec<_>>()
+        } else {
+            match result {
+                WaitResult::Signaled(index) | WaitResult::Abandoned(index) => vec![index],
+                _ => Vec::new(),
+            }
+        };
+        let current_thread_address = bindings
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?
+            .values()
+            .find(|binding| {
+                binding.process_id == process_id && binding.thread_id == Some(thread_id)
+            })
+            .map(|binding| binding.address);
+        for (index, (handle, binding)) in guest_objects.into_iter().enumerate() {
             let mut header = processes
                 .read_dispatcher_header(binding.process_id, binding.address)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
-            processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if acquired_indices.contains(&index)
+                && header.object_type == GuestObjectType::Mutant as u8
+            {
+                let thread_address =
+                    current_thread_address.ok_or(STATUS_INVALID_HANDLE)?;
+                let bytes = processes
+                    .read_guest_bytes(
+                        binding.process_id,
+                        binding.address,
+                        crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let mut mutant =
+                    GuestKMutant::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                mutant.set_owner(thread_address.0);
+                mutant.set_abandoned(false);
+                mutant.set_dispatcher_header(header);
+                processes
+                    .write_guest_bytes(binding.process_id, binding.address, &mutant.encode())
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            } else {
+                processes
+                    .write_dispatcher_header(binding.process_id, binding.address, header)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
         }
     }
     Ok(result)
