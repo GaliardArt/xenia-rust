@@ -1687,8 +1687,16 @@ mod tests {
             )
             .unwrap();
         assert!(bound.implemented);
-        assert_eq!(exports.dispatch_syscall(descriptor.syscall_id, &[41]), Ok(42));
-        assert!(registry.resolve("xboxkrnl.exe", &symbol).unwrap().implemented);
+        assert_eq!(
+            exports.dispatch_syscall(descriptor.syscall_id, &[41]),
+            Ok(42)
+        );
+        assert!(
+            registry
+                .resolve("xboxkrnl.exe", &symbol)
+                .unwrap()
+                .implemented
+        );
     }
 
     #[test]
