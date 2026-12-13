@@ -4400,6 +4400,10 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
             .remove(&thread_id);
+        self.kpcr_by_thread
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .remove(&thread_id);
         Ok(())
     }
 
@@ -4465,6 +4469,10 @@ impl KernelRuntime {
             .map_err(|_| KernelError::InvalidParameter)?;
         for thread_id in process.threads {
             irqls.remove(&thread_id);
+            self.kpcr_by_thread
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .remove(&thread_id);
         }
         Ok(())
     }
@@ -4701,10 +4709,15 @@ impl KernelRuntime {
                 previous_irql,
                 kind: GuestCallbackKind::Restore,
             });
-        self.irql_by_thread
-            .lock()
-            .expect("guest IRQL table poisoned")
-            .insert(thread_id, 2);
+        update_guest_irql(
+            &self.processes,
+            &self.irql_by_thread,
+            &self.kpcr_by_thread,
+            thread_id,
+            2,
+            0,
+        )
+        .map_err(|_| KernelError::InvalidParameter)?;
         interpreter.state.pc = dpc.routine;
         interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
         interpreter.state.gpr[3] = dpc.context as u64;
@@ -4823,10 +4836,15 @@ impl KernelRuntime {
                         stack_address,
                     },
                 });
-            self.irql_by_thread
-                .lock()
-                .expect("guest IRQL table poisoned")
-                .insert(thread_id, 1);
+            update_guest_irql(
+                &self.processes,
+                &self.irql_by_thread,
+                &self.kpcr_by_thread,
+                thread_id,
+                1,
+                0,
+            )
+            .map_err(|_| KernelError::InvalidParameter)?;
             interpreter.state.gpr[1] = stack_address as u64;
             interpreter.state.pc = apc.kernel_routine;
             interpreter.state.lr = APC_KERNEL_RETURN_TRAMPOLINE as u64;
@@ -4854,10 +4872,15 @@ impl KernelRuntime {
                 previous_irql,
                 kind: GuestCallbackKind::Restore,
             });
-        self.irql_by_thread
-            .lock()
-            .expect("guest IRQL table poisoned")
-            .insert(thread_id, 0);
+        update_guest_irql(
+            &self.processes,
+            &self.irql_by_thread,
+            &self.kpcr_by_thread,
+            thread_id,
+            0,
+            0,
+        )
+        .map_err(|_| KernelError::InvalidParameter)?;
         interpreter.state.pc = apc.normal_routine;
         interpreter.state.lr = APC_RETURN_TRAMPOLINE as u64;
         interpreter.state.gpr[3] = apc.normal_context as u64;
@@ -4910,10 +4933,15 @@ impl KernelRuntime {
                 .is_err()
             {
                 interpreter.state = frame.saved_context;
-                self.irql_by_thread
-                    .lock()
-                    .expect("guest IRQL table poisoned")
-                    .insert(thread_id, frame.previous_irql);
+                update_guest_irql(
+                    &self.processes,
+                    &self.irql_by_thread,
+                    &self.kpcr_by_thread,
+                    thread_id,
+                    frame.previous_irql,
+                    0,
+                )
+                .map_err(KernelExecutionError::Status)?;
                 self.scheduler
                     .save_interpreter_state(thread_id, interpreter)
                     .map_err(KernelExecutionError::Kernel)?;
@@ -4944,10 +4972,15 @@ impl KernelRuntime {
                 interpreter.state.gpr[3] = normal_context as u64;
                 interpreter.state.gpr[4] = argument1 as u64;
                 interpreter.state.gpr[5] = argument2 as u64;
-                self.irql_by_thread
-                    .lock()
-                    .expect("guest IRQL table poisoned")
-                    .insert(thread_id, 0);
+                update_guest_irql(
+                    &self.processes,
+                    &self.irql_by_thread,
+                    &self.kpcr_by_thread,
+                    thread_id,
+                    0,
+                    0,
+                )
+                .map_err(KernelExecutionError::Status)?;
                 self.scheduler
                     .save_interpreter_state(thread_id, interpreter)
                     .map_err(KernelExecutionError::Kernel)?;
@@ -4955,10 +4988,15 @@ impl KernelRuntime {
             }
         }
         interpreter.state = frame.saved_context;
-        self.irql_by_thread
-            .lock()
-            .expect("guest IRQL table poisoned")
-            .insert(thread_id, frame.previous_irql);
+        update_guest_irql(
+            &self.processes,
+            &self.irql_by_thread,
+            &self.kpcr_by_thread,
+            thread_id,
+            frame.previous_irql,
+            0,
+        )
+        .map_err(KernelExecutionError::Status)?;
         self.scheduler
             .save_interpreter_state(thread_id, interpreter)
             .map_err(KernelExecutionError::Kernel)?;
