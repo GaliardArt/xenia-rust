@@ -8640,15 +8640,17 @@ mod interpreter_context_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
         let mut interpreter = PpcInterpreter::default();
 
-        assert!(kernel
-            .run_next_guest_quantum::<crate::memory::GuestMemory, _, _>(
-                0,
-                &mut interpreter,
-                1,
-                |_| Err(KernelExecutionError::Kernel(KernelError::InvalidParameter)),
-                |_, _| Err(STATUS_NOT_SUPPORTED),
-            )
-            .is_err());
+        assert!(
+            kernel
+                .run_next_guest_quantum::<crate::memory::GuestMemory, _, _>(
+                    0,
+                    &mut interpreter,
+                    1,
+                    |_| Err(KernelExecutionError::Kernel(KernelError::InvalidParameter)),
+                    |_, _| Err(STATUS_NOT_SUPPORTED),
+                )
+                .is_err()
+        );
         assert_eq!(
             kernel.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Ready
