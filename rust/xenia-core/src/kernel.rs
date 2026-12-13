@@ -6,9 +6,9 @@
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::cpu::PpcState;
 use crate::kernel_abi::{
-    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDpc, GuestDispatcherHeader, GuestKThread,
-    GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader, GuestObjectType,
-    KernelAbiError,
+    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
+    GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader,
+    GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
