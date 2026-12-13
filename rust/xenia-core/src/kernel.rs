@@ -1864,28 +1864,102 @@ impl KernelRuntime {
         )
     }
 
+    fn sync_guest_thread_state(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        let thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let binding = self
+            .guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .values()
+            .find(|binding| binding.thread_id == Some(thread_id))
+            .copied();
+        let Some(binding) = binding else {
+            return Ok(());
+        };
+        let bytes = self.processes.read_guest_bytes(
+            binding.process_id,
+            binding.address,
+            GUEST_KTHREAD_SIZE,
+        )?;
+        let mut guest_thread = GuestKThread::decode(&bytes)?;
+        guest_thread.set_priority(thread.priority as u8);
+        match thread.state {
+            GuestThreadState::Initialized => {
+                guest_thread.set_thread_state(GuestKThreadState::Initialized);
+                guest_thread.set_suspend_count(0);
+            }
+            GuestThreadState::Ready => {
+                guest_thread.set_thread_state(GuestKThreadState::Ready);
+                guest_thread.set_suspend_count(0);
+            }
+            GuestThreadState::Running => {
+                guest_thread.set_thread_state(GuestKThreadState::Running);
+                guest_thread.set_suspend_count(0);
+            }
+            GuestThreadState::Waiting => {
+                guest_thread.set_thread_state(GuestKThreadState::Waiting);
+                guest_thread.set_suspend_count(0);
+            }
+            GuestThreadState::Suspended => {
+                guest_thread.set_thread_state(GuestKThreadState::Waiting);
+                guest_thread.set_suspend_count(1);
+            }
+            GuestThreadState::Terminated => {
+                guest_thread.set_thread_state(GuestKThreadState::Terminated);
+                guest_thread.set_suspend_count(0);
+                if let Some(status) = thread.exit_status {
+                    guest_thread.set_exit_status(status);
+                }
+            }
+        }
+        self.processes.write_guest_bytes(
+            binding.process_id,
+            binding.address,
+            &guest_thread.encode(),
+        )
+    }
+
     pub fn make_thread_ready(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.make_ready(thread_id)
+        self.scheduler.make_ready(thread_id)?;
+        self.sync_guest_thread_state(thread_id)
     }
 
     pub fn schedule_next(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
-        self.scheduler.schedule_next(hardware_thread)
+        let next = self.scheduler.schedule_next(hardware_thread)?;
+        if let Some(thread_id) = next {
+            self.sync_guest_thread_state(thread_id)?;
+        }
+        Ok(next)
     }
 
     pub fn preempt(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
-        self.scheduler.preempt(hardware_thread)
+        let previous = self.scheduler.running_thread(hardware_thread)?;
+        let next = self.scheduler.preempt(hardware_thread)?;
+        if let Some(thread_id) = previous {
+            self.sync_guest_thread_state(thread_id)?;
+        }
+        if let Some(thread_id) = next {
+            self.sync_guest_thread_state(thread_id)?;
+        }
+        Ok(next)
     }
 
     pub fn yield_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.yield_thread(thread_id)
+        self.scheduler.yield_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)
     }
 
     pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.suspend_thread(thread_id)
+        self.scheduler.suspend_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)
     }
 
     pub fn resume_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.resume_thread(thread_id)
+        self.scheduler.resume_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)
     }
 
     pub fn terminate_thread(
@@ -1894,6 +1968,7 @@ impl KernelRuntime {
         status: NtStatus,
     ) -> Result<(), KernelError> {
         self.scheduler.terminate_thread(thread_id, status)?;
+        self.sync_guest_thread_state(thread_id)?;
         if let Some(process_id) = self.processes.thread_owner(thread_id) {
             self.processes.detach_thread(process_id, thread_id)?;
         }
@@ -2031,6 +2106,60 @@ mod tests {
             Some(GuestKThreadState::Terminated)
         );
         assert_eq!(guest_thread.exit_status(), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn kernel_runtime_synchronizes_scheduler_state_into_guest_kthread() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread = GuestThread::new(101, 0x50000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        let handle = kernel
+            .create_thread_at(process, GuestAddress(0xA000), thread)
+            .unwrap();
+
+        let read_guest_thread = || {
+            GuestKThread::decode(
+                &kernel
+                    .processes
+                    .read_guest_bytes(process, GuestAddress(0xA000), GUEST_KTHREAD_SIZE)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        kernel.make_thread_ready(101).unwrap();
+        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Ready));
+        assert_eq!(kernel.schedule_next(0), Ok(Some(101)));
+        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Running));
+
+        kernel.suspend_thread(101).unwrap();
+        let suspended = read_guest_thread();
+        assert_eq!(suspended.thread_state(), Some(GuestKThreadState::Waiting));
+        assert_eq!(suspended.suspend_count(), 1);
+
+        kernel.resume_thread(101).unwrap();
+        let resumed = read_guest_thread();
+        assert_eq!(resumed.thread_state(), Some(GuestKThreadState::Ready));
+        assert_eq!(resumed.suspend_count(), 0);
+
+        assert_eq!(kernel.schedule_next(0), Ok(Some(101)));
+        kernel.yield_thread(101).unwrap();
+        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Ready));
+
+        kernel.terminate_guest_thread(handle, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            read_guest_thread().thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
     }
 
     #[test]
