@@ -1784,4 +1784,3 @@ mod kernel_object_abi_tests {
         assert_eq!(decoded.period(), 250);
     }
 }
-
