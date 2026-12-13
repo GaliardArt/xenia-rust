@@ -214,6 +214,7 @@ pub const PPC_MSR_FE1: u64 = 1 << 8;
 /// MSR[FP], which enables execution of scalar floating-point instructions.
 pub const PPC_MSR_FP: u64 = 1 << 50;
 /// Effective address of the Xenon Program Exception vector.
+pub const PPC_DATA_STORAGE_VECTOR: u32 = 0x300;
 pub const PPC_INSTRUCTION_STORAGE_VECTOR: u32 = 0x400;
 pub const PPC_PROGRAM_EXCEPTION_VECTOR: u32 = 0x700;
 /// Effective address of the Xenon Floating-Point Unavailable vector.
@@ -237,6 +238,10 @@ pub struct PpcState {
     pub srr0: u64,
     /// Machine Status Save/Restore Register 1.
     pub srr1: u64,
+    /// Data Address Register, populated by Data Storage exceptions.
+    pub dar: u32,
+    /// Data Storage Interrupt Status Register (DSISR).
+    pub dsisr: u32,
     pub lr: u64,
     pub ctr: u64,
     pub xer: u64,
@@ -255,6 +260,8 @@ impl Default for PpcState {
             msr: 0,
             srr0: 0,
             srr1: 0,
+            dar: 0,
+            dsisr: 0,
             lr: 0,
             ctr: 0,
             xer: 0,
@@ -317,6 +324,12 @@ struct FpExceptionFlags {
 
 /// Interpretation of MSR[FE0:FE1] for floating-point enabled exceptions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PpcMemoryAccess {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PpcFpExceptionMode {
     Disabled,
     ImpreciseNonRecoverable,
@@ -330,6 +343,12 @@ pub enum PpcFpExceptionMode {
 /// in imprecise modes it is not necessarily the architecturally saved SRR0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PpcException {
+    /// A data load/store failed at the supplied effective address.
+    DataStorage {
+        instruction_pc: u32,
+        effective_address: u32,
+        access: PpcMemoryAccess,
+    },
     /// Instruction fetch failed for the current guest PC.
     InstructionStorage { instruction_pc: u32 },
     /// An FP instruction was attempted while MSR[FP] was clear.
@@ -368,6 +387,22 @@ impl PpcInterpreter {
         }
     }
 
+    /// Raises a precise Data Storage exception after a guest data access fails.
+    pub fn raise_data_storage_exception(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+        access: PpcMemoryAccess,
+    ) -> PpcException {
+        let exception = PpcException::DataStorage {
+            instruction_pc,
+            effective_address,
+            access,
+        };
+        self.pending_exception = Some(exception);
+        exception
+    }
+
     /// Removes the pending guest exception notification for CPU-layer handling.
     /// Ordinary floating-point events in imprecise modes are deferred until a
     /// synchronization point; FE-enable transitions are delivered immediately.
@@ -402,6 +437,23 @@ impl PpcInterpreter {
 
         let exception = self.pending_exception.take()?;
         let (saved_pc, subsequent_instruction, fp_enabled_exception, vector) = match exception {
+            PpcException::DataStorage {
+                instruction_pc,
+                effective_address,
+                access,
+            } => {
+                self.state.dar = effective_address;
+                self.state.dsisr = match access {
+                    PpcMemoryAccess::Read => 0,
+                    PpcMemoryAccess::Write => 1 << 25,
+                };
+                (
+                    instruction_pc as u64,
+                    false,
+                    false,
+                    PPC_DATA_STORAGE_VECTOR,
+                )
+            }
             PpcException::InstructionStorage { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -1668,11 +1720,15 @@ impl PpcInterpreter {
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
+                            (339, 18) => self.state.gpr[rt_rs] = self.state.dsisr as u64,
+                            (339, 19) => self.state.gpr[rt_rs] = self.state.dar as u64,
                             (339, 26) => self.state.gpr[rt_rs] = self.state.srr0,
                             (339, 27) => self.state.gpr[rt_rs] = self.state.srr1,
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
+                            (467, 18) => self.state.dsisr = self.state.gpr[rt_rs] as u32,
+                            (467, 19) => self.state.dar = self.state.gpr[rt_rs] as u32,
                             (467, 26) => self.state.srr0 = self.state.gpr[rt_rs],
                             (467, 27) => self.state.srr1 = self.state.gpr[rt_rs],
                             _ => return Err(PpcError::UnsupportedInstruction { pc, opcode }),
