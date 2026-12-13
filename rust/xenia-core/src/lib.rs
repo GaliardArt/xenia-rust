@@ -26,11 +26,11 @@ pub use kernel::{
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT,
     STATUS_TOO_MANY_POSTS, ThreadId, WaitResult, XENON_HARDWARE_THREADS,
 };
-pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use kernel_abi::{
-    GUEST_DISPATCH_HEADER_SIZE, GUEST_OBJECT_HEADER_SIZE, GuestDispatcherHeader,
-    GuestObjectHeader, GuestObjectType, KernelAbiError,
+    GUEST_DISPATCH_HEADER_SIZE, GUEST_OBJECT_HEADER_SIZE, GuestDispatcherHeader, GuestObjectHeader,
+    GuestObjectType, KernelAbiError,
 };
+pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
     XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
