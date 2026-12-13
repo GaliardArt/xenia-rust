@@ -11095,11 +11095,7 @@ mod guest_apc_dpc_export_tests {
             .read_guest_bytes(process_id, GuestAddress(0xC100), 28)
             .unwrap();
         let read_field = |index: usize| {
-            u32::from_be_bytes(
-                basic_info[index * 4..index * 4 + 4]
-                    .try_into()
-                    .unwrap(),
-            )
+            u32::from_be_bytes(basic_info[index * 4..index * 4 + 4].try_into().unwrap())
         };
         assert_eq!(read_field(0), base);
         assert_eq!(read_field(1), base);
