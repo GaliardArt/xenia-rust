@@ -3827,12 +3827,15 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let guest_objects = self.guest_objects.clone();
         let objects = self.objects.clone();
+        let callback_frames = self.callback_frames.clone();
+        let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
         let terminate_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.is_empty() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let status = arguments[0] as u32 as i32;
-            let binding = guest_objects
+            let (handle, binding) = guest_objects
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
                 .iter()
@@ -3842,28 +3845,63 @@ impl KernelRuntime {
                 })
                 .map(|(handle, binding)| (*handle, *binding))
                 .ok_or(STATUS_INVALID_PARAMETER)?;
-            let (handle, binding) = binding;
-            let bytes = processes
-                .read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)
-                .map_err(kernel_error_status)?;
-            let mut guest_thread =
-                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            scheduler
-                .terminate_thread(context.thread_id, status)
-                .map_err(kernel_error_status)?;
-            objects
-                .terminate_thread_object(handle)
-                .map_err(kernel_error_status)?;
-            guest_thread.set_thread_state(GuestKThreadState::Terminated);
-            guest_thread.set_exit_status(status);
-            let mut header = guest_thread
-                .dispatcher_header()
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            header.signal_state = 1;
-            guest_thread.set_dispatcher_header(header);
-            processes
-                .write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
-                .map_err(kernel_error_status)?;
+            let kpcr_address = kpcr_by_thread
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&context.thread_id)
+                .copied();
+            if let Some(kpcr_address) = kpcr_address {
+                let bytes = processes
+                    .read_guest_bytes(binding.process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                    .map_err(kernel_error_status)?;
+                let mut kpcr = GuestKpcr::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if kpcr.current_thread() == binding.address.0 {
+                    kpcr.set_current_thread(0);
+                    kpcr.set_current_irql(0);
+                    kpcr.set_dpc_active(0);
+                    let prcb_address = GuestAddress(kpcr.prcb_pointer());
+                    let prcb_bytes = processes
+                        .read_guest_bytes(
+                            binding.process_id,
+                            prcb_address,
+                            crate::kernel_abi::GUEST_KPRCB_SIZE,
+                        )
+                        .map_err(kernel_error_status)?;
+                    let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    prcb.set_current_thread(0);
+                    prcb.set_dpc_active(0);
+                    processes
+                        .write_guest_bytes(binding.process_id, kpcr_address, &kpcr.encode())
+                        .map_err(kernel_error_status)?;
+                    processes
+                        .write_guest_bytes(binding.process_id, prcb_address, &prcb.encode())
+                        .map_err(kernel_error_status)?;
+                }
+            }
+            terminate_guest_thread_for_runtime(
+                &objects,
+                &processes,
+                &scheduler,
+                &guest_objects,
+                context.thread_id,
+                status,
+            )
+            .map_err(kernel_error_status)?;
+            objects.notify_waiters();
+            callback_frames
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .remove(&context.thread_id);
+            irql_by_thread
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .remove(&context.thread_id);
+            kpcr_by_thread
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .remove(&context.thread_id);
+            let _ = handle;
             Ok(0)
         });
         self.exports.bind_contextual_export(
