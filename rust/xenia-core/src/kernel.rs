@@ -8257,6 +8257,15 @@ mod guest_apc_dpc_export_tests {
             .processes
             .map_memory(
                 process_id,
+                GuestAddress(0xA100),
+                crate::kernel_abi::GUEST_DPC_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
                 GuestAddress(0x30000),
                 0x4000,
                 MemoryPermissions::READ_WRITE,
@@ -8901,6 +8910,29 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(kpcr_dpc.current_irql(), 2);
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeDpc",
+                &[0xA100, 0x8500, 0x8600],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueDpc",
+                &[0xA100, 0x5566, 0x7788],
+            ),
+            1
+        );
+        memory
+            .write_u32_be(GuestAddress(0x8500), 0x4E80_0020)
+            .unwrap();
 
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
@@ -8930,6 +8962,27 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(kpcr_restored.current_irql(), 0);
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(1));
+
+        // The queued second DPC is not nested inside the first callback.
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x8500);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, DPC_RETURN_TRAMPOLINE);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x1000);
         assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
     }
 }
