@@ -32,6 +32,7 @@ pub const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 pub enum KernelError {
     InvalidHandle,
     InvalidParameter,
+    SemaphoreLimitExceeded,
     ObjectTypeMismatch,
     HandleSpaceExhausted,
     DuplicateExport,
@@ -382,7 +383,7 @@ impl ObjectTable {
                     .checked_add(adjustment)
                     .ok_or(KernelError::InvalidParameter)?;
                 if next > *maximum {
-                    return Err(KernelError::InvalidParameter);
+                    return Err(KernelError::SemaphoreLimitExceeded);
                 }
                 let old = *count;
                 *count = next;
@@ -1557,6 +1558,7 @@ fn kernel_error_status(error: KernelError) -> NtStatus {
         KernelError::InvalidHandle => STATUS_INVALID_HANDLE,
         KernelError::ObjectTypeMismatch => STATUS_OBJECT_TYPE_MISMATCH,
         KernelError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        KernelError::SemaphoreLimitExceeded => STATUS_TOO_MANY_POSTS,
         _ => STATUS_NOT_SUPPORTED,
     }
 }
@@ -3346,7 +3348,7 @@ mod tests {
         assert_eq!(table.release_semaphore(sem, 1), Ok(1));
         assert_eq!(
             table.release_semaphore(sem, 1),
-            Err(KernelError::InvalidParameter)
+            Err(KernelError::SemaphoreLimitExceeded)
         );
         assert_eq!(
             table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(),
