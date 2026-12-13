@@ -3220,6 +3220,7 @@ impl KernelRuntime {
                     Ok((STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64)
                 }
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
+                WaitResult::KernelApc => Ok(STATUS_KERNEL_APC as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
             }
         });
