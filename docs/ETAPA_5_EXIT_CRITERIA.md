@@ -76,10 +76,18 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   está persistido automaticamente no processo; inicialização de processo/thread
   a partir do entry point também não está integrada. Criptografia, LZX e delta
   continuam explicitamente fora do perfil suportado.
-- APC: filas, dispatch e limpeza dos registros enfileirados na terminação
-  existem; execução de rundown routines ainda falta.
-- Tempo: timers e interrupt time básicos existem; fidelidade de prioridades,
-  decay, quantum temporal, boosts e comparação com o relógio de referência
-  ainda faltam.
+- APC: a terminação via trap PPC ExTerminateThread agora é adiada enquanto
+  existirem APCs pendentes. Cada APC é removido da fila e desmarcado antes da
+  execução da rundown routine como callback PPC; a thread só é finalizada após
+  o retorno dos callbacks. Há teste de integração para um callback e limpeza
+  guest/host. Ainda falta cobertura de múltiplos APCs, callbacks que falham ou
+  terminam abruptamente e todas as demais rotas de terminação.
+- Tempo: prioridade-base e dinâmica agora são separadas; boosts respeitam o
+  limite dinâmico e a prioridade decai ao fim do quantum sem cruzar a base.
+  Timers periódicos avançam a partir do deadline anterior, evitando drift
+  acumulado quando a expiração é observada tarde. Os testes unitários cobrem
+  decaimento e cadence. Ainda faltam fidelidade do quantum em tempo real,
+  regras completas de boosts/decay por wait reason, transições IRQL e
+  comparação do relógio com referência.
 - Diferencial/boot: não há ainda uma suíte diferencial executada contra Xenia
   Canary nem evidência reproduzível de inicialização de títulos reais.
