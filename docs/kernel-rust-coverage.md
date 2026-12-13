@@ -14,6 +14,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Wait-one, wait-any, and wait-all behavior; wait-all does not consume a partial
   set of signals when the complete set is not ready.
 - Guest-thread metadata and validated lifecycle transitions.
+- Cooperative six-hardware-thread Xenon scheduler state machine with priority
+  selection, affinity, preemption/yield, suspend/resume and termination.
 - Named kernel-export registry with argument forwarding and explicit unsupported
   export status.
 - Kernel module registry with case-insensitive module/export lookup and both
@@ -38,7 +40,7 @@ The kernel module contains focused tests for:
 
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
-- actual guest PPC thread creation, context switching, scheduling, suspend/resume,
+- actual guest PPC thread creation and context switching, preemptive scheduling,
   APC delivery, TLS and per-thread KPCR/KPRCB state;
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
   abandoned-object status, IRQL and spin-lock behavior;
@@ -53,8 +55,8 @@ Remaining work includes:
 
 ## Compatibility boundary
 
-The current wait dispatcher is a deterministic host-side model. It does not yet
-schedule or execute guest PowerPC threads. Timer precision is bounded by the
+The current wait dispatcher is a deterministic host-side model. It models cooperative Xenon scheduling state but does not yet
+switch or execute guest PowerPC thread contexts. Timer precision is bounded by the
 host condition-variable scheduler. No claim of Xbox 360 game compatibility is
 made by these primitives alone.
 
