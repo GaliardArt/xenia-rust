@@ -2151,6 +2151,128 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
             wait_single,
         )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let initialize_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 || arguments[1] > 1 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let mut bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            if bindings.values().any(|binding| {
+                binding.process_id == context.process_id && binding.address == address
+            }) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let manual_reset = arguments[1] == 0;
+            let handle = objects
+                .create_timer(manual_reset, None)
+                .map_err(kernel_error_status)?;
+            let header = GuestDispatcherHeader {
+                object_type: if manual_reset {
+                    GuestObjectType::TimerNotification as u8
+                } else {
+                    GuestObjectType::TimerSynchronization as u8
+                },
+                ..GuestDispatcherHeader::default()
+            };
+            if processes
+                .write_dispatcher_header(context.process_id, address, header)
+                .is_err()
+            {
+                let _ = objects.close(handle);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            bindings.insert(
+                handle,
+                GuestObjectBinding {
+                    process_id: context.process_id,
+                    address,
+                    thread_id: None,
+                },
+            );
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeTimerEx".to_owned()),
+            initialize_timer,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let set_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 4 || arguments[3] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let due_after = nt_timeout_from_guest(
+                &processes,
+                context.process_id,
+                arguments[1] as u32,
+            )?
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+            let period = (arguments[2] != 0)
+                .then(|| Duration::from_millis(arguments[2]));
+            let (handle, binding) =
+                guest_object_binding_at(&bindings, context.process_id, address)?;
+            let mut header = processes
+                .read_dispatcher_header(binding.process_id, binding.address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let was_armed = objects
+                .timer_armed(handle)
+                .map_err(kernel_error_status)?;
+            objects
+                .arm_timer(handle, due_after, period)
+                .map_err(kernel_error_status)?;
+            header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(u64::from(was_armed))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetTimerEx".to_owned()),
+            set_timer,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let cancel_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(
+                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
+            );
+            let (handle, binding) =
+                guest_object_binding_at(&bindings, context.process_id, address)?;
+            let mut header = processes
+                .read_dispatcher_header(binding.process_id, binding.address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let was_armed = objects.cancel_timer(handle).map_err(kernel_error_status)?;
+            header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(u64::from(was_armed))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeCancelTimer".to_owned()),
+            cancel_timer,
+        )?;
         Ok(())
     }
 
@@ -4004,6 +4126,132 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_initializes_sets_and_cancels_guest_timers() {
+        let kernel = KernelRuntime::new().unwrap();
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeTimerEx".to_owned()),
+            )
+            .unwrap();
+        let set = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetTimerEx".to_owned()),
+            )
+            .unwrap();
+        let cancel = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeCancelTimer".to_owned()),
+            )
+            .unwrap();
+        let wait = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
+        assert!(initialize.implemented);
+        assert!(set.implemented);
+        assert!(cancel.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA100),
+                &(-10_000_000_i64).to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(913, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0xA100;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, set.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA100), &0_i64.to_be_bytes())
+            .unwrap();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0xA100;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, set.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
+        assert_eq!(context.gpr[3], 0);
     }
 
     #[test]
