@@ -6604,7 +6604,8 @@ mod tests {
 }
 #[cfg(test)]
 mod mutant_abandonment_tests {
-    use super::ObjectTable;
+    use super::{ObjectTable, WaitResult};
+    use std::time::Duration;
 
     #[test]
     fn terminating_owner_abandons_mutant_and_wakes_next_owner() {
@@ -6614,7 +6615,10 @@ mod mutant_abandonment_tests {
         assert_eq!(objects.abandon_mutants_owned_by(41), 1);
         assert_eq!(objects.abandon_mutants_owned_by(41), 0);
         assert_eq!(objects.release_mutant(mutant, 41), Ok(false));
-        assert_eq!(objects.wait_one(mutant, 42, Some(std::time::Duration::ZERO)), Ok(super::WaitResult::Signaled(0)));
+        assert_eq!(
+            objects.wait_one(mutant, 42, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
         assert_eq!(objects.release_mutant(mutant, 42), Ok(true));
         assert_eq!(objects.signal_state(mutant), Ok(1));
     }
