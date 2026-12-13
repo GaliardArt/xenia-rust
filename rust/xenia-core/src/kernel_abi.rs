@@ -373,6 +373,27 @@ pub const GUEST_KPCR_STACK_END_OFFSET: usize = 0x74;
 pub const GUEST_KPCR_CURRENT_THREAD_OFFSET: usize = 0x100;
 pub const GUEST_KPCR_CURRENT_CPU_OFFSET: usize = 0x10C;
 pub const GUEST_KPCR_DPC_ACTIVE_OFFSET: usize = 0x150;
+pub const GUEST_KPCR_PRCB_DATA_OFFSET: usize = 0x100;
+pub const GUEST_KPCR_PRCB_DATA_END_OFFSET: usize = 0x2A8;
+pub const GUEST_KPRCB_SIZE: usize = 0x1A8;
+pub const GUEST_KPRCB_CURRENT_THREAD_OFFSET: usize = 0x00;
+pub const GUEST_KPRCB_NEXT_THREAD_OFFSET: usize = 0x04;
+pub const GUEST_KPRCB_IDLE_THREAD_OFFSET: usize = 0x08;
+pub const GUEST_KPRCB_CURRENT_CPU_OFFSET: usize = 0x0C;
+pub const GUEST_KPRCB_PROCESSOR_MASK_OFFSET: usize = 0x10;
+pub const GUEST_KPRCB_DPC_CLOCK_OFFSET: usize = 0x14;
+pub const GUEST_KPRCB_INTERRUPT_CLOCK_OFFSET: usize = 0x18;
+pub const GUEST_KPRCB_IPI_ARGUMENTS_OFFSET: usize = 0x24;
+pub const GUEST_KPRCB_TARGETED_IPI_CPUS_MASK_OFFSET: usize = 0x30;
+pub const GUEST_KPRCB_IPI_FUNCTION_OFFSET: usize = 0x34;
+pub const GUEST_KPRCB_IPI_INITIATOR_PRCB_OFFSET: usize = 0x38;
+pub const GUEST_KPRCB_DPC_LOCK_OFFSET: usize = 0x44;
+pub const GUEST_KPRCB_QUEUED_DPCS_OFFSET: usize = 0x48;
+pub const GUEST_KPRCB_DPC_ACTIVE_OFFSET: usize = 0x50;
+pub const GUEST_KPRCB_RUNNING_IDLE_THREAD_OFFSET: usize = 0x58;
+pub const GUEST_KPRCB_ENQUEUED_THREADS_OFFSET: usize = 0x5C;
+pub const GUEST_KPRCB_READY_THREAD_MASK_OFFSET: usize = 0x60;
+pub const GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET: usize = 0x168;
 
 /// Guest KPCR storage. Unknown bytes are retained verbatim across updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -500,6 +521,178 @@ impl GuestKpcr {
 
     pub fn set_dpc_active(&mut self, value: u32) {
         self.write_u32(GUEST_KPCR_DPC_ACTIVE_OFFSET, value);
+    }
+
+    pub fn prcb_data(&self) -> Result<GuestKprcb, KernelAbiError> {
+        GuestKprcb::decode(
+            &self.bytes[GUEST_KPCR_PRCB_DATA_OFFSET..GUEST_KPCR_PRCB_DATA_END_OFFSET],
+        )
+    }
+
+    pub fn set_prcb_data(&mut self, prcb: &GuestKprcb) {
+        self.bytes[GUEST_KPCR_PRCB_DATA_OFFSET..GUEST_KPCR_PRCB_DATA_END_OFFSET]
+            .copy_from_slice(&prcb.bytes);
+    }
+}
+
+/// Exact Xenon X_KPRCB storage embedded in each guest KPCR. Unknown bytes are
+/// retained verbatim so unmodeled scheduler and interrupt state is not lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestKprcb {
+    bytes: [u8; GUEST_KPRCB_SIZE],
+}
+
+impl Default for GuestKprcb {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KPRCB_SIZE],
+        }
+    }
+}
+
+impl GuestKprcb {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KPRCB_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KPRCB_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut storage = [0; GUEST_KPRCB_SIZE];
+        storage.copy_from_slice(&bytes[..GUEST_KPRCB_SIZE]);
+        Ok(Self { bytes: storage })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KPRCB_SIZE] {
+        self.bytes
+    }
+
+    fn read_u32(&self, offset: usize) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[offset..offset + 4]
+                .try_into()
+                .expect("KPRCB field offset is in range"),
+        )
+    }
+
+    fn write_u32(&mut self, offset: usize, value: u32) {
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn current_thread(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_CURRENT_THREAD_OFFSET)
+    }
+
+    pub fn set_current_thread(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_CURRENT_THREAD_OFFSET, value);
+    }
+
+    pub fn next_thread(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_NEXT_THREAD_OFFSET)
+    }
+
+    pub fn set_next_thread(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_NEXT_THREAD_OFFSET, value);
+    }
+
+    pub fn idle_thread(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_IDLE_THREAD_OFFSET)
+    }
+
+    pub fn set_idle_thread(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_IDLE_THREAD_OFFSET, value);
+    }
+
+    pub fn current_cpu(&self) -> u8 {
+        self.bytes[GUEST_KPRCB_CURRENT_CPU_OFFSET]
+    }
+
+    pub fn set_current_cpu(&mut self, value: u8) {
+        self.bytes[GUEST_KPRCB_CURRENT_CPU_OFFSET] = value;
+    }
+
+    pub fn processor_mask(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_PROCESSOR_MASK_OFFSET)
+    }
+
+    pub fn set_processor_mask(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_PROCESSOR_MASK_OFFSET, value);
+    }
+
+    pub fn dpc_clock(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_DPC_CLOCK_OFFSET)
+    }
+
+    pub fn set_dpc_clock(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_DPC_CLOCK_OFFSET, value);
+    }
+
+    pub fn interrupt_clock(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_INTERRUPT_CLOCK_OFFSET)
+    }
+
+    pub fn set_interrupt_clock(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_INTERRUPT_CLOCK_OFFSET, value);
+    }
+
+    pub fn ipi_argument(&self, index: usize) -> Option<u32> {
+        (index < 3).then(|| self.read_u32(GUEST_KPRCB_IPI_ARGUMENTS_OFFSET + index * 4))
+    }
+
+    pub fn set_ipi_argument(&mut self, index: usize, value: u32) -> bool {
+        if index >= 3 {
+            return false;
+        }
+        self.write_u32(GUEST_KPRCB_IPI_ARGUMENTS_OFFSET + index * 4, value);
+        true
+    }
+
+    pub fn targeted_ipi_cpus_mask(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_TARGETED_IPI_CPUS_MASK_OFFSET)
+    }
+
+    pub fn set_targeted_ipi_cpus_mask(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_TARGETED_IPI_CPUS_MASK_OFFSET, value);
+    }
+
+    pub fn ipi_function(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_IPI_FUNCTION_OFFSET)
+    }
+
+    pub fn set_ipi_function(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_IPI_FUNCTION_OFFSET, value);
+    }
+
+    pub fn ipi_initiator_prcb(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_IPI_INITIATOR_PRCB_OFFSET)
+    }
+
+    pub fn set_ipi_initiator_prcb(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_IPI_INITIATOR_PRCB_OFFSET, value);
+    }
+
+    pub fn dpc_active(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_DPC_ACTIVE_OFFSET)
+    }
+
+    pub fn set_dpc_active(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_DPC_ACTIVE_OFFSET, value);
+    }
+
+    pub fn running_idle_thread(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_RUNNING_IDLE_THREAD_OFFSET)
+    }
+
+    pub fn set_running_idle_thread(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_RUNNING_IDLE_THREAD_OFFSET, value);
+    }
+
+    pub fn ready_thread_mask(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_READY_THREAD_MASK_OFFSET)
+    }
+
+    pub fn set_ready_thread_mask(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_READY_THREAD_MASK_OFFSET, value);
     }
 }
 
