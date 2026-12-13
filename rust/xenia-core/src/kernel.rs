@@ -4585,6 +4585,36 @@ impl KernelRuntime {
             .unwrap_or(0)
     }
 
+    fn sync_guest_kpcr_cpu(
+        &self,
+        thread_id: ThreadId,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        let Some(address) = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied()
+        else {
+            return Ok(());
+        };
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let bytes = self.processes.read_guest_bytes(
+            process_id,
+            address,
+            crate::kernel_abi::GUEST_KPCR_SIZE,
+        )?;
+        let mut kpcr = GuestKpcr::decode(&bytes)?;
+        kpcr.set_current_cpu(hardware_thread);
+        self.processes
+            .write_guest_bytes(process_id, address, &kpcr.encode())?;
+        Ok(())
+    }
+
     /// Attaches a guest KPCR to a thread and initializes the thread/PRCB,
     /// processor-number and IRQL links in the guest-visible structure.
     pub fn attach_thread_kpcr(
@@ -5011,6 +5041,9 @@ impl KernelRuntime {
     ) -> Result<(), KernelError> {
         self.scheduler
             .load_interpreter_state(thread_id, interpreter)?;
+        if let Some(hardware_thread) = self.scheduler.active_cpu(thread_id) {
+            self.sync_guest_kpcr_cpu(thread_id, hardware_thread)?;
+        }
         if let Some(kpcr) = self
             .kpcr_by_thread
             .lock()
@@ -5044,6 +5077,10 @@ impl KernelRuntime {
             .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
         if thread.state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+        if let Some(hardware_thread) = self.scheduler.active_cpu(thread_id) {
+            self.sync_guest_kpcr_cpu(thread_id, hardware_thread)
+                .map_err(KernelExecutionError::Kernel)?;
         }
         if let Some(kpcr) = self
             .kpcr_by_thread
