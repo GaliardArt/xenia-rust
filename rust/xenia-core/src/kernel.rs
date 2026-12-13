@@ -3775,6 +3775,16 @@ impl KernelRuntime {
                 .map_err(kernel_error_status)?;
             sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
+            let bytes = processes
+                .read_guest_bytes(context.process_id, address, GUEST_KTHREAD_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_thread =
+                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            guest_thread.set_base_priority(priority as u8);
+            guest_thread.set_base_priority_copy(priority as u8);
+            processes
+                .write_guest_bytes(context.process_id, address, &guest_thread.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(previous as i32 as u32 as u64)
         });
         self.exports.bind_contextual_export(
