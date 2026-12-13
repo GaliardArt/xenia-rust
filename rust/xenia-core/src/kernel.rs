@@ -11388,7 +11388,6 @@ mod tests {
         assert_eq!(half_speed_clock.scale_guest_millis(5), 2);
     }
 
-
     #[test]
     fn clock_worker_decays_runnable_thread_priority_on_twenty_millisecond_ticks() {
         let kernel = KernelRuntime::new().unwrap();
