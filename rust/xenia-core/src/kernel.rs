@@ -1353,7 +1353,6 @@ impl KernelExportTable {
     }
 }
 
-
 /// Top-level Rust kernel runtime that composes process, thread, dispatcher,
 /// module-export and syscall services. Guest PPC context execution is connected
 /// separately by the processor integration layer.
@@ -1385,14 +1384,11 @@ impl KernelRuntime {
         image_base: u32,
         entry_point: u32,
     ) -> Result<u32, KernelError> {
-        self.processes.create_process(title_id, image_base, entry_point)
+        self.processes
+            .create_process(title_id, image_base, entry_point)
     }
 
-    pub fn create_thread(
-        &self,
-        process_id: u32,
-        thread: GuestThread,
-    ) -> Result<(), KernelError> {
+    pub fn create_thread(&self, process_id: u32, thread: GuestThread) -> Result<(), KernelError> {
         let thread_id = thread.id;
         self.processes.attach_thread(process_id, thread_id)?;
         if let Err(error) = self.scheduler.register_thread(thread) {
@@ -1459,11 +1455,7 @@ impl KernelRuntime {
             .bind_export(&self.modules, module_name, symbol, call)
     }
 
-    pub fn dispatch_syscall(
-        &self,
-        syscall_id: u32,
-        arguments: &[u64],
-    ) -> Result<u64, NtStatus> {
+    pub fn dispatch_syscall(&self, syscall_id: u32, arguments: &[u64]) -> Result<u64, NtStatus> {
         self.exports.dispatch_syscall(syscall_id, arguments)
     }
 }
@@ -1473,34 +1465,58 @@ mod tests {
     use super::*;
     use std::thread;
 
-
     #[test]
     fn kernel_runtime_connects_process_threads_and_scheduler() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0x1234, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         let thread = GuestThread::new(77, 0x10000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
         kernel.create_thread(process, thread).unwrap();
         kernel.make_thread_ready(77).unwrap();
         assert_eq!(kernel.schedule_next(0), Ok(Some(77)));
         assert_eq!(kernel.processes.thread_owner(77), Some(process));
         kernel.terminate_thread(77, STATUS_SUCCESS).unwrap();
-        assert_eq!(kernel.scheduler.thread(77).unwrap().state, GuestThreadState::Terminated);
+        assert_eq!(
+            kernel.scheduler.thread(77).unwrap().state,
+            GuestThreadState::Terminated
+        );
         assert_eq!(kernel.processes.thread_owner(77), None);
-        assert!(kernel.processes.process(process).unwrap().threads.is_empty());
+        assert!(
+            kernel
+                .processes
+                .process(process)
+                .unwrap()
+                .threads
+                .is_empty()
+        );
     }
 
     #[test]
     fn kernel_runtime_terminates_all_threads_with_the_process() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0x5678, 0x8300_0000, 0x8300_1000).unwrap();
+        let process = kernel
+            .create_process(0x5678, 0x8300_0000, 0x8300_1000)
+            .unwrap();
         for id in [80, 81] {
-            let thread = GuestThread::new(id, 0x20000 + id * 0x4000, 0x4000, 0x8300_1000, 0, 4, 0x3F).unwrap();
+            let thread =
+                GuestThread::new(id, 0x20000 + id * 0x4000, 0x4000, 0x8300_1000, 0, 4, 0x3F)
+                    .unwrap();
             kernel.create_thread(process, thread).unwrap();
         }
         kernel.terminate_process(process, STATUS_SUCCESS).unwrap();
-        assert_eq!(kernel.scheduler.thread(80).unwrap().state, GuestThreadState::Terminated);
-        assert_eq!(kernel.scheduler.thread(81).unwrap().state, GuestThreadState::Terminated);
-        assert_eq!(kernel.processes.process(process).unwrap().state, GuestProcessState::Terminated);
+        assert_eq!(
+            kernel.scheduler.thread(80).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        assert_eq!(
+            kernel.scheduler.thread(81).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        assert_eq!(
+            kernel.processes.process(process).unwrap().state,
+            GuestProcessState::Terminated
+        );
     }
 
     #[test]
