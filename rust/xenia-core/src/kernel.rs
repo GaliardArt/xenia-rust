@@ -3178,19 +3178,22 @@ impl KernelRuntime {
             set_tls,
         )?;
 
+        let processes = self.processes.clone();
         let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
         let raise_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
             let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
             if new_irql > 31 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let new_irql = new_irql as u8;
-            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
-            let current = *irqls.entry(context.thread_id).or_insert(0);
-            if new_irql < current {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            irqls.insert(context.thread_id, new_irql);
+            let current = update_guest_irql(
+                &processes,
+                &irql_by_thread,
+                &kpcr_by_thread,
+                context.thread_id,
+                new_irql as u8,
+                1,
+            )?;
             Ok(current as u64)
         });
         self.exports.bind_contextual_export(
@@ -3200,19 +3203,22 @@ impl KernelRuntime {
             raise_irql,
         )?;
 
+        let processes = self.processes.clone();
         let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
         let lower_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
             let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
             if new_irql > 31 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let new_irql = new_irql as u8;
-            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
-            let current = *irqls.entry(context.thread_id).or_insert(0);
-            if new_irql > current {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            irqls.insert(context.thread_id, new_irql);
+            update_guest_irql(
+                &processes,
+                &irql_by_thread,
+                &kpcr_by_thread,
+                context.thread_id,
+                new_irql as u8,
+                -1,
+            )?;
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -3222,14 +3228,18 @@ impl KernelRuntime {
             lower_irql,
         )?;
 
+        let processes = self.processes.clone();
         let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
         let raise_to_dpc: ContextualKernelCall = Arc::new(move |context, _| {
-            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
-            let current = *irqls.entry(context.thread_id).or_insert(0);
-            if current > 2 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            irqls.insert(context.thread_id, 2);
+            let current = update_guest_irql(
+                &processes,
+                &irql_by_thread,
+                &kpcr_by_thread,
+                context.thread_id,
+                2,
+                1,
+            )?;
             Ok(current as u64)
         });
         self.exports.bind_contextual_export(
