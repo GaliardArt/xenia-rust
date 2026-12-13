@@ -3623,6 +3623,54 @@ impl KernelRuntime {
             query_system_time,
         )?;
 
+        let bindings = self.guest_objects.clone();
+        let get_current_thread: ContextualKernelCall = Arc::new(move |context, _| {
+            let address = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id
+                        && binding.thread_id == Some(context.thread_id)
+                })
+                .map(|binding| binding.address.0)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            Ok(address as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeGetCurrentThread".to_owned()),
+            get_current_thread,
+        )?;
+
+        let irql_by_thread = self.irql_by_thread.clone();
+        let get_current_irql: ContextualKernelCall = Arc::new(move |context, _| {
+            Ok(irql_by_thread
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&context.thread_id)
+                .copied()
+                .unwrap_or(0) as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeGetCurrentIrql".to_owned()),
+            get_current_irql,
+        )?;
+
+        let scheduler = self.scheduler.clone();
+        let get_current_processor: ContextualKernelCall = Arc::new(move |context, _| {
+            Ok(scheduler.active_cpu(context.thread_id).unwrap_or(0) as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeGetCurrentProcessorNumber".to_owned()),
+            get_current_processor,
+        )?;
+
         let process_type = self.process_type.clone();
         let get_process_type: ContextualKernelCall =
             Arc::new(
