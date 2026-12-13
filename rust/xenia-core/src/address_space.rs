@@ -424,7 +424,7 @@ impl crate::memory::GuestMemoryAccess for GuestAddressSpace {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+    use super::{AddressSpaceError, GuestAddressSpace, GuestMemoryRegionInfo, MemoryPermissions};
     use crate::memory::GuestAddress;
 
     #[test]
