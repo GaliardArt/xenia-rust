@@ -136,7 +136,8 @@ impl ObjectTable {
             if name.is_empty() {
                 return Err(KernelError::InvalidParameter);
             }
-            if inner.names.contains_key(name) {
+            let normalized_name = name.to_ascii_lowercase();
+            if inner.names.contains_key(&normalized_name) {
                 return Err(KernelError::InvalidParameter);
             }
         }
@@ -159,7 +160,7 @@ impl ObjectTable {
             object: Arc::new(Mutex::new(object)),
         });
         if let Some(name) = name {
-            inner.names.insert(name.to_owned(), handle);
+            inner.names.insert(name.to_ascii_lowercase(), handle);
         }
         changed.notify_all();
         Ok(handle)
@@ -247,7 +248,7 @@ impl ObjectTable {
     }
 
     pub fn lookup_name(&self, name: &str) -> Option<Handle> {
-        self.inner.0.lock().ok()?.names.get(name).copied()
+        self.inner.0.lock().ok()?.names.get(&name.to_ascii_lowercase()).copied()
     }
 
     pub fn close(&self, handle: Handle) -> Result<(), KernelError> {
