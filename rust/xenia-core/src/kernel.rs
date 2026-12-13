@@ -9871,7 +9871,9 @@ mod tests {
                 &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
             )
             .unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -9883,7 +9885,12 @@ mod tests {
             .unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0xA000), 8, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         kernel
             .processes
