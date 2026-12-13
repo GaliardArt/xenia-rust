@@ -3159,15 +3159,6 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let initial_owner = (arguments[1] != 0).then_some(context.thread_id);
-            let handle = objects
-                .create_mutant(initial_owner, None)
-                .map_err(kernel_error_status)?;
-            let header = initialized_dispatcher_header(
-                address,
-                GuestObjectType::Mutant as u8,
-                i32::from(initial_owner.is_none()),
-            )
-            .map_err(kernel_error_status)?;
             let owner_address = if initial_owner.is_some() {
                 bindings
                     .values()
@@ -3180,6 +3171,15 @@ impl KernelRuntime {
             } else {
                 0
             };
+            let handle = objects
+                .create_mutant(initial_owner, None)
+                .map_err(kernel_error_status)?;
+            let header = initialized_dispatcher_header(
+                address,
+                GuestObjectType::Mutant as u8,
+                i32::from(initial_owner.is_none()),
+            )
+            .map_err(kernel_error_status)?;
             let mut guest_mutant = GuestKMutant::default();
             guest_mutant.set_dispatcher_header(header);
             let list_head = address.0.checked_add(0x10).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -3223,11 +3223,13 @@ impl KernelRuntime {
             let address = GuestAddress(arguments[0] as u32);
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
-            let mut header = processes
-                .read_dispatcher_header(binding.process_id, binding.address)
+            let bytes = processes
+                .read_guest_bytes(binding.process_id, binding.address, crate::kernel_abi::GUEST_KMUTANT_SIZE)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_mutant =
+                GuestKMutant::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_mutant.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let previous_state = objects.signal_state(handle).map_err(kernel_error_status)?;
             if !objects
@@ -3236,9 +3238,17 @@ impl KernelRuntime {
             {
                 return Err(STATUS_MUTANT_NOT_OWNED);
             }
+            let mut header = processes
+                .read_dispatcher_header(binding.process_id, binding.address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            if header.signal_state != 0 {
+                guest_mutant.set_owner(0);
+                guest_mutant.set_abandoned(false);
+            }
+            guest_mutant.set_dispatcher_header(header);
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_mutant.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(previous_state as u64)
         });
