@@ -41,6 +41,7 @@ impl MemoryPermissions {
 pub struct GuestMemoryRegionInfo {
     pub base: GuestAddress,
     pub size: usize,
+    pub allocation_permissions: MemoryPermissions,
     pub permissions: MemoryPermissions,
 }
 
@@ -80,6 +81,7 @@ impl From<MemoryError> for AddressSpaceError {
 #[derive(Clone, Debug)]
 struct Region {
     memory: GuestMemory,
+    allocation_permissions: MemoryPermissions,
     permissions: MemoryPermissions,
 }
 
@@ -188,6 +190,7 @@ impl GuestAddressSpace {
 
         self.regions.push(Region {
             memory: GuestMemory::try_new(base, size)?,
+            allocation_permissions: permissions,
             permissions,
         });
         self.regions.sort_by_key(Region::start);
@@ -252,6 +255,7 @@ impl GuestAddressSpace {
         Ok(GuestMemoryRegionInfo {
             base: region.memory.base(),
             size: region.memory.len(),
+            allocation_permissions: region.allocation_permissions,
             permissions: region.permissions,
         })
     }
@@ -454,6 +458,7 @@ mod tests {
             Ok(GuestMemoryRegionInfo {
                 base: GuestAddress(0x40000),
                 size: 0x3000,
+                allocation_permissions: MemoryPermissions::READ_EXECUTE,
                 permissions: MemoryPermissions::READ_EXECUTE,
             })
         );
