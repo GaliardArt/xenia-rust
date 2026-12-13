@@ -14779,9 +14779,29 @@ mod guest_apc_dpc_export_tests {
             Ok(true)
         );
 
-        kernel
-            .begin_guest_thread_termination(thread_id, 0x55)
+        let terminate = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
+            )
             .unwrap();
+        let mut termination_context = PpcState::default();
+        termination_context.gpr[3] = 0x55;
+        kernel
+            .complete_ppc_trap_for_thread(
+                &mut termination_context,
+                thread_id,
+                0x1000,
+                0,
+                terminate.syscall_id,
+            )
+            .unwrap();
+        assert_eq!(termination_context.gpr[3], 0);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Running
+        );
         let mut interpreter = PpcInterpreter::default();
         for _ in 0..4 {
             kernel
