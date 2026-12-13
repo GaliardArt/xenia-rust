@@ -881,13 +881,24 @@ impl GuestScheduler {
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.affinity_mask;
         thread.affinity_mask = affinity_mask;
-        for (core, current) in inner.running.iter_mut().enumerate() {
-            if *current == Some(id) && affinity_mask & (1u32 << core) == 0 {
-                *current = None;
-                if let Some(thread) = inner.threads.get_mut(&id) {
-                    thread.state = GuestThreadState::Ready;
-                }
-            }
+        let evicted_cores = inner
+            .running
+            .iter()
+            .enumerate()
+            .filter_map(|(core, current)| {
+                (*current == Some(id) && affinity_mask & (1u32 << core) == 0)
+                    .then_some(core)
+            })
+            .collect::<Vec<_>>();
+        for core in &evicted_cores {
+            inner.running[*core] = None;
+        }
+        if !evicted_cores.is_empty() {
+            inner
+                .threads
+                .get_mut(&id)
+                .expect("thread exists")
+                .state = GuestThreadState::Ready;
         }
         Ok(previous)
     }
