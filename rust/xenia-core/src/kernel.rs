@@ -1427,6 +1427,14 @@ impl ProcessTable {
             return Err(KernelError::InvalidParameter);
         }
         if let Some(base) = preferred_base {
+            let end = (base.0 as u64)
+                .checked_add(size as u64)
+                .ok_or(KernelError::AddressSpace(AddressSpaceError::AddressRangeOverflow))?;
+            if base.0 >= 0xF000_0000 || end > 0xF000_0000 {
+                return Err(KernelError::AddressSpace(
+                    AddressSpaceError::AddressRangeOverflow,
+                ));
+            }
             process
                 .address_space
                 .map(base, size, permissions)
@@ -6264,6 +6272,20 @@ impl KernelRuntime {
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
         for (handle, binding, mut guest_thread) in guest_threads {
+            if let (Some(thread_id), Some(kpcr_address)) = (
+                binding.thread_id,
+                binding
+                    .thread_id
+                    .and_then(|thread_id| {
+                        self.kpcr_by_thread
+                            .lock()
+                            .ok()
+                            .and_then(|kpcrs| kpcrs.get(&thread_id).copied())
+                    }),
+            ) {
+                let _ = thread_id;
+                self.clear_thread_from_kpcr(process_id, binding.address, kpcr_address)?;
+            }
             self.objects.terminate_thread_object(handle)?;
             guest_thread.set_thread_state(GuestKThreadState::Terminated);
             guest_thread.set_exit_status(status);
@@ -7785,6 +7807,22 @@ mod tests {
         .unwrap();
         assert_eq!(prcb.current_thread(), 0x9000);
         assert_eq!(prcb.processor_mask(), 1 << 1);
+
+        kernel
+            .terminate_process(second_process, STATUS_SUCCESS)
+            .unwrap();
+        let cleared_kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    first_process,
+                    processor_kpcr,
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleared_kpcr.current_thread(), 0);
     }
 
     #[test]
