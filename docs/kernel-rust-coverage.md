@@ -28,8 +28,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Exact 0x18-byte X_KWAIT_BLOCK and 0x08-byte LIST_ENTRY codecs, including
   big-endian pointer fields, wait result/type, and unknown wait-type preservation.
 - Exact 0xAB0-byte X_KTHREAD guest ABI image with Canary field offsets,
-  explicit Xenon thread-state values, big-endian lifecycle accessors, suspend count,
-  and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
+  explicit Xenon thread-state values, big-endian lifecycle accessors, APC-disable count,
+  priority-decrement/boost-disabled/max-dynamic-priority fields, suspend count, and
+  lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
   now initializes this image; ready/running/waiting/suspended transitions and thread
   termination update its guest-visible state, priority, suspend count, and exit status.
 - Guest APC, DPC and KPCR ABI codecs now match the Xenia Canary reference layouts:
@@ -57,11 +58,13 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   restoration through a return trampoline. APC kernel routines are
   dispatched with KAPC and pointer-to-local arguments on the guest stack; modified
   normal-routine/context/argument locals are honored by a chained callback.
-  User APC normal routines are also dispatched with r3-r5 arguments. Guest instruction
-  stepping now checks callback queues at every instruction boundary, delivers APCs
-  before DPCs when IRQL permits, and resumes interrupted PPC execution through the
-  callback trampoline. APC rundown callbacks and interrupt-time/timer-driven DPC
-  semantics remain outstanding.
+  User APC normal routines are also dispatched with r3-r5 arguments. KeEnterCriticalRegion
+  and KeLeaveCriticalRegion update the guest KTHREAD APC-disable counter; queued kernel
+  APCs are deferred while that counter is negative, while user APC delivery remains
+  independent. Guest instruction stepping checks callback queues at every instruction
+  boundary, delivers APCs before DPCs when IRQL permits, and resumes interrupted PPC
+  execution through the callback trampoline. APC rundown callbacks and interrupt-time
+  timer fidelity remain outstanding.
 - Full PPC register snapshots and deferred FP exception state are stored per guest
   thread. Thread creation seeds PC from the entry point, r1 from the 16-byte-aligned
   stack top, and r3 from the start context; scheduler APIs save/restore GPR, FPR, VMX,
@@ -103,7 +106,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
   KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetPriorityThread/
-  KeSetDisableBoostThread/KeSetAffinityThread,
+  KeSetDisableBoostThread/KeSetAffinityThread/KeEnterCriticalRegion/
+  KeLeaveCriticalRegion,
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc. They write guest dispatcher
   state, enforce process and mutant ownership, support wait-any/wait-all over up to
