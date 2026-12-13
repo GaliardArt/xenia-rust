@@ -3619,6 +3619,135 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("NtFreeVirtualMemory".to_owned()),
             free_virtual_memory,
         )?;
+
+        let processes = self.processes.clone();
+        let protect_virtual_memory: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 5 || arguments[4] != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let base_pointer = GuestAddress(arguments[0] as u32);
+            let size_pointer = GuestAddress(arguments[1] as u32);
+            let old_protect_pointer = GuestAddress(arguments[3] as u32);
+            if base_pointer.0 == 0 || size_pointer.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let requested_base = processes
+                .read_memory(context.process_id, base_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let requested_size = processes
+                .read_memory(context.process_id, size_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if requested_base == 0 || requested_size == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let adjusted_base = requested_base & !0xFFF;
+            let adjusted_size = requested_size
+                .checked_add(0xFFF)
+                .map(|size| size & !0xFFF)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let region = processes
+                .query_memory(context.process_id, GuestAddress(adjusted_base))
+                .map_err(|_| STATUS_ACCESS_DENIED)?;
+            if region.base.0 != adjusted_base || region.size != adjusted_size as usize {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let protection = arguments[2] as u32;
+            let new_permissions = match protection & 0xFF {
+                PAGE_NOACCESS => MemoryPermissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                },
+                PAGE_READONLY | PAGE_EXECUTE_READ => MemoryPermissions::READ_ONLY,
+                PAGE_READWRITE | PAGE_EXECUTE_READWRITE => MemoryPermissions::READ_WRITE,
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            };
+            let old_permissions = region.permissions;
+            let old_protection = if !old_permissions.read && !old_permissions.write {
+                PAGE_NOACCESS
+            } else if old_permissions.read && !old_permissions.write {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
+            processes
+                .protect_memory(context.process_id, region.base, new_permissions)
+                .map_err(|_| STATUS_ACCESS_DENIED)?;
+            let writeback = processes
+                .write_memory(context.process_id, base_pointer, adjusted_base)
+                .and_then(|_| {
+                    processes.write_memory(context.process_id, size_pointer, adjusted_size)
+                })
+                .and_then(|_| {
+                    if old_protect_pointer.0 == 0 {
+                        Ok(())
+                    } else {
+                        processes.write_memory(
+                            context.process_id,
+                            old_protect_pointer,
+                            old_protection,
+                        )
+                    }
+                });
+            if writeback.is_err() {
+                let _ = processes.protect_memory(context.process_id, region.base, old_permissions);
+                let _ = processes.write_memory(context.process_id, base_pointer, requested_base);
+                let _ = processes.write_memory(context.process_id, size_pointer, requested_size);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtProtectVirtualMemory".to_owned()),
+            protect_virtual_memory,
+        )?;
+
+        let processes = self.processes.clone();
+        let query_virtual_memory: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 || !matches!(arguments[2] as u32, 0..=2) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let base = arguments[0] as u32;
+            let output = GuestAddress(arguments[1] as u32);
+            if base == 0 || output.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let region = processes
+                .query_memory(context.process_id, GuestAddress(base))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let protection = if !region.permissions.read && !region.permissions.write {
+                PAGE_NOACCESS
+            } else if region.permissions.read && !region.permissions.write {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
+            let fields = [
+                region.base.0,
+                region.base.0,
+                protection,
+                region.size as u32,
+                MEM_COMMIT,
+                protection,
+                0x0002_0000, // MEM_PRIVATE
+            ];
+            let mut bytes = [0u8; 28];
+            for (index, field) in fields.into_iter().enumerate() {
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&field.to_be_bytes());
+            }
+            processes
+                .write_guest_bytes(context.process_id, output, &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtQueryVirtualMemory".to_owned()),
+            query_virtual_memory,
+        )?;
         Ok(())
     }
 
@@ -10895,7 +11024,7 @@ mod guest_apc_dpc_export_tests {
             .map_memory(
                 process_id,
                 GuestAddress(0xC000),
-                0x100,
+                0x200,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
@@ -10940,6 +11069,68 @@ mod guest_apc_dpc_export_tests {
             .processes
             .write_memory(process_id, GuestAddress(base), 0x1234_ABCD)
             .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtQueryVirtualMemory",
+                &[base as u64, 0xC100, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let basic_info = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xC100), 28)
+            .unwrap();
+        let read_field = |index: usize| {
+            u32::from_be_bytes(
+                basic_info[index * 4..index * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(read_field(0), base);
+        assert_eq!(read_field(1), base);
+        assert_eq!(read_field(2), 0x04);
+        assert_eq!(read_field(3), 0x10000);
+        assert_eq!(read_field(4), 0x1000);
+        assert_eq!(read_field(5), 0x04);
+        assert_eq!(read_field(6), 0x0002_0000);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtProtectVirtualMemory",
+                &[0xC000, 0xC004, 0x02, 0xC008, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC008)),
+            Ok(0x04)
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base))
+                .unwrap()
+                .permissions,
+            MemoryPermissions::READ_ONLY
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .write_memory(process_id, GuestAddress(base), 0x8765_4321),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::PermissionDenied
+            ))
+        );
 
         assert_eq!(
             call_export(
