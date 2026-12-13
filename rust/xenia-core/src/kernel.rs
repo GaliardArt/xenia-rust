@@ -5860,6 +5860,12 @@ impl KernelRuntime {
     ) -> Result<(), KernelError> {
         self.scheduler
             .load_interpreter_state(thread_id, interpreter)?;
+        sync_guest_thread_state_for(
+            &self.processes,
+            &self.scheduler,
+            &self.guest_objects,
+            thread_id,
+        )?;
         if let Some(hardware_thread) = self.scheduler.active_cpu(thread_id) {
             self.sync_guest_kpcr_cpu(thread_id, hardware_thread)?;
         }
