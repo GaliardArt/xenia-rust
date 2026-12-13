@@ -47,6 +47,12 @@ impl fmt::Display for KernelError {
         write!(f, "{self:?}")
     }
 }
+impl From<KernelAbiError> for KernelError {
+    fn from(value: KernelAbiError) -> Self {
+        Self::Abi(value)
+    }
+}
+
 impl std::error::Error for KernelError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
