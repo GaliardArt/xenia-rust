@@ -10430,7 +10430,11 @@ mod tests {
                 | (((va >> 6) & 1) << 10)
         };
         for shift in 0..16 {
-            put_instruction(&mut memory, 0x1000 + shift * 4, encode(0x7D, 0x72, 0x43, shift));
+            put_instruction(
+                &mut memory,
+                0x1000 + shift * 4,
+                encode(0x7D, 0x72, 0x43, shift),
+            );
         }
 
         let mut cpu = fp_enabled_cpu();
