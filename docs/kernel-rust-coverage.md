@@ -59,7 +59,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  30 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  31 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
@@ -68,7 +68,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeQueryPerformanceFrequency/KeStallExecutionProcessor,
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
-  KeQueryBasePriorityThread/KeSetBasePriorityThread. They write guest dispatcher
+  KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetAffinityThread. They
+  write guest dispatcher
   state, enforce process
   and mutant ownership, support wait-any/wait-all over up to 64 objects, handle NT
   relative/absolute timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
