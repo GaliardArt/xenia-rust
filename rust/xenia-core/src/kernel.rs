@@ -1773,9 +1773,10 @@ struct GuestWaitContext<'a> {
     thread_id: ThreadId,
 }
 
-fn wait_guest_object_at(
+fn wait_guest_objects_at(
     context: GuestWaitContext<'_>,
-    address: GuestAddress,
+    addresses: &[GuestAddress],
+    wait_all: bool,
     timeout: Option<Duration>,
 ) -> Result<WaitResult, NtStatus> {
     let GuestWaitContext {
@@ -1786,19 +1787,31 @@ fn wait_guest_object_at(
         process_id,
         thread_id,
     } = context;
-    let (handle, binding) = guest_object_binding_at(bindings, process_id, address)?;
-    if processes
-        .thread_owner(thread_id)
-        .is_some_and(|owner| owner != process_id)
-    {
-        return Err(STATUS_INVALID_HANDLE);
+    if addresses.is_empty() || addresses.len() > 64 {
+        return Err(STATUS_INVALID_PARAMETER);
     }
-    let header = processes
-        .read_dispatcher_header(binding.process_id, binding.address)
-        .map_err(|_| STATUS_INVALID_PARAMETER)?;
-    processes
-        .write_dispatcher_header(binding.process_id, binding.address, header)
-        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let mut guest_objects = Vec::with_capacity(addresses.len());
+    let mut handles = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        let (handle, binding) = guest_object_binding_at(bindings, process_id, *address)?;
+        if processes
+            .thread_owner(thread_id)
+            .is_some_and(|owner| owner != process_id)
+        {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if handles.contains(&handle) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let header = processes
+            .read_dispatcher_header(binding.process_id, binding.address)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        handles.push(handle);
+        guest_objects.push((handle, binding));
+    }
 
     let scheduled_thread = scheduler.thread(thread_id).is_some();
     if scheduled_thread {
@@ -1810,7 +1823,7 @@ fn wait_guest_object_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    let wait_result = objects.wait_one(handle, thread_id, timeout);
+    let wait_result = objects.wait_many(&handles, thread_id, wait_all, timeout);
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -1820,15 +1833,25 @@ fn wait_guest_object_at(
     }
     let result = wait_result.map_err(kernel_error_status)?;
     if matches!(result, WaitResult::Signaled(_)) {
-        let mut updated = processes
-            .read_dispatcher_header(binding.process_id, binding.address)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        updated.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
-        processes
-            .write_dispatcher_header(binding.process_id, binding.address, updated)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        for (handle, binding) in guest_objects {
+            let mut header = processes
+                .read_dispatcher_header(binding.process_id, binding.address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        }
     }
     Ok(result)
+}
+
+fn wait_guest_object_at(
+    context: GuestWaitContext<'_>,
+    address: GuestAddress,
+    timeout: Option<Duration>,
+) -> Result<WaitResult, NtStatus> {
+    wait_guest_objects_at(context, &[address], false, timeout)
 }
 
 #[derive(Clone)]
@@ -2150,6 +2173,60 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
             wait_single,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let bindings = self.guest_objects.clone();
+        let wait_multiple: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 7 || arguments[0] == 0 || arguments[0] > 64 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let count = arguments[0] as usize;
+            let array_address = GuestAddress(arguments[1] as u32);
+            let wait_all = match arguments[2] {
+                0 => true,
+                1 => false,
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            };
+            if arguments[4] > 1 || arguments[5] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let timeout = nt_timeout_from_guest(
+                &processes,
+                context.process_id,
+                arguments[6] as u32,
+            )?;
+            let bytes = processes
+                .read_guest_bytes(context.process_id, array_address, count * 4)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let addresses = bytes
+                .chunks_exact(4)
+                .map(|chunk| GuestAddress(u32::from_be_bytes(chunk.try_into().unwrap())))
+                .collect::<Vec<_>>();
+            match wait_guest_objects_at(
+                GuestWaitContext {
+                    objects: &objects,
+                    processes: &processes,
+                    scheduler: &scheduler,
+                    bindings: &bindings,
+                    process_id: context.process_id,
+                    thread_id: context.thread_id,
+                },
+                &addresses,
+                wait_all,
+                timeout,
+            )? {
+                WaitResult::Signaled(index) => Ok(if wait_all { 0 } else { index as u64 }),
+                WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeWaitForMultipleObjects".to_owned()),
+            wait_multiple,
         )?;
 
         let objects = self.objects.clone();
@@ -4160,6 +4237,84 @@ mod tests {
                     .implemented
             );
         }
+    }
+
+    #[test]
+    fn kernel_runtime_dispatches_ke_wait_for_multiple_objects_wait_any() {
+        let kernel = KernelRuntime::new().unwrap();
+        let wait_multiple = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForMultipleObjects".to_owned()),
+            )
+            .unwrap();
+        assert!(wait_multiple.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x400,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA200),
+                &[0x00, 0x00, 0xA0, 0x00, 0x00, 0x00, 0xA1, 0x00],
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA300), &0_i64.to_be_bytes())
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(914, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+        let first = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        let second = kernel
+            .create_event(process, GuestAddress(0xA100), false, false)
+            .unwrap();
+        kernel.set_guest_event(second).unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 2;
+        context.gpr[4] = 0xA200;
+        context.gpr[5] = 1;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        context.gpr[8] = 0;
+        context.gpr[9] = 0xA300;
+        context.gpr[10] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, wait_multiple.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        assert_eq!(kernel.objects.signal_state(first), Ok(0));
+        assert_eq!(kernel.objects.signal_state(second), Ok(0));
+        assert_eq!(
+            kernel.scheduler.thread(914).unwrap().state,
+            GuestThreadState::Ready
+        );
     }
 
     #[test]
