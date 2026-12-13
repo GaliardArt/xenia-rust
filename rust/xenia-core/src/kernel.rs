@@ -3311,6 +3311,164 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
             query_performance_frequency,
         )?;
+
+        // APC initialization stores the guest ABI image in guest memory. The
+        // queue contains guest addresses only; it never calls guest code on a
+        // host thread.
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let initialize_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 8 || arguments[6] > 1 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let apc_address = GuestAddress(arguments[0] as u32);
+            let thread_address = GuestAddress(arguments[1] as u32);
+            if apc_address.0 == 0 || thread_address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let (_, thread_binding) =
+                guest_object_binding_at(&bindings, context.process_id, thread_address)?;
+            if thread_binding.thread_id.is_none() {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let existing = processes
+                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let list = apc_address.0.checked_add(8).ok_or(STATUS_INVALID_PARAMETER)?;
+            let apc = GuestApc {
+                object_type: GuestObjectType::Apc as u8,
+                processor_mode: arguments[6] as u8,
+                thread: thread_address.0,
+                list_entry: GuestListEntry {
+                    forward: list,
+                    backward: list,
+                },
+                kernel_routine: arguments[3] as u32,
+                rundown_routine: arguments[4] as u32,
+                normal_routine: arguments[5] as u32,
+                normal_context: arguments[7] as u32,
+                ..GuestApc::default()
+            };
+            // Validate the destination before committing the initialized image.
+            processes
+                .write_guest_bytes(context.process_id, apc_address, &existing)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_guest_bytes(context.process_id, apc_address, &apc.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeApc".to_owned()),
+            initialize_apc,
+        )?;
+
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let insert_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 4 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let apc_address = GuestAddress(arguments[0] as u32);
+            if apc_address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = processes
+                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let (_, thread_binding) = guest_object_binding_at(
+                &bindings,
+                context.process_id,
+                GuestAddress(apc.thread),
+            )?;
+            let thread_id = thread_binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
+            let queued = KernelApc {
+                apc_address: apc_address.0,
+                thread_id,
+                kernel_routine: apc.kernel_routine,
+                rundown_routine: apc.rundown_routine,
+                normal_routine: apc.normal_routine,
+                normal_context: apc.normal_context,
+                argument1: arguments[1] as u32,
+                argument2: arguments[2] as u32,
+                processor_mode: apc.processor_mode,
+            };
+            let mut updated = apc;
+            updated.enqueued = 1;
+            updated.argument1 = queued.argument1;
+            updated.argument2 = queued.argument2;
+            // Probe guest write access before queue insertion, then roll back
+            // the queue if the final write unexpectedly fails.
+            processes
+                .write_guest_bytes(context.process_id, apc_address, &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !scheduler.insert_apc(queued).map_err(kernel_error_status)? {
+                return Ok(0);
+            }
+            if processes
+                .write_guest_bytes(context.process_id, apc_address, &updated.encode())
+                .is_err()
+            {
+                let _ = scheduler.remove_apc(thread_id, apc_address.0);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInsertQueueApc".to_owned()),
+            insert_apc,
+        )?;
+
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let remove_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let apc_address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            if apc_address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = processes
+                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued == 0 {
+                return Ok(0);
+            }
+            let (_, thread_binding) = guest_object_binding_at(
+                &bindings,
+                context.process_id,
+                GuestAddress(apc.thread),
+            )?;
+            let thread_id = thread_binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
+            if !scheduler.remove_apc(thread_id, apc_address.0).map_err(kernel_error_status)? {
+                return Ok(0);
+            }
+            apc.enqueued = 0;
+            let list = apc_address.0.checked_add(8).ok_or(STATUS_INVALID_PARAMETER)?;
+            apc.list_entry = GuestListEntry {
+                forward: list,
+                backward: list,
+            };
+            processes
+                .write_guest_bytes(context.process_id, apc_address, &apc.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeRemoveQueueApc".to_owned()),
+            remove_apc,
+        )?;
         Ok(())
     }
 
