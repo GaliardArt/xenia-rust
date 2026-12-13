@@ -7552,23 +7552,39 @@ mod tests {
                 GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
-        let kpcr_address = kernel
+        let cpu0_kpcr = kernel
             .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+        let cpu2_kpcr = GuestAddress(
+            kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32
+        );
+        assert_ne!(cpu2_kpcr, cpu0_kpcr);
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
 
         kernel.scheduler.yield_thread(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(4).unwrap(), Some(thread_id));
+        let cpu4_kpcr = GuestAddress(
+            kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32
+        );
+        assert_ne!(cpu4_kpcr, cpu2_kpcr);
         let kpcr = GuestKpcr::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .read_guest_bytes(process_id, cpu4_kpcr, crate::kernel_abi::GUEST_KPCR_SIZE)
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(kpcr.current_cpu(), 4);
+        let previous_cpu_kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, cpu2_kpcr, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(previous_cpu_kpcr.current_thread(), 0);
         let prcb = crate::kernel_abi::GuestKprcb::decode(
             &kernel
                 .processes
@@ -7656,10 +7672,15 @@ mod tests {
 
         kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
         assert_eq!(
-            kernel.processes.query_memory(process_id, kpcr_address),
-            Err(KernelError::AddressSpace(
-                AddressSpaceError::UnmappedAddress
-            ))
+            kernel.processes.query_memory(process_id, kpcr_address).unwrap().base,
+            kpcr_address
+        );
+        assert!(
+            kernel
+                .kpcr_by_processor
+                .lock()
+                .unwrap()
+                .contains_key(&(process_id, 0))
         );
     }
 
