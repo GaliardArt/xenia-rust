@@ -1378,7 +1378,9 @@ impl ProcessTable {
     ) -> Result<(), KernelError> {
         let end = (base.0 as u64)
             .checked_add(size as u64)
-            .ok_or(KernelError::AddressSpace(AddressSpaceError::AddressRangeOverflow))?;
+            .ok_or(KernelError::AddressSpace(
+                AddressSpaceError::AddressRangeOverflow,
+            ))?;
         if base.0 >= 0xF000_0000 || end > 0xF000_0000 {
             return Err(KernelError::AddressSpace(
                 AddressSpaceError::AddressRangeOverflow,
@@ -1493,7 +1495,9 @@ impl ProcessTable {
 
     pub fn read_memory(&self, process_id: u32, address: GuestAddress) -> Result<u32, KernelError> {
         let bytes = self.read_guest_bytes(process_id, address, 4)?;
-        Ok(u32::from_be_bytes(bytes.try_into().expect("four-byte guest read")))
+        Ok(u32::from_be_bytes(
+            bytes.try_into().expect("four-byte guest read"),
+        ))
     }
 
     /// Fetches an instruction word while enforcing guest execute permission.
@@ -7759,13 +7763,7 @@ mod tests {
                 .base,
             kpcr_address
         );
-        assert!(
-            kernel
-                .kpcr_by_processor
-                .lock()
-                .unwrap()
-                .contains_key(&0)
-        );
+        assert!(kernel.kpcr_by_processor.lock().unwrap().contains_key(&0));
     }
 
     #[test]
