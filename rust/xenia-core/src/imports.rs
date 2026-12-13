@@ -134,7 +134,10 @@ pub fn parse_xex_import_table(
         }
         let entry_size = read_u32_be(file, library_offset) as usize;
         if entry_size == 0 {
-            if file[library_offset..total_end].iter().any(|byte| *byte != 0) {
+            if file[library_offset..total_end]
+                .iter()
+                .any(|byte| *byte != 0)
+            {
                 return Err(XexImportError::InvalidLibraryRecord);
             }
             break;
