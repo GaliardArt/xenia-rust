@@ -3715,6 +3715,41 @@ impl KernelRuntime {
         )?;
 
         let bindings = self.guest_objects.clone();
+        let processes = self.processes.clone();
+        let set_disable_boost: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let (_, binding) =
+                guest_object_binding_at(&bindings, context.process_id, address)?;
+            if binding.thread_id.is_none() {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = processes
+                .read_guest_bytes(
+                    context.process_id,
+                    address,
+                    GUEST_KTHREAD_SIZE,
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_thread =
+                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let previous = guest_thread.boost_disabled();
+            guest_thread.set_boost_disabled(arguments[1] as u8);
+            processes
+                .write_guest_bytes(context.process_id, address, &guest_thread.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(previous as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetDisableBoostThread".to_owned()),
+            set_disable_boost,
+        )?;
+
+        let bindings = self.guest_objects.clone();
         let scheduler = self.scheduler.clone();
         let processes = self.processes.clone();
         let set_affinity: ContextualKernelCall = Arc::new(move |context, arguments| {
