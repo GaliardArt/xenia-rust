@@ -7838,9 +7838,7 @@ impl KernelRuntime {
                 Err(_) => {
                     self.pending_terminations
                         .lock()
-                        .map_err(|_| {
-                            KernelExecutionError::Kernel(KernelError::InvalidParameter)
-                        })?
+                        .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
                         .get_mut(&thread_id)
                         .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
                         .rundown_apcs
@@ -7887,9 +7885,7 @@ impl KernelRuntime {
                 let _ = self.scheduler.insert_apc(apc);
                 self.pending_terminations
                     .lock()
-                    .map_err(|_| {
-                        KernelExecutionError::Kernel(KernelError::InvalidParameter)
-                    })?
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
                     .get_mut(&thread_id)
                     .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
                     .rundown_apcs
@@ -14812,7 +14808,6 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(0));
     }
 
-
     #[test]
     fn guest_thread_runs_queued_apc_rundown_before_termination() {
         let kernel = KernelRuntime::new().unwrap();
@@ -14846,7 +14841,11 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         kernel
             .processes
-            .write_guest_bytes(process_id, GuestAddress(0x800), &0x4E80_0020_u32.to_be_bytes())
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0x800),
+                &0x4E80_0020_u32.to_be_bytes(),
+            )
             .unwrap();
 
         let thread_id = 0x616;
@@ -14923,9 +14922,7 @@ mod guest_apc_dpc_export_tests {
         let mut interpreter = PpcInterpreter::default();
         for _ in 0..4 {
             kernel
-                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
                 .unwrap();
         }
 
