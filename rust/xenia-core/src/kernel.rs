@@ -1249,7 +1249,10 @@ impl GuestScheduler {
             .threads
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
-        if !matches!(thread.state, GuestThreadState::Ready | GuestThreadState::Running) {
+        if !matches!(
+            thread.state,
+            GuestThreadState::Ready | GuestThreadState::Running
+        ) {
             return Err(KernelError::InvalidParameter);
         }
         thread.state = GuestThreadState::Waiting;
@@ -2489,7 +2492,9 @@ mod tests {
     #[test]
     fn guest_wait_timeout_restores_scheduler_and_kthread_ready_state() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -2530,10 +2535,7 @@ mod tests {
             .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
             .unwrap();
         let guest_thread = GuestKThread::decode(&bytes).unwrap();
-        assert_eq!(
-            guest_thread.thread_state(),
-            Some(GuestKThreadState::Ready)
-        );
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Ready));
     }
 
     #[test]
@@ -3048,7 +3050,10 @@ mod tests {
             .unwrap();
         assert_eq!(scheduler.schedule_next(0), Ok(Some(44)));
         scheduler.wait_thread(44).unwrap();
-        assert_eq!(scheduler.thread(44).unwrap().state, GuestThreadState::Waiting);
+        assert_eq!(
+            scheduler.thread(44).unwrap().state,
+            GuestThreadState::Waiting
+        );
         assert_eq!(scheduler.running_thread(0), Ok(None));
         scheduler.wake_thread(44).unwrap();
         assert_eq!(scheduler.thread(44).unwrap().state, GuestThreadState::Ready);
