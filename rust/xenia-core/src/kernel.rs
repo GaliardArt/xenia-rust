@@ -8690,18 +8690,10 @@ mod tests {
             )
             .unwrap();
         kernel
-            .create_thread_at(
-                process,
-                GuestAddress(0x8000),
-                scheduler_thread(911, 8, 0x1),
-            )
+            .create_thread_at(process, GuestAddress(0x8000), scheduler_thread(911, 8, 0x1))
             .unwrap();
         kernel
-            .create_thread_at(
-                process,
-                GuestAddress(0x9000),
-                scheduler_thread(912, 8, 0x2),
-            )
+            .create_thread_at(process, GuestAddress(0x9000), scheduler_thread(912, 8, 0x2))
             .unwrap();
 
         let mut context = PpcState::default();
