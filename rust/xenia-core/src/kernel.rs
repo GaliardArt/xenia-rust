@@ -1354,8 +1354,8 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
-    /// Allocates a process-owned region, using a 64 KiB-aligned first-fit
-    /// search when no preferred base is supplied.
+    /// Allocates a process-owned region, using the requested alignment for
+    /// first-fit placement when no preferred base is supplied.
     pub fn allocate_memory(
         &self,
         process_id: u32,
@@ -5867,6 +5867,7 @@ impl KernelRuntime {
         )?;
         let mut guest_thread = GuestKThread::decode(&bytes)?;
         guest_thread.set_priority(thread.priority as u8);
+        guest_thread.set_current_cpu(thread.active_cpu);
         match thread.state {
             GuestThreadState::Initialized => {
                 guest_thread.set_thread_state(GuestKThreadState::Initialized);
