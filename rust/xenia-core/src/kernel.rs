@@ -9948,6 +9948,10 @@ mod guest_apc_dpc_export_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeEnterCriticalRegion", &[]),
+            0
+        );
+        assert_eq!(
             call_export(
                 &kernel,
                 process_id,
