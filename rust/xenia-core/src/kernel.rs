@@ -30,6 +30,7 @@ pub enum KernelError {
     ObjectTypeMismatch,
     HandleSpaceExhausted,
     DuplicateExport,
+    DuplicateSyscall,
     DuplicateModule,
     ModuleNotFound,
     ExportNotFound,
@@ -1175,6 +1176,7 @@ pub type KernelCall = Arc<dyn Fn(&[u64]) -> Result<u64, NtStatus> + Send + Sync>
 #[derive(Default, Clone)]
 pub struct KernelExportTable {
     exports: Arc<Mutex<HashMap<String, KernelCall>>>,
+    syscalls: Arc<Mutex<HashMap<u32, KernelCall>>>,
 }
 
 impl KernelExportTable {
@@ -1199,6 +1201,38 @@ impl KernelExportTable {
             .lock()
             .map_err(|_| STATUS_NOT_SUPPORTED)?
             .get(name)
+            .cloned()
+            .ok_or(STATUS_NOT_SUPPORTED)?;
+        call(arguments)
+    }
+
+    /// Binds an emulator-internal syscall key to a native Rust kernel shim.
+    pub fn register_syscall(
+        &self,
+        syscall_id: u32,
+        call: KernelCall,
+    ) -> Result<(), KernelError> {
+        let mut syscalls = self
+            .syscalls
+            .lock()
+            .expect("kernel syscall table poisoned");
+        if syscalls.contains_key(&syscall_id) {
+            return Err(KernelError::DuplicateSyscall);
+        }
+        syscalls.insert(syscall_id, call);
+        Ok(())
+    }
+
+    pub fn dispatch_syscall(
+        &self,
+        syscall_id: u32,
+        arguments: &[u64],
+    ) -> Result<u64, NtStatus> {
+        let call = self
+            .syscalls
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?
+            .get(&syscall_id)
             .cloned()
             .ok_or(STATUS_NOT_SUPPORTED)?;
         call(arguments)
@@ -1597,6 +1631,35 @@ mod tests {
         assert_eq!(
             scheduler.schedule_next(6),
             Err(KernelError::InvalidParameter)
+        );
+    }
+
+    #[test]
+    fn kernel_syscall_ids_dispatch_native_shims() {
+        let exports = KernelExportTable::default();
+        exports
+            .register_syscall(
+                0x1_0123,
+                Arc::new(|args| {
+                    if args.len() != 2 {
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    Ok(args[0] + args[1])
+                }),
+            )
+            .unwrap();
+        assert_eq!(exports.dispatch_syscall(0x1_0123, &[10, 20]), Ok(30));
+        assert_eq!(
+            exports.dispatch_syscall(0x1_0123, &[10]),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            exports.dispatch_syscall(0x2_0123, &[]),
+            Err(STATUS_NOT_SUPPORTED)
+        );
+        assert_eq!(
+            exports.register_syscall(0x1_0123, Arc::new(|_| Ok(0))),
+            Err(KernelError::DuplicateSyscall)
         );
     }
 
