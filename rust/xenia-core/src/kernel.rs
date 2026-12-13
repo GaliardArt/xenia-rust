@@ -3957,7 +3957,7 @@ mod tests {
         context.gpr[4] = 0;
         context.gpr[5] = 2;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 910, release.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(context.gpr[3], STATUS_TOO_MANY_POSTS as u32 as u64);
         assert_eq!(
             kernel.objects.signal_state(
                 guest_object_binding_at(&kernel.guest_objects, process, GuestAddress(0xA000))
