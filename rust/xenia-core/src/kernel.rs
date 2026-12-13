@@ -4,14 +4,14 @@
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
-use crate::cpu::PpcState;
+use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
     GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader,
     GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
-use crate::memory::GuestAddress;
+use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -62,6 +62,20 @@ impl From<KernelAbiError> for KernelError {
 }
 
 impl std::error::Error for KernelError {}
+
+/// Failure while executing one guest PPC instruction through the kernel runtime.
+#[derive(Debug)]
+pub enum KernelExecutionError {
+    Kernel(KernelError),
+    Cpu(PpcError),
+    Status(NtStatus),
+}
+
+impl fmt::Display for KernelExecutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitResult {
@@ -660,6 +674,7 @@ pub struct GuestThread {
     pub start_context: u32,
     pub exit_status: Option<NtStatus>,
     pub context: PpcState,
+    pending_exception: Option<PpcException>,
     tls_values: HashMap<u32, u32>,
 }
 
@@ -706,6 +721,7 @@ impl GuestThread {
             start_context,
             exit_status: None,
             context,
+            pending_exception: None,
             tls_values: HashMap::new(),
         })
     }
@@ -1664,6 +1680,38 @@ impl GuestScheduler {
             .get(&id)
             .map(|thread| thread.context.clone())
             .ok_or(KernelError::InvalidParameter)
+    }
+
+    /// Saves the complete interpreter state, including a deferred FP exception.
+    pub fn save_interpreter_state(
+        &self,
+        id: ThreadId,
+        interpreter: &PpcInterpreter,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        thread.context = interpreter.state.clone();
+        thread.pending_exception = interpreter.pending_exception();
+        Ok(())
+    }
+
+    /// Restores the complete interpreter state when a guest thread is scheduled.
+    pub fn load_interpreter_state(
+        &self,
+        id: ThreadId,
+        interpreter: &mut PpcInterpreter,
+    ) -> Result<(), KernelError> {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        interpreter.state = thread.context.clone();
+        interpreter.restore_pending_exception(thread.pending_exception);
+        Ok(())
     }
 
     pub fn tls_value(&self, id: ThreadId, slot: u32) -> Option<u32> {
@@ -4450,6 +4498,74 @@ impl KernelRuntime {
                 .map_err(kernel_error_status)?;
         }
         Ok(())
+    }
+
+    /// Restores a guest thread's saved PPC registers and pending exception state.
+    pub fn restore_thread_context(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+    ) -> Result<(), KernelError> {
+        self.scheduler.load_interpreter_state(thread_id, interpreter)
+    }
+
+    /// Executes one PPC instruction for a running guest thread and routes
+    /// surfaced LEV=0/LEV=2 traps through the registered kernel syscall bridge.
+    /// The resolver maps the faulting guest PC and trap level to a catalog syscall ID.
+    pub fn step_guest_thread<M, F>(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        memory: &mut M,
+        thread_id: ThreadId,
+        mut resolve_syscall: F,
+    ) -> Result<(), KernelExecutionError>
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+        F: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
+        let thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+        if thread.state != GuestThreadState::Running {
+            return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+
+        match interpreter.step(memory) {
+            Ok(()) => self
+                .scheduler
+                .save_interpreter_state(thread_id, interpreter)
+                .map_err(KernelExecutionError::Kernel),
+            Err(PpcError::SystemCall { pc, level }) => {
+                let syscall_id = match resolve_syscall(pc, level) {
+                    Ok(syscall_id) => syscall_id,
+                    Err(status) => {
+                        self.scheduler
+                            .save_interpreter_state(thread_id, interpreter)
+                            .map_err(KernelExecutionError::Kernel)?;
+                        return Err(KernelExecutionError::Status(status));
+                    }
+                };
+                self.complete_ppc_trap_for_thread(
+                    &mut interpreter.state,
+                    thread_id,
+                    pc,
+                    level,
+                    syscall_id,
+                )
+                .map_err(KernelExecutionError::Status)?;
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)
+            }
+            Err(error) => {
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)?;
+                Err(KernelExecutionError::Cpu(error))
+            }
+        }
     }
 }
 
@@ -7291,6 +7407,42 @@ mod wait_many_duplicate_handle_tests {
             Err(KernelError::InvalidParameter)
         );
         assert_eq!(objects.signal_state(event), Ok(1));
+    }
+}
+
+#[cfg(test)]
+mod interpreter_context_tests {
+    use super::*;
+    use crate::cpu::PpcException;
+
+    #[test]
+    fn scheduler_round_trips_interpreter_registers_and_pending_exceptions() {
+        let scheduler = GuestScheduler::new();
+        scheduler
+            .register_thread(GuestThread::new(73, 0x1000, 0x1000, 0x2000, 0, 8, 0x3F).unwrap())
+            .unwrap();
+
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x8123_4560;
+        interpreter.state.gpr[3] = 0x1122_3344;
+        interpreter.restore_pending_exception(Some(PpcException::FloatingPointUnavailable {
+            instruction_pc: 0x8123_4560,
+        }));
+        scheduler.save_interpreter_state(73, &interpreter).unwrap();
+
+        interpreter.state.pc = 0x9000_0000;
+        interpreter.state.gpr[3] = 0;
+        interpreter.restore_pending_exception(None);
+        scheduler.load_interpreter_state(73, &mut interpreter).unwrap();
+
+        assert_eq!(interpreter.state.pc, 0x8123_4560);
+        assert_eq!(interpreter.state.gpr[3], 0x1122_3344);
+        assert_eq!(
+            interpreter.pending_exception(),
+            Some(PpcException::FloatingPointUnavailable {
+                instruction_pc: 0x8123_4560,
+            })
+        );
     }
 }
 
