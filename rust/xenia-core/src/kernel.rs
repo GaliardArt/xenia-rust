@@ -2116,6 +2116,12 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeSetEvent".to_owned()),
+            set_event.clone(),
+        )?;
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetEventBoostPriority".to_owned()),
             set_event,
         )?;
 
@@ -4801,8 +4807,16 @@ mod tests {
                 &KernelImportSymbol::Name("KeResetEvent".to_owned()),
             )
             .unwrap();
+        let boost_event = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetEventBoostPriority".to_owned()),
+            )
+            .unwrap();
         assert!(set_event.implemented);
         assert!(reset_event.implemented);
+        assert!(boost_event.implemented);
 
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
