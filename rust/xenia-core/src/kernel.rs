@@ -6091,6 +6091,18 @@ impl KernelRuntime {
             .map_err(|_| KernelError::InvalidParameter)?
             .get(&thread_id)
             .copied();
+        let thread_address = self
+            .guest_objects
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .values()
+            .find(|binding| binding.thread_id == Some(thread_id))
+            .map(|binding| binding.address);
+        if let (Some(process_id), Some(thread_address), Some(kpcr_address)) =
+            (process_id, thread_address, kpcr_address)
+        {
+            self.clear_thread_from_kpcr(process_id, thread_address, kpcr_address)?;
+        }
         terminate_guest_thread_for_runtime(
             &self.objects,
             &self.processes,
@@ -6111,7 +6123,6 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
             .remove(&thread_id);
-        let _ = (process_id, kpcr_address);
         Ok(())
     }
 
@@ -6193,6 +6204,10 @@ impl KernelRuntime {
                 .map_err(|_| KernelError::InvalidParameter)?
                 .remove(&thread_id);
         }
+        self.kpcr_by_processor
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .retain(|(owner, _), _| *owner != process_id);
         Ok(())
     }
 
