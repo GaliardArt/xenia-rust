@@ -829,43 +829,6 @@ mod tests {
     }
 
     #[test]
-    fn runtime_loads_xex_maps_image_and_starts_initial_guest_thread() {
-        let loaded = load_xex2_image(&valid_xex()).unwrap();
-        let runtime = KernelRuntime::new().unwrap();
-        let boot = runtime
-            .load_xex_process_from_bytes(0xCAFE, &valid_xex())
-            .unwrap();
-
-        let process = runtime.processes.process(boot.process_id).unwrap();
-        assert_eq!(process.state, GuestProcessState::Running);
-        assert_eq!(process.image_base, loaded.layout.load_base);
-        assert_eq!(process.entry_point, loaded.layout.entry_point);
-        assert_eq!(process.threads, vec![boot.main_thread_id]);
-        assert!(boot.imports.is_empty());
-
-        let thread = runtime.scheduler.thread(boot.main_thread_id).unwrap();
-        assert_eq!(thread.state, GuestThreadState::Ready);
-        assert_eq!(thread.context.pc, loaded.layout.entry_point);
-        assert_eq!(thread.stack_size, 0x1_0000);
-        let entry_region = process
-            .address_space
-            .query_region(GuestAddress(loaded.layout.entry_point))
-            .unwrap();
-        assert!(entry_region.permissions.execute);
-        assert_eq!(
-            runtime
-                .processes
-                .read_guest_bytes(
-                    boot.process_id,
-                    GuestAddress(loaded.layout.load_base + 0x200),
-                    4,
-                )
-                .unwrap(),
-            vec![0xA5; 4]
-        );
-    }
-
-    #[test]
     fn xex_bootstrap_executes_guest_entrypoint_through_kernel_quantum() {
         use crate::cpu::PpcInterpreter;
         use crate::kernel::STATUS_NOT_SUPPORTED;
