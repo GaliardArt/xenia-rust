@@ -109,6 +109,7 @@ enum DispatcherObject {
         period: Option<Duration>,
         dpc_address: Option<u32>,
         guest_timer_address: Option<u32>,
+        process_id: Option<u32>,
     },
     Thread {
         terminated: bool,
@@ -168,20 +169,23 @@ impl DispatcherObject {
 fn refresh_timer_state(
     object: &mut DispatcherObject,
     now: Instant,
-) -> Option<(u32, u32)> {
+ ) -> Option<(u32, u32, u32)> {
     if let DispatcherObject::Timer {
         signaled,
         due_at,
         period,
         dpc_address,
         guest_timer_address,
+        process_id,
         ..
     } = object
     {
         if due_at.is_some_and(|due| now >= due) {
             *signaled = true;
             let expired_dpc = dpc_address
-                .zip(*guest_timer_address);
+                .zip(*guest_timer_address)
+                .zip(*process_id)
+                .map(|((dpc, timer), process)| (process, dpc, timer));
             if let Some(period) = period {
                 *due_at = Some(now + *period);
             } else {
@@ -204,7 +208,7 @@ struct KernelInner {
     slots: Vec<Option<HandleEntry>>,
     generations: Vec<u16>,
     names: HashMap<String, Handle>,
-    expired_timer_dpcs: VecDeque<(u32, u32)>,
+    expired_timer_dpcs: VecDeque<(u32, u32, u32)>,
 }
 
 /// Thread-safe object table and wait dispatcher. Handles include a generation
@@ -334,6 +338,7 @@ impl ObjectTable {
                 period: None,
                 dpc_address: None,
                 guest_timer_address: None,
+                process_id: None,
             },
             name,
         )
@@ -552,12 +557,14 @@ impl ObjectTable {
                 period,
                 dpc_address,
                 guest_timer_address,
+                process_id,
                 ..
             } => {
                 let armed = due_at.take().is_some();
                 *period = None;
                 *dpc_address = None;
                 *guest_timer_address = None;
+                *process_id = None;
                 armed
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
@@ -583,7 +590,7 @@ impl ObjectTable {
         due_after: Duration,
         period: Option<Duration>,
     ) -> Result<(), KernelError> {
-        self.arm_timer_with_dpc(handle, due_after, period, None, None)
+        self.arm_timer_with_dpc(handle, due_after, period, None, None, None)
     }
 
     pub fn arm_timer_with_dpc(
@@ -593,8 +600,11 @@ impl ObjectTable {
         period: Option<Duration>,
         dpc_address: Option<u32>,
         guest_timer_address: Option<u32>,
+        process_id: Option<u32>,
     ) -> Result<(), KernelError> {
-        if dpc_address.is_some() != guest_timer_address.is_some() {
+        if dpc_address.is_some() != guest_timer_address.is_some()
+            || dpc_address.is_some() != process_id.is_some()
+        {
             return Err(KernelError::InvalidParameter);
         }
         let object = self.object(handle)?;
@@ -606,6 +616,7 @@ impl ObjectTable {
                 period: timer_period,
                 dpc_address: timer_dpc,
                 guest_timer_address: timer_guest_address,
+                process_id: timer_process_id,
                 ..
             } => {
                 *signaled = false;
@@ -613,6 +624,7 @@ impl ObjectTable {
                 *timer_period = period.filter(|p| !p.is_zero());
                 *timer_dpc = dpc_address;
                 *timer_guest_address = guest_timer_address;
+                *timer_process_id = process_id;
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
         }
@@ -640,7 +652,7 @@ impl ObjectTable {
         inner.expired_timer_dpcs.extend(expired);
     }
 
-    pub fn take_expired_timer_dpcs(&self) -> Vec<(u32, u32)> {
+    pub fn take_expired_timer_dpcs(&self) -> Vec<(u32, u32, u32)> {
         self.inner
             .0
             .lock()
@@ -3270,6 +3282,7 @@ impl KernelRuntime {
                     period,
                     dpc_address,
                     dpc_address.map(|_| address.0),
+                    dpc_address.map(|_| context.process_id),
                 )
                 .map_err(kernel_error_status)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
