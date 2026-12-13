@@ -6512,16 +6512,22 @@ impl KernelRuntime {
                     .processes
                     .unmap_memory(process_id, thread_object_address);
                 let _ = self.processes.unmap_memory(process_id, stack_base);
-                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
                 return Err(XexLoadError::Kernel(error));
             }
         };
         let thread_handle = match self.create_thread_at(process_id, thread_object_address, thread) {
             Ok(handle) => handle,
             Err(error) => {
-                let _ = self.processes.unmap_memory(process_id, thread_object_address);
+                let _ = self
+                    .processes
+                    .unmap_memory(process_id, thread_object_address);
                 let _ = self.processes.unmap_memory(process_id, stack_base);
-                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
                 return Err(XexLoadError::Kernel(error));
             }
         };
@@ -6529,23 +6535,35 @@ impl KernelRuntime {
             self.allocate_and_attach_thread_kpcr(process_id, thread_id, thread_object_address)
         {
             let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
-            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self
+                    .processes
+                    .unmap_memory(process_id, thread_object_address);
             let _ = self.processes.unmap_memory(process_id, stack_base);
-            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
             return Err(XexLoadError::Kernel(error));
         }
         if let Err(error) = self.scheduler.make_ready(thread_id) {
             let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
-            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self
+                    .processes
+                    .unmap_memory(process_id, thread_object_address);
             let _ = self.processes.unmap_memory(process_id, stack_base);
-            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
             return Err(XexLoadError::Kernel(error));
         }
         if let Err(error) = self.processes.start_process(process_id) {
             let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
-            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self
+                    .processes
+                    .unmap_memory(process_id, thread_object_address);
             let _ = self.processes.unmap_memory(process_id, stack_base);
-            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_INVALID_PARAMETER);
             return Err(XexLoadError::Kernel(error));
         }
 
