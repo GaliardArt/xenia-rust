@@ -40,3 +40,15 @@ Source files are organized into groups of APIs.
 Defined under src/xenia/kernel/xam.
 
 This module implements functionality specific to the Xbox.
+
+## Rust rewrite status
+
+The parallel Rust implementation has started in `rust/xenia-core/src/kernel.rs`.
+It currently provides a host-independent dispatcher-object table (events,
+semaphores, mutants and timers), generation-tagged handles, timed waits,
+guest-thread metadata, and a kernel-export dispatch registry. These are
+foundational runtime primitives; they do not yet execute guest PPC threads or
+provide full xboxkrnl/xam ABI coverage.
+
+See [Rust Kernel Runtime Coverage](kernel-rust-coverage.md) for implemented
+behavior, tests, remaining gaps, and the acceptance gate for this milestone.
