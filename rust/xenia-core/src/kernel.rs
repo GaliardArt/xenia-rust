@@ -25,6 +25,12 @@ pub type ThreadId = u32;
 pub type NtStatus = i32;
 
 const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
+#[cfg(target_os = "linux")]
+const DEFAULT_GUEST_TICK_FREQUENCY: u64 = 1_000_000_000;
+#[cfg(windows)]
+const DEFAULT_GUEST_TICK_FREQUENCY: u64 = 10_000_000;
+#[cfg(not(any(target_os = "linux", windows)))]
+const DEFAULT_GUEST_TICK_FREQUENCY: u64 = 10_000_000;
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_PENDING: NtStatus = 0x0000_0103;
@@ -3720,7 +3726,7 @@ pub struct KernelRuntime {
 
 impl KernelRuntime {
     pub fn new() -> Result<Self, KernelError> {
-        Self::with_tick_frequency(10_000_000)
+        Self::with_tick_frequency(DEFAULT_GUEST_TICK_FREQUENCY)
     }
 
     /// Creates a runtime using the host clock frequency exposed to the guest.
