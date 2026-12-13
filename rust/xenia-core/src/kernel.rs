@@ -2599,12 +2599,8 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    let wait_result = objects.wait_many_interruptible_with_status(
-        &handles,
-        thread_id,
-        wait_all,
-        timeout,
-        || {
+    let wait_result =
+        objects.wait_many_interruptible_with_status(&handles, thread_id, wait_all, timeout, || {
             if !alertable {
                 return None;
             }
@@ -2615,8 +2611,7 @@ fn wait_guest_objects_at(
             } else {
                 None
             }
-        },
-    );
+        });
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -9414,11 +9409,7 @@ mod guest_apc_dpc_export_tests {
 
         kernel
             .processes
-            .write_guest_bytes(
-                process_id,
-                GuestAddress(0xC100),
-                &0i64.to_be_bytes(),
-            )
+            .write_guest_bytes(process_id, GuestAddress(0xC100), &0i64.to_be_bytes())
             .unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
