@@ -8269,11 +8269,25 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(kpcr.current_irql(), 0);
         assert_eq!(kpcr.dpc_active(), 0);
 
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
         let mut interpreter = PpcInterpreter::default();
         kernel
             .restore_thread_context(&mut interpreter, thread_id)
             .unwrap();
         assert_eq!(interpreter.state.gpr[13], 0xB000);
+        let scheduled_kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scheduled_kpcr.current_cpu(), 3);
 
         assert_eq!(
             call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[2]),
