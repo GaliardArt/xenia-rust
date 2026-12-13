@@ -8693,14 +8693,14 @@ mod tests {
             .create_thread_at(
                 process,
                 GuestAddress(0x8000),
-                scheduler_thread(911, 8, 0x3F),
+                scheduler_thread(911, 8, 0x1),
             )
             .unwrap();
         kernel
             .create_thread_at(
                 process,
                 GuestAddress(0x9000),
-                scheduler_thread(912, 8, 0x3F),
+                scheduler_thread(912, 8, 0x2),
             )
             .unwrap();
 
@@ -8765,8 +8765,7 @@ mod tests {
         .unwrap();
         assert_eq!(released_mutant.owner(), 0);
 
-        kernel.scheduler.make_ready(912).unwrap();
-        kernel.schedule_next(0).unwrap();
+        assert_eq!(kernel.schedule_next(1).unwrap(), Some(912));
         context.gpr[3] = 0xA000;
         context.gpr[4] = 0;
         context.gpr[5] = 0;
