@@ -11356,7 +11356,6 @@ mod tests {
         assert_eq!(half_speed_clock.scale_guest_millis(5), 2);
     }
 
-
     #[test]
     fn timestamp_bundle_refreshes_without_guest_quanta() {
         let kernel = KernelRuntime::new().unwrap();
