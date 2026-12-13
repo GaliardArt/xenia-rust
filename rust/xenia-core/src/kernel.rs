@@ -7941,16 +7941,9 @@ mod tests {
     fn equal_priority_threads_rotate_after_each_quantum() {
         let scheduler = GuestScheduler::new();
         for id in [10, 20] {
-            let mut thread = GuestThread::new(
-                id,
-                0x10_0000 + id * 0x1000,
-                0x1000,
-                0x8200_1000,
-                0,
-                8,
-                1,
-            )
-            .unwrap();
+            let mut thread =
+                GuestThread::new(id, 0x10_0000 + id * 0x1000, 0x1000, 0x8200_1000, 0, 8, 1)
+                    .unwrap();
             thread.make_ready().unwrap();
             scheduler.register_thread(thread).unwrap();
         }
