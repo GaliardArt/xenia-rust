@@ -2608,16 +2608,19 @@ fn guest_kernel_apcs_enabled(
 }
 
 fn apply_guest_wait_priority_boost(
-    objects: &ObjectTable,
-    processes: &ProcessTable,
-    scheduler: &GuestScheduler,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
-    process_id: u32,
-    thread_id: ThreadId,
+    context: GuestWaitContext<'_>,
     handles: &[Handle],
     wait_all: bool,
     result: WaitResult,
 ) -> Result<(), NtStatus> {
+    let GuestWaitContext {
+        objects,
+        processes,
+        scheduler,
+        bindings,
+        process_id,
+        thread_id,
+    } = context;
     if !matches!(
         result,
         WaitResult::Signaled(_) | WaitResult::UserApc | WaitResult::KernelApc
@@ -2753,7 +2756,17 @@ fn wait_guest_objects_at(
         });
     let result = wait_result.map_err(kernel_error_status)?;
     apply_guest_wait_priority_boost(
-        objects, processes, scheduler, bindings, process_id, thread_id, &handles, wait_all, result,
+        GuestWaitContext {
+            objects,
+            processes,
+            scheduler,
+            bindings,
+            process_id,
+            thread_id,
+        },
+        &handles,
+        wait_all,
+        result,
     )?;
     if scheduled_thread {
         scheduler
