@@ -8,6 +8,7 @@ use core::fmt;
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::layout::{ImageLayout, LayoutError, plan_image_layout};
 use crate::memory::GuestAddress;
+use crate::imports::{XexImportError, XexImportTable, parse_xex_import_table};
 use crate::pe::{PeError, XboxPeImage, parse_xbox_pe32};
 use crate::security::{SecurityInfoError, XexSecurityInfo, parse_xex2_security_info};
 use crate::xex::{XexError, XexHeader, parse_xex2_header};
@@ -29,6 +30,8 @@ pub struct XexLoadedImage {
     pub layout: ImageLayout,
     /// Complete uncompressed image payload, beginning at XEX header_size.
     pub image: Vec<u8>,
+    /// Import-library names, versions and guest descriptor addresses from the XEX header.
+    pub imports: Option<XexImportTable>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +41,7 @@ pub enum XexLoadError {
     Pe(PeError),
     Layout(LayoutError),
     AddressSpace(AddressSpaceError),
+    Imports(XexImportError),
     ImageSizeDoesNotMatchPageTable,
     SectionOutsideImage,
     MappedImageTooLarge,
@@ -61,6 +65,7 @@ impl fmt::Display for XexLoadError {
             Self::Pe(error) => write!(f, "embedded PE image: {error}"),
             Self::Layout(error) => write!(f, "PE image layout: {error}"),
             Self::AddressSpace(error) => write!(f, "guest memory mapping: {error}"),
+            Self::Imports(error) => write!(f, "XEX imports: {error}"),
             Self::SectionOutsideImage => {
                 f.write_str("PE section extends beyond the loaded XEX image")
             }
@@ -114,6 +119,10 @@ impl From<PeError> for XexLoadError {
     fn from(value: PeError) -> Self {
         Self::Pe(value)
     }
+}
+
+impl From<XexImportError> for XexLoadError {
+    fn from(value: XexImportError) -> Self { Self::Imports(value) }
 }
 
 impl From<AddressSpaceError> for XexLoadError {
@@ -201,6 +210,7 @@ impl XexLoadedImage {
 pub fn load_xex2_image(bytes: &[u8]) -> Result<XexLoadedImage, XexLoadError> {
     let header = parse_xex2_header(bytes)?;
     let security = parse_xex2_security_info(bytes, &header)?;
+    let imports = parse_xex_import_table(bytes, &header)?;
 
     let file_format_offset = header
         .optional_header_value(XEX_HEADER_FILE_FORMAT_INFO)
@@ -275,6 +285,7 @@ pub fn load_xex2_image(bytes: &[u8]) -> Result<XexLoadedImage, XexLoadError> {
         pe,
         layout,
         image,
+        imports,
     })
 }
 
