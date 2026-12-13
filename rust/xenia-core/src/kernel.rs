@@ -6272,19 +6272,16 @@ impl KernelRuntime {
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
         for (handle, binding, mut guest_thread) in guest_threads {
-            if let (Some(thread_id), Some(kpcr_address)) = (
-                binding.thread_id,
-                binding
-                    .thread_id
-                    .and_then(|thread_id| {
-                        self.kpcr_by_thread
-                            .lock()
-                            .ok()
-                            .and_then(|kpcrs| kpcrs.get(&thread_id).copied())
-                    }),
-            ) {
-                let _ = thread_id;
-                self.clear_thread_from_kpcr(process_id, binding.address, kpcr_address)?;
+            if let Some(thread_id) = binding.thread_id {
+                let kpcr_address = self
+                    .kpcr_by_thread
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)?
+                    .get(&thread_id)
+                    .copied();
+                if let Some(kpcr_address) = kpcr_address {
+                    self.clear_thread_from_kpcr(process_id, binding.address, kpcr_address)?;
+                }
             }
             self.objects.terminate_thread_object(handle)?;
             guest_thread.set_thread_state(GuestKThreadState::Terminated);
