@@ -3257,8 +3257,9 @@ mod tests {
         context.gpr[3] = 0x1234;
         context.pc = 0x8200_1000;
 
+        let instruction_pc = context.pc;
         assert_eq!(
-            kernel.complete_ppc_trap(&mut context, context.pc, 1, 0x1_2349),
+            kernel.complete_ppc_trap(&mut context, instruction_pc, 1, 0x1_2349),
             Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(context.gpr[3], 0x1234);
