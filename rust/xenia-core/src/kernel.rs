@@ -14,7 +14,7 @@ use crate::kernel_abi::{
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_image};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -2044,6 +2044,7 @@ struct SchedulerInner {
     last_scheduled: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
     apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
     dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
+    recently_running: HashSet<ThreadId>,
 }
 
 /// Deterministic cooperative scheduler model for the six Xenon hardware
@@ -2255,6 +2256,7 @@ impl GuestScheduler {
         }
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         if let Some(current) = inner.running[core] {
+            inner.recently_running.insert(current);
             return Ok(Some(current));
         }
         let last = inner.last_scheduled[core];
@@ -2280,6 +2282,7 @@ impl GuestScheduler {
             thread.active_cpu = hardware_thread;
             inner.running[core] = Some(id);
             inner.last_scheduled[core] = Some(id);
+            inner.recently_running.insert(id);
         }
         Ok(selected)
     }
@@ -2591,19 +2594,9 @@ impl GuestScheduler {
         }
     }
 
-    pub fn runnable_threads(&self) -> Vec<ThreadId> {
-        let inner = self.inner.lock().expect("guest scheduler poisoned");
-        inner
-            .threads
-            .values()
-            .filter(|thread| {
-                matches!(
-                    thread.state,
-                    GuestThreadState::Ready | GuestThreadState::Running
-                )
-            })
-            .map(|thread| thread.id)
-            .collect()
+    pub fn take_recently_running_threads(&self) -> Vec<ThreadId> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        inner.recently_running.drain().collect()
     }
 
     pub fn running_thread(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
@@ -3842,7 +3835,7 @@ impl KernelClockWorker {
                     ticks_until_decay += 1;
                     if ticks_until_decay >= 20 {
                         ticks_until_decay = 0;
-                        for thread_id in scheduler.runnable_threads() {
+                        for thread_id in scheduler.take_recently_running_threads() {
                             if scheduler.decay_priority(thread_id).is_ok() {
                                 let _ = sync_guest_thread_state_for(
                                     &processes,
@@ -11394,16 +11387,23 @@ mod tests {
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
             .unwrap();
-        let mut thread = GuestThread::new(0xA11, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
-        thread.make_ready().unwrap();
-        kernel.create_thread(process, thread).unwrap();
-        kernel.scheduler.set_dynamic_priority(0xA11, 12).unwrap();
+        for thread_id in [0xA11, 0xA12] {
+            let mut thread =
+                GuestThread::new(thread_id, 0x30000 + thread_id * 0x1000, 0x4000, 0x1000, 0, 8, 1)
+                    .unwrap();
+            thread.make_ready().unwrap();
+            kernel.create_thread(process, thread).unwrap();
+            kernel.scheduler.set_dynamic_priority(thread_id, 12).unwrap();
+        }
+        assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(0xA11)));
 
         std::thread::sleep(Duration::from_millis(30));
 
-        let thread = kernel.scheduler.thread(0xA11).unwrap();
-        assert!(thread.priority < 12);
-        assert!(thread.priority >= thread.base_priority);
+        let scheduled = kernel.scheduler.thread(0xA11).unwrap();
+        let never_scheduled = kernel.scheduler.thread(0xA12).unwrap();
+        assert!(scheduled.priority < 12);
+        assert!(scheduled.priority >= scheduled.base_priority);
+        assert_eq!(never_scheduled.priority, 12);
     }
 
     #[test]
