@@ -20,9 +20,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
-- Exact 0xAB0-byte X_KTHREAD guest ABI image with the Canary field offsets,
-  explicit Xenon thread-state values, big-endian accessors for lifecycle fields,
-  and lossless preservation of opaque APC/VMX/FPU context bytes.
+- Exact 0xAB0-byte X_KTHREAD guest ABI image with Canary field offsets,
+  explicit Xenon thread-state values, big-endian lifecycle accessors, suspend count,
+  and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
+  now initializes this image; ready/running/waiting/suspended transitions and thread
+  termination update its guest-visible state, priority, suspend count, and exit status.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
@@ -43,7 +45,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 ## Current automated tests
 
 The kernel module contains focused tests for:
-- X_KTHREAD size/offset/state validation, truncated-buffer rejection, and opaque VMX/FPU byte preservation;
+- X_KTHREAD size/offset/state validation, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling;
 - recursive mutant ownership;
