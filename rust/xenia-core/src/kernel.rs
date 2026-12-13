@@ -12180,6 +12180,57 @@ mod interpreter_context_tests {
     }
 
     #[test]
+    fn all_six_xenon_processors_run_bounded_guest_quanta_and_preserve_migrated_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        let code = 0x3863_0001u32.to_be_bytes().repeat(6);
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x1000), &code)
+            .unwrap();
+        let thread_id = 75;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 5, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        let mut interpreters: [PpcInterpreter; XENON_HARDWARE_THREADS as usize] =
+            std::array::from_fn(|_| PpcInterpreter::default());
+
+        let results = kernel
+            .run_guest_quanta_all_processors(&mut interpreters, 1, |_, _, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(
+            results,
+            [Some((thread_id, 1)); XENON_HARDWARE_THREADS as usize]
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, 0x1018);
+        assert_eq!(saved.gpr[3], 11);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
+        for (cpu, interpreter) in interpreters.iter().enumerate() {
+            assert_eq!(interpreter.state.pc, 0x1004 + (cpu as u32 * 4));
+        }
+    }
+
+    #[test]
     fn scheduled_guest_quantum_releases_thread_if_memory_provider_fails() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
