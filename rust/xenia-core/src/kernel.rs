@@ -1743,6 +1743,44 @@ fn kernel_interrupt_time_100ns() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+fn terminate_guest_thread_for_runtime(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    scheduler: &GuestScheduler,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    thread_id: ThreadId,
+    status: NtStatus,
+) -> Result<(), KernelError> {
+    let process_id = processes
+        .thread_owner(thread_id)
+        .ok_or(KernelError::InvalidHandle)?;
+    preflight_guest_thread_state_for(processes, bindings, thread_id)?;
+    let thread_objects = bindings
+        .lock()
+        .expect("guest object bindings poisoned")
+        .iter()
+        .filter_map(|(handle, binding)| {
+            (binding.process_id == process_id && binding.thread_id == Some(thread_id))
+                .then_some((*handle, *binding))
+        })
+        .collect::<Vec<_>>();
+    for (_, binding) in &thread_objects {
+        let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
+        processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
+    }
+    scheduler.terminate_thread(thread_id, status)?;
+    sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
+    for (handle, binding) in thread_objects {
+        objects.terminate_thread_object(handle)?;
+        let mut header =
+            processes.read_dispatcher_header(binding.process_id, binding.address)?;
+        header.signal_state = 1;
+        processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
+    }
+    processes.detach_thread(process_id, thread_id)?;
+    Ok(())
+}
+
 fn nt_timeout_from_guest(
     processes: &ProcessTable,
     process_id: u32,
@@ -2312,6 +2350,33 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeQueryInterruptTime".to_owned()),
             query_interrupt_time,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let bindings = self.guest_objects.clone();
+        let terminate_system_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let status = arguments
+                .first()
+                .copied()
+                .ok_or(STATUS_INVALID_PARAMETER)? as u32 as i32;
+            terminate_guest_thread_for_runtime(
+                &objects,
+                &processes,
+                &scheduler,
+                &bindings,
+                context.thread_id,
+                status,
+            )
+            .map_err(kernel_error_status)?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("PsTerminateSystemThread".to_owned()),
+            terminate_system_thread,
         )?;
 
         let objects = self.objects.clone();
@@ -3061,13 +3126,14 @@ impl KernelRuntime {
         thread_id: ThreadId,
         status: NtStatus,
     ) -> Result<(), KernelError> {
-        self.preflight_guest_thread_state(thread_id)?;
-        self.scheduler.terminate_thread(thread_id, status)?;
-        self.sync_guest_thread_state(thread_id)?;
-        if let Some(process_id) = self.processes.thread_owner(thread_id) {
-            self.processes.detach_thread(process_id, thread_id)?;
-        }
-        Ok(())
+        terminate_guest_thread_for_runtime(
+            &self.objects,
+            &self.processes,
+            &self.scheduler,
+            &self.guest_objects,
+            thread_id,
+            status,
+        )
     }
 
     pub fn terminate_process(&self, process_id: u32, status: NtStatus) -> Result<(), KernelError> {
@@ -4507,6 +4573,66 @@ mod tests {
         context.gpr[3] = 3;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, set.syscall_id);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_terminates_guest_thread_through_ps_terminate_system_thread() {
+        let kernel = KernelRuntime::new().unwrap();
+        let terminate = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("PsTerminateSystemThread".to_owned()),
+            )
+            .unwrap();
+        assert!(terminate.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(917, 8, 0x3F),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = STATUS_SUCCESS as u32 as u64;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, terminate.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(917).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        assert!(!kernel.processes.process(process).unwrap().threads.contains(&917));
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        let guest_thread = GuestKThread::decode(&guest_thread).unwrap();
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x9000))
+                .unwrap()
+                .signal_state,
+            1
+        );
     }
 
     #[test]
