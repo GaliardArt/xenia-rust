@@ -9706,6 +9706,16 @@ mod guest_apc_dpc_export_tests {
                 &kernel,
                 process_id,
                 thread_id,
+                "KeEnterCriticalRegion",
+                &[],
+            ),
+            0
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
                 "KeInitializeApc",
                 &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
             ),
@@ -9897,6 +9907,37 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[1] = 0x32000;
         interpreter.state.gpr[8] = 0xCAFE;
+        assert!(
+            !kernel
+                .dispatch_next_apc(&mut interpreter, thread_id)
+                .unwrap()
+        );
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.apc_disable_count(), -1);
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeLeaveCriticalRegion",
+                &[],
+            ),
+            0
+        );
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.apc_disable_count(), 0);
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
