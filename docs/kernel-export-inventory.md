@@ -43,7 +43,8 @@ Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
   affinity, event wake boosts with KTHREAD boost-disable/decay gating, critical-region
   APC disable/enable, cooperative scheduler yield, APC initialization/queue/removal,
   and DPC initialization/queue/removal, handle-based NtSuspendThread/NtResumeThread,
-  shared classic kernel-pool allocate/free/query, plus the supported reserve+commit/release/
+  shared classic kernel-pool allocate/free/query, ExCreateThread and ExTerminateThread,
+  plus the supported reserve+commit/release/
   whole-region-protect/query subset of Nt virtual memory. Catalog entries outside
   the bound set remain explicitly unimplemented.
 
