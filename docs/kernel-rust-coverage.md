@@ -103,8 +103,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   syscall and writes the 64-bit result or zero-extended NTSTATUS to r3; A separate
   ABI-accurate argument reader now decodes typed 32/64-bit parameters from r3-r10
   and the Xenon stack slots at r1 + 0x54 + (index - 8) * 8, with checked address
-  arithmetic and big-endian memory reads. The export registry still needs typed
-  signature metadata and integration of this reader into automatic dispatch.
+  arithmetic and big-endian memory reads. A typed trap-completion entry point feeds
+  decoded arguments into contextual syscall dispatch. The export registry still
+  needs per-symbol signature metadata and automatic import-resolution integration.
 - PPC interpreter trap reporting for `sc` LEV=0 system calls and LEV=2 import
   thunks, preserving the faulting PC so the host can resolve and dispatch them.
 - Kernel trap completion for LEV=0 and LEV=2: the host supplies the resolved
@@ -194,7 +195,7 @@ The kernel module contains focused tests for:
 - waking a blocked waiter from another host thread;
 - timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback and timer-DPC processor affinity;
 - guest-thread lifecycle validation and process-owned virtual-region allocate/
-  protect/unmap behavior;
+  query/protect/unmap behavior;
 - kernel export registration and dispatch;
 
 ## Not yet implemented
@@ -217,7 +218,8 @@ Remaining work includes:
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
   patching and automatic routing of surfaced PPC traps from the live CPU loop;
-  complete call marshalling still needs typed stack arguments;
+  complete call marshalling still needs per-export signature metadata and automatic
+  integration of typed stack arguments;
 - complete NT virtual-memory syscall semantics (reserve-only/commit-only/decommit,
   the full allocation-flag set, arbitrary-range protection/query and pool behavior),
   kernel pool allocators, MMIO and page-granular protection;
