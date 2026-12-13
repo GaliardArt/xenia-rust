@@ -738,7 +738,7 @@ impl ProcessTable {
             return Err(KernelError::InvalidParameter);
         }
         let mut inner = self.inner.lock().expect("process table poisoned");
-        let id = inner.next_id;
+        let id = inner.next_id.max(1);
         inner.next_id = id.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
         inner.processes.insert(
             id,
@@ -802,11 +802,14 @@ impl ProcessTable {
 
     pub fn terminate_process(&self, id: u32, status: NtStatus) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("process table poisoned");
-        let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
-        process.state = GuestProcessState::Terminated;
-        process.exit_status = Some(status);
-        for thread_id in &process.threads {
-            inner.thread_owners.remove(thread_id);
+        let thread_ids = {
+            let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+            process.state = GuestProcessState::Terminated;
+            process.exit_status = Some(status);
+            process.threads.clone()
+        };
+        for thread_id in thread_ids {
+            inner.thread_owners.remove(&thread_id);
         }
         Ok(())
     }
