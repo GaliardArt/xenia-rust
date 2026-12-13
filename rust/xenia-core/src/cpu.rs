@@ -10393,7 +10393,7 @@ mod tests {
         cpu.state.pc = 0x1000;
         cpu.state.vscr = 1 << 15;
         cpu.state.vr[2] = [0; 16];
-        cpu.state.vr[3] = [0; 12];
+        cpu.state.vr[3] = [0; 16];
         cpu.state.vr[3][12..16].copy_from_slice(&1_u32.to_be_bytes());
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[1][12..16], &[0, 0, 0, 0]);
