@@ -810,128 +810,6 @@ impl ProcessTable {
         }
     }
 
-    pub fn create_event(
-        &self,
-        process_id: u32,
-        address: GuestAddress,
-        manual_reset: bool,
-        initial_state: bool,
-    ) -> Result<Handle, KernelError> {
-        let handle = self
-            .objects
-            .create_event(manual_reset, initial_state, None)?;
-        let header = GuestDispatcherHeader {
-            object_type: if manual_reset {
-                GuestObjectType::EventNotification as u8
-            } else {
-                GuestObjectType::EventSynchronization as u8
-            },
-            signal_state: i32::from(initial_state),
-            ..GuestDispatcherHeader::default()
-        };
-        if let Err(error) = self
-            .processes
-            .write_dispatcher_header(process_id, address, header)
-        {
-            let _ = self.objects.close(handle);
-            return Err(error);
-        }
-        self.guest_objects
-            .lock()
-            .expect("guest object bindings poisoned")
-            .insert(
-                handle,
-                GuestObjectBinding {
-                    process_id,
-                    address,
-                },
-            );
-        Ok(handle)
-    }
-
-    fn guest_object_binding(&self, handle: Handle) -> Result<GuestObjectBinding, KernelError> {
-        self.guest_objects
-            .lock()
-            .expect("guest object bindings poisoned")
-            .get(&handle)
-            .copied()
-            .ok_or(KernelError::InvalidHandle)
-    }
-
-    pub fn close_guest_object(&self, handle: Handle) -> Result<(), KernelError> {
-        self.objects.close(handle)?;
-        self.guest_objects
-            .lock()
-            .expect("guest object bindings poisoned")
-            .remove(&handle);
-        Ok(())
-    }
-
-    pub fn set_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
-        let binding = self.guest_object_binding(handle)?;
-        let mut header = self
-            .processes
-            .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)?;
-        let previous = self.objects.set_event(handle)?;
-        header.signal_state = 1;
-        if let Err(error) =
-            self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
-        {
-            if !previous {
-                let _ = self.objects.reset_event(handle);
-            }
-            return Err(error);
-        }
-        Ok(previous)
-    }
-
-    pub fn reset_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
-        let binding = self.guest_object_binding(handle)?;
-        let mut header = self
-            .processes
-            .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)?;
-        let previous = self.objects.reset_event(handle)?;
-        header.signal_state = 0;
-        if let Err(error) =
-            self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
-        {
-            if previous {
-                let _ = self.objects.set_event(handle);
-            }
-            return Err(error);
-        }
-        Ok(previous)
-    }
-
-    pub fn wait_guest_object(
-        &self,
-        handle: Handle,
-        thread_id: ThreadId,
-        timeout: Option<Duration>,
-    ) -> Result<WaitResult, KernelError> {
-        let binding = self.guest_object_binding(handle)?;
-        let header = self
-            .processes
-            .read_dispatcher_header(binding.process_id, binding.address)?;
-        // Preflight write permission before consuming an auto-reset signal.
-        self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)?;
-        let result = self.objects.wait_one(handle, thread_id, timeout)?;
-        if matches!(result, WaitResult::Signaled(_)) {
-            let mut updated = header;
-            updated.signal_state = self.objects.signal_state(handle)?;
-            self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, updated)?;
-        }
-        Ok(result)
-    }
-
     pub fn create_process(
         &self,
         title_id: u32,
@@ -1523,6 +1401,128 @@ impl KernelRuntime {
             exports: KernelExportTable::default(),
             guest_objects: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn create_event(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        manual_reset: bool,
+        initial_state: bool,
+    ) -> Result<Handle, KernelError> {
+        let handle = self
+            .objects
+            .create_event(manual_reset, initial_state, None)?;
+        let header = GuestDispatcherHeader {
+            object_type: if manual_reset {
+                GuestObjectType::EventNotification as u8
+            } else {
+                GuestObjectType::EventSynchronization as u8
+            },
+            signal_state: i32::from(initial_state),
+            ..GuestDispatcherHeader::default()
+        };
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(process_id, address, header)
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                },
+            );
+        Ok(handle)
+    }
+
+    fn guest_object_binding(&self, handle: Handle) -> Result<GuestObjectBinding, KernelError> {
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .get(&handle)
+            .copied()
+            .ok_or(KernelError::InvalidHandle)
+    }
+
+    pub fn close_guest_object(&self, handle: Handle) -> Result<(), KernelError> {
+        self.objects.close(handle)?;
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .remove(&handle);
+        Ok(())
+    }
+
+    pub fn set_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        let previous = self.objects.set_event(handle)?;
+        header.signal_state = 1;
+        if let Err(error) =
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+        {
+            if !previous {
+                let _ = self.objects.reset_event(handle);
+            }
+            return Err(error);
+        }
+        Ok(previous)
+    }
+
+    pub fn reset_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        let previous = self.objects.reset_event(handle)?;
+        header.signal_state = 0;
+        if let Err(error) =
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+        {
+            if previous {
+                let _ = self.objects.set_event(handle);
+            }
+            return Err(error);
+        }
+        Ok(previous)
+    }
+
+    pub fn wait_guest_object(
+        &self,
+        handle: Handle,
+        thread_id: ThreadId,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        // Preflight write permission before consuming an auto-reset signal.
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        let result = self.objects.wait_one(handle, thread_id, timeout)?;
+        if matches!(result, WaitResult::Signaled(_)) {
+            let mut updated = header;
+            updated.signal_state = self.objects.signal_state(handle)?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, updated)?;
+        }
+        Ok(result)
     }
 
     pub fn create_process(
