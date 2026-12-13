@@ -8413,6 +8413,8 @@ impl KernelRuntime {
         if instruction_budget == 0 || hardware_thread >= XENON_HARDWARE_THREADS {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
+        self.refresh_ke_timestamp_bundle()
+            .map_err(KernelExecutionError::Kernel)?;
         let Some(thread_id) = self
             .scheduler
             .schedule_next(hardware_thread)
