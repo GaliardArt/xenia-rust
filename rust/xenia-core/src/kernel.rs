@@ -8,8 +8,7 @@ use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
-    GuestKpcr, GuestListEntry, GuestObjectHeader,
-    GuestObjectType, KernelAbiError,
+    GuestKpcr, GuestListEntry, GuestObjectHeader, GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
@@ -3182,7 +3181,10 @@ impl KernelRuntime {
             .map_err(kernel_error_status)?;
             let mut guest_mutant = GuestKMutant::default();
             guest_mutant.set_dispatcher_header(header);
-            let list_head = address.0.checked_add(0x10).ok_or(STATUS_INVALID_PARAMETER)?;
+            let list_head = address
+                .0
+                .checked_add(0x10)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
             guest_mutant.set_list_entry(GuestListEntry {
                 forward: list_head,
                 backward: list_head,
@@ -3224,7 +3226,11 @@ impl KernelRuntime {
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
             let bytes = processes
-                .read_guest_bytes(binding.process_id, binding.address, crate::kernel_abi::GUEST_KMUTANT_SIZE)
+                .read_guest_bytes(
+                    binding.process_id,
+                    binding.address,
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut guest_mutant =
                 GuestKMutant::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -3506,7 +3512,10 @@ impl KernelRuntime {
             .map_err(kernel_error_status)?;
             let mut guest_timer = GuestKTimer::default();
             guest_timer.set_dispatcher_header(header);
-            let list_head = address.0.checked_add(0x18).ok_or(STATUS_INVALID_PARAMETER)?;
+            let list_head = address
+                .0
+                .checked_add(0x18)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
             guest_timer.set_table_bucket_entry(GuestListEntry {
                 forward: list_head,
                 backward: list_head,
@@ -3549,8 +3558,11 @@ impl KernelRuntime {
             let due_time_bytes = processes
                 .read_guest_bytes(context.process_id, due_time_pointer, 8)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let guest_due_time =
-                u64::from_be_bytes(due_time_bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+            let guest_due_time = u64::from_be_bytes(
+                due_time_bytes
+                    .try_into()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?,
+            );
             let period_ms = arguments[2] as u32;
             let period = (period_ms != 0).then(|| Duration::from_millis(period_ms as u64));
             let dpc_address = if arguments[3] == 0 {
