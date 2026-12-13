@@ -30,10 +30,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Exact 0xAB0-byte X_KTHREAD guest ABI image with Canary field offsets,
   explicit Xenon thread-state values, big-endian lifecycle accessors, APC-disable count,
   base-priority/base-priority-copy, priority-decrement/boost-disabled/
-  max-dynamic-priority fields, suspend count, and
-  lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
+  max-dynamic-priority fields, suspend count, current CPU and both PRCB pointers,
+  and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
   now initializes this image; ready/running/waiting/suspended transitions and thread
-  termination update its guest-visible state, priority, suspend count, and exit status.
+  termination update its guest-visible state, priority, active CPU, suspend count,
+  and exit status. KPCR attachment writes the KTHREAD's PRCB pointers, and PPC
+  context restoration synchronizes the selected hardware CPU into the guest KTHREAD.
 - Guest APC, DPC and KPCR ABI codecs now match the Xenia Canary reference layouts:
   X_KAPC is 0x28 bytes with a big-endian 16-bit type, XDPC is 0x1C bytes, and
   X_KPCR is 0x2D8 bytes with the 64-bit PCR pointer and verified IRQL, PRCB,
@@ -148,7 +150,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 
 The kernel module contains focused tests for:
 - X_KWAIT_BLOCK/LIST_ENTRY endian and size checks, unknown wait-type preservation, and truncated-buffer rejection;
-- X_KTHREAD size/offset/state validation, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
+- X_KTHREAD size/offset/state validation, current-CPU/PRCB pointer big-endian layout, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling;
 - recursive mutant ownership;
