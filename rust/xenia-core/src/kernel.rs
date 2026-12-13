@@ -6494,7 +6494,9 @@ impl KernelRuntime {
             Ok(address) => address,
             Err(error) => {
                 let _ = self.processes.unmap_memory(process_id, stack_base);
-                let _ = self.processes.terminate_process(process_id, STATUS_NO_MEMORY);
+                let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_NO_MEMORY);
                 return Err(XexLoadError::Kernel(error));
             }
         };
