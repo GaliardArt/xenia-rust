@@ -47,10 +47,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   guest structures, update enqueued/argument/CPU fields and roll back host queue
   insertion if guest-memory writeback fails. DPC callbacks can now be dispatched as
   guest PPC calls with r3-r5 arguments, DISPATCH_LEVEL elevation and interrupted
-  context/IRQL restoration through a return trampoline. User-mode APC normal
-  routines are also dispatched with r3-r5 arguments and context/IRQL restoration.
-  Kernel-mode APC kernel-routine ABI and automatic DPC draining when IRQL is
-  lowered remain outstanding.
+  context/IRQL restoration through a return trampoline. APC kernel routines are
+  dispatched with KAPC and pointer-to-local arguments on the guest stack; modified
+  normal-routine/context/argument locals are honored by a chained callback.
+  User APC normal routines are also dispatched with r3-r5 arguments. APC rundown
+  callbacks and automatic DPC draining when IRQL is lowered remain outstanding.
 - Full PPC register snapshots and deferred FP exception state are stored per guest
   thread. Thread creation seeds PC from the entry point, r1 from the 16-byte-aligned
   stack top, and r3 from the start context; scheduler APIs save/restore GPR, FPR, VMX,
@@ -132,7 +133,7 @@ The kernel module contains focused tests for:
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic CPU-loop scheduling/context-switch ownership, hardware exception
-  entry/return, fully preemptive scheduling, kernel-mode APC delivery and automatic
+  entry/return, fully preemptive scheduling, APC rundown callbacks and automatic
   DPC draining on IRQL transitions; KPCR/KPRCB storage codecs exist, but per-thread allocation,
   live r13 binding, context updates and processor-control integration remain
   outstanding; process creation still needs loader, kernel heap and process ABI
