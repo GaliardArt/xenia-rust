@@ -252,6 +252,177 @@ impl GuestKWaitBlock {
     }
 }
 
+pub const GUEST_APC_SIZE: usize = 0x28;
+
+/// Guest KAPC layout used by the Xbox 360 kernel (0x28 bytes).
+/// All multi-byte values are stored in guest big-endian byte order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestApc {
+    pub object_type: u8,
+    pub unknown: u8,
+    pub processor_mode: u8,
+    pub enqueued: u8,
+    pub thread: u32,
+    pub list_entry: GuestListEntry,
+    pub kernel_routine: u32,
+    pub rundown_routine: u32,
+    pub normal_routine: u32,
+    pub normal_context: u32,
+    pub argument1: u32,
+    pub argument2: u32,
+}
+
+impl GuestApc {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_APC_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_APC_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            object_type: bytes[0],
+            unknown: bytes[1],
+            processor_mode: bytes[2],
+            enqueued: bytes[3],
+            thread: u32::from_be_bytes(bytes[4..8].try_into().expect("checked APC size")),
+            list_entry: GuestListEntry::decode(&bytes[8..16])?,
+            kernel_routine: u32::from_be_bytes(bytes[16..20].try_into().expect("checked APC size")),
+            rundown_routine: u32::from_be_bytes(bytes[20..24].try_into().expect("checked APC size")),
+            normal_routine: u32::from_be_bytes(bytes[24..28].try_into().expect("checked APC size")),
+            normal_context: u32::from_be_bytes(bytes[28..32].try_into().expect("checked APC size")),
+            argument1: u32::from_be_bytes(bytes[32..36].try_into().expect("checked APC size")),
+            argument2: u32::from_be_bytes(bytes[36..40].try_into().expect("checked APC size")),
+        })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_APC_SIZE] {
+        let mut bytes = [0; GUEST_APC_SIZE];
+        bytes[0] = self.object_type;
+        bytes[1] = self.unknown;
+        bytes[2] = self.processor_mode;
+        bytes[3] = self.enqueued;
+        bytes[4..8].copy_from_slice(&self.thread.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.list_entry.encode());
+        bytes[16..20].copy_from_slice(&self.kernel_routine.to_be_bytes());
+        bytes[20..24].copy_from_slice(&self.rundown_routine.to_be_bytes());
+        bytes[24..28].copy_from_slice(&self.normal_routine.to_be_bytes());
+        bytes[28..32].copy_from_slice(&self.normal_context.to_be_bytes());
+        bytes[32..36].copy_from_slice(&self.argument1.to_be_bytes());
+        bytes[36..40].copy_from_slice(&self.argument2.to_be_bytes());
+        bytes
+    }
+}
+
+pub const GUEST_KPCR_SIZE: usize = 0x154;
+pub const GUEST_KPCR_TLS_POINTER_OFFSET: usize = 0x00;
+pub const GUEST_KPCR_PCR_POINTER_OFFSET: usize = 0x30;
+pub const GUEST_KPCR_STACK_BASE_OFFSET: usize = 0x70;
+pub const GUEST_KPCR_STACK_END_OFFSET: usize = 0x74;
+pub const GUEST_KPCR_CURRENT_THREAD_OFFSET: usize = 0x100;
+pub const GUEST_KPCR_CURRENT_CPU_OFFSET: usize = 0x10C;
+pub const GUEST_KPCR_DPC_ACTIVE_OFFSET: usize = 0x150;
+
+/// Guest KPCR storage. Unknown bytes are retained verbatim across updates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestKpcr {
+    bytes: [u8; GUEST_KPCR_SIZE],
+}
+
+impl Default for GuestKpcr {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KPCR_SIZE],
+        }
+    }
+}
+
+impl GuestKpcr {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KPCR_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KPCR_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut storage = [0; GUEST_KPCR_SIZE];
+        storage.copy_from_slice(&bytes[..GUEST_KPCR_SIZE]);
+        Ok(Self { bytes: storage })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KPCR_SIZE] {
+        self.bytes
+    }
+
+    fn read_u32(&self, offset: usize) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[offset..offset + 4]
+                .try_into()
+                .expect("KPCR field offset is in range"),
+        )
+    }
+
+    fn write_u32(&mut self, offset: usize, value: u32) {
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn tls_pointer(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_TLS_POINTER_OFFSET)
+    }
+
+    pub fn set_tls_pointer(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_TLS_POINTER_OFFSET, value);
+    }
+
+    pub fn pcr_pointer(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_PCR_POINTER_OFFSET)
+    }
+
+    pub fn set_pcr_pointer(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_PCR_POINTER_OFFSET, value);
+    }
+
+    pub fn stack_base(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_STACK_BASE_OFFSET)
+    }
+
+    pub fn set_stack_base(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_STACK_BASE_OFFSET, value);
+    }
+
+    pub fn stack_end(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_STACK_END_OFFSET)
+    }
+
+    pub fn set_stack_end(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_STACK_END_OFFSET, value);
+    }
+
+    pub fn current_thread(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_CURRENT_THREAD_OFFSET)
+    }
+
+    pub fn set_current_thread(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_CURRENT_THREAD_OFFSET, value);
+    }
+
+    pub fn current_cpu(&self) -> u8 {
+        self.bytes[GUEST_KPCR_CURRENT_CPU_OFFSET]
+    }
+
+    pub fn set_current_cpu(&mut self, value: u8) {
+        self.bytes[GUEST_KPCR_CURRENT_CPU_OFFSET] = value;
+    }
+
+    pub fn dpc_active(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_DPC_ACTIVE_OFFSET)
+    }
+
+    pub fn set_dpc_active(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_DPC_ACTIVE_OFFSET, value);
+    }
+}
+
 /// Guest-visible Xenon KTHREAD layout from Xenia Canary's X_KTHREAD.
 /// Unknown bytes are retained verbatim so fields not yet modeled are not lost.
 pub const GUEST_KTHREAD_SIZE: usize = 0xAB0;
@@ -646,5 +817,60 @@ mod tests {
                 actual: GUEST_LIST_ENTRY_SIZE - 1,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod apc_kpcr_abi_tests {
+    use super::{GUEST_APC_SIZE, GUEST_KPCR_SIZE, GuestApc, GuestKpcr, GuestListEntry};
+
+    #[test]
+    fn guest_apc_round_trips_big_endian_fields() {
+        let apc = GuestApc {
+            object_type: 0x12,
+            processor_mode: 1,
+            enqueued: 1,
+            thread: 0x1020_3040,
+            list_entry: GuestListEntry {
+                forward: 0x1122_3344,
+                backward: 0x5566_7788,
+            },
+            kernel_routine: 0xAABB_CCDD,
+            rundown_routine: 0x0102_0304,
+            normal_routine: 0x1020_3040,
+            normal_context: 0x5060_7080,
+            argument1: 0x90A0_B0C0,
+            argument2: 0xD0E0_F000,
+            ..GuestApc::default()
+        };
+        let encoded = apc.encode();
+        assert_eq!(encoded.len(), GUEST_APC_SIZE);
+        assert_eq!(&encoded[4..8], &[0x10, 0x20, 0x30, 0x40]);
+        assert_eq!(GuestApc::decode(&encoded), Ok(apc));
+    }
+
+    #[test]
+    fn guest_kpcr_updates_known_fields_and_preserves_unknown_bytes() {
+        let mut bytes = [0xA5; GUEST_KPCR_SIZE];
+        let mut kpcr = GuestKpcr::decode(&bytes).unwrap();
+        kpcr.set_tls_pointer(0x1020_3040);
+        kpcr.set_pcr_pointer(0x5060_7080);
+        kpcr.set_stack_base(0x9000_0000);
+        kpcr.set_stack_end(0x8FFF_0000);
+        kpcr.set_current_thread(0x1234_5678);
+        kpcr.set_current_cpu(5);
+        kpcr.set_dpc_active(1);
+        bytes[0x40] = 0x3C;
+        let mut round_trip = kpcr.encode();
+        round_trip[0x40] = bytes[0x40];
+        let decoded = GuestKpcr::decode(&round_trip).unwrap();
+        assert_eq!(decoded.tls_pointer(), 0x1020_3040);
+        assert_eq!(decoded.pcr_pointer(), 0x5060_7080);
+        assert_eq!(decoded.stack_base(), 0x9000_0000);
+        assert_eq!(decoded.stack_end(), 0x8FFF_0000);
+        assert_eq!(decoded.current_thread(), 0x1234_5678);
+        assert_eq!(decoded.current_cpu(), 5);
+        assert_eq!(decoded.dpc_active(), 1);
+        assert_eq!(decoded.encode()[0x40], 0x3C);
     }
 }
