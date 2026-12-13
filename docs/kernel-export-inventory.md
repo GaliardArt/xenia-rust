@@ -33,8 +33,9 @@ Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
 - The full 2,663-entry reference catalog is loaded into the Rust module registry.
 - Catalog descriptors are explicitly marked `implemented = false`; registration
   does not imply that an API has a working shim.
-- The separate kernel export call table can dispatch registered Rust handlers,
-  but the guest import-table patcher and PPC syscall bridge are still pending.
+- Function exports can now be bound to Rust shims by catalog symbol and resolved
+  syscall ID; successful binding updates the descriptor's implementation state.
+- The guest import-table patcher and PPC exception/syscall bridge are still pending.
 
 ## Compatibility boundary
 
