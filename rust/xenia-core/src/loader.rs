@@ -861,6 +861,98 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn patches_variable_imports_with_registered_guest_addresses() {
+        use crate::kernel::{KernelExportDescriptor, KernelModuleRegistry};
+        use crate::kernel_exports::KernelExportKind;
+
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&1_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100],
+            }],
+        });
+
+        let registry = KernelModuleRegistry::new();
+        registry.register_module("xboxkrnl.exe").unwrap();
+        registry
+            .register_export(
+                "xboxkrnl.exe",
+                KernelExportDescriptor {
+                    name: "KeDebugMonitorData".to_owned(),
+                    ordinal: 1,
+                    kind: KernelExportKind::Variable,
+                    syscall_id: 0,
+                    implemented: false,
+                },
+            )
+            .unwrap();
+        registry
+            .register_variable_address("xboxkrnl.exe", 1, 0x8000_1000)
+            .unwrap();
+
+        let mut memory = GuestAddressSpace::new();
+        let resolved = loaded
+            .map_and_resolve_into(&mut memory, &registry)
+            .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].ordinal, 1);
+        assert_eq!(resolved[0].variable_address, Some(0x8000_1000));
+        assert_eq!(
+            memory.read_u32_be(GuestAddress(0x8200_0100)),
+            Ok(0x8000_1000)
+        );
+    }
+
+    #[test]
+    fn unresolved_variable_import_fails_without_committing_image_mapping() {
+        use crate::kernel::{KernelExportDescriptor, KernelModuleRegistry};
+        use crate::kernel_exports::KernelExportKind;
+
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&1_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100],
+            }],
+        });
+
+        let registry = KernelModuleRegistry::new();
+        registry.register_module("xboxkrnl.exe").unwrap();
+        registry
+            .register_export(
+                "xboxkrnl.exe",
+                KernelExportDescriptor {
+                    name: "KeDebugMonitorData".to_owned(),
+                    ordinal: 1,
+                    kind: KernelExportKind::Variable,
+                    syscall_id: 0,
+                    implemented: false,
+                },
+            )
+            .unwrap();
+
+        let mut memory = GuestAddressSpace::new();
+        assert_eq!(
+            loaded.map_and_resolve_into(&mut memory, &registry),
+            Err(XexLoadError::Kernel(KernelError::ExportNotFound))
+        );
+        assert!(memory.regions().is_empty());
+    }
+
     #[test]
     fn maps_and_patches_kernel_function_import_thunks_transactionally() {
         use crate::imports::{XexImportLibrary, XexImportTable};
@@ -904,6 +996,7 @@ mod tests {
         assert_eq!(resolved[0].record_address, 0x8200_0100);
         assert_eq!(resolved[0].syscall_id, 0x0001_0001);
         assert!(resolved[0].implemented);
+        assert_eq!(resolved[0].variable_address, None);
         assert_eq!(
             memory.read_u32_be(GuestAddress(0x8200_0100)),
             Ok(0x4400_0042)
