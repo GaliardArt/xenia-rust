@@ -10721,7 +10721,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_runtime_reports_performance_frequency_matching_100ns_clock() {
+    fn kernel_runtime_reports_platform_guest_tick_frequency() {
         let kernel = KernelRuntime::new().unwrap();
         let frequency = kernel
             .modules
@@ -10740,7 +10740,7 @@ mod tests {
             .unwrap();
         let mut context = PpcState::default();
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 927, frequency.syscall_id);
-        assert_eq!(context.gpr[3], 10_000_000);
+        assert_eq!(context.gpr[3], DEFAULT_GUEST_TICK_FREQUENCY);
     }
 
     #[test]
@@ -11229,6 +11229,12 @@ mod tests {
                 "xboxkrnl.exe",
                 &KernelImportSymbol::Name("KeQueryInterruptTime".to_owned()),
             )
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(1, 8, 0x3F))
             .unwrap();
 
         let mut context = PpcState::default();
@@ -13247,7 +13253,7 @@ mod interpreter_context_tests {
             .unwrap();
 
         assert_eq!(interpreter.state.pc, 0x1004);
-        assert_eq!(interpreter.state.gpr[3], 10_000_000);
+        assert_eq!(interpreter.state.gpr[3], DEFAULT_GUEST_TICK_FREQUENCY);
         assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().pc, 0x1004);
     }
 }
