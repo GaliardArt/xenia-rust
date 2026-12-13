@@ -7748,11 +7748,7 @@ mod tests {
             let kpcr = GuestKpcr::decode(
                 &kernel
                     .processes
-                    .read_guest_bytes(
-                        process_id,
-                        kpcr_address,
-                        crate::kernel_abi::GUEST_KPCR_SIZE,
-                    )
+                    .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
                     .unwrap(),
             )
             .unwrap();
