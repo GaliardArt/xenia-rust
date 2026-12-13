@@ -27,6 +27,7 @@ static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
+pub const STATUS_USER_APC: NtStatus = 0x0000_00C0;
 pub const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
 pub const STATUS_TOO_MANY_POSTS: NtStatus = 0xC000_0047u32 as i32;
@@ -81,6 +82,7 @@ impl fmt::Display for KernelExecutionError {
 pub enum WaitResult {
     Signaled(usize),
     Timeout,
+    UserApc,
 }
 
 #[derive(Clone, Debug)]
@@ -546,7 +548,20 @@ impl ObjectTable {
         thread: ThreadId,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, KernelError> {
-        self.wait_many(&[handle], thread, false, timeout)
+        self.wait_one_interruptible(handle, thread, timeout, || false)
+    }
+
+    pub fn wait_one_interruptible<F>(
+        &self,
+        handle: Handle,
+        thread: ThreadId,
+        timeout: Option<Duration>,
+        interrupted: F,
+    ) -> Result<WaitResult, KernelError>
+    where
+        F: FnMut() -> bool,
+    {
+        self.wait_many_interruptible(&[handle], thread, false, timeout, interrupted)
     }
 
     /// Waits for any or all objects. Wait-all consumes signals only after every
@@ -558,6 +573,20 @@ impl ObjectTable {
         wait_all: bool,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, KernelError> {
+        self.wait_many_interruptible(handles, thread, wait_all, timeout, || false)
+    }
+
+    pub fn wait_many_interruptible<F>(
+        &self,
+        handles: &[Handle],
+        thread: ThreadId,
+        wait_all: bool,
+        timeout: Option<Duration>,
+        mut interrupted: F,
+    ) -> Result<WaitResult, KernelError>
+    where
+        F: FnMut() -> bool,
+    {
         if handles.is_empty()
             || handles.len() > 64
             || handles
@@ -601,6 +630,9 @@ impl ObjectTable {
                         .consume_signal(thread);
                 }
                 return Ok(WaitResult::Signaled(selected[0]));
+            }
+            if interrupted() {
+                return Ok(WaitResult::UserApc);
             }
             let remaining = match deadline {
                 Some(end) => match end.checked_duration_since(Instant::now()) {
@@ -647,6 +679,42 @@ impl ObjectTable {
                 }
             }
         }
+    }
+
+    pub fn wait_duration_interruptible<F>(
+        &self,
+        timeout: Duration,
+        mut interrupted: F,
+    ) -> Result<WaitResult, KernelError>
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now().checked_add(timeout);
+        let (table_lock, changed) = &*self.inner;
+        let mut table_guard = table_lock.lock().expect("kernel object table poisoned");
+        loop {
+            if interrupted() {
+                return Ok(WaitResult::UserApc);
+            }
+            let remaining = match deadline {
+                Some(end) => match end.checked_duration_since(Instant::now()) {
+                    Some(value) if !value.is_zero() => value,
+                    _ => return Ok(WaitResult::Timeout),
+                },
+                None => return Ok(WaitResult::Timeout),
+            };
+            let (guard, result) = changed
+                .wait_timeout(table_guard, remaining)
+                .expect("kernel wait poisoned");
+            table_guard = guard;
+            if result.timed_out() {
+                return Ok(WaitResult::Timeout);
+            }
+        }
+    }
+
+    pub fn notify_waiters(&self) {
+        self.inner.1.notify_all();
     }
 }
 
@@ -1421,6 +1489,17 @@ impl GuestScheduler {
             .get(&thread_id)
             .map(|queue| queue.iter().copied().collect())
             .unwrap_or_default())
+    }
+
+    pub fn pending_user_apc_count(&self, thread_id: ThreadId) -> Result<usize, KernelError> {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        if !inner.threads.contains_key(&thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        Ok(inner
+            .apc_queues
+            .get(&thread_id)
+            .map_or(0, |queue| queue.iter().filter(|apc| apc.processor_mode == 1).count()))
     }
 
     pub fn pending_apc_count(&self, thread_id: ThreadId) -> Result<usize, KernelError> {
@@ -2274,6 +2353,7 @@ fn wait_guest_objects_at(
     addresses: &[GuestAddress],
     wait_all: bool,
     timeout: Option<Duration>,
+    alertable: bool,
 ) -> Result<WaitResult, NtStatus> {
     let GuestWaitContext {
         objects,
@@ -2319,7 +2399,13 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    let wait_result = objects.wait_many(&handles, thread_id, wait_all, timeout);
+    let wait_result = objects.wait_many_interruptible(
+        &handles,
+        thread_id,
+        wait_all,
+        timeout,
+        || alertable && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0,
+    );
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -2424,12 +2510,18 @@ fn wait_guest_object_at(
     context: GuestWaitContext<'_>,
     address: GuestAddress,
     timeout: Option<Duration>,
+    alertable: bool,
 ) -> Result<WaitResult, NtStatus> {
-    wait_guest_objects_at(context, &[address], false, timeout)
+    wait_guest_objects_at(context, &[address], false, timeout, alertable)
 }
 
-fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Result<(), NtStatus> {
+fn delay_guest_thread(
+    context: GuestWaitContext<'_>,
+    timeout: Duration,
+    alertable: bool,
+) -> Result<WaitResult, NtStatus> {
     let GuestWaitContext {
+        objects,
         processes,
         scheduler,
         bindings,
@@ -2446,7 +2538,11 @@ fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Resul
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    std::thread::sleep(timeout);
+    let wait_result = objects
+        .wait_duration_interruptible(timeout, || {
+            alertable && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0
+        })
+        .map_err(kernel_error_status)?;
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -2454,7 +2550,7 @@ fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Resul
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    Ok(())
+    Ok(wait_result)
 }
 
 struct KernelTlsAllocator {
