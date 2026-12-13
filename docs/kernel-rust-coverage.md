@@ -52,8 +52,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc shims marshal their exact
   guest structures, update enqueued/argument/CPU fields and roll back host queue
   insertion if guest-memory writeback fails. DPC callbacks can now be dispatched as
-  guest PPC calls with r3-r5 arguments, DISPATCH_LEVEL elevation and interrupted
-  context/IRQL restoration through a return trampoline. APC kernel routines are
+  guest PPC calls with r3-r5 arguments, DISPATCH_LEVEL elevation, KPCR DpcActive
+  assertion during callback execution, and interrupted context/IRQL/DpcActive
+  restoration through a return trampoline. APC kernel routines are
   dispatched with KAPC and pointer-to-local arguments on the guest stack; modified
   normal-routine/context/argument locals are honored by a chained callback.
   User APC normal routines are also dispatched with r3-r5 arguments. Guest instruction
