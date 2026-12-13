@@ -1824,6 +1824,59 @@ impl KernelRuntime {
         let objects = self.objects.clone();
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
+        let initialize_event: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 || arguments[1] > 1 || arguments[2] > 1 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let mut bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            if bindings
+                .values()
+                .any(|binding| binding.process_id == context.process_id && binding.address == address)
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let manual_reset = arguments[1] == 0;
+            let initial_state = arguments[2] != 0;
+            let handle = objects
+                .create_event(manual_reset, initial_state, None)
+                .map_err(kernel_error_status)?;
+            let header = GuestDispatcherHeader {
+                object_type: if manual_reset {
+                    GuestObjectType::EventNotification as u8
+                } else {
+                    GuestObjectType::EventSynchronization as u8
+                },
+                signal_state: i32::from(initial_state),
+                ..GuestDispatcherHeader::default()
+            };
+            if processes
+                .write_dispatcher_header(context.process_id, address, header)
+                .is_err()
+            {
+                let _ = objects.close(handle);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            bindings.insert(
+                handle,
+                GuestObjectBinding {
+                    process_id: context.process_id,
+                    address,
+                    thread_id: None,
+                },
+            );
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeEvent".to_owned()),
+            initialize_event,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
         let set_event: ContextualKernelCall = Arc::new(move |context, arguments| {
             let address = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             update_guest_event_at(
@@ -3751,6 +3804,68 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_initializes_guest_event_through_ke_initialize_event() {
+        let kernel = KernelRuntime::new().unwrap();
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeEvent".to_owned()),
+            )
+            .unwrap();
+        let reset = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeResetEvent".to_owned()),
+            )
+            .unwrap();
+        assert!(initialize.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(909, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 1;
+        context.gpr[5] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 909, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let header = kernel
+            .processes
+            .read_dispatcher_header(process, GuestAddress(0xA000))
+            .unwrap();
+        assert_eq!(
+            header.object_type,
+            GuestObjectType::EventSynchronization as u8
+        );
+        assert_eq!(header.signal_state, 1);
+
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 909, reset.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            0
+        );
     }
 
     #[test]
