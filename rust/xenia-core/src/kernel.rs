@@ -1232,6 +1232,7 @@ struct ProcessTableInner {
 #[derive(Clone, Default)]
 pub struct ProcessTable {
     inner: Arc<Mutex<ProcessTableInner>>,
+    shared_kernel_space: Arc<Mutex<GuestAddressSpace>>,
 }
 
 impl ProcessTable {
@@ -1241,6 +1242,7 @@ impl ProcessTable {
                 next_id: 1,
                 ..ProcessTableInner::default()
             })),
+            shared_kernel_space: Arc::new(Mutex::new(GuestAddressSpace::new())),
         }
     }
 
@@ -1336,6 +1338,37 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Allocates a kernel region visible through every process address space.
+    pub fn allocate_shared_kernel_memory(
+        &self,
+        size: usize,
+        alignment: u32,
+        permissions: MemoryPermissions,
+    ) -> Result<GuestAddress, KernelError> {
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
+            .map_first_fit(
+                size,
+                alignment,
+                GuestAddress(0xF000_0000),
+                0xF100_0000,
+                permissions,
+            )
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn query_shared_kernel_memory(
+        &self,
+        address: GuestAddress,
+    ) -> Result<crate::address_space::GuestMemoryRegionInfo, KernelError> {
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
+            .query_region(address)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn map_memory(
         &self,
         process_id: u32,
@@ -1343,6 +1376,14 @@ impl ProcessTable {
         size: usize,
         permissions: MemoryPermissions,
     ) -> Result<(), KernelError> {
+        let end = (base.0 as u64)
+            .checked_add(size as u64)
+            .ok_or(KernelError::AddressSpace(AddressSpaceError::AddressRangeOverflow))?;
+        if base.0 >= 0xF000_0000 || end > 0xF000_0000 {
+            return Err(KernelError::AddressSpace(
+                AddressSpaceError::AddressRangeOverflow,
+            ));
+        }
         let mut inner = self.inner.lock().expect("process table poisoned");
         let process = inner
             .processes
@@ -1405,10 +1446,11 @@ impl ProcessTable {
             .processes
             .get(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        process
-            .address_space
-            .query_region(address)
-            .map_err(KernelError::AddressSpace)
+        if let Ok(region) = process.address_space.query_region(address) {
+            return Ok(region);
+        }
+        drop(inner);
+        self.query_shared_kernel_memory(address)
     }
 
     pub fn protect_memory(
@@ -1446,27 +1488,12 @@ impl ProcessTable {
         address: GuestAddress,
         value: u32,
     ) -> Result<(), KernelError> {
-        let mut inner = self.inner.lock().expect("process table poisoned");
-        let process = inner
-            .processes
-            .get_mut(&process_id)
-            .ok_or(KernelError::InvalidParameter)?;
-        process
-            .address_space
-            .write_u32_be(address, value)
-            .map_err(KernelError::AddressSpace)
+        self.write_guest_bytes(process_id, address, &value.to_be_bytes())
     }
 
     pub fn read_memory(&self, process_id: u32, address: GuestAddress) -> Result<u32, KernelError> {
-        let inner = self.inner.lock().expect("process table poisoned");
-        let process = inner
-            .processes
-            .get(&process_id)
-            .ok_or(KernelError::InvalidParameter)?;
-        process
-            .address_space
-            .read_u32_be(address)
-            .map_err(KernelError::AddressSpace)
+        let bytes = self.read_guest_bytes(process_id, address, 4)?;
+        Ok(u32::from_be_bytes(bytes.try_into().expect("four-byte guest read")))
     }
 
     /// Fetches an instruction word while enforcing guest execute permission.
@@ -1480,8 +1507,16 @@ impl ProcessTable {
             .processes
             .get(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        GuestMemoryAccess::fetch_u32_be(&process.address_space, address)
-            .map_err(KernelError::AddressSpace)
+        if process.address_space.query_region(address).is_ok() {
+            return GuestMemoryAccess::fetch_u32_be(&process.address_space, address)
+                .map_err(KernelError::AddressSpace);
+        }
+        drop(inner);
+        let shared = self
+            .shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned");
+        GuestMemoryAccess::fetch_u32_be(&*shared, address).map_err(KernelError::AddressSpace)
     }
 
     pub fn read_guest_bytes(
@@ -1495,8 +1530,19 @@ impl ProcessTable {
             .processes
             .get(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        Ok(process
-            .address_space
+        if process.address_space.query_region(address).is_ok() {
+            return Ok(process
+                .address_space
+                .read_bytes(address, size)
+                .map_err(KernelError::AddressSpace)?
+                .to_vec());
+        }
+        drop(inner);
+        let shared = self
+            .shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned");
+        Ok(shared
             .read_bytes(address, size)
             .map_err(KernelError::AddressSpace)?
             .to_vec())
@@ -1513,8 +1559,16 @@ impl ProcessTable {
             .processes
             .get_mut(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        process
-            .address_space
+        if process.address_space.query_region(address).is_ok() {
+            return process
+                .address_space
+                .write_bytes(address, bytes)
+                .map_err(KernelError::AddressSpace);
+        }
+        drop(inner);
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
             .write_bytes(address, bytes)
             .map_err(KernelError::AddressSpace)
     }
