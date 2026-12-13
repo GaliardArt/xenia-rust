@@ -8523,10 +8523,36 @@ mod tests {
             )
             .unwrap();
         kernel
-            .create_thread(process, scheduler_thread(911, 8, 0x3F))
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         kernel
-            .create_thread(process, scheduler_thread(912, 8, 0x3F))
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x8000),
+                scheduler_thread(911, 8, 0x3F),
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(912, 8, 0x3F),
+            )
             .unwrap();
 
         let mut context = PpcState::default();
@@ -8541,6 +8567,26 @@ mod tests {
                 .unwrap()
                 .signal_state,
             0
+        );
+        let initialized_mutant = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initialized_mutant.owner(), 0x8000);
+        assert!(!initialized_mutant.abandoned());
+        assert_eq!(
+            initialized_mutant.list_entry().unwrap(),
+            GuestListEntry {
+                forward: 0xA010,
+                backward: 0xA010,
+            }
         );
 
         context.gpr[3] = 0xA000;
@@ -8557,6 +8603,18 @@ mod tests {
                 .signal_state,
             1
         );
+        let released_mutant = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(released_mutant.owner(), 0);
 
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 912, release.syscall_id);
