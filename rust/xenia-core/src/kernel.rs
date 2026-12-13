@@ -2450,7 +2450,7 @@ fn wait_guest_objects_at(
             .map_err(kernel_error_status)?;
     }
     let result = wait_result.map_err(kernel_error_status)?;
-    if matches!(result, WaitResult::Signaled(_)) {
+    if matches!(result, WaitResult::Signaled(_) | WaitResult::Abandoned(_)) {
         for (handle, binding) in guest_objects {
             let mut header = processes
                 .read_dispatcher_header(binding.process_id, binding.address)
