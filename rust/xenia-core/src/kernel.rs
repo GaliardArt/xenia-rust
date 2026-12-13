@@ -1410,6 +1410,19 @@ impl GuestScheduler {
         Ok(apc)
     }
 
+    /// Returns a snapshot of a thread's queued APCs without changing FIFO state.
+    pub fn queued_apcs(&self, thread_id: ThreadId) -> Result<Vec<KernelApc>, KernelError> {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        if !inner.threads.contains_key(&thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        Ok(inner
+            .apc_queues
+            .get(&thread_id)
+            .map(|queue| queue.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
     pub fn pending_apc_count(&self, thread_id: ThreadId) -> Result<usize, KernelError> {
         let inner = self.inner.lock().expect("guest scheduler poisoned");
         if !inner.threads.contains_key(&thread_id) {
@@ -2176,8 +2189,38 @@ fn terminate_guest_thread_for_runtime(
         let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
         processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
     }
+    let queued_apcs = scheduler.queued_apcs(thread_id)?;
+    let mut guest_apcs = Vec::with_capacity(queued_apcs.len());
+    for apc in queued_apcs {
+        let bytes = processes.read_guest_bytes(
+            process_id,
+            GuestAddress(apc.apc_address),
+            crate::kernel_abi::GUEST_APC_SIZE,
+        )?;
+        let guest_apc = GuestApc::decode(&bytes)?;
+        if guest_apc.object_type != GuestObjectType::Apc as u16 || guest_apc.enqueued == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        processes.write_guest_bytes(process_id, GuestAddress(apc.apc_address), &bytes)?;
+        guest_apcs.push((apc.apc_address, guest_apc));
+    }
     objects.abandon_mutants_owned_by(thread_id);
     scheduler.terminate_thread(thread_id, status)?;
+    for (apc_address, mut guest_apc) in guest_apcs {
+        guest_apc.enqueued = 0;
+        let list = apc_address
+            .checked_add(8)
+            .ok_or(KernelError::InvalidParameter)?;
+        guest_apc.list_entry = GuestListEntry {
+            forward: list,
+            backward: list,
+        };
+        processes.write_guest_bytes(
+            process_id,
+            GuestAddress(apc_address),
+            &guest_apc.encode(),
+        )?;
+    }
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
         objects.terminate_thread_object(handle)?;
@@ -8511,6 +8554,50 @@ mod guest_apc_dpc_export_tests {
             1
         );
         assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+    }
+
+    #[test]
+    fn terminating_thread_clears_queued_guest_apc_state() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+
+        kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
+
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(0));
+        let guest_apc = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0x9000),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_apc.enqueued, 0);
+        assert_eq!(guest_apc.list_entry.forward, 0x9008);
+        assert_eq!(guest_apc.list_entry.backward, 0x9008);
     }
 
     #[test]
