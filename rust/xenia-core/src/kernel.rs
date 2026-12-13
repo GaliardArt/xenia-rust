@@ -718,6 +718,7 @@ impl ObjectTable {
     }
 
     pub fn notify_waiters(&self) {
+        let _guard = self.inner.0.lock().expect("kernel object table poisoned");
         self.inner.1.notify_all();
     }
 }
@@ -8140,11 +8141,43 @@ mod alertable_wait_tests {
     #[test]
     fn non_alertable_wait_does_not_consume_pending_user_apc() {
         let objects = ObjectTable::new();
-        let event = objects.create_event(false, false).unwrap();
+        let event = objects.create_event(false, false, None).unwrap();
         assert_eq!(
             objects.wait_one_interruptible(event, 19, Some(Duration::ZERO), || false),
             Ok(WaitResult::Timeout)
         );
+    }
+
+    #[test]
+    fn APC_notification_cannot_be_lost_between_predicate_and_condvar_wait() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let objects = ObjectTable::new();
+        let event = objects.create_event(false, false, None).unwrap();
+        let waiter_objects = objects.clone();
+        let ready = Arc::new(Barrier::new(2));
+        let ready_waiter = ready.clone();
+        let first_check = Arc::new(AtomicBool::new(true));
+        let first_waiter = first_check.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let pending_waiter = pending.clone();
+
+        let waiter = std::thread::spawn(move || {
+            waiter_objects.wait_one_interruptible(event, 20, None, || {
+                if first_waiter.swap(false, Ordering::SeqCst) {
+                    ready_waiter.wait();
+                }
+                pending_waiter.load(Ordering::SeqCst)
+            })
+        });
+
+        ready.wait();
+        pending.store(true, Ordering::SeqCst);
+        objects.notify_waiters();
+        assert_eq!(waiter.join().unwrap(), Ok(WaitResult::UserApc));
     }
 }
 
