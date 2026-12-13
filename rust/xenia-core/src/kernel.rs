@@ -2177,6 +2177,60 @@ pub struct KernelCallContext {
     pub thread_id: ThreadId,
 }
 
+/// Width of a guest PowerPC call argument as described by the export ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PpcArgumentWidth {
+    U32,
+    U64,
+}
+
+/// Failure while reading a guest call's register or stack argument window.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PpcCallArgumentError<E> {
+    AddressOverflow,
+    GuestMemory(E),
+}
+
+/// Reads arguments using Xenia's Xenon PPC shim ABI: r3-r10 hold the first
+/// eight arguments; subsequent arguments occupy 8-byte slots beginning at
+/// r1 + 0x54. Stack slots are big-endian and preserve the declared width.
+pub fn collect_ppc_call_arguments<M: GuestMemoryAccess>(
+    context: &PpcState,
+    memory: &M,
+    widths: &[PpcArgumentWidth],
+) -> Result<Vec<u64>, PpcCallArgumentError<M::Error>> {
+    let mut arguments = Vec::with_capacity(widths.len());
+    for (index, width) in widths.iter().copied().enumerate() {
+        let value = if index < 8 {
+            context.gpr[index + 3]
+        } else {
+            let stack_index = u32::try_from(index - 8)
+                .map_err(|_| PpcCallArgumentError::AddressOverflow)?;
+            let offset = stack_index
+                .checked_mul(8)
+                .and_then(|offset| offset.checked_add(0x54))
+                .ok_or(PpcCallArgumentError::AddressOverflow)?;
+            let address = (context.gpr[1] as u32)
+                .checked_add(offset)
+                .ok_or(PpcCallArgumentError::AddressOverflow)?;
+            match width {
+                PpcArgumentWidth::U32 => memory
+                    .read_u32_be(GuestAddress(address))
+                    .map(u64::from)
+                    .map_err(PpcCallArgumentError::GuestMemory)?,
+                PpcArgumentWidth::U64 => memory
+                    .read_u64_be(GuestAddress(address))
+                    .map_err(PpcCallArgumentError::GuestMemory)?,
+            }
+        };
+        arguments.push(match width {
+            PpcArgumentWidth::U32 => value as u32 as u64,
+            PpcArgumentWidth::U64 => value,
+        });
+    }
+    Ok(arguments)
+}
+
 #[derive(Default, Clone)]
 pub struct KernelExportTable {
     exports: Arc<Mutex<HashMap<String, KernelCall>>>,
@@ -7523,6 +7577,59 @@ mod tests {
             exports.register_syscall(0x1_0123, Arc::new(|_| Ok(0))),
             Err(KernelError::DuplicateSyscall)
         );
+    }
+
+    #[test]
+    fn ppc_call_argument_reader_uses_xenia_stack_slots_and_declared_widths() {
+        let mut context = PpcState::default();
+        for index in 0..8 {
+            context.gpr[index + 3] = 0x1_0000_0000 + index as u64;
+        }
+        context.gpr[1] = 0x10000;
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
+        memory
+            .write_u32_be(GuestAddress(0x10054), 0xDEAD_BEEF)
+            .unwrap();
+        memory
+            .write_u64_be(GuestAddress(0x1005C), 0x1122_3344_5566_7788)
+            .unwrap();
+        let widths = [
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U32,
+            PpcArgumentWidth::U64,
+        ];
+        let arguments = collect_ppc_call_arguments(&context, &memory, &widths).unwrap();
+        assert_eq!(
+            &arguments[..8],
+            &[0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(arguments[8], 0xDEAD_BEEF);
+        assert_eq!(arguments[9], 0x1122_3344_5566_7788);
+    }
+
+    #[test]
+    fn ppc_call_argument_reader_rejects_unmapped_stack_arguments() {
+        let mut context = PpcState::default();
+        context.gpr[1] = 0x20000;
+        let memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
+        let result = collect_ppc_call_arguments(
+            &context,
+            &memory,
+            &[PpcArgumentWidth::U32; 9],
+        );
+        assert!(matches!(
+            result,
+            Err(PpcCallArgumentError::GuestMemory(
+                crate::memory::MemoryError::OutOfBounds
+            ))
+        ));
     }
 
     #[test]
