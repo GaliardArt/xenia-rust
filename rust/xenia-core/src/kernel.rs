@@ -8514,6 +8514,56 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn terminating_thread_discards_pending_guest_callback_frames() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        interpreter.state.lr = 0x2000;
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 4);
+        memory
+            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
+            .unwrap();
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert!(kernel.callback_frames.lock().unwrap().contains_key(&thread_id));
+        assert_eq!(kernel.current_irql(thread_id), 0);
+
+        kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
+
+        assert!(!kernel.callback_frames.lock().unwrap().contains_key(&thread_id));
+        assert!(!kernel.irql_by_thread.lock().unwrap().contains_key(&thread_id));
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+    }
+
+    #[test]
     fn kernel_apc_runs_kernel_then_normal_routine_with_guest_stack_arguments() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
