@@ -8525,11 +8525,11 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[1] = 0x32000;
         interpreter.state.gpr[8] = 0xCAFE;
-        assert!(
-            kernel
-                .dispatch_next_apc(&mut interpreter, thread_id)
-                .unwrap()
-        );
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
         let stack_address = 0x31FF0;
         assert_eq!(interpreter.state.pc, 0x8600);
         assert_eq!(interpreter.state.lr, APC_KERNEL_RETURN_TRAMPOLINE as u64);
@@ -8615,11 +8615,11 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[9] = 0xCAFE;
-        assert!(
-            kernel
-                .dispatch_next_apc(&mut interpreter, thread_id)
-                .unwrap()
-        );
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
         assert_eq!(interpreter.state.pc, 0x8600);
         assert_eq!(interpreter.state.lr, APC_RETURN_TRAMPOLINE as u64);
         assert_eq!(interpreter.state.gpr[3], 0x8700);
@@ -8700,11 +8700,15 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[10] = 0xCAFE;
-        assert!(
-            kernel
-                .dispatch_next_dpc(&mut interpreter, thread_id, 0)
-                .unwrap()
-        );
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
+        memory
+            .write_u32_be(GuestAddress(0x8400), 0x4E80_0020)
+            .unwrap();
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
         assert_eq!(interpreter.state.pc, 0x8400);
         assert_eq!(interpreter.state.lr, DPC_RETURN_TRAMPOLINE as u64);
         assert_eq!(interpreter.state.gpr[3], 0x8500);
@@ -8724,10 +8728,6 @@ mod guest_apc_dpc_export_tests {
         .unwrap();
         assert_eq!(kpcr_dpc.current_irql(), 2);
 
-        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
-        memory
-            .write_u32_be(GuestAddress(0x8400), 0x4E80_0020)
-            .unwrap();
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
