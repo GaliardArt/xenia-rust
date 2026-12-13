@@ -516,7 +516,13 @@ impl ObjectTable {
         wait_all: bool,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, KernelError> {
-        if handles.is_empty() || handles.len() > 64 {
+        if handles.is_empty()
+            || handles.len() > 64
+            || handles
+                .iter()
+                .enumerate()
+                .any(|(index, handle)| handles[..index].contains(handle))
+        {
             return Err(KernelError::InvalidParameter);
         }
         let objects = handles
@@ -6562,5 +6568,41 @@ mod tests {
             exports.dispatch("NtClose", &[]),
             Err(STATUS_INVALID_PARAMETER)
         );
+    }
+}
+
+
+#[cfg(test)]
+mod wait_many_duplicate_handle_tests {
+    use super::{KernelError, ObjectTable, WaitResult};
+    use std::time::Duration;
+
+    #[test]
+    fn wait_all_rejects_duplicate_handles_without_consuming_signal_twice() {
+        let objects = ObjectTable::new();
+        let semaphore = objects.create_semaphore(1, 2, None).unwrap();
+
+        assert_eq!(
+            objects.wait_many(&[semaphore, semaphore], 7, true, Some(Duration::ZERO)),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(objects.signal_state(semaphore), Ok(1));
+        assert_eq!(
+            objects.wait_one(semaphore, 7, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(objects.signal_state(semaphore), Ok(0));
+    }
+
+    #[test]
+    fn wait_any_rejects_duplicate_handles() {
+        let objects = ObjectTable::new();
+        let event = objects.create_event(true, true, None).unwrap();
+
+        assert_eq!(
+            objects.wait_many(&[event, event], 7, false, Some(Duration::ZERO)),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(objects.signal_state(event), Ok(1));
     }
 }
