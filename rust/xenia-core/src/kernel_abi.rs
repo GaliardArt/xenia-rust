@@ -1025,6 +1025,21 @@ pub const GUEST_KTHREAD_BOOST_DISABLED_OFFSET: usize = 0xBB;
 pub const GUEST_KTHREAD_SUSPEND_COUNT_OFFSET: usize = 0xBC;
 pub const GUEST_KTHREAD_BASE_PRIORITY_COPY_OFFSET: usize = 0xC9;
 pub const GUEST_KTHREAD_MAX_DYNAMIC_PRIORITY_OFFSET: usize = 0xCA;
+pub const GUEST_KTHREAD_ALERTED_OFFSET: usize = 0x6D;
+pub const GUEST_KTHREAD_ALERTABLE_OFFSET: usize = 0x6F;
+pub const GUEST_KTHREAD_EXECUTING_KERNEL_APC_OFFSET: usize = 0x88;
+pub const GUEST_KTHREAD_DEFERRED_APC_SOFTWARE_INTERRUPT_STATE_OFFSET: usize = 0x89;
+pub const GUEST_KTHREAD_USER_APC_PENDING_OFFSET: usize = 0x8A;
+pub const GUEST_KTHREAD_MAY_QUEUE_APCS_OFFSET: usize = 0x8B;
+pub const GUEST_KTHREAD_WAIT_RESULT_OFFSET: usize = 0xA0;
+pub const GUEST_KTHREAD_WAIT_IRQL_OFFSET: usize = 0xA4;
+pub const GUEST_KTHREAD_PROCESSOR_MODE_OFFSET: usize = 0xA5;
+pub const GUEST_KTHREAD_WAIT_NEXT_OFFSET: usize = 0xA6;
+pub const GUEST_KTHREAD_WAIT_REASON_OFFSET: usize = 0xA7;
+pub const GUEST_KTHREAD_WAIT_BLOCKS_OFFSET: usize = 0xA8;
+pub const GUEST_KTHREAD_QUANTUM_OFFSET: usize = 0xB4;
+pub const GUEST_KTHREAD_WAS_PREEMPTED_OFFSET: usize = 0xBD;
+pub const GUEST_KTHREAD_TERMINATED_OFFSET: usize = 0xBE;
 pub const GUEST_KTHREAD_CURRENT_CPU_OFFSET: usize = 0xBF;
 pub const GUEST_KTHREAD_PRCB_POINTER_OFFSET: usize = 0xC0;
 pub const GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET: usize = 0xC4;
@@ -1213,6 +1228,130 @@ impl GuestKThread {
 
     pub fn set_max_dynamic_priority(&mut self, value: u8) {
         self.bytes[GUEST_KTHREAD_MAX_DYNAMIC_PRIORITY_OFFSET] = value;
+    }
+
+    pub fn alerted(&self, processor_mode: usize) -> Option<bool> {
+        (processor_mode < 2).then(|| self.bytes[GUEST_KTHREAD_ALERTED_OFFSET + processor_mode] != 0)
+    }
+
+    pub fn set_alerted(&mut self, processor_mode: usize, value: bool) -> bool {
+        if processor_mode >= 2 {
+            return false;
+        }
+        self.bytes[GUEST_KTHREAD_ALERTED_OFFSET + processor_mode] = u8::from(value);
+        true
+    }
+
+    pub fn alertable(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_ALERTABLE_OFFSET] != 0
+    }
+
+    pub fn set_alertable(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_ALERTABLE_OFFSET] = u8::from(value);
+    }
+
+    pub fn executing_kernel_apc(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_EXECUTING_KERNEL_APC_OFFSET] != 0
+    }
+
+    pub fn set_executing_kernel_apc(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_EXECUTING_KERNEL_APC_OFFSET] = u8::from(value);
+    }
+
+    pub fn deferred_apc_software_interrupt_state(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_DEFERRED_APC_SOFTWARE_INTERRUPT_STATE_OFFSET]
+    }
+
+    pub fn set_deferred_apc_software_interrupt_state(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_DEFERRED_APC_SOFTWARE_INTERRUPT_STATE_OFFSET] = value;
+    }
+
+    pub fn user_apc_pending(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_USER_APC_PENDING_OFFSET] != 0
+    }
+
+    pub fn set_user_apc_pending(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_USER_APC_PENDING_OFFSET] = u8::from(value);
+    }
+
+    pub fn may_queue_apcs(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_MAY_QUEUE_APCS_OFFSET] != 0
+    }
+
+    pub fn set_may_queue_apcs(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_MAY_QUEUE_APCS_OFFSET] = u8::from(value);
+    }
+
+    pub fn wait_result(&self) -> i32 {
+        self.read_i32(GUEST_KTHREAD_WAIT_RESULT_OFFSET)
+    }
+
+    pub fn set_wait_result(&mut self, value: i32) {
+        self.write_i32(GUEST_KTHREAD_WAIT_RESULT_OFFSET, value);
+    }
+
+    pub fn wait_irql(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_WAIT_IRQL_OFFSET]
+    }
+
+    pub fn set_wait_irql(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_WAIT_IRQL_OFFSET] = value;
+    }
+
+    pub fn processor_mode(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_PROCESSOR_MODE_OFFSET]
+    }
+
+    pub fn set_processor_mode(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_PROCESSOR_MODE_OFFSET] = value;
+    }
+
+    pub fn wait_next(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_WAIT_NEXT_OFFSET] != 0
+    }
+
+    pub fn set_wait_next(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_WAIT_NEXT_OFFSET] = u8::from(value);
+    }
+
+    pub fn wait_reason(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_WAIT_REASON_OFFSET]
+    }
+
+    pub fn set_wait_reason(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_WAIT_REASON_OFFSET] = value;
+    }
+
+    pub fn wait_blocks(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_WAIT_BLOCKS_OFFSET)
+    }
+
+    pub fn set_wait_blocks(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_WAIT_BLOCKS_OFFSET, value);
+    }
+
+    pub fn quantum(&self) -> i32 {
+        self.read_i32(GUEST_KTHREAD_QUANTUM_OFFSET)
+    }
+
+    pub fn set_quantum(&mut self, value: i32) {
+        self.write_i32(GUEST_KTHREAD_QUANTUM_OFFSET, value);
+    }
+
+    pub fn was_preempted(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_WAS_PREEMPTED_OFFSET] != 0
+    }
+
+    pub fn set_was_preempted(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_WAS_PREEMPTED_OFFSET] = u8::from(value);
+    }
+
+    pub fn terminated(&self) -> bool {
+        self.bytes[GUEST_KTHREAD_TERMINATED_OFFSET] != 0
+    }
+
+    pub fn set_terminated(&mut self, value: bool) {
+        self.bytes[GUEST_KTHREAD_TERMINATED_OFFSET] = u8::from(value);
     }
 
     pub fn current_cpu(&self) -> u8 {
