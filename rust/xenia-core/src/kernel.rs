@@ -7845,7 +7845,12 @@ mod tests {
 
     #[test]
     fn ppc_trap_completion_dispatches_typed_stack_arguments() {
-        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread_id = 74;
+        kernel
+            .create_thread(process_id, scheduler_thread(thread_id, 8, 0x3F))
+            .unwrap();
         kernel
             .exports
             .register_contextual_syscall(
