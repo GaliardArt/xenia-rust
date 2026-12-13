@@ -697,7 +697,7 @@ impl ObjectTable {
                 return Ok(WaitResult::UserApc);
             }
             let remaining = deadline.and_then(|end| end.checked_duration_since(Instant::now()));
-            if deadline.is_some() && remaining.is_none_or(Duration::is_zero) {
+            if deadline.is_some() && remaining.is_none_or(|duration| duration.is_zero()) {
                 return Ok(WaitResult::Timeout);
             }
             match remaining {
