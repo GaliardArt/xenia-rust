@@ -8711,6 +8711,125 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn alertable_guest_wait_returns_user_apc_for_pending_user_apc() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                crate::kernel_abi::GUEST_DISPATCHER_HEADER_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeInitializeEvent", &[0xC000, 0, 0]),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeWaitForSingleObject",
+                &[0xC000, 0, 0, 1, 0],
+            ),
+            STATUS_USER_APC as u32 as u64
+        );
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process_id, GuestAddress(0xC000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+    }
+
+    #[test]
+    fn alertable_guest_delay_returns_user_apc_for_pending_user_apc() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(process_id, GuestAddress(0xC000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xC000),
+                &(-10_000_000i64).to_be_bytes(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeDelayExecutionThread",
+                &[0, 1, 0xC000],
+            ),
+            STATUS_USER_APC as u32 as u64
+        );
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+    }
+
+    #[test]
     fn terminating_thread_clears_queued_guest_apc_state() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         assert_eq!(
