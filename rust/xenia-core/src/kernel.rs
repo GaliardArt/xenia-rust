@@ -2339,6 +2339,7 @@ fn update_guest_event_at(
     process_id: u32,
     address: GuestAddress,
     set: bool,
+    priority_increment: u8,
 ) -> Result<bool, NtStatus> {
     let (handle, binding) = {
         let bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
@@ -2357,8 +2358,11 @@ fn update_guest_event_at(
     processes
         .write_dispatcher_header(binding.process_id, binding.address, header)
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let previous_increment = objects.event_priority_increment(handle).unwrap_or(0);
     let previous = if set {
-        objects.set_event(handle).map_err(kernel_error_status)?
+        objects
+            .set_event_with_priority(handle, priority_increment)
+            .map_err(kernel_error_status)?
     } else {
         objects.reset_event(handle).map_err(kernel_error_status)?
     };
@@ -2368,9 +2372,10 @@ fn update_guest_event_at(
         .is_err()
     {
         if set && !previous {
+            let _ = objects.set_event_with_priority(handle, previous_increment);
             let _ = objects.reset_event(handle);
         } else if !set && previous {
-            let _ = objects.set_event(handle);
+            let _ = objects.set_event_with_priority(handle, previous_increment);
         }
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -3141,6 +3146,7 @@ impl KernelRuntime {
                 context.process_id,
                 GuestAddress(address),
                 true,
+                arguments.get(1).copied().unwrap_or(0) as u8,
             )
             .map(u64::from)
         });
@@ -3169,6 +3175,7 @@ impl KernelRuntime {
                 context.process_id,
                 GuestAddress(address),
                 false,
+                0,
             )
             .map(u64::from)
         });
