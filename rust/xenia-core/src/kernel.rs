@@ -7589,6 +7589,14 @@ mod tests {
             kernel.scheduler.load_context(thread_id).unwrap().gpr[13],
             kpcr_address.0 as u64
         );
+
+        kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            kernel.processes.query_memory(process_id, kpcr_address),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::UnmappedAddress
+            ))
+        );
     }
 
     #[test]
