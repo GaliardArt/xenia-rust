@@ -7422,8 +7422,7 @@ mod guest_apc_dpc_export_tests {
             .create_thread_at(
                 process_id,
                 GuestAddress(0x8000),
-                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
-                    .unwrap(),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
         (kernel, process_id, thread_id)
@@ -7438,10 +7437,7 @@ mod guest_apc_dpc_export_tests {
     ) -> u64 {
         let descriptor = kernel
             .modules
-            .resolve(
-                "xboxkrnl.exe",
-                &KernelImportSymbol::Name(name.to_owned()),
-            )
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
             .unwrap();
         kernel
             .exports
@@ -7472,7 +7468,11 @@ mod guest_apc_dpc_export_tests {
         let initialized = GuestApc::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0x9000),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -7496,7 +7496,11 @@ mod guest_apc_dpc_export_tests {
         let queued = GuestApc::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0x9000),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -7518,7 +7522,11 @@ mod guest_apc_dpc_export_tests {
         let removed = GuestApc::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0x9000),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -7541,7 +7549,11 @@ mod guest_apc_dpc_export_tests {
         let initialized = GuestDpc::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, GuestAddress(0xA000), crate::kernel_abi::GUEST_DPC_SIZE)
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -7563,7 +7575,11 @@ mod guest_apc_dpc_export_tests {
         let queued = GuestDpc::decode(
             &kernel
                 .processes
-                .read_guest_bytes(process_id, GuestAddress(0xA000), crate::kernel_abi::GUEST_DPC_SIZE)
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
                 .unwrap(),
         )
         .unwrap();
