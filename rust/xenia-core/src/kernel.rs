@@ -12035,6 +12035,29 @@ mod guest_apc_dpc_export_tests {
                 .read_memory(process_id, GuestAddress(0xC000)),
             Ok(0xABCD)
         );
+        assert_eq!(kernel.scheduler.suspend_thread(thread_id), Ok(0));
+        sync_guest_thread_state_for(
+            &kernel.processes,
+            &kernel.scheduler,
+            &kernel.guest_objects,
+            thread_id,
+        )
+        .unwrap();
+        assert_eq!(
+            kernel
+                .processes
+                .write_memory(process_id, GuestAddress(0xC000), 0),
+            Ok(())
+        );
+        assert_eq!(kernel.scheduler.resume_thread(thread_id), Ok(1));
+        sync_guest_thread_state_for(
+            &kernel.processes,
+            &kernel.scheduler,
+            &kernel.guest_objects,
+            thread_id,
+        )
+        .unwrap();
+        assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
 
         assert_eq!(
             call_export(
