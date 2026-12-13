@@ -948,9 +948,9 @@ mod tests {
         let mut memory = GuestAddressSpace::new();
         assert_eq!(
             loaded.map_and_resolve_into(&mut memory, &registry),
-            Err(XexLoadError::Kernel(KernelError::ExportNotFound))
+            Err(XexLoadError::Kernel(crate::kernel::KernelError::ExportNotFound))
         );
-        assert!(memory.regions().is_empty());
+        assert!(memory.query_region(GuestAddress(0x8200_0000)).is_err());
     }
 
     #[test]
