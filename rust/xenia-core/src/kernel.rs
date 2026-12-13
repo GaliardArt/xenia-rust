@@ -2762,6 +2762,7 @@ fn wait_guest_objects_at(
     }
     let mut guest_objects = Vec::with_capacity(addresses.len());
     let mut handles = Vec::with_capacity(addresses.len());
+    let mut has_mutant = false;
     for address in addresses {
         let (handle, binding) = guest_object_binding_at(bindings, process_id, *address)?;
         if processes
@@ -2776,13 +2777,43 @@ fn wait_guest_objects_at(
         let header = processes
             .read_dispatcher_header(binding.process_id, binding.address)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if header.object_type == GuestObjectType::Mutant as u8 {
+            has_mutant = true;
+            let mutant_bytes = processes
+                .read_guest_bytes(
+                    binding.process_id,
+                    binding.address,
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            GuestKMutant::decode(&mutant_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_guest_bytes(binding.process_id, binding.address, &mutant_bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        } else {
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        }
         handles.push(handle);
         guest_objects.push((handle, binding));
     }
 
+    let current_thread_address = if has_mutant {
+        Some(
+            bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == process_id && binding.thread_id == Some(thread_id)
+                })
+                .map(|binding| binding.address)
+                .ok_or(STATUS_INVALID_HANDLE)?,
+        )
+    } else {
+        None
+    };
     let scheduled_thread = scheduler.thread(thread_id).is_some();
     if scheduled_thread {
         preflight_guest_thread_state_for(processes, bindings, thread_id)
@@ -2842,14 +2873,6 @@ fn wait_guest_objects_at(
                 _ => Vec::new(),
             }
         };
-        let current_thread_address = bindings
-            .lock()
-            .map_err(|_| STATUS_NOT_SUPPORTED)?
-            .values()
-            .find(|binding| {
-                binding.process_id == process_id && binding.thread_id == Some(thread_id)
-            })
-            .map(|binding| binding.address);
         for (index, (handle, binding)) in guest_objects.into_iter().enumerate() {
             let mut header = processes
                 .read_dispatcher_header(binding.process_id, binding.address)
@@ -2858,7 +2881,8 @@ fn wait_guest_objects_at(
             if acquired_indices.contains(&index)
                 && header.object_type == GuestObjectType::Mutant as u8
             {
-                let thread_address = current_thread_address.ok_or(STATUS_INVALID_HANDLE)?;
+                let thread_address =
+                    current_thread_address.ok_or(STATUS_INVALID_HANDLE)?;
                 let bytes = processes
                     .read_guest_bytes(
                         binding.process_id,
