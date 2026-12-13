@@ -390,10 +390,14 @@ pub const GUEST_KPRCB_IPI_INITIATOR_PRCB_OFFSET: usize = 0x38;
 pub const GUEST_KPRCB_DPC_LOCK_OFFSET: usize = 0x44;
 pub const GUEST_KPRCB_QUEUED_DPCS_OFFSET: usize = 0x48;
 pub const GUEST_KPRCB_DPC_ACTIVE_OFFSET: usize = 0x50;
+pub const GUEST_KPRCB_SPIN_LOCK_OFFSET: usize = 0x54;
 pub const GUEST_KPRCB_RUNNING_IDLE_THREAD_OFFSET: usize = 0x58;
 pub const GUEST_KPRCB_ENQUEUED_THREADS_OFFSET: usize = 0x5C;
 pub const GUEST_KPRCB_READY_THREAD_MASK_OFFSET: usize = 0x60;
+pub const GUEST_KPRCB_UNKNOWN_MASK_OFFSET: usize = 0x64;
 pub const GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET: usize = 0x168;
+pub const GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET: usize = 0x184;
+pub const GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET: usize = 0x18C;
 
 /// Guest KPCR storage. Unknown bytes are retained verbatim across updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -671,12 +675,94 @@ impl GuestKprcb {
         self.write_u32(GUEST_KPRCB_IPI_INITIATOR_PRCB_OFFSET, value);
     }
 
+    pub fn dpc_lock(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_DPC_LOCK_OFFSET)
+    }
+
+    pub fn set_dpc_lock(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_DPC_LOCK_OFFSET, value);
+    }
+
+    pub fn queued_dpcs_list_head(&self) -> Result<GuestListEntry, KernelAbiError> {
+        GuestListEntry::decode(
+            &self.bytes[GUEST_KPRCB_QUEUED_DPCS_OFFSET..GUEST_KPRCB_QUEUED_DPCS_OFFSET + 8],
+        )
+    }
+
+    pub fn set_queued_dpcs_list_head(&mut self, value: GuestListEntry) {
+        self.bytes[GUEST_KPRCB_QUEUED_DPCS_OFFSET..GUEST_KPRCB_QUEUED_DPCS_OFFSET + 8]
+            .copy_from_slice(&value.encode());
+    }
+
     pub fn dpc_active(&self) -> u32 {
         self.read_u32(GUEST_KPRCB_DPC_ACTIVE_OFFSET)
     }
 
     pub fn set_dpc_active(&mut self, value: u32) {
         self.write_u32(GUEST_KPRCB_DPC_ACTIVE_OFFSET, value);
+    }
+
+    pub fn spin_lock(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_SPIN_LOCK_OFFSET)
+    }
+
+    pub fn set_spin_lock(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_SPIN_LOCK_OFFSET, value);
+    }
+
+    pub fn enqueued_threads_list(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_ENQUEUED_THREADS_OFFSET)
+    }
+
+    pub fn set_enqueued_threads_list(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_ENQUEUED_THREADS_OFFSET, value);
+    }
+
+    pub fn unknown_mask(&self) -> u32 {
+        self.read_u32(GUEST_KPRCB_UNKNOWN_MASK_OFFSET)
+    }
+
+    pub fn set_unknown_mask(&mut self, value: u32) {
+        self.write_u32(GUEST_KPRCB_UNKNOWN_MASK_OFFSET, value);
+    }
+
+    pub fn terminating_threads_list(&self) -> Result<GuestListEntry, KernelAbiError> {
+        GuestListEntry::decode(
+            &self.bytes[GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET
+                ..GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET + 8],
+        )
+    }
+
+    pub fn set_terminating_threads_list(&mut self, value: GuestListEntry) {
+        self.bytes[GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET
+            ..GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET + 8]
+            .copy_from_slice(&value.encode());
+    }
+
+    pub fn thread_exit_dpc(&self) -> Result<GuestDpc, KernelAbiError> {
+        GuestDpc::decode(
+            &self.bytes[GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET
+                ..GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET + GUEST_DPC_SIZE],
+        )
+    }
+
+    pub fn set_thread_exit_dpc(&mut self, value: GuestDpc) {
+        self.bytes[GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET
+            ..GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET + GUEST_DPC_SIZE]
+            .copy_from_slice(&value.encode());
+    }
+
+    pub fn switch_thread_processor_dpc(&self) -> Result<GuestDpc, KernelAbiError> {
+        GuestDpc::decode(
+            &self.bytes[GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET
+                ..GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET + GUEST_DPC_SIZE],
+        )
+    }
+
+    pub fn set_switch_thread_processor_dpc(&mut self, value: GuestDpc) {
+        self.bytes[GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET
+            ..GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET + GUEST_DPC_SIZE]
+            .copy_from_slice(&value.encode());
     }
 
     pub fn running_idle_thread(&self) -> u32 {
