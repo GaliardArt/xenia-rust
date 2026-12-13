@@ -8970,7 +8970,7 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(kpcr_restored.current_irql(), 0);
-        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(1));
+        assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(1));
 
         // The queued second DPC is not nested inside the first callback.
         kernel
