@@ -4,11 +4,11 @@
 
 Desenvolver o **Xenia Dashboard**, a interface principal do ecossistema Xenia Rust. O objetivo visual é recriar, com alta fidelidade de layout e comportamento, o dashboard do **Xbox 360 da geração 2011–2012** (a interface Metro apresentada na quarta faixa da imagem de referência fornecida pelo usuário). Este projeto não tem como alvo o NXE de 2008, o dashboard Blades ou a interface do Xbox One.
 
-A aplicação será independente do emulador e do Content Manager, implementada em Rust e preparada para Windows e Linux.
+A aplicação será independente do emulador e do Content Manager, implementada em Rust e preparada para Windows e Linux. A tecnologia de interface escolhida é **Slint**, com a apresentação declarada em `.slint` e a lógica da aplicação em Rust. A arquitetura e as validações técnicas estão registradas em `docs/TECHNICAL_EVALUATION.md`.
 
 ## Direção visual e experiência
 
-- Usar como referência principal o dashboard Xbox 360 de 2011–2012: composição escura/panorâmica, navegação superior por seções, blocos/tiles de conteúdo e painéis contextuais.
+- Usar como referência principal o dashboard Xbox 360 2011–2012: composição escura/panorâmica, navegação superior por seções, blocos/tiles de conteúdo e painéis contextuais.
 - Reproduzir a hierarquia visual, proporções, espaçamentos, tipografia, paleta, estados de foco/seleção, transições e animações características dessa geração.
 - Priorizar navegação por controle, com foco visual claro e movimentação previsível entre seções e tiles.
 - Oferecer suporte complementar a teclado e mouse sem comprometer a experiência de controle.
@@ -45,7 +45,7 @@ O Dashboard pode avançar antes da API real usando interfaces e dados simulados 
 - Ter testes e builds próprios no GitHub Actions para as duas plataformas.
 - Manter a interface utilizável sem o Core em execução, deixando explícitos os estados indisponíveis ou simulados.
 - Não presumir que funcionalidades ainda não implementadas pelo Core já existem.
-- Manter a implementação da interface em Rust; qualquer dependência de tecnologias externas para renderização ou janela deve ser justificada e documentada.
+- Manter a implementação da interface em Rust com Slint; qualquer dependência externa para janela, renderização ou entrada deve ser justificada e documentada.
 
 ## Integração
 
@@ -53,4 +53,4 @@ A comunicação com o Core e com o Content Manager deverá ocorrer por contratos
 
 ## Estado inicial
 
-Esta branch estabelece o escopo do Dashboard e sua direção visual baseada no Xbox 360 2011–2012. A implementação funcional será desenvolvida nesta branch, isoladamente das demais.
+Esta branch estabelece o escopo do Dashboard, sua direção visual baseada no Xbox 360 2011–2012 e a escolha de Slint. A implementação funcional será desenvolvida nesta branch, isoladamente das demais.
