@@ -2547,6 +2547,30 @@ struct GuestWaitContext<'a> {
     thread_id: ThreadId,
 }
 
+fn guest_kernel_apcs_enabled(
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+) -> Result<bool, NtStatus> {
+    let address = bindings
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .values()
+        .find(|binding| {
+            binding.process_id == process_id && binding.thread_id == Some(thread_id)
+        })
+        .map(|binding| binding.address);
+    let Some(address) = address else {
+        return Ok(true);
+    };
+    let bytes = processes
+        .read_guest_bytes(process_id, address, GUEST_KTHREAD_SIZE)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let guest_thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    Ok(guest_thread.apc_disable_count() >= 0)
+}
+
 fn wait_guest_objects_at(
     context: GuestWaitContext<'_>,
     addresses: &[GuestAddress],
@@ -2599,12 +2623,17 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
+    let kernel_apc_enabled = if alertable {
+        guest_kernel_apcs_enabled(processes, bindings, process_id, thread_id)?
+    } else {
+        false
+    };
     let wait_result =
         objects.wait_many_interruptible_with_status(&handles, thread_id, wait_all, timeout, || {
             if !alertable {
                 return None;
             }
-            if scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0 {
+            if kernel_apc_enabled && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0 {
                 Some(WaitResult::KernelApc)
             } else if user_mode && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0 {
                 Some(WaitResult::UserApc)
@@ -2733,6 +2762,7 @@ fn delay_guest_thread(
         processes,
         scheduler,
         bindings,
+        process_id,
         thread_id,
         ..
     } = context;
@@ -2746,11 +2776,18 @@ fn delay_guest_thread(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
+    let kernel_apc_enabled = if alertable {
+        guest_kernel_apcs_enabled(processes, bindings, process_id, thread_id)?
+    } else {
+        false
+    };
     let wait_result = objects
         .wait_duration_interruptible_with_status(timeout, || {
             if !alertable {
                 None
-            } else if scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0 {
+            } else if kernel_apc_enabled
+                && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0
+            {
                 Some(WaitResult::KernelApc)
             } else if user_mode && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0 {
                 Some(WaitResult::UserApc)
