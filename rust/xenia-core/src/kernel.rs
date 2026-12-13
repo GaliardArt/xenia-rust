@@ -4564,9 +4564,7 @@ impl KernelRuntime {
             }
         };
         let mut guest_dpc = GuestDpc::decode(&bytes)?;
-        if guest_dpc.object_type != GuestObjectType::Dpc as u16
-            || guest_dpc.routine != dpc.routine
-        {
+        if guest_dpc.object_type != GuestObjectType::Dpc as u16 || guest_dpc.routine != dpc.routine {
             let _ = self.scheduler.insert_dpc(dpc);
             return Err(KernelError::InvalidParameter);
         }
@@ -4611,7 +4609,8 @@ impl KernelRuntime {
         interpreter.state.gpr[3] = dpc.context as u64;
         interpreter.state.gpr[4] = dpc.argument1 as u64;
         interpreter.state.gpr[5] = dpc.argument2 as u64;
-        self.scheduler.save_interpreter_state(thread_id, interpreter)?;
+        self.scheduler
+            .save_interpreter_state(thread_id, interpreter)?;
         Ok(true)
     }
 
