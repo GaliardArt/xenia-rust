@@ -777,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_and_patches_kernel_function_import_thunks_transactionally {
+    fn maps_and_patches_kernel_function_import_thunks_transactionally() {
         use crate::imports::{XexImportLibrary, XexImportTable};
         use crate::kernel::{KernelExportDescriptor, KernelExportKind, KernelModuleRegistry};
 
