@@ -398,6 +398,233 @@ pub const GUEST_KPRCB_UNKNOWN_MASK_OFFSET: usize = 0x64;
 pub const GUEST_KPRCB_THREAD_EXIT_DPC_OFFSET: usize = 0x168;
 pub const GUEST_KPRCB_TERMINATING_THREADS_LIST_OFFSET: usize = 0x184;
 pub const GUEST_KPRCB_SWITCH_THREAD_PROCESSOR_DPC_OFFSET: usize = 0x18C;
+pub const GUEST_KSEMAPHORE_SIZE: usize = 0x14;
+pub const GUEST_KSEMAPHORE_LIMIT_OFFSET: usize = 0x10;
+pub const GUEST_KMUTANT_SIZE: usize = 0x20;
+pub const GUEST_KMUTANT_LIST_ENTRY_OFFSET: usize = 0x10;
+pub const GUEST_KMUTANT_OWNER_OFFSET: usize = 0x18;
+pub const GUEST_KMUTANT_ABANDONED_OFFSET: usize = 0x1C;
+pub const GUEST_KTIMER_SIZE: usize = 0x28;
+pub const GUEST_KTIMER_DUE_TIME_OFFSET: usize = 0x10;
+pub const GUEST_KTIMER_LIST_ENTRY_OFFSET: usize = 0x18;
+pub const GUEST_KTIMER_DPC_OFFSET: usize = 0x20;
+pub const GUEST_KTIMER_PERIOD_OFFSET: usize = 0x24;
+
+/// Exact guest X_KSEMAPHORE image (dispatcher header plus limit).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestKSemaphore {
+    bytes: [u8; GUEST_KSEMAPHORE_SIZE],
+}
+
+impl Default for GuestKSemaphore {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KSEMAPHORE_SIZE],
+        }
+    }
+}
+
+impl GuestKSemaphore {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KSEMAPHORE_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KSEMAPHORE_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut storage = [0; GUEST_KSEMAPHORE_SIZE];
+        storage.copy_from_slice(&bytes[..GUEST_KSEMAPHORE_SIZE]);
+        Ok(Self { bytes: storage })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KSEMAPHORE_SIZE] {
+        self.bytes
+    }
+
+    pub fn dispatcher_header(&self) -> Result<GuestDispatcherHeader, KernelAbiError> {
+        GuestDispatcherHeader::decode(&self.bytes[..GUEST_DISPATCH_HEADER_SIZE])
+    }
+
+    pub fn set_dispatcher_header(&mut self, header: GuestDispatcherHeader) {
+        self.bytes[..GUEST_DISPATCH_HEADER_SIZE].copy_from_slice(&header.encode());
+    }
+
+    pub fn limit(&self) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[GUEST_KSEMAPHORE_LIMIT_OFFSET..GUEST_KSEMAPHORE_LIMIT_OFFSET + 4]
+                .try_into()
+                .expect("semaphore limit offset is in range"),
+        )
+    }
+
+    pub fn set_limit(&mut self, value: u32) {
+        self.bytes[GUEST_KSEMAPHORE_LIMIT_OFFSET..GUEST_KSEMAPHORE_LIMIT_OFFSET + 4]
+            .copy_from_slice(&value.to_be_bytes());
+    }
+}
+
+/// Exact guest X_KMUTANT image, preserving its unknown list and padding bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestKMutant {
+    bytes: [u8; GUEST_KMUTANT_SIZE],
+}
+
+impl Default for GuestKMutant {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KMUTANT_SIZE],
+        }
+    }
+}
+
+impl GuestKMutant {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KMUTANT_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KMUTANT_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut storage = [0; GUEST_KMUTANT_SIZE];
+        storage.copy_from_slice(&bytes[..GUEST_KMUTANT_SIZE]);
+        Ok(Self { bytes: storage })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KMUTANT_SIZE] {
+        self.bytes
+    }
+
+    pub fn dispatcher_header(&self) -> Result<GuestDispatcherHeader, KernelAbiError> {
+        GuestDispatcherHeader::decode(&self.bytes[..GUEST_DISPATCH_HEADER_SIZE])
+    }
+
+    pub fn set_dispatcher_header(&mut self, header: GuestDispatcherHeader) {
+        self.bytes[..GUEST_DISPATCH_HEADER_SIZE].copy_from_slice(&header.encode());
+    }
+
+    pub fn list_entry(&self) -> Result<GuestListEntry, KernelAbiError> {
+        GuestListEntry::decode(
+            &self.bytes[GUEST_KMUTANT_LIST_ENTRY_OFFSET..GUEST_KMUTANT_LIST_ENTRY_OFFSET + 8],
+        )
+    }
+
+    pub fn set_list_entry(&mut self, value: GuestListEntry) {
+        self.bytes[GUEST_KMUTANT_LIST_ENTRY_OFFSET..GUEST_KMUTANT_LIST_ENTRY_OFFSET + 8]
+            .copy_from_slice(&value.encode());
+    }
+
+    pub fn owner(&self) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[GUEST_KMUTANT_OWNER_OFFSET..GUEST_KMUTANT_OWNER_OFFSET + 4]
+                .try_into()
+                .expect("mutant owner offset is in range"),
+        )
+    }
+
+    pub fn set_owner(&mut self, value: u32) {
+        self.bytes[GUEST_KMUTANT_OWNER_OFFSET..GUEST_KMUTANT_OWNER_OFFSET + 4]
+            .copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn abandoned(&self) -> bool {
+        self.bytes[GUEST_KMUTANT_ABANDONED_OFFSET] != 0
+    }
+
+    pub fn set_abandoned(&mut self, value: bool) {
+        self.bytes[GUEST_KMUTANT_ABANDONED_OFFSET] = u8::from(value);
+    }
+}
+
+/// Exact guest X_KTIMER image, including its intrusive timer-list entry and DPC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestKTimer {
+    bytes: [u8; GUEST_KTIMER_SIZE],
+}
+
+impl Default for GuestKTimer {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KTIMER_SIZE],
+        }
+    }
+}
+
+impl GuestKTimer {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KTIMER_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KTIMER_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut storage = [0; GUEST_KTIMER_SIZE];
+        storage.copy_from_slice(&bytes[..GUEST_KTIMER_SIZE]);
+        Ok(Self { bytes: storage })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KTIMER_SIZE] {
+        self.bytes
+    }
+
+    pub fn dispatcher_header(&self) -> Result<GuestDispatcherHeader, KernelAbiError> {
+        GuestDispatcherHeader::decode(&self.bytes[..GUEST_DISPATCH_HEADER_SIZE])
+    }
+
+    pub fn set_dispatcher_header(&mut self, header: GuestDispatcherHeader) {
+        self.bytes[..GUEST_DISPATCH_HEADER_SIZE].copy_from_slice(&header.encode());
+    }
+
+    pub fn due_time(&self) -> u64 {
+        u64::from_be_bytes(
+            self.bytes[GUEST_KTIMER_DUE_TIME_OFFSET..GUEST_KTIMER_DUE_TIME_OFFSET + 8]
+                .try_into()
+                .expect("timer due-time offset is in range"),
+        )
+    }
+
+    pub fn set_due_time(&mut self, value: u64) {
+        self.bytes[GUEST_KTIMER_DUE_TIME_OFFSET..GUEST_KTIMER_DUE_TIME_OFFSET + 8]
+            .copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn table_bucket_entry(&self) -> Result<GuestListEntry, KernelAbiError> {
+        GuestListEntry::decode(
+            &self.bytes[GUEST_KTIMER_LIST_ENTRY_OFFSET..GUEST_KTIMER_LIST_ENTRY_OFFSET + 8],
+        )
+    }
+
+    pub fn set_table_bucket_entry(&mut self, value: GuestListEntry) {
+        self.bytes[GUEST_KTIMER_LIST_ENTRY_OFFSET..GUEST_KTIMER_LIST_ENTRY_OFFSET + 8]
+            .copy_from_slice(&value.encode());
+    }
+
+    pub fn dpc(&self) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[GUEST_KTIMER_DPC_OFFSET..GUEST_KTIMER_DPC_OFFSET + 4]
+                .try_into()
+                .expect("timer DPC offset is in range"),
+        )
+    }
+
+    pub fn set_dpc(&mut self, value: u32) {
+        self.bytes[GUEST_KTIMER_DPC_OFFSET..GUEST_KTIMER_DPC_OFFSET + 4]
+            .copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn period(&self) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[GUEST_KTIMER_PERIOD_OFFSET..GUEST_KTIMER_PERIOD_OFFSET + 4]
+                .try_into()
+                .expect("timer period offset is in range"),
+        )
+    }
+
+    pub fn set_period(&mut self, value: u32) {
+        self.bytes[GUEST_KTIMER_PERIOD_OFFSET..GUEST_KTIMER_PERIOD_OFFSET + 4]
+            .copy_from_slice(&value.to_be_bytes());
+    }
+}
+
 
 /// Guest KPCR storage. Unknown bytes are retained verbatim across updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
