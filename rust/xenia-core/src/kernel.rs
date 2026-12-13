@@ -13,12 +13,14 @@ use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Handle = u32;
 pub type ThreadId = u32;
 pub type NtStatus = i32;
+
+static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
@@ -1732,6 +1734,15 @@ fn sync_guest_thread_state_for(
     processes.write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
 }
 
+fn kernel_interrupt_time_100ns() -> u64 {
+    KERNEL_BOOT_INSTANT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos()
+        .saturating_div(100)
+        .min(u64::MAX as u128) as u64
+}
+
 fn nt_timeout_from_guest(
     processes: &ProcessTable,
     process_id: u32,
@@ -2290,6 +2301,38 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
             delay_thread,
+        )?;
+
+        let processes = self.processes.clone();
+        let query_system_time: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(
+                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
+            );
+            const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let ticks = (elapsed.as_nanos() / 100 + WINDOWS_EPOCH_OFFSET_100NS)
+                .min(i64::MAX as u128) as i64;
+            processes
+                .write_guest_bytes(context.process_id, address, &ticks.to_be_bytes())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
+            query_system_time,
+        )?;
+
+        let query_interrupt_time: ContextualKernelCall =
+            Arc::new(|_, _| Ok(kernel_interrupt_time_100ns()));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeQueryInterruptTime".to_owned()),
+            query_interrupt_time,
         )?;
 
         let objects = self.objects.clone();
@@ -4413,6 +4456,61 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_exposes_system_and_interrupt_time_shims() {
+        let kernel = KernelRuntime::new().unwrap();
+        let system_time = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
+            )
+            .unwrap();
+        let interrupt_time = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryInterruptTime".to_owned()),
+            )
+            .unwrap();
+        assert!(system_time.implemented);
+        assert!(interrupt_time.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(916, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, system_time.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 8)
+            .unwrap();
+        let system_ticks = i64::from_be_bytes(bytes.try_into().unwrap());
+        assert!(system_ticks > 116_444_736_000_000_000);
+
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
+        let first = context.gpr[3];
+        std::thread::sleep(Duration::from_millis(2));
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
+        assert!(context.gpr[3] > first);
     }
 
     #[test]
