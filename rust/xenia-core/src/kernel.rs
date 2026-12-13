@@ -1788,6 +1788,12 @@ pub struct KernelApc {
 }
 
 /// A queued DPC associated with one of the six Xenon hardware threads.
+#[derive(Clone, Debug)]
+struct PendingThreadTermination {
+    status: NtStatus,
+    rundown_apcs: VecDeque<KernelApc>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelDpc {
     pub dpc_address: u32,
@@ -3575,6 +3581,7 @@ struct KernelPoolAllocation {
 #[derive(Clone)]
 pub struct KernelRuntime {
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
+    pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -3596,6 +3603,7 @@ impl KernelRuntime {
         modules.register_reference_catalog()?;
         let runtime = Self {
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
+            pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes: ProcessTable::new(),
             scheduler: GuestScheduler::new(),
@@ -7040,7 +7048,21 @@ impl KernelRuntime {
             2 => context.lr as u32 & !3,
             _ => return Err(STATUS_NOT_SUPPORTED),
         };
-        self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+        let terminate_id = self
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
+            )
+            .ok()
+            .filter(|export| export.syscall_id == syscall_id)
+            .map(|_| syscall_id);
+        if terminate_id.is_some() {
+            self.begin_guest_thread_termination(thread_id, context.gpr[3] as u32 as i32)?;
+            context.gpr[3] = 0;
+        } else {
+            self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+        }
         context.pc = return_pc;
         if self.scheduler.thread(thread_id).is_some() {
             self.scheduler
@@ -7676,6 +7698,110 @@ impl KernelRuntime {
         Ok(true)
     }
 
+    fn begin_guest_thread_termination(
+        &self,
+        thread_id: ThreadId,
+        status: NtStatus,
+    ) -> Result<(), NtStatus> {
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        let queued = self
+            .scheduler
+            .queued_apcs(thread_id)
+            .map_err(kernel_error_status)?;
+        for apc in &queued {
+            let bytes = self
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let guest_apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if guest_apc.object_type != GuestObjectType::Apc as u16
+                || guest_apc.enqueued == 0
+                || guest_apc.thread != thread_id
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+        }
+        let mut pending = self
+            .pending_terminations
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?;
+        if pending.contains_key(&thread_id) {
+            return Err(STATUS_THREAD_IS_TERMINATING);
+        }
+        pending.insert(
+            thread_id,
+            PendingThreadTermination {
+                status,
+                rundown_apcs: queued.into(),
+            },
+        );
+        Ok(())
+    }
+
+    fn dispatch_next_pending_rundown(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+    ) -> Result<bool, KernelExecutionError> {
+        loop {
+            let next = {
+                let mut pending = self
+                    .pending_terminations
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                let Some(termination) = pending.get_mut(&thread_id) else {
+                    return Ok(false);
+                };
+                termination.rundown_apcs.pop_front()
+            };
+            let Some(apc) = next else {
+                let status = self
+                    .pending_terminations
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .get(&thread_id)
+                    .map(|termination| termination.status)
+                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                self.terminate_thread(thread_id, status)
+                    .map_err(KernelExecutionError::Kernel)?;
+                self.pending_terminations
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .remove(&thread_id);
+                return Ok(true);
+            };
+            if apc.rundown_routine == 0 {
+                continue;
+            }
+            let frame = GuestCallbackFrame {
+                return_address: APC_RUNDOWN_RETURN_TRAMPOLINE,
+                saved_context: interpreter.state.clone(),
+                previous_irql: self.current_irql(thread_id),
+                kind: GuestCallbackKind::Restore,
+            };
+            self.callback_frames
+                .lock()
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                .entry(thread_id)
+                .or_default()
+                .push(frame);
+            interpreter.state.pc = apc.rundown_routine;
+            interpreter.state.lr = APC_RUNDOWN_RETURN_TRAMPOLINE as u64;
+            interpreter.state.gpr[3] = apc.apc_address as u64;
+            self.scheduler
+                .save_interpreter_state(thread_id, interpreter)
+                .map_err(KernelExecutionError::Kernel)?;
+            return Ok(true);
+        }
+    }
+
     /// Restores a guest thread's saved PPC registers and pending exception state.
     pub fn restore_thread_context(
         &self,
@@ -7891,6 +8017,9 @@ impl KernelRuntime {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
         if self.restore_callback_if_returned(interpreter, thread_id)? {
+            return Ok(());
+        }
+        if self.dispatch_next_pending_rundown(interpreter, thread_id)? {
             return Ok(());
         }
         self.queue_expired_timer_dpcs(thread_id)?;
