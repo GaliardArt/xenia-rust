@@ -5386,11 +5386,7 @@ impl KernelRuntime {
                 .read_shared_kernel_bytes(GuestAddress(KE_TIMESTAMP_BUNDLE_ADDRESS.0 + 8), 8)
                 .map_err(kernel_error_status)?;
             processes
-                .write_guest_bytes(
-                    context.process_id,
-                    GuestAddress(address),
-                    &bytes,
-                )
+                .write_guest_bytes(context.process_id, GuestAddress(address), &bytes)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
         });
@@ -11256,7 +11252,10 @@ mod tests {
             .processes
             .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, 8)
             .unwrap();
-        assert_eq!(first, u64::from_be_bytes(interrupt_bundle.try_into().unwrap()));
+        assert_eq!(
+            first,
+            u64::from_be_bytes(interrupt_bundle.try_into().unwrap())
+        );
         std::thread::sleep(Duration::from_millis(2));
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         assert!(context.gpr[3] > first);
