@@ -31,6 +31,7 @@ pub const STATUS_PENDING: NtStatus = 0x0000_0103;
 pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 pub const STATUS_USER_APC: NtStatus = 0x0000_00C0;
 pub const STATUS_KERNEL_APC: NtStatus = 0x0000_0100;
+pub const STATUS_THREAD_IS_TERMINATING: NtStatus = 0xC000_004Bu32 as i32;
 pub const STATUS_ABANDONED_WAIT_0: NtStatus = 0x0000_0080;
 pub const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
@@ -92,6 +93,7 @@ pub enum WaitResult {
     Timeout,
     KernelApc,
     UserApc,
+    Terminated,
 }
 
 #[derive(Clone, Debug)]
@@ -3043,6 +3045,7 @@ fn wait_result_status(result: WaitResult) -> NtStatus {
         WaitResult::Timeout => STATUS_TIMEOUT,
         WaitResult::KernelApc => STATUS_KERNEL_APC,
         WaitResult::UserApc => STATUS_USER_APC,
+        WaitResult::Terminated => STATUS_THREAD_IS_TERMINATING,
     }
 }
 
@@ -3153,10 +3156,15 @@ fn wait_guest_objects_at(
     };
     let wait_result =
         objects.wait_many_interruptible_with_status(&handles, thread_id, wait_all, timeout, || {
-            if !alertable {
-                return None;
-            }
-            if kernel_apc_enabled && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0
+            if scheduler
+                .thread(thread_id)
+                .is_some_and(|thread| thread.state == GuestThreadState::Terminated)
+            {
+                Some(WaitResult::Terminated)
+            } else if !alertable {
+                None
+            } else if kernel_apc_enabled
+                && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0
             {
                 Some(WaitResult::KernelApc)
             } else if user_mode && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0 {
@@ -3180,9 +3188,11 @@ fn wait_guest_objects_at(
         result,
     )?;
     if scheduled_thread {
-        scheduler
-            .wake_thread(thread_id)
-            .map_err(kernel_error_status)?;
+        if result != WaitResult::Terminated {
+            scheduler
+                .wake_thread(thread_id)
+                .map_err(kernel_error_status)?;
+        }
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
@@ -3374,7 +3384,12 @@ fn delay_guest_thread(
     };
     let wait_result = objects
         .wait_duration_interruptible_with_status(timeout, || {
-            if !alertable {
+            if scheduler
+                .thread(thread_id)
+                .is_some_and(|thread| thread.state == GuestThreadState::Terminated)
+            {
+                Some(WaitResult::Terminated)
+            } else if !alertable {
                 None
             } else if kernel_apc_enabled
                 && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0
@@ -3388,9 +3403,11 @@ fn delay_guest_thread(
         })
         .map_err(kernel_error_status)?;
     if scheduled_thread {
-        scheduler
-            .wake_thread(thread_id)
-            .map_err(kernel_error_status)?;
+        if wait_result != WaitResult::Terminated {
+            scheduler
+                .wake_thread(thread_id)
+                .map_err(kernel_error_status)?;
+        }
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
@@ -4133,6 +4150,7 @@ impl KernelRuntime {
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
                 WaitResult::KernelApc => Ok(STATUS_KERNEL_APC as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
+                WaitResult::Terminated => Ok(STATUS_THREAD_IS_TERMINATING as u32 as u64),
             }
         });
         self.exports.bind_contextual_export(
@@ -4217,6 +4235,7 @@ impl KernelRuntime {
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
                 WaitResult::KernelApc => Ok(STATUS_KERNEL_APC as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
+                WaitResult::Terminated => Ok(STATUS_THREAD_IS_TERMINATING as u32 as u64),
             }
         });
         self.exports.bind_contextual_export(
@@ -4257,6 +4276,7 @@ impl KernelRuntime {
                     Ok((STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64)
                 }
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
+                WaitResult::Terminated => Ok(STATUS_THREAD_IS_TERMINATING as u32 as u64),
             }
         });
         self.exports.bind_contextual_export(
@@ -6113,6 +6133,7 @@ impl KernelRuntime {
             thread_id,
             status,
         )?;
+        self.objects.notify_waiters();
         self.callback_frames
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
