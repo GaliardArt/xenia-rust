@@ -115,7 +115,13 @@ enum DispatcherObject {
 
 impl DispatcherObject {
     fn is_abandoned(&self) -> bool {
-        matches!(self, Self::Mutant { abandoned: true, .. })
+        matches!(
+            self,
+            Self::Mutant {
+                abandoned: true,
+                ..
+            }
+        )
     }
 
     fn is_signaled(&self, thread: ThreadId) -> bool {
