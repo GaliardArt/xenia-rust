@@ -4567,6 +4567,48 @@ impl KernelRuntime {
             .unwrap_or(0)
     }
 
+    /// Attaches a guest KPCR to a thread and initializes the thread/PRCB,
+    /// processor-number and IRQL links in the guest-visible structure.
+    pub fn attach_thread_kpcr(
+        &self,
+        process_id: u32,
+        thread_id: ThreadId,
+        thread_address: GuestAddress,
+        kpcr_address: GuestAddress,
+    ) -> Result<(), KernelError> {
+        if self.processes.thread_owner(thread_id) != Some(process_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        let (_, binding) =
+            guest_object_binding_at(&self.guest_objects, process_id, thread_address)?;
+        if binding.thread_id != Some(thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        let bytes = self.processes.read_guest_bytes(
+            process_id,
+            kpcr_address,
+            crate::kernel_abi::GUEST_KPCR_SIZE,
+        )?;
+        let mut kpcr = GuestKpcr::decode(&bytes)?;
+        let prcb_address = kpcr_address
+            .0
+            .checked_add(0x100)
+            .ok_or(KernelError::InvalidParameter)?;
+        kpcr.set_pcr_pointer(kpcr_address.0 as u64);
+        kpcr.set_prcb_pointer(prcb_address);
+        kpcr.set_current_thread(thread_address.0);
+        kpcr.set_current_cpu(self.scheduler.active_cpu(thread_id).unwrap_or(0));
+        kpcr.set_current_irql(self.current_irql(thread_id));
+        kpcr.set_dpc_active(0);
+        self.processes
+            .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
+        self.kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .insert(thread_id, kpcr_address);
+        Ok(())
+    }
+
     /// Starts the next queued DPC as a guest PPC call on the selected Xenon
     /// hardware thread. The callback returns through a private trampoline that
     /// restores the interrupted guest context and previous IRQL.
@@ -4920,7 +4962,17 @@ impl KernelRuntime {
         thread_id: ThreadId,
     ) -> Result<(), KernelError> {
         self.scheduler
-            .load_interpreter_state(thread_id, interpreter)
+            .load_interpreter_state(thread_id, interpreter)?;
+        if let Some(kpcr) = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied()
+        {
+            interpreter.state.gpr[13] = kpcr.0 as u64;
+        }
+        Ok(())
     }
 
     /// Executes one PPC instruction for a running guest thread and routes
@@ -4944,6 +4996,15 @@ impl KernelRuntime {
             .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
         if thread.state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+        if let Some(kpcr) = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied()
+        {
+            interpreter.state.gpr[13] = kpcr.0 as u64;
         }
         if self.restore_callback_if_returned(interpreter, thread_id)? {
             return Ok(());
