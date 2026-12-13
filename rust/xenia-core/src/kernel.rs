@@ -12,7 +12,7 @@ use crate::kernel_abi::{
     GuestKpcr, GuestListEntry, GuestObjectHeader, GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
-use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport};
+use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_image};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -6432,6 +6432,16 @@ impl KernelRuntime {
             .create_process(title_id, image_base, entry_point)
     }
 
+    /// Parses and boots an XEX2 directly through the process loader.
+    pub fn load_xex_process_from_bytes(
+        &self,
+        title_id: u32,
+        bytes: &[u8],
+    ) -> Result<LoadedXexProcess, XexLoadError> {
+        let loaded = load_xex2_image(bytes)?;
+        self.load_xex_process(title_id, &loaded)
+    }
+
     /// Loads a prepared XEX image into an isolated process and creates its
     /// initial guest thread, stack, KTHREAD and KPCR before making it runnable.
     pub fn load_xex_process(
@@ -6485,7 +6495,7 @@ impl KernelRuntime {
             }
         };
         let thread_id = self.next_thread_id.fetch_add(1, Ordering::Relaxed).max(1);
-        let thread = GuestThread::new(
+        let thread = match GuestThread::new(
             thread_id,
             stack_base.0,
             MAIN_THREAD_STACK_SIZE as u32,
@@ -6493,8 +6503,15 @@ impl KernelRuntime {
             0,
             8,
             (1u32 << XENON_HARDWARE_THREADS) - 1,
-        )
-        .map_err(XexLoadError::Kernel)?;
+        ) {
+            Ok(thread) => thread,
+            Err(error) => {
+                let _ = self.processes.unmap_memory(process_id, thread_object_address);
+                let _ = self.processes.unmap_memory(process_id, stack_base);
+                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                return Err(XexLoadError::Kernel(error));
+            }
+        };
         let thread_handle = match self.create_thread_at(process_id, thread_object_address, thread) {
             Ok(handle) => handle,
             Err(error) => {
