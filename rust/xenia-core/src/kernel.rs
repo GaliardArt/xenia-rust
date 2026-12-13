@@ -3666,11 +3666,17 @@ struct KernelClock {
     boot_instant: Instant,
     system_time_base_100ns: u64,
     tick_frequency: u64,
+    time_scale_numerator: u32,
+    time_scale_denominator: u32,
 }
 
 impl KernelClock {
-    fn new(tick_frequency: u64) -> Result<Self, KernelError> {
-        if tick_frequency == 0 {
+    fn new(
+        tick_frequency: u64,
+        time_scale_numerator: u32,
+        time_scale_denominator: u32,
+    ) -> Result<Self, KernelError> {
+        if tick_frequency == 0 || time_scale_numerator == 0 || time_scale_denominator == 0 {
             return Err(KernelError::InvalidParameter);
         }
         const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
@@ -3684,7 +3690,30 @@ impl KernelClock {
             boot_instant: Instant::now(),
             system_time_base_100ns,
             tick_frequency,
+            time_scale_numerator,
+            time_scale_denominator,
         })
+    }
+
+    fn scale_duration(&self, duration: Duration) -> Duration {
+        let scaled_nanos = duration
+            .as_nanos()
+            .saturating_mul(self.time_scale_numerator as u128)
+            / self.time_scale_denominator as u128;
+        let seconds = (scaled_nanos / 1_000_000_000).min(u64::MAX as u128) as u64;
+        let nanos = if seconds == u64::MAX {
+            999_999_999
+        } else {
+            (scaled_nanos % 1_000_000_000) as u32
+        };
+        Duration::new(seconds, nanos)
+    }
+
+    fn scale_guest_millis(&self, milliseconds: u32) -> u32 {
+        ((milliseconds as u128)
+            .saturating_mul(self.time_scale_numerator as u128)
+            / self.time_scale_denominator as u128)
+            .min(u32::MAX as u128) as u32
     }
 
     fn interrupt_time_ticks(&self) -> u64 {
@@ -3733,7 +3762,22 @@ impl KernelRuntime {
     /// The frequency is shared by KeQueryInterruptTime and
     /// KeQueryPerformanceFrequency, matching the reference clock contract.
     pub fn with_tick_frequency(tick_frequency: u64) -> Result<Self, KernelError> {
-        let clock = Arc::new(KernelClock::new(tick_frequency)?);
+        Self::with_clock_config(tick_frequency, 1, 1)
+    }
+
+    /// Creates a runtime with an explicit guest clock frequency and time scalar.
+    /// The scalar is represented as a rational number to keep timer arithmetic
+    /// deterministic and avoid floating-point drift.
+    pub fn with_clock_config(
+        tick_frequency: u64,
+        time_scale_numerator: u32,
+        time_scale_denominator: u32,
+    ) -> Result<Self, KernelError> {
+        let clock = Arc::new(KernelClock::new(
+            tick_frequency,
+            time_scale_numerator,
+            time_scale_denominator,
+        )?);
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
         let runtime = Self {
