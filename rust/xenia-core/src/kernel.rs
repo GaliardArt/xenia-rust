@@ -455,12 +455,13 @@ impl ObjectTable {
                 recursion,
                 abandoned,
             } = &mut *object
-                && *owner == Some(thread)
             {
-                *owner = None;
-                *recursion = 0;
-                *abandoned = true;
-                abandoned_count += 1;
+                if *owner == Some(thread) {
+                    *owner = None;
+                    *recursion = 0;
+                    *abandoned = true;
+                    abandoned_count += 1;
+                }
             }
         }
         if abandoned_count != 0 {
