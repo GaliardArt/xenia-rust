@@ -1476,7 +1476,13 @@ impl KernelRuntime {
         self.guest_objects
             .lock()
             .expect("guest object bindings poisoned")
-            .insert(handle, GuestObjectBinding { process_id, address });
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                },
+            );
         Ok(handle)
     }
 
@@ -1489,18 +1495,12 @@ impl KernelRuntime {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         let previous = self.objects.release_semaphore(handle, adjustment)?;
         header.signal_state = self.objects.signal_state(handle)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         Ok(previous)
     }
 
@@ -1526,7 +1526,13 @@ impl KernelRuntime {
         self.guest_objects
             .lock()
             .expect("guest object bindings poisoned")
-            .insert(handle, GuestObjectBinding { process_id, address });
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                },
+            );
         Ok(handle)
     }
 
@@ -1539,19 +1545,13 @@ impl KernelRuntime {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         let released = self.objects.release_mutant(handle, thread_id)?;
         if released {
             header.signal_state = self.objects.signal_state(handle)?;
-            self.processes.write_dispatcher_header(
-                binding.process_id,
-                binding.address,
-                header,
-            )?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)?;
         }
         Ok(released)
     }
@@ -1581,7 +1581,13 @@ impl KernelRuntime {
         self.guest_objects
             .lock()
             .expect("guest object bindings poisoned")
-            .insert(handle, GuestObjectBinding { process_id, address });
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                },
+            );
         Ok(handle)
     }
 
@@ -1595,18 +1601,12 @@ impl KernelRuntime {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         self.objects.arm_timer(handle, due_after, period)?;
         header.signal_state = 0;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)
     }
 
     pub fn close_guest_object(&self, handle: Handle) -> Result<(), KernelError> {
@@ -1827,7 +1827,12 @@ mod tests {
         let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x5000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x5000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let semaphore = kernel
             .create_semaphore(process, GuestAddress(0x5000), 1, 3)
@@ -1861,7 +1866,12 @@ mod tests {
         let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x6000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x6000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let mutant = kernel
             .create_mutant(process, GuestAddress(0x6000), None)
@@ -1895,7 +1905,12 @@ mod tests {
         let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x7000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x7000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let timer = kernel
             .create_timer(process, GuestAddress(0x7000), false)
