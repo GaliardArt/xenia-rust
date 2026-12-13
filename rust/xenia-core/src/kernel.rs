@@ -1501,10 +1501,9 @@ impl GuestScheduler {
         if !inner.threads.contains_key(&thread_id) {
             return Err(KernelError::InvalidParameter);
         }
-        Ok(inner
-            .apc_queues
-            .get(&thread_id)
-            .map_or(0, |queue| queue.iter().filter(|apc| apc.processor_mode == 1).count()))
+        Ok(inner.apc_queues.get(&thread_id).map_or(0, |queue| {
+            queue.iter().filter(|apc| apc.processor_mode == 1).count()
+        }))
     }
 
     pub fn pending_apc_count(&self, thread_id: ThreadId) -> Result<usize, KernelError> {
@@ -2404,13 +2403,10 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    let wait_result = objects.wait_many_interruptible(
-        &handles,
-        thread_id,
-        wait_all,
-        timeout,
-        || alertable && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0,
-    );
+    let wait_result =
+        objects.wait_many_interruptible(&handles, thread_id, wait_all, timeout, || {
+            alertable && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0
+        });
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -8758,7 +8754,13 @@ mod guest_apc_dpc_export_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KeInitializeEvent", &[0xC000, 0, 0]),
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeEvent",
+                &[0xC000, 0, 0]
+            ),
             STATUS_SUCCESS as u32 as u64
         );
         assert_eq!(
@@ -8812,7 +8814,12 @@ mod guest_apc_dpc_export_tests {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel
             .processes
-            .map_memory(process_id, GuestAddress(0xC000), 8, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         kernel
             .processes
