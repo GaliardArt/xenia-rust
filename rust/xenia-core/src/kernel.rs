@@ -8740,7 +8740,7 @@ mod guest_apc_dpc_export_tests {
             .map_memory(
                 process_id,
                 GuestAddress(0xC000),
-                0x100,
+                0x200,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
