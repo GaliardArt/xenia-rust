@@ -1439,7 +1439,6 @@ impl GuestKThread {
 mod tests {
     use super::*;
 
-
     #[test]
     fn abi_layout_matches_xenia_canary_xthread_reference_offsets() {
         // Reference: src/xenia/kernel/xthread.h (XAPC and X_KPRCB).
