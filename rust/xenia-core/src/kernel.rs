@@ -4921,6 +4921,14 @@ impl KernelRuntime {
         Ok(true)
     }
 
+    fn has_active_callback(&self, thread_id: ThreadId) -> bool {
+        self.callback_frames
+            .lock()
+            .expect("guest callback frame table poisoned")
+            .get(&thread_id)
+            .is_some_and(|frames| !frames.is_empty())
+    }
+
     fn restore_callback_if_returned(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -5081,20 +5089,22 @@ impl KernelRuntime {
         if self.restore_callback_if_returned(interpreter, thread_id)? {
             return Ok(());
         }
-        // Deliver deferred work at the guest instruction boundary. APCs have
-        // precedence at PASSIVE/APC_LEVEL; DPCs may run through DISPATCH_LEVEL.
-        if self
-            .dispatch_next_apc(interpreter, thread_id)
-            .map_err(KernelExecutionError::Kernel)?
-        {
-            return Ok(());
-        }
-        if let Some(cpu) = self.scheduler.active_cpu(thread_id) {
+        // Deliver deferred work at instruction boundaries, but never nest a
+        // second APC/DPC callback inside an active guest callback frame.
+        if !self.has_active_callback(thread_id) {
             if self
-                .dispatch_next_dpc(interpreter, thread_id, cpu)
+                .dispatch_next_apc(interpreter, thread_id)
                 .map_err(KernelExecutionError::Kernel)?
             {
                 return Ok(());
+            }
+            if let Some(cpu) = self.scheduler.active_cpu(thread_id) {
+                if self
+                    .dispatch_next_dpc(interpreter, thread_id, cpu)
+                    .map_err(KernelExecutionError::Kernel)?
+                {
+                    return Ok(());
+                }
             }
         }
 
