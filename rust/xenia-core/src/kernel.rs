@@ -12010,6 +12010,29 @@ mod guest_apc_dpc_export_tests {
             .0;
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Running
+        );
+        let binding = kernel
+            .guest_objects
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .copied()
+            .unwrap();
+        assert_eq!(binding.process_id, process_id);
+        assert_eq!(binding.thread_id, Some(thread_id));
+        preflight_guest_thread_state_for(&kernel.processes, &kernel.guest_objects, thread_id)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(0xC000), 0xABCD)
+            .unwrap();
+        assert_eq!(
+            kernel.processes.read_memory(process_id, GuestAddress(0xC000)),
+            Ok(0xABCD)
+        );
 
         assert_eq!(
             call_export(
