@@ -72,7 +72,11 @@ pub fn parse_xex_import_table(
     let total_size = read_u32_be(fixed, 0) as usize;
     let string_table_size = read_u32_be(fixed, 4) as usize;
     let library_count = read_u32_be(fixed, 8) as usize;
-    if total_size < IMPORT_HEADER_SIZE || start.checked_add(total_size).is_none_or(|end| end > file.len()) {
+    if total_size < IMPORT_HEADER_SIZE
+        || start
+            .checked_add(total_size)
+            .is_none_or(|end| end > file.len())
+    {
         return Err(XexImportError::InvalidTotalSize);
     }
     if library_count > MAX_IMPORT_LIBRARIES {
@@ -105,7 +109,8 @@ pub fn parse_xex_import_table(
             .to_owned();
         names.push(name);
         cursor = relative_end + 1;
-        cursor = cursor.checked_add((4 - (cursor & 3)) & 3)
+        cursor = cursor
+            .checked_add((4 - (cursor & 3)) & 3)
             .ok_or(XexImportError::InvalidStringTable)?;
     }
     if cursor != string_data.len() {
@@ -136,10 +141,17 @@ pub fn parse_xex_import_table(
         let minimum_size = IMPORT_LIBRARY_FIXED_SIZE
             .checked_add(records_size)
             .ok_or(XexImportError::InvalidLibraryRecord)?;
-        if entry_size < minimum_size || library_offset.checked_add(entry_size).is_none_or(|end| end > total_end) {
+        if entry_size < minimum_size
+            || library_offset
+                .checked_add(entry_size)
+                .is_none_or(|end| end > total_end)
+        {
             return Err(XexImportError::InvalidLibraryRecord);
         }
-        let name = names.get(name_index).ok_or(XexImportError::InvalidLibraryName)?.clone();
+        let name = names
+            .get(name_index)
+            .ok_or(XexImportError::InvalidLibraryName)?
+            .clone();
         let mut digest = [0u8; 20];
         digest.copy_from_slice(&record[4..24]);
         let import_id = read_u32_be(record, 0x18);
@@ -231,7 +243,9 @@ mod tests {
 
     #[test]
     fn parses_import_library_metadata_and_guest_record_addresses() {
-        let parsed = parse_xex_import_table(&fixture(), &header(0x40)).unwrap().unwrap();
+        let parsed = parse_xex_import_table(&fixture(), &header(0x40))
+            .unwrap()
+            .unwrap();
         assert_eq!(parsed.libraries.len(), 1);
         let library = &parsed.libraries[0];
         assert_eq!(library.name, "xboxkrnl.exe");
@@ -256,6 +270,9 @@ mod tests {
     fn absent_import_table_is_valid() {
         let mut image_header = header(0x40);
         image_header.optional_headers.clear();
-        assert_eq!(parse_xex_import_table(&fixture(), &image_header).unwrap(), None);
+        assert_eq!(
+            parse_xex_import_table(&fixture(), &image_header).unwrap(),
+            None
+        );
     }
 }
