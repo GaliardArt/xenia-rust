@@ -110,14 +110,14 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   as STATUS_TOO_MANY_POSTS.
   Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
   and restore the caller's original bytes afterward; live per-object wait-list
-  linking remains host-managed. User-mode alertable single/multiple waits and
-  delays now return STATUS_USER_APC when a user APC is queued; APC insertion wakes
-  the host wait condition without a lost-notification race. Kernel-mode waits are
-  not aborted by user APCs. KeSetEventBoostPriority signals without a priority
-  boost. Abandoned mutants are acquired with STATUS_ABANDONED_WAIT_0 plus the
+  linking remains host-managed. Alertable waits/delays return STATUS_KERNEL_APC for
+  pending kernel APCs; user APCs return STATUS_USER_APC only for user-mode waits.
+  APC insertion wakes the host wait condition without a lost-notification race.
+  KeSetEventBoostPriority signals without a priority boost. Abandoned mutants are acquired with STATUS_ABANDONED_WAIT_0 plus the
   selected object index, and guest dispatcher state is synchronized after acquisition.
-  STATUS_ALERTED/thread-termination interruption and kernel-APC continuation inside
-  waits remain unsupported. Guest timer expirations now enqueue their associated
+  STATUS_ALERTED/thread-termination interruption and APC rundown callbacks remain
+  unsupported. Kernel APCs are dispatched at the next guest instruction boundary
+  after the alertable wait returns. Guest timer expirations now enqueue their associated
   DPCs at PPC instruction boundaries, preserving the timer address as argument 1
   and dispatching the callback through the guest DPC trampoline.
 - Kernel module registry with case-insensitive module/export lookup and both
