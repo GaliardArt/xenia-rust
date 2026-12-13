@@ -448,12 +448,7 @@ impl PpcInterpreter {
                     PpcMemoryAccess::Read => 0,
                     PpcMemoryAccess::Write => PPC_DSISR_STORE,
                 };
-                (
-                    instruction_pc as u64,
-                    false,
-                    false,
-                    PPC_DATA_STORAGE_VECTOR,
-                )
+                (instruction_pc as u64, false, false, PPC_DATA_STORAGE_VECTOR)
             }
             PpcException::InstructionStorage { instruction_pc } => (
                 instruction_pc as u64,
@@ -8753,16 +8748,12 @@ mod tests {
         assert_eq!(cpu.state.msr & (1 << 16), 0); // SRR1 bit 47 is not copied into the MSR.
     }
 
-
     #[test]
     fn data_storage_exception_sets_dar_dsisr_and_enters_vector() {
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
-        let exception = cpu.raise_data_storage_exception(
-            0x1000,
-            0xDEAD_BEEF,
-            PpcMemoryAccess::Write,
-        );
+        let exception =
+            cpu.raise_data_storage_exception(0x1000, 0xDEAD_BEEF, PpcMemoryAccess::Write);
         assert_eq!(
             exception,
             PpcException::DataStorage {
@@ -8779,7 +8770,11 @@ mod tests {
 
         let mut memory = GuestMemory::new(GuestAddress(PPC_DATA_STORAGE_VECTOR), 8);
         put_instruction(&mut memory, PPC_DATA_STORAGE_VECTOR, encode_spr(3, 19, 339));
-        put_instruction(&mut memory, PPC_DATA_STORAGE_VECTOR + 4, encode_spr(4, 18, 339));
+        put_instruction(
+            &mut memory,
+            PPC_DATA_STORAGE_VECTOR + 4,
+            encode_spr(4, 18, 339),
+        );
         for _ in 0..2 {
             cpu.step(&mut memory).unwrap();
         }
@@ -8787,11 +8782,7 @@ mod tests {
         assert_eq!(cpu.state.gpr[4], PPC_DSISR_STORE as u64);
 
         fn encode_spr(rt: u32, spr: u32, xo: u32) -> u32 {
-            (31 << 26)
-                | (rt << 21)
-                | ((spr & 0x1F) << 16)
-                | (((spr >> 5) & 0x1F) << 11)
-                | (xo << 1)
+            (31 << 26) | (rt << 21) | ((spr & 0x1F) << 16) | (((spr >> 5) & 0x1F) << 11) | (xo << 1)
         }
     }
 
