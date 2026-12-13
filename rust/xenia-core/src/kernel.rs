@@ -6156,10 +6156,12 @@ mod tests {
             Some(GuestKThreadState::Ready)
         );
         assert_eq!(kernel.schedule_next(0), Ok(Some(101)));
+        let running_guest_thread = read_guest_thread();
         assert_eq!(
-            read_guest_thread().thread_state(),
+            running_guest_thread.thread_state(),
             Some(GuestKThreadState::Running)
         );
+        assert_eq!(running_guest_thread.current_cpu(), 0);
 
         kernel.suspend_thread(101).unwrap();
         let suspended = read_guest_thread();
@@ -9755,6 +9757,16 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(kpcr.current_thread(), 0x8000);
         assert_eq!(kpcr.current_irql(), 0);
         assert_eq!(kpcr.dpc_active(), 0);
+        let attached_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attached_thread.current_cpu(), 0);
+        assert_eq!(attached_thread.prcb_pointer(), 0xB100);
+        assert_eq!(attached_thread.prcb_pointer_copy(), 0xB100);
 
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
@@ -9775,6 +9787,14 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(scheduled_kpcr.current_cpu(), 3);
+        let scheduled_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scheduled_thread.current_cpu(), 3);
 
         assert_eq!(
             call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[2]),
