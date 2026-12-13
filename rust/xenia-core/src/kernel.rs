@@ -8548,7 +8548,6 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[7], (stack_address + 12) as u64);
         assert_eq!(kernel.current_irql(thread_id), 1);
 
-
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
@@ -8631,7 +8630,6 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[4], 0x1122);
         assert_eq!(interpreter.state.gpr[5], 0x3344);
         assert_eq!(kernel.current_irql(thread_id), 0);
-
 
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
