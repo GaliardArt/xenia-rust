@@ -2353,30 +2353,6 @@ impl KernelRuntime {
 
         let objects = self.objects.clone();
         let processes = self.processes.clone();
-        let scheduler = self.scheduler.clone();
-        let bindings = self.guest_objects.clone();
-        let terminate_system_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let status = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32 as i32;
-            terminate_guest_thread_for_runtime(
-                &objects,
-                &processes,
-                &scheduler,
-                &bindings,
-                context.thread_id,
-                status,
-            )
-            .map_err(kernel_error_status)?;
-            Ok(STATUS_SUCCESS as u32 as u64)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("PsTerminateSystemThread".to_owned()),
-            terminate_system_thread,
-        )?;
-
-        let objects = self.objects.clone();
-        let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let initialize_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 2 || arguments[1] > 1 {
@@ -4572,17 +4548,8 @@ mod tests {
     }
 
     #[test]
-    fn kernel_runtime_terminates_guest_thread_through_ps_terminate_system_thread() {
+    fn kernel_runtime_terminates_guest_thread_through_runtime_api() {
         let kernel = KernelRuntime::new().unwrap();
-        let terminate = kernel
-            .modules
-            .resolve(
-                "xboxkrnl.exe",
-                &KernelImportSymbol::Name("PsTerminateSystemThread".to_owned()),
-            )
-            .unwrap();
-        assert!(terminate.implemented);
-
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
             .unwrap();
@@ -4603,10 +4570,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut context = PpcState::default();
-        context.gpr[3] = STATUS_SUCCESS as u32 as u64;
-        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, terminate.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        kernel.terminate_thread(917, STATUS_SUCCESS).unwrap();
         assert_eq!(
             kernel.scheduler.thread(917).unwrap().state,
             GuestThreadState::Terminated
