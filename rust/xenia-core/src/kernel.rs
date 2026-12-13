@@ -130,6 +130,25 @@ impl DispatcherObject {
     }
 }
 
+fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) {
+    if let DispatcherObject::Timer {
+        signaled,
+        due_at,
+        period,
+        ..
+    } = object
+    {
+        if due_at.is_some_and(|due| now >= due) {
+            *signaled = true;
+            if let Some(period) = period {
+                *due_at = Some(now + *period);
+            } else {
+                *due_at = None;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HandleEntry {
     generation: u16,
@@ -361,7 +380,8 @@ impl ObjectTable {
 
     pub fn signal_state(&self, handle: Handle) -> Result<i32, KernelError> {
         let object = self.object(handle)?;
-        let object = object.lock().expect("dispatcher object poisoned");
+        let mut object = object.lock().expect("dispatcher object poisoned");
+        refresh_timer_state(&mut object, Instant::now());
         match &*object {
             DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
                 Ok(i32::from(*signaled))
@@ -415,6 +435,35 @@ impl ObjectTable {
             DispatcherObject::Mutant { .. } => Ok(false),
             _ => Err(KernelError::ObjectTypeMismatch),
         }
+    }
+
+    pub fn timer_armed(&self, handle: Handle) -> Result<bool, KernelError> {
+        let object = self.object(handle)?;
+        let mut object = object.lock().expect("dispatcher object poisoned");
+        refresh_timer_state(&mut object, Instant::now());
+        match &*object {
+            DispatcherObject::Timer { due_at, .. } => Ok(due_at.is_some()),
+            _ => Err(KernelError::ObjectTypeMismatch),
+        }
+    }
+
+    pub fn cancel_timer(&self, handle: Handle) -> Result<bool, KernelError> {
+        let object = self.object(handle)?;
+        let mut object = object.lock().expect("dispatcher object poisoned");
+        refresh_timer_state(&mut object, Instant::now());
+        let armed = match &mut *object {
+            DispatcherObject::Timer { due_at, period, .. } => {
+                let armed = due_at.take().is_some();
+                *period = None;
+                armed
+            }
+            _ => return Err(KernelError::ObjectTypeMismatch),
+        };
+        drop(object);
+        if armed {
+            self.inner.1.notify_all();
+        }
+        Ok(armed)
     }
 
     pub fn arm_timer(
@@ -476,22 +525,7 @@ impl ObjectTable {
             let mut ready = Vec::new();
             for (index, object) in objects.iter().enumerate() {
                 let mut state = object.lock().expect("dispatcher object poisoned");
-                if let DispatcherObject::Timer {
-                    signaled,
-                    due_at,
-                    period,
-                    ..
-                } = &mut *state
-                {
-                    if due_at.is_some_and(|due| Instant::now() >= due) {
-                        *signaled = true;
-                        if let Some(period) = period {
-                            *due_at = Some(Instant::now() + *period);
-                        } else {
-                            *due_at = None;
-                        }
-                    }
-                }
+                refresh_timer_state(&mut state, Instant::now());
                 if state.is_signaled(thread) {
                     ready.push(index);
                 }
