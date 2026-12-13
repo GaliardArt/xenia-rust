@@ -1380,6 +1380,21 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    /// Fetches an instruction word while enforcing guest execute permission.
+    pub fn fetch_instruction(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+    ) -> Result<u32, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        GuestMemoryAccess::fetch_u32_be(&process.address_space, address)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn read_guest_bytes(
         &self,
         process_id: u32,
@@ -1597,6 +1612,86 @@ pub struct KernelDpc {
     pub context: u32,
     pub argument1: u32,
     pub argument2: u32,
+}
+
+/// Permission-checked memory view for one process, used by the PPC quantum
+/// runner so instruction fetches and data accesses stay in the owning address space.
+struct ProcessGuestMemory<'a> {
+    processes: &'a ProcessTable,
+    process_id: u32,
+}
+
+fn process_memory_ppc_error(error: KernelError) -> PpcError {
+    match error {
+        KernelError::AddressSpace(error) => PpcError::AddressSpace(error),
+        _ => PpcError::AddressSpace(AddressSpaceError::UnmappedAddress),
+    }
+}
+
+impl GuestMemoryAccess for ProcessGuestMemory<'_> {
+    type Error = PpcError;
+
+    fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
+        self.processes
+            .read_guest_bytes(self.process_id, address, 1)
+            .map(|bytes| bytes[0])
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error> {
+        self.processes
+            .write_guest_bytes(self.process_id, address, &[value])
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn read_bytes(&self, address: GuestAddress, data: &mut [u8]) -> Result<(), Self::Error> {
+        let bytes = self
+            .processes
+            .read_guest_bytes(self.process_id, address, data.len())
+            .map_err(process_memory_ppc_error)?;
+        data.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, address: GuestAddress, data: &[u8]) -> Result<(), Self::Error> {
+        self.processes
+            .write_guest_bytes(self.process_id, address, data)
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        self.processes
+            .read_memory(self.process_id, address)
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn fetch_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        self.processes
+            .fetch_instruction(self.process_id, address)
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Self::Error> {
+        let bytes = self
+            .processes
+            .read_guest_bytes(self.process_id, address, 8)
+            .map_err(process_memory_ppc_error)?;
+        Ok(u64::from_be_bytes(
+            bytes.try_into().expect("guest read returned requested length"),
+        ))
+    }
+
+    fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Self::Error> {
+        self.processes
+            .write_guest_bytes(self.process_id, address, &value.to_be_bytes())
+            .map_err(process_memory_ppc_error)
+    }
+
+    fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Self::Error> {
+        self.processes
+            .write_guest_bytes(self.process_id, address, &value.to_be_bytes())
+            .map_err(process_memory_ppc_error)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6357,6 +6452,36 @@ impl KernelRuntime {
         Ok(Some((thread_id, executed)))
     }
 
+    /// Runs a bounded quantum using the owning process's guest address space.
+    /// Callers provide only the hardware syscall/import resolver, not a memory view.
+    pub fn run_guest_quantum<R>(
+        &self,
+        hardware_thread: u8,
+        interpreter: &mut PpcInterpreter,
+        instruction_budget: usize,
+        resolve_syscall: R,
+    ) -> Result<Option<(ThreadId, usize)>, KernelExecutionError>
+    where
+        R: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
+        self.run_next_guest_quantum::<ProcessGuestMemory<'_>, _, _>(
+            hardware_thread,
+            interpreter,
+            instruction_budget,
+            |thread_id| {
+                let process_id = self
+                    .processes
+                    .thread_owner(thread_id)
+                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidHandle))?;
+                Ok(ProcessGuestMemory {
+                    processes: &self.processes,
+                    process_id,
+                })
+            },
+            resolve_syscall,
+        )
+    }
+
     /// Executes one PPC instruction for a running guest thread and routes
     /// surfaced LEV=0/LEV=2 traps through the registered kernel syscall bridge.
     /// The resolver maps the faulting guest PC and trap level to a catalog syscall ID.
@@ -10039,6 +10164,54 @@ mod interpreter_context_tests {
         let saved = kernel.scheduler.load_context(thread_id).unwrap();
         assert_eq!(saved.pc, 0x1008);
         assert_eq!(saved.gpr[3], 2);
+    }
+
+    #[test]
+    fn integrated_guest_quantum_fetches_from_owning_process_address_space() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x1000),
+                0x100,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0x1000),
+                &0x3863_0001u32.to_be_bytes(),
+            )
+            .unwrap();
+        let thread_id = 73;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 5, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        let mut interpreter = PpcInterpreter::default();
+
+        assert_eq!(
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .unwrap(),
+            Some((thread_id, 1))
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, 0x1004);
+        assert_eq!(saved.gpr[3], 6);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
     }
 
     #[test]
