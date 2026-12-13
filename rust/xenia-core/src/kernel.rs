@@ -3672,14 +3672,13 @@ mod tests {
         let event = kernel
             .create_event(process, GuestAddress(0x3000), false, false)
             .unwrap();
-        assert_eq!(
-            kernel
-                .processes
-                .read_dispatcher_header(process, GuestAddress(0x3000))
-                .unwrap()
-                .signal_state,
-            0
-        );
+        let header = kernel
+            .processes
+            .read_dispatcher_header(process, GuestAddress(0x3000))
+            .unwrap();
+        assert_eq!(header.wait_list_forward, 0x3008);
+        assert_eq!(header.wait_list_backward, 0x3008);
+        assert_eq!(header.signal_state, 0);
         assert_eq!(kernel.set_guest_event(event), Ok(false));
         assert_eq!(
             kernel
