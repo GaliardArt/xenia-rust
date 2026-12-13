@@ -7517,7 +7517,34 @@ mod tests {
 
     #[test]
     fn nt_yield_execution_releases_the_current_guest_cpu() {
-        let (kernel, _process_id, thread_id) = runtime_with_thread();
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x30000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread_id = 91;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x8000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         let descriptor = kernel
