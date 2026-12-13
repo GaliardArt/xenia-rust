@@ -14,7 +14,7 @@ use crate::memory::GuestAddress;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Handle = u32;
 pub type ThreadId = u32;
@@ -1604,6 +1604,200 @@ fn update_guest_event_at(
         return Err(STATUS_INVALID_PARAMETER);
     }
     Ok(previous)
+}
+
+fn guest_object_binding_at(
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    address: GuestAddress,
+) -> Result<(Handle, GuestObjectBinding), NtStatus> {
+    let bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+    let mut matches = bindings
+        .iter()
+        .filter(|(_, binding)| binding.process_id == process_id && binding.address == address);
+    let (handle, binding) = matches.next().ok_or(STATUS_INVALID_HANDLE)?;
+    if matches.next().is_some() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok((*handle, *binding))
+}
+
+fn preflight_guest_thread_state_for(
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    thread_id: ThreadId,
+) -> Result<(), KernelError> {
+    let binding = bindings
+        .lock()
+        .expect("guest object bindings poisoned")
+        .values()
+        .find(|binding| binding.thread_id == Some(thread_id))
+        .copied();
+    if let Some(binding) = binding {
+        let bytes = processes.read_guest_bytes(
+            binding.process_id,
+            binding.address,
+            GUEST_KTHREAD_SIZE,
+        )?;
+        processes.write_guest_bytes(binding.process_id, binding.address, &bytes)?;
+    }
+    Ok(())
+}
+
+fn sync_guest_thread_state_for(
+    processes: &ProcessTable,
+    scheduler: &GuestScheduler,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    thread_id: ThreadId,
+) -> Result<(), KernelError> {
+    let thread = scheduler
+        .thread(thread_id)
+        .ok_or(KernelError::InvalidParameter)?;
+    let binding = bindings
+        .lock()
+        .expect("guest object bindings poisoned")
+        .values()
+        .find(|binding| binding.thread_id == Some(thread_id))
+        .copied();
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let bytes = processes.read_guest_bytes(
+        binding.process_id,
+        binding.address,
+        GUEST_KTHREAD_SIZE,
+    )?;
+    let mut guest_thread = GuestKThread::decode(&bytes)?;
+    guest_thread.set_priority(thread.priority as u8);
+    match thread.state {
+        GuestThreadState::Initialized => {
+            guest_thread.set_thread_state(GuestKThreadState::Initialized);
+            guest_thread.set_suspend_count(0);
+        }
+        GuestThreadState::Ready => {
+            guest_thread.set_thread_state(GuestKThreadState::Ready);
+            guest_thread.set_suspend_count(0);
+        }
+        GuestThreadState::Running => {
+            guest_thread.set_thread_state(GuestKThreadState::Running);
+            guest_thread.set_suspend_count(0);
+        }
+        GuestThreadState::Waiting => {
+            guest_thread.set_thread_state(GuestKThreadState::Waiting);
+            guest_thread.set_suspend_count(0);
+        }
+        GuestThreadState::Suspended => {
+            guest_thread.set_thread_state(GuestKThreadState::Waiting);
+            guest_thread.set_suspend_count(1);
+        }
+        GuestThreadState::Terminated => {
+            guest_thread.set_thread_state(GuestKThreadState::Terminated);
+            guest_thread.set_suspend_count(0);
+            if let Some(status) = thread.exit_status {
+                guest_thread.set_exit_status(status);
+            }
+        }
+    }
+    processes.write_guest_bytes(
+        binding.process_id,
+        binding.address,
+        &guest_thread.encode(),
+    )
+}
+
+fn nt_timeout_from_guest(
+    processes: &ProcessTable,
+    process_id: u32,
+    timeout_address: u32,
+) -> Result<Option<Duration>, NtStatus> {
+    if timeout_address == 0 {
+        return Ok(None);
+    }
+    let bytes = processes
+        .read_guest_bytes(process_id, GuestAddress(timeout_address), 8)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let raw = i64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| STATUS_INVALID_PARAMETER)?,
+    );
+    if raw == 0 {
+        return Ok(Some(Duration::ZERO));
+    }
+    let ticks_100ns = if raw < 0 {
+        raw.unsigned_abs()
+    } else {
+        const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let now_ticks = now.as_nanos() / 100 + WINDOWS_EPOCH_OFFSET_100NS;
+        let target_ticks = raw as u128;
+        if target_ticks <= now_ticks {
+            return Ok(Some(Duration::ZERO));
+        }
+        (target_ticks - now_ticks).min(u64::MAX as u128) as u64
+    };
+    Ok(Some(Duration::from_nanos(
+        ticks_100ns.saturating_mul(100),
+    )))
+}
+
+fn wait_guest_object_at(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    scheduler: &GuestScheduler,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+    address: GuestAddress,
+    timeout: Option<Duration>,
+) -> Result<WaitResult, NtStatus> {
+    let (handle, binding) = guest_object_binding_at(bindings, process_id, address)?;
+    if processes
+        .thread_owner(thread_id)
+        .is_some_and(|owner| owner != process_id)
+    {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    let header = processes
+        .read_dispatcher_header(binding.process_id, binding.address)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    processes
+        .write_dispatcher_header(binding.process_id, binding.address, header)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+
+    let scheduled_thread = scheduler.thread(thread_id).is_some();
+    if scheduled_thread {
+        preflight_guest_thread_state_for(processes, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+        scheduler
+            .wait_thread(thread_id)
+            .map_err(kernel_error_status)?;
+        sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+    }
+    let wait_result = objects.wait_one(handle, thread_id, timeout);
+    if scheduled_thread {
+        scheduler
+            .wake_thread(thread_id)
+            .map_err(kernel_error_status)?;
+        sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+    }
+    let result = wait_result.map_err(kernel_error_status)?;
+    if matches!(result, WaitResult::Signaled(_)) {
+        let mut updated = processes
+            .read_dispatcher_header(binding.process_id, binding.address)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        updated.signal_state = objects
+            .signal_state(handle)
+            .map_err(kernel_error_status)?;
+        processes
+            .write_dispatcher_header(binding.process_id, binding.address, updated)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    Ok(result)
 }
 
 #[derive(Clone)]
