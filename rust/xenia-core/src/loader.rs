@@ -775,8 +775,9 @@ mod tests {
             Err(XexLoadError::UnsupportedCompression(2))
         );
     }
+
     #[test]
-    fn maps_and_patches_kernel_function_import_thunks_transactionally() {
+    fn maps_and_patches_kernel_function_import_thunks_transactionally {
         use crate::imports::{XexImportLibrary, XexImportTable};
         use crate::kernel::{KernelExportDescriptor, KernelExportKind, KernelModuleRegistry};
 
@@ -833,5 +834,4 @@ mod tests {
             MemoryPermissions::READ_EXECUTE
         );
     }
-
 }
