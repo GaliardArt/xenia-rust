@@ -3240,8 +3240,10 @@ mod tests {
             .exports
             .register_syscall(0x1_2348, Arc::new(|_| Ok(0xCAFE)))
             .unwrap();
-        let mut context = PpcState::default();
-        context.lr = 0x8200_2004;
+        let mut context = PpcState {
+            lr: 0x8200_2004,
+            ..PpcState::default()
+        };
 
         kernel
             .complete_ppc_trap(&mut context, 0x8200_1000, 2, 0x1_2348)
