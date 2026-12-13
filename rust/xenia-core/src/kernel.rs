@@ -5,7 +5,7 @@
 //! cadence, import resolution and hardware exception entry/return.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
-use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
+use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcMemoryAccess, PpcState};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
@@ -14,6 +14,7 @@ use crate::kernel_abi::{
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_image};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1937,6 +1938,91 @@ pub struct KernelDpc {
     pub context: u32,
     pub argument1: u32,
     pub argument2: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuestMemoryFault {
+    address: GuestAddress,
+    access: PpcMemoryAccess,
+}
+
+struct FaultTrackingMemory<'a, M> {
+    inner: &'a mut M,
+    fault: RefCell<Option<GuestMemoryFault>>,
+}
+
+impl<'a, M> FaultTrackingMemory<'a, M> {
+    fn new(inner: &'a mut M) -> Self {
+        Self {
+            inner,
+            fault: RefCell::new(None),
+        }
+    }
+
+    fn record_fault(&self, address: GuestAddress, access: PpcMemoryAccess) {
+        let mut fault = self.fault.borrow_mut();
+        if fault.is_none() {
+            *fault = Some(GuestMemoryFault { address, access });
+        }
+    }
+
+    fn fault(&self) -> Option<GuestMemoryFault> {
+        *self.fault.borrow()
+    }
+}
+
+impl<M> GuestMemoryAccess for FaultTrackingMemory<'_, M>
+where
+    M: GuestMemoryAccess,
+    M::Error: Into<PpcError>,
+{
+    type Error = PpcError;
+
+    fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
+        self.inner.read_u8(address).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Read);
+            error.into()
+        })
+    }
+
+    fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error> {
+        self.inner.write_u8(address, value).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Write);
+            error.into()
+        })
+    }
+
+    fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        self.inner.read_u32_be(address).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Read);
+            error.into()
+        })
+    }
+
+    fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Self::Error> {
+        self.inner.read_u64_be(address).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Read);
+            error.into()
+        })
+    }
+
+    fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Self::Error> {
+        self.inner.write_u32_be(address, value).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Write);
+            error.into()
+        })
+    }
+
+    fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Self::Error> {
+        self.inner.write_u64_be(address, value).map_err(|error| {
+            self.record_fault(address, PpcMemoryAccess::Write);
+            error.into()
+        })
+    }
+
+    fn fetch_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        self.inner.fetch_u32_be(address).map_err(Into::into)
+    }
 }
 
 /// Permission-checked memory view for one process, used by the PPC quantum
@@ -8672,11 +8758,34 @@ impl KernelRuntime {
             }
         }
 
-        match interpreter.step(memory) {
+        let mut tracked_memory = FaultTrackingMemory::new(memory);
+        let step_result = interpreter.step(&mut tracked_memory);
+        let memory_fault = tracked_memory.fault();
+        drop(tracked_memory);
+        match step_result {
             Ok(()) => self
                 .scheduler
                 .save_interpreter_state(thread_id, interpreter)
                 .map_err(KernelExecutionError::Kernel),
+            Err(PpcError::Memory(_) | PpcError::AddressSpace(_))
+                if memory_fault.is_some() =>
+            {
+                let fault = memory_fault.expect("guarded memory fault");
+                interpreter.raise_data_storage_exception(
+                    interpreter.state.pc,
+                    fault.address.0,
+                    fault.access,
+                );
+                if interpreter.enter_pending_exception().is_none() {
+                    self.scheduler
+                        .save_interpreter_state(thread_id, interpreter)
+                        .map_err(KernelExecutionError::Kernel)?;
+                    return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+                }
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)
+            }
             Err(PpcError::SystemCall { pc, level }) => {
                 let syscall_id = match resolve_syscall(pc, level) {
                     Ok(syscall_id) => syscall_id,
