@@ -7898,6 +7898,24 @@ impl KernelRuntime {
                     .save_interpreter_state(thread_id, interpreter)
                     .map_err(KernelExecutionError::Kernel)
             }
+            Err(PpcError::PendingException(_)) => {
+                // The interpreter has already recorded the architectural event.
+                // Enter its Xenon vector before saving the context so the next
+                // quantum resumes at the guest exception handler, not at the
+                // instruction that raised the event.
+                if interpreter.enter_pending_exception().is_none() {
+                    self.scheduler
+                        .save_interpreter_state(thread_id, interpreter)
+                        .map_err(KernelExecutionError::Kernel)?;
+                    return Err(KernelExecutionError::Cpu(PpcError::UnsupportedInstruction {
+                        pc: interpreter.state.pc,
+                        opcode: 0,
+                    }));
+                }
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)
+            }
             Err(error) => {
                 self.scheduler
                     .save_interpreter_state(thread_id, interpreter)

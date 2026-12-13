@@ -1,0 +1,78 @@
+# Etapa 5 — critérios obrigatórios de saída
+
+A Etapa 5 (Kernel e runtime Xbox 360) só pode ser encerrada quando todos os sete
+objetivos abaixo estiverem implementados, integrados e validados. Marcar uma
+frente como concluída exige evidência reproduzível no código, testes e CI.
+
+## Objetivos obrigatórios
+
+1. **Loop principal e despacho de quanta/traps**
+   - Um único caminho de execução deve coordenar seleção de thread, restauração
+     do contexto PPC, execução limitada, traps LEV=0/LEV=2, persistência do
+     contexto e yield/preempção.
+   - O despacho deve continuar determinístico nos seis hardware threads Xenon.
+
+2. **Exceções de hardware**
+   - O caminho de execução deve receber exceções arquiteturais, construir o
+     estado de entrada (SRR0/SRR1/MSR/PC), transferir o controle aos vetores
+     corretos e preservar o contexto interrompido.
+   - Exceções ainda não implementadas pelo interpretador devem permanecer
+     explicitamente pendentes; não podem ser tratadas como instruções comuns.
+
+3. **Loader de processos e módulos XEX**
+   - Carregar imagens XEX para um processo, aplicar layout e proteções, resolver
+     imports por nome/ordinal contra módulos registrados, fazer patch das
+     thunks e conectar a inicialização do processo ao runtime.
+   - Formatos, criptografia, compressão e patches não suportados devem falhar
+     explicitamente, sem deixar mapeamentos parciais.
+
+4. **APC rundown e limpeza de callbacks**
+   - Na terminação, executar os rundown routines válidos dos APCs ainda
+     enfileirados quando o contrato do kernel exigir; limpar flags/listas guest,
+     filas host e callback frames pendentes.
+   - A limpeza deve ser transacional e não deixar callbacks apontando para
+     threads/processos já destruídos.
+
+5. **Fidelidade temporal do kernel**
+   - Validar interrupt/system time, timers one-shot e periódicos, expiração/DPC,
+     prioridade/boost/decay, quantum e transições de IRQL.
+   - O relógio deve ser monotônico e a conversão de unidades NT deve ser testada.
+
+6. **Validação diferencial contra Xenia Canary**
+   - Comparar resultados observáveis e transições de estado para ABI, syscalls,
+     dispatcher objects, threads, timers, APC/DPC, traps e loader.
+   - Cada divergência deve ser classificada: corrigida, intencional ou ainda
+     bloqueadora.
+
+7. **Testes de integração e boot de títulos**
+   - Testar os subsistemas juntos em fixtures XEX sintéticas e legalmente
+     seguras, incluindo carregamento, imports, execução PPC, syscalls,
+     callbacks, exceções e encerramento.
+   - O boot de título real só pode ser declarado validado com fixture legal,
+     resultado reproduzível e registro do título/configuração usada.
+
+## Regras de aceitação
+
+- CI verde em Linux e Windows: format, check/build, Clippy e todos os testes.
+- Testes novos para cada correção de regressão e para cada contrato de ABI.
+- Nenhuma alegação de boot/compatibilidade sem evidência reproduzível.
+- O código C++ permanece intacto e é a referência comportamental.
+- A etapa continua aberta enquanto qualquer objetivo estiver parcial, sem teste
+  ou sem evidência.
+
+## Estado inicial desta auditoria
+
+- Loop/quanta e traps LEV=0/LEV=2: infraestrutura existente; integração com o
+  dispatcher de exceções ainda precisa de cobertura.
+- Exceções: o interpretador modela eventos FP e entrada nos vetores FP
+  correspondentes; outros vetores/causas Xenon ainda precisam ser inventariados
+  e implementados.
+- XEX: parsing, PE/layout e mapeamento restrito sem criptografia ou compressão
+  normal/LZX existem; resolução/patch de imports e inicialização de processo
+  ainda faltam.
+- APC: filas, dispatch e limpeza dos registros enfileirados na terminação
+  existem; execução de rundown routines ainda falta.
+- Tempo: timers e interrupt time básicos existem; fidelidade de prioridades,
+  decay, quantum e comparação com o relógio de referência ainda faltam.
+- Diferencial/boot: não há ainda uma suíte diferencial completa nem evidência
+  de inicialização de títulos reais.

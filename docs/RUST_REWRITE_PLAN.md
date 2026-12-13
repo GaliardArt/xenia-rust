@@ -89,6 +89,8 @@ The current loader extension is being revalidated after its final allocation gua
 See [CPU Interpreter Coverage Audit](CPU_INTERPRETER_COVERAGE.md) for the inspected opcode-family inventory, correctness risks, source map, and completion gates.
 
 ### M4 — Kernel and runtime
+
+**Mandatory closeout gate:** all seven criteria in [Etapa 5 — critérios obrigatórios de saída](ETAPA_5_EXIT_CRITERIA.md) are required. This includes CPU-loop/quantum/trap integration, hardware exception routing, XEX process/module loading with import patching, APC rundown, kernel timing fidelity, differential validation against Canary, and integrated tests/title boot validation. No partial item may be waived.
 - [x] Model threads, scheduling, synchronization, virtual objects, and guest API dispatch foundations.
 - [ ] Add module loading and complete required system-call behavior.
 - [x] Track API coverage and known gaps in `docs/kernel-rust-coverage.md` and `docs/kernel-export-inventory.md`.
