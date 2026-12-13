@@ -22,6 +22,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   export status.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
+- Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
+  retaining ordinals, names and function/variable classifications; all catalog
+  entries remain explicitly unimplemented until a native Rust shim is bound.
 - Thread-safe object/export tables that are independent of the host OS.
 
 ## Current automated tests
@@ -48,7 +51,7 @@ Remaining work includes:
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
   abandoned-object status, IRQL and spin-lock behavior;
 - guest-memory-backed object headers and ABI layouts;
-- kernel module lifecycle and full xboxkrnl/xam export inventories, syscall
+- kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
   stubs, guest import-table patching and guest-to-host call marshalling;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
