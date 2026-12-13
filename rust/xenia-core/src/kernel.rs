@@ -2758,19 +2758,13 @@ fn update_guest_wait_fields(
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
         .values()
-        .find(|binding| {
-            binding.process_id == process_id && binding.thread_id == Some(thread_id)
-        })
+        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
         .copied();
     let Some(binding) = binding else {
         return Ok(());
     };
     let bytes = processes
-        .read_guest_bytes(
-            process_id,
-            binding.address,
-            GUEST_KTHREAD_SIZE,
-        )
+        .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
     let mut thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
     thread.set_wait_result(wait_result);
