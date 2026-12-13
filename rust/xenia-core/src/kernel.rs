@@ -4995,10 +4995,7 @@ mod tests {
             .processes
             .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
             .unwrap();
-        assert_eq!(
-            GuestKThread::decode(&guest_thread).unwrap().priority(),
-            Some(12)
-        );
+        assert_eq!(GuestKThread::decode(&guest_thread).unwrap().priority(), 12);
 
         context.gpr[3] = 0x9000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
