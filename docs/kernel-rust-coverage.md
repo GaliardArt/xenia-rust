@@ -64,9 +64,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeTlsGetValue/KeTlsSetValue. They write guest dispatcher state, enforce process
   and mutant ownership, support wait-any/wait-all over up to 64 objects, handle NT
   relative/absolute timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
-  KeSetEventBoostPriority currently signals without applying a priority boost.
-  Alertable waits/delays, abandoned-mutant release, wait-block array semantics and
-  timer DPC callbacks remain unsupported.
+  Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
+  and restore the caller's original bytes afterward; live per-object wait-list
+  linking remains host-managed. KeSetEventBoostPriority signals without a priority
+  boost. Alertable waits/delays, abandoned-mutant release and timer DPC callbacks
+  remain unsupported.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -101,7 +103,7 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these seventeen dispatcher shims, syscall
+  beyond these twenty-three dispatcher shims, syscall
   stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
