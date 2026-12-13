@@ -25,6 +25,8 @@ pub type ThreadId = u32;
 pub type NtStatus = i32;
 
 const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
+const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
+const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
 #[cfg(target_os = "linux")]
 const DEFAULT_GUEST_TICK_FREQUENCY: u64 = 1_000_000_000;
 #[cfg(windows)]
@@ -1412,6 +1414,46 @@ impl ProcessTable {
             inner.thread_owners.remove(&thread_id);
         }
         Ok(())
+    }
+
+    pub fn map_shared_kernel_memory_at(
+        &self,
+        base: GuestAddress,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), KernelError> {
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
+            .map(base, size, permissions)
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn read_shared_kernel_bytes(
+        &self,
+        address: GuestAddress,
+        size: usize,
+    ) -> Result<Vec<u8>, KernelError> {
+        let shared = self
+            .shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned");
+        Ok(shared
+            .read_bytes(address, size)
+            .map_err(KernelError::AddressSpace)?
+            .to_vec())
+    }
+
+    pub fn write_shared_kernel_bytes(
+        &self,
+        address: GuestAddress,
+        bytes: &[u8],
+    ) -> Result<(), KernelError> {
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
+            .write_bytes(address, bytes)
+            .map_err(KernelError::AddressSpace)
     }
 
     /// Allocates a kernel region visible through every process address space.
