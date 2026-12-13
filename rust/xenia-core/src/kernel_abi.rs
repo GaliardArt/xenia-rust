@@ -625,7 +625,6 @@ impl GuestKTimer {
     }
 }
 
-
 /// Guest KPCR storage. Unknown bytes are retained verbatim across updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestKpcr {
@@ -1766,7 +1765,10 @@ mod kernel_object_abi_tests {
         timer.set_period(250);
         let encoded = timer.encode();
         assert_eq!(encoded.len(), GUEST_KTIMER_SIZE);
-        assert_eq!(&encoded[0x10..0x18], &0x1122_3344_5566_7788u64.to_be_bytes());
+        assert_eq!(
+            &encoded[0x10..0x18],
+            &0x1122_3344_5566_7788u64.to_be_bytes()
+        );
         assert_eq!(&encoded[0x20..0x24], &0x8200_1000u32.to_be_bytes());
         assert_eq!(&encoded[0x24..0x28], &250u32.to_be_bytes());
         let decoded = GuestKTimer::decode(&encoded).unwrap();
