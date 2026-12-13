@@ -1280,8 +1280,8 @@ mod tests {
 #[cfg(test)]
 mod apc_kpcr_abi_tests {
     use super::{
-        GUEST_APC_SIZE, GUEST_KPCR_SIZE, GUEST_KPRCB_SIZE, GuestApc, GuestKpcr, GuestKprcb,
-        GuestListEntry,
+        GUEST_APC_SIZE, GUEST_KPCR_SIZE, GUEST_KPRCB_SIZE, GuestApc, GuestDpc, GuestKpcr,
+        GuestKprcb, GuestListEntry,
     };
 
     #[test]
@@ -1329,9 +1329,40 @@ mod apc_kpcr_abi_tests {
         prcb.set_targeted_ipi_cpus_mask(0x3F);
         prcb.set_ipi_function(0x8200_1000);
         prcb.set_ipi_initiator_prcb(0x8123_7000);
+        prcb.set_dpc_lock(0x1111_2222);
+        prcb.set_queued_dpcs_list_head(GuestListEntry {
+            forward: 0x8123_9000,
+            backward: 0x8123_A000,
+        });
         prcb.set_dpc_active(1);
-        prcb.set_running_idle_thread(0x8123_8000);
+        prcb.set_spin_lock(0x3333_4444);
+        prcb.set_enqueued_threads_list(0x8123_B000);
         prcb.set_ready_thread_mask(0xA5A5_5A5A);
+        prcb.set_unknown_mask(0x5A5A_A5A5);
+        prcb.set_terminating_threads_list(GuestListEntry {
+            forward: 0x8123_C000,
+            backward: 0x8123_D000,
+        });
+        let thread_exit_dpc = GuestDpc {
+            object_type: 19,
+            selected_cpu_number: 1,
+            desired_cpu_number: 2,
+            list_entry: GuestListEntry {
+                forward: 0x8123_E000,
+                backward: 0x8123_F000,
+            },
+            routine: 0x8200_2000,
+            context: 0x8200_3000,
+            argument1: 0x8200_4000,
+            argument2: 0x8200_5000,
+        };
+        prcb.set_thread_exit_dpc(thread_exit_dpc);
+        let switch_dpc = GuestDpc {
+            routine: 0x8200_6000,
+            ..thread_exit_dpc
+        };
+        prcb.set_switch_thread_processor_dpc(switch_dpc);
+        prcb.set_running_idle_thread(0x8123_8000);
 
         let encoded = prcb.encode();
         assert_eq!(encoded.len(), 0x1A8);
@@ -1353,7 +1384,27 @@ mod apc_kpcr_abi_tests {
         assert_eq!(decoded.targeted_ipi_cpus_mask(), 0x3F);
         assert_eq!(decoded.ipi_function(), 0x8200_1000);
         assert_eq!(decoded.ipi_initiator_prcb(), 0x8123_7000);
+        assert_eq!(decoded.dpc_lock(), 0x1111_2222);
+        assert_eq!(
+            decoded.queued_dpcs_list_head().unwrap(),
+            GuestListEntry {
+                forward: 0x8123_9000,
+                backward: 0x8123_A000,
+            }
+        );
         assert_eq!(decoded.dpc_active(), 1);
+        assert_eq!(decoded.spin_lock(), 0x3333_4444);
+        assert_eq!(decoded.enqueued_threads_list(), 0x8123_B000);
+        assert_eq!(decoded.unknown_mask(), 0x5A5A_A5A5);
+        assert_eq!(
+            decoded.terminating_threads_list().unwrap(),
+            GuestListEntry {
+                forward: 0x8123_C000,
+                backward: 0x8123_D000,
+            }
+        );
+        assert_eq!(decoded.thread_exit_dpc().unwrap(), thread_exit_dpc);
+        assert_eq!(decoded.switch_thread_processor_dpc().unwrap(), switch_dpc);
         assert_eq!(decoded.running_idle_thread(), 0x8123_8000);
         assert_eq!(decoded.ready_thread_mask(), 0xA5A5_5A5A);
     }
