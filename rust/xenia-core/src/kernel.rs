@@ -1,7 +1,8 @@
 //! Xbox 360 kernel runtime primitives.
 //!
-//! This module models guest-visible dispatcher objects and kernel export dispatch.
-//! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
+//! This module models guest-visible dispatcher objects, kernel export dispatch,
+//! and bounded PPC thread quanta. The emulator's outer CPU loop still owns quantum
+//! cadence, import resolution and hardware exception entry/return.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
