@@ -1,0 +1,45 @@
+# Xbox 360 Kernel Export Inventory
+
+Reference source: Xenia Canary's ordinal catalogs on the `canary_experimental`
+branch, under `src/xenia/kernel/xboxkrnl/xboxkrnl_table.inc` and
+`src/xenia/kernel/xam/xam_table.inc`.
+
+## Catalog totals
+
+| Module | Exports | Functions | Variables | Export groups |
+|---|---:|---:|---:|---:|
+| `xboxkrnl.exe` | 922 | 887 | 35 | 19 |
+| `xam.xex` | 1,741 | 1,739 | 2 | 20 |
+| **Total** | **2,663** | **2,626** | **37** | **39** |
+
+These are export-table entries, not a count of fully implemented services.
+The Rust catalog in `kernel_exports.rs` preserves each reference ordinal,
+symbol name, and function/variable classification.
+
+## xboxkrnl export groups
+
+Audio, AudioXma, Crypt, Debug, Error, Hal, Hid, Io, IoInfo, Memory, Misc,
+Module, Ob, Rtl, String, Threading, Usbcam, Video, XConfig.
+
+## xam export groups
+
+Avatar, Content, ContentAggregate, ContentDevice, Enum, Info, Input, Locale,
+Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
+
+## Rust resolver status
+
+- Case-insensitive module and symbol lookup is implemented.
+- Name-based and ordinal-based resolution is implemented.
+- The full 2,663-entry reference catalog is loaded into the Rust module registry.
+- Catalog descriptors are explicitly marked `implemented = false`; registration
+  does not imply that an API has a working shim.
+- The separate kernel export call table can dispatch registered Rust handlers,
+  but the guest import-table patcher and PPC syscall bridge are still pending.
+
+## Compatibility boundary
+
+The catalog is a verified symbol inventory and resolver foundation. It is not
+proof that all xboxkrnl/xam APIs are implemented, and it does not enable title
+boot by itself. Each service still needs ABI-specific parameter marshalling,
+guest-memory validation, status behavior, side-effect tests, and integration
+with the PPC execution and process/thread runtime.
