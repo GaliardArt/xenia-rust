@@ -5995,6 +5995,28 @@ mod tests {
     }
 
     #[test]
+    fn interruptible_wait_wakes_when_apc_notification_arrives() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let table = Arc::new(ObjectTable::new());
+        let event = table.create_event(true, false, None).unwrap();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let waiter_table = Arc::clone(&table);
+        let waiter_interrupted = Arc::clone(&interrupted);
+        let waiter = thread::spawn(move || {
+            waiter_table.wait_one_interruptible(event, 1, None, || {
+                waiter_interrupted.load(Ordering::Acquire)
+            })
+        });
+
+        thread::sleep(Duration::from_millis(10));
+        interrupted.store(true, Ordering::Release);
+        table.notify_waiters();
+
+        assert_eq!(waiter.join().unwrap(), Ok(WaitResult::UserApc));
+    }
+
+    #[test]
     fn waits_wake_when_another_host_thread_signals() {
         let table = ObjectTable::new();
         let event = table.create_event(true, false, None).unwrap();
