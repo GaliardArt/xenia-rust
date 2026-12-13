@@ -25,6 +25,7 @@ pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 pub const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
 pub const STATUS_TOO_MANY_POSTS: NtStatus = 0xC000_0047u32 as i32;
+pub const STATUS_MUTANT_NOT_OWNED: NtStatus = 0xC000_0046u32 as i32;
 pub const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as i32;
 pub const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
 
@@ -1959,6 +1960,93 @@ impl KernelRuntime {
         let objects = self.objects.clone();
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
+        let initialize_mutant: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 || arguments[1] > 1 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let mut bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            if bindings.values().any(|binding| {
+                binding.process_id == context.process_id && binding.address == address
+            }) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let initial_owner = (arguments[1] != 0).then_some(context.thread_id);
+            let handle = objects
+                .create_mutant(initial_owner, None)
+                .map_err(kernel_error_status)?;
+            let header = GuestDispatcherHeader {
+                object_type: GuestObjectType::Mutant as u8,
+                signal_state: i32::from(initial_owner.is_none()),
+                ..GuestDispatcherHeader::default()
+            };
+            if processes
+                .write_dispatcher_header(context.process_id, address, header)
+                .is_err()
+            {
+                let _ = objects.close(handle);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            bindings.insert(
+                handle,
+                GuestObjectBinding {
+                    process_id: context.process_id,
+                    address,
+                    thread_id: None,
+                },
+            );
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeMutant".to_owned()),
+            initialize_mutant,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let release_mutant: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 4 || arguments[2] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let (handle, binding) =
+                guest_object_binding_at(&bindings, context.process_id, address)?;
+            let mut header = processes
+                .read_dispatcher_header(binding.process_id, binding.address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let previous_state = objects
+                .signal_state(handle)
+                .map_err(kernel_error_status)?;
+            if !objects
+                .release_mutant(handle, context.thread_id)
+                .map_err(kernel_error_status)?
+            {
+                return Err(STATUS_MUTANT_NOT_OWNED);
+            }
+            header.signal_state = objects
+                .signal_state(handle)
+                .map_err(kernel_error_status)?;
+            processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(previous_state as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeReleaseMutant".to_owned()),
+            release_mutant,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
         let set_event: ContextualKernelCall = Arc::new(move |context, arguments| {
             let address = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             update_guest_event_at(
@@ -3886,6 +3974,85 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_initializes_and_releases_guest_mutants_with_thread_ownership() {
+        let kernel = KernelRuntime::new().unwrap();
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeMutant".to_owned()),
+            )
+            .unwrap();
+        let release = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeReleaseMutant".to_owned()),
+            )
+            .unwrap();
+        assert!(initialize.implemented);
+        assert!(release.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(911, 8, 0x3F))
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(912, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 911, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 911, release.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 912, release.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_MUTANT_NOT_OWNED as u32 as u64);
+        assert_eq!(
+            kernel.objects.signal_state(
+                guest_object_binding_at(&kernel.guest_objects, process, GuestAddress(0xA000))
+                    .unwrap()
+                    .0
+            ),
+            Ok(1)
+        );
     }
 
     #[test]
