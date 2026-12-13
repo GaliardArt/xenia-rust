@@ -442,6 +442,33 @@ impl ObjectTable {
         }
     }
 
+    /// Releases every mutant owned by a terminating thread and marks it abandoned.
+    /// Waiting threads are notified so the next waiter can acquire the mutant.
+    pub fn abandon_mutants_owned_by(&self, thread: ThreadId) -> usize {
+        let (lock, changed) = &*self.inner;
+        let inner = lock.lock().expect("kernel object table poisoned");
+        let mut abandoned_count = 0;
+        for entry in inner.slots.iter().flatten() {
+            let mut object = entry.object.lock().expect("dispatcher object poisoned");
+            if let DispatcherObject::Mutant {
+                owner,
+                recursion,
+                abandoned,
+            } = &mut *object
+                && *owner == Some(thread)
+            {
+                *owner = None;
+                *recursion = 0;
+                *abandoned = true;
+                abandoned_count += 1;
+            }
+        }
+        if abandoned_count != 0 {
+            changed.notify_all();
+        }
+        abandoned_count
+    }
+
     pub fn timer_armed(&self, handle: Handle) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
@@ -1870,6 +1897,7 @@ fn terminate_guest_thread_for_runtime(
         let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
         processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
     }
+    objects.abandon_mutants_owned_by(thread_id);
     scheduler.terminate_thread(thread_id, status)?;
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
@@ -3751,6 +3779,7 @@ impl KernelRuntime {
             guest_threads.push((handle, binding, guest_thread));
         }
         for thread_id in &process.threads {
+            self.objects.abandon_mutants_owned_by(*thread_id);
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
         for (handle, binding, mut guest_thread) in guest_threads {
@@ -6573,6 +6602,24 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod mutant_abandonment_tests {
+    use super::ObjectTable;
+
+    #[test]
+    fn terminating_owner_abandons_mutant_and_wakes_next_owner() {
+        let objects = ObjectTable::new();
+        let mutant = objects.create_mutant(Some(41), None).unwrap();
+
+        assert_eq!(objects.abandon_mutants_owned_by(41), 1);
+        assert_eq!(objects.abandon_mutants_owned_by(41), 0);
+        assert_eq!(objects.release_mutant(mutant, 41), Ok(false));
+        assert_eq!(objects.wait_one(mutant, 42, Some(std::time::Duration::ZERO)), Ok(super::WaitResult::Signaled(0)));
+        assert_eq!(objects.release_mutant(mutant, 42), Ok(true));
+        assert_eq!(objects.signal_state(mutant), Ok(1));
+    }
+}
+
 #[cfg(test)]
 mod wait_many_duplicate_handle_tests {
     use super::{KernelError, ObjectTable, WaitResult};
