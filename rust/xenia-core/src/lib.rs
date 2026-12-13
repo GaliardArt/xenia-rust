@@ -22,7 +22,8 @@ pub use cpu::{
 pub use kernel::{
     GuestProcess, GuestProcessState, GuestScheduler, GuestThread, GuestThreadState, Handle,
     KernelCall, KernelError, KernelExportDescriptor, KernelExportTable, KernelImportSymbol,
-    KernelModuleRegistry, NtStatus, ObjectTable, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    KernelModuleRegistry, KernelRuntime, NtStatus, ObjectTable, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER,
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT,
     STATUS_TOO_MANY_POSTS, ThreadId, WaitResult, XENON_HARDWARE_THREADS,
 };
