@@ -69,8 +69,10 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   contexto nos seis. Ainda falta conectá-lo a um loop de aplicação/front-end
   persistente e validar preempção temporal sob carga real.
 - Exceções: o caminho FP pendente é encaminhado aos vetores FP correspondentes,
-  com teste no quantum. Exceções de armazenamento, alinhamento, programa,
-  interrupção externa e demais causas Xenon continuam incompletas.
+  e falhas de fetch de instrução agora entram no vetor Instruction Storage
+  (0x400), com SRR0 e PC de vetor testados. Exceções de Data Storage,
+  alinhamento, programa, interrupção externa, decrementer e demais causas
+  Xenon continuam incompletas.
 - XEX: o parser do optional header ImportLibraries valida limites, nomes,
   versões e endereços de descritores. O loader mapeia transacionalmente e
   patcha function thunks para o bridge LEV=2. A nova API
@@ -92,5 +94,8 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   expiração é observada tarde. Testes cobrem decaimento e cadence. Ainda faltam
   fidelidade do quantum em tempo real, regras completas de boosts/decay por
   wait reason, transições IRQL e comparação do relógio com referência.
-- Diferencial/boot: não há ainda uma suíte diferencial executada contra Xenia
-  Canary nem evidência reproduzível de inicialização de títulos reais.
+- Diferencial/boot: a fixture XEX sintética agora percorre parsing, mapeamento,
+  criação do processo/thread e execução PPC no entry point através de um
+  quantum do kernel. O teste verifica o resultado do código convidado e o PC
+  salvo. Ainda não há suíte diferencial executada contra Xenia Canary nem
+  evidência reproduzível de inicialização de títulos reais.
