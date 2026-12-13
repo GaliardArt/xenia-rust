@@ -364,7 +364,10 @@ impl GuestDpc {
 
 pub const GUEST_KPCR_SIZE: usize = 0x2D8;
 pub const GUEST_KPCR_TLS_POINTER_OFFSET: usize = 0x00;
+pub const GUEST_KPCR_APC_SOFTWARE_INTERRUPT_OFFSET: usize = 0x09;
+pub const GUEST_KPCR_CURRENT_IRQL_OFFSET: usize = 0x18;
 pub const GUEST_KPCR_PCR_POINTER_OFFSET: usize = 0x30;
+pub const GUEST_KPCR_PRCB_POINTER_OFFSET: usize = 0x2A8;
 pub const GUEST_KPCR_STACK_BASE_OFFSET: usize = 0x70;
 pub const GUEST_KPCR_STACK_END_OFFSET: usize = 0x74;
 pub const GUEST_KPCR_CURRENT_THREAD_OFFSET: usize = 0x100;
@@ -420,6 +423,30 @@ impl GuestKpcr {
 
     pub fn set_tls_pointer(&mut self, value: u32) {
         self.write_u32(GUEST_KPCR_TLS_POINTER_OFFSET, value);
+    }
+
+    pub fn apc_software_interrupt_state(&self) -> u8 {
+        self.bytes[GUEST_KPCR_APC_SOFTWARE_INTERRUPT_OFFSET]
+    }
+
+    pub fn set_apc_software_interrupt_state(&mut self, value: u8) {
+        self.bytes[GUEST_KPCR_APC_SOFTWARE_INTERRUPT_OFFSET] = value;
+    }
+
+    pub fn current_irql(&self) -> u8 {
+        self.bytes[GUEST_KPCR_CURRENT_IRQL_OFFSET]
+    }
+
+    pub fn set_current_irql(&mut self, value: u8) {
+        self.bytes[GUEST_KPCR_CURRENT_IRQL_OFFSET] = value;
+    }
+
+    pub fn prcb_pointer(&self) -> u32 {
+        self.read_u32(GUEST_KPCR_PRCB_POINTER_OFFSET)
+    }
+
+    pub fn set_prcb_pointer(&mut self, value: u32) {
+        self.write_u32(GUEST_KPCR_PRCB_POINTER_OFFSET, value);
     }
 
     pub fn pcr_pointer(&self) -> u64 {
@@ -914,6 +941,9 @@ mod apc_kpcr_abi_tests {
         kpcr.set_stack_end(0x8FFF_0000);
         kpcr.set_current_thread(0x1234_5678);
         kpcr.set_current_cpu(5);
+        kpcr.set_current_irql(2);
+        kpcr.set_apc_software_interrupt_state(1);
+        kpcr.set_prcb_pointer(0x8123_4000);
         kpcr.set_dpc_active(1);
         let decoded = GuestKpcr::decode(&kpcr.encode()).unwrap();
         assert_eq!(decoded.tls_pointer(), 0x1020_3040);
@@ -922,6 +952,9 @@ mod apc_kpcr_abi_tests {
         assert_eq!(decoded.stack_end(), 0x8FFF_0000);
         assert_eq!(decoded.current_thread(), 0x1234_5678);
         assert_eq!(decoded.current_cpu(), 5);
+        assert_eq!(decoded.current_irql(), 2);
+        assert_eq!(decoded.apc_software_interrupt_state(), 1);
+        assert_eq!(decoded.prcb_pointer(), 0x8123_4000);
         assert_eq!(decoded.dpc_active(), 1);
         assert_eq!(decoded.encode()[0x40], 0x3C);
     }
