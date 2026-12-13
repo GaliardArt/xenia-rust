@@ -159,8 +159,8 @@ Remaining work includes:
   structures;
 - full NT/Xbox dispatcher semantics and live guest wait-list linking; STATUS_ALERTED
   and thread-termination wait interruption, kernel-APC continuation inside waits,
-  wait-reason fidelity, abandoned-object status, IRQL semantics beyond basic
-  per-thread raise/lower/DPC-level handling, and spin-lock behavior;
+  wait-reason fidelity, IRQL semantics beyond basic per-thread raise/lower/DPC-level
+  handling, and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
@@ -175,11 +175,13 @@ Remaining work includes:
 ## Compatibility boundary
 
 The wait dispatcher is a deterministic host-side model. Guest PPC register snapshots,
-one-instruction syscall stepping and APC/DPC callback delivery at guest
-instruction boundaries are connected, but the outer CPU loop still owns
-scheduling/context-switch cadence and hardware exception entry/return. Timer precision is bounded by the host condition-variable
-scheduler. No claim of Xbox 360 game compatibility is made by these primitives
-alone.
+one-instruction syscall stepping, bounded schedule/restore/step/yield quanta and
+APC/DPC callback delivery at guest instruction boundaries are connected. The
+emulator's outer CPU loop must still invoke the quantum API with the correct
+process-memory provider and syscall resolver; hardware exception entry/return
+remains outside this kernel runtime. Timer precision is bounded by the host
+condition-variable scheduler. No claim of Xbox 360 game compatibility is made by
+these primitives alone.
 
 ## Acceptance gate for the full kernel stage
 
