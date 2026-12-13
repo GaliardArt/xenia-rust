@@ -3708,8 +3708,7 @@ impl KernelClock {
     }
 
     fn scale_guest_millis(&self, milliseconds: u32) -> u32 {
-        ((milliseconds as u128)
-            .saturating_mul(self.time_scale_numerator as u128)
+        ((milliseconds as u128).saturating_mul(self.time_scale_numerator as u128)
             / self.time_scale_denominator as u128)
             .min(u32::MAX as u128) as u32
     }
@@ -4878,8 +4877,12 @@ impl KernelRuntime {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let address = arguments[0] as u32;
-            let timeout =
-                nt_timeout_from_guest(&processes, &wait_single_clock, context.process_id, arguments[4] as u32)?;
+            let timeout = nt_timeout_from_guest(
+                &processes,
+                &wait_single_clock,
+                context.process_id,
+                arguments[4] as u32,
+            )?;
             match wait_guest_object_at(
                 GuestWaitContext {
                     objects: &objects,
@@ -4938,8 +4941,12 @@ impl KernelRuntime {
             if arguments[4] > 1 || arguments[5] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let timeout =
-                nt_timeout_from_guest(&processes, &wait_multiple_clock, context.process_id, arguments[6] as u32)?;
+            let timeout = nt_timeout_from_guest(
+                &processes,
+                &wait_multiple_clock,
+                context.process_id,
+                arguments[6] as u32,
+            )?;
             let bytes = processes
                 .read_guest_bytes(context.process_id, array_address, count * 4)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -5013,9 +5020,13 @@ impl KernelRuntime {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let timeout =
-                nt_timeout_from_guest(&processes, &delay_clock, context.process_id, arguments[2] as u32)?
-                    .ok_or(STATUS_INVALID_PARAMETER)?;
+            let timeout = nt_timeout_from_guest(
+                &processes,
+                &delay_clock,
+                context.process_id,
+                arguments[2] as u32,
+            )?
+            .ok_or(STATUS_INVALID_PARAMETER)?;
             match delay_guest_thread(
                 GuestWaitContext {
                     objects: &objects,
@@ -5127,9 +5138,13 @@ impl KernelRuntime {
             }
             let address = GuestAddress(arguments[0] as u32);
             let due_time_pointer = GuestAddress(arguments[1] as u32);
-            let due_after =
-                nt_timeout_from_guest(&processes, &timer_clock, context.process_id, due_time_pointer.0)?
-                    .ok_or(STATUS_INVALID_PARAMETER)?;
+            let due_after = nt_timeout_from_guest(
+                &processes,
+                &timer_clock,
+                context.process_id,
+                due_time_pointer.0,
+            )?
+            .ok_or(STATUS_INVALID_PARAMETER)?;
             let due_time_bytes = processes
                 .read_guest_bytes(context.process_id, due_time_pointer, 8)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -11136,7 +11151,6 @@ mod tests {
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         assert!(context.gpr[3] > first);
     }
-
 
     #[test]
     fn guest_clock_scalar_scales_relative_absolute_and_periodic_timeouts() {
