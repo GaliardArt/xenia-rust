@@ -7961,9 +7961,11 @@ mod tests {
 
         assert_eq!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::InstructionStorage {
-                instruction_pc: 0x1000
-            }))
+            Err(PpcError::PendingException(
+                PpcException::InstructionStorage {
+                    instruction_pc: 0x1000
+                }
+            ))
         );
     }
 
