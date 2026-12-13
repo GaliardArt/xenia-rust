@@ -8160,6 +8160,15 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                crate::kernel_abi::GUEST_KPCR_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
         let thread_id = 91;
         kernel
             .create_thread_at(
@@ -8193,6 +8202,74 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn attached_kpcr_tracks_thread_irql_and_binds_r13() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .attach_thread_kpcr(
+                process_id,
+                thread_id,
+                GuestAddress(0x8000),
+                GuestAddress(0xB000),
+            )
+            .unwrap();
+        let kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr.pcr_pointer(), 0xB000);
+        assert_eq!(kpcr.prcb_pointer(), 0xB100);
+        assert_eq!(kpcr.current_thread(), 0x8000);
+        assert_eq!(kpcr.current_irql(), 0);
+        assert_eq!(kpcr.dpc_active(), 0);
+
+        let mut interpreter = PpcInterpreter::default();
+        kernel
+            .restore_thread_context(&mut interpreter, thread_id)
+            .unwrap();
+        assert_eq!(interpreter.state.gpr[13], 0xB000);
+
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[2]),
+            0
+        );
+        let raised = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raised.current_irql(), 2);
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfLowerIrql", &[0]),
+            0
+        );
+        let lowered = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lowered.current_irql(), 0);
     }
 
     #[test]
