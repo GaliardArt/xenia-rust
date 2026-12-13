@@ -684,6 +684,35 @@ impl KernelModuleRegistry {
         Ok(())
     }
 
+    pub fn set_implemented(
+        &self,
+        module_name: &str,
+        symbol: &KernelImportSymbol,
+        implemented: bool,
+    ) -> Result<KernelExportDescriptor, KernelError> {
+        let mut modules = self
+            .modules
+            .write()
+            .expect("kernel module registry poisoned");
+        let module = modules
+            .get_mut(&module_name.trim().to_ascii_lowercase())
+            .ok_or(KernelError::ModuleNotFound)?;
+        let name = match symbol {
+            KernelImportSymbol::Name(name) => name.to_ascii_lowercase(),
+            KernelImportSymbol::Ordinal(ordinal) => module
+                .names_by_ordinal
+                .get(ordinal)
+                .cloned()
+                .ok_or(KernelError::ExportNotFound)?,
+        };
+        let export = module
+            .exports_by_name
+            .get_mut(&name)
+            .ok_or(KernelError::ExportNotFound)?;
+        export.implemented = implemented;
+        Ok(export.clone())
+    }
+
     pub fn resolve(
         &self,
         module_name: &str,
@@ -1216,6 +1245,23 @@ impl KernelExportTable {
         Ok(())
     }
 
+    /// Binds a function export from the canonical module registry to a Rust
+    /// shim and marks that symbol as implemented.
+    pub fn bind_export(
+        &self,
+        registry: &KernelModuleRegistry,
+        module_name: &str,
+        symbol: &KernelImportSymbol,
+        call: KernelCall,
+    ) -> Result<KernelExportDescriptor, KernelError> {
+        let descriptor = registry.resolve(module_name, symbol)?;
+        if descriptor.kind != KernelExportKind::Function {
+            return Err(KernelError::ObjectTypeMismatch);
+        }
+        self.register_syscall(descriptor.syscall_id, call)?;
+        registry.set_implemented(module_name, symbol, true)
+    }
+
     pub fn dispatch_syscall(&self, syscall_id: u32, arguments: &[u64]) -> Result<u64, NtStatus> {
         let call = self
             .syscalls
@@ -1620,6 +1666,48 @@ mod tests {
         assert_eq!(
             scheduler.schedule_next(6),
             Err(KernelError::InvalidParameter)
+        );
+    }
+
+    #[test]
+    fn canonical_exports_bind_to_syscalls_and_update_implementation_state() {
+        let registry = KernelModuleRegistry::new();
+        registry.register_reference_catalog().unwrap();
+        let symbol = KernelImportSymbol::Name("KeSetEvent".to_owned());
+        let descriptor = registry.resolve("xboxkrnl.exe", &symbol).unwrap();
+        assert!(!descriptor.implemented);
+
+        let exports = KernelExportTable::default();
+        let bound = exports
+            .bind_export(
+                &registry,
+                "xboxkrnl.exe",
+                &symbol,
+                Arc::new(|args| Ok(args.first().copied().unwrap_or_default() + 1)),
+            )
+            .unwrap();
+        assert!(bound.implemented);
+        assert_eq!(exports.dispatch_syscall(descriptor.syscall_id, &[41]), Ok(42));
+        assert!(registry.resolve("xboxkrnl.exe", &symbol).unwrap().implemented);
+    }
+
+    #[test]
+    fn export_binding_rejects_variable_symbols() {
+        let registry = KernelModuleRegistry::new();
+        registry.register_reference_catalog().unwrap();
+        let variable = XBOXKRNL_EXPORTS
+            .iter()
+            .find(|export| export.kind == KernelExportKind::Variable)
+            .unwrap();
+        let exports = KernelExportTable::default();
+        assert_eq!(
+            exports.bind_export(
+                &registry,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Ordinal(variable.ordinal),
+                Arc::new(|_| Ok(0)),
+            ),
+            Err(KernelError::ObjectTypeMismatch)
         );
     }
 
