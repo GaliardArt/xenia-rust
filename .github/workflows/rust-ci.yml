@@ -39,6 +39,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+
       - name: Run workspace tests
         run: cargo test --workspace --all-targets
 
