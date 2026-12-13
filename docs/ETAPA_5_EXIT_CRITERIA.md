@@ -75,13 +75,15 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   Xenon continuam incompletas.
 - XEX: o parser do optional header ImportLibraries valida limites, nomes,
   versões e endereços de descritores. O loader mapeia transacionalmente e
-  patcha function thunks para o bridge LEV=2. A nova API
+  patcha function thunks para o bridge LEV=2. Imports de variáveis agora
+  exigem um endereço guest registrado para o ordinal e recebem esse endereço;
+  imports sem backing registrado falham sem commitar o mapeamento. A nova API
   load_xex_process_from_bytes conecta parsing, processo, imagem, stack,
-  KTHREAD, KPCR e thread inicial Ready; teste confirma o processo Running e
-  entry point executável. Imports de variáveis ainda recebem sentinelas e a
-  associação thunk/syscall ainda não é persistida como tabela do processo.
-  Também falta validar layout/relocação em XEXs reais. Criptografia, LZX e
-  delta continuam explicitamente fora do perfil suportado.
+  KTHREAD, KPCR e thread inicial Ready. Testes cobrem bootstrap e execução PPC
+  no entry point sintético. Ainda faltam registrar/backear as variáveis
+  canônicas do kernel, persistir a tabela thunk/syscall por processo e validar
+  layout/relocação em XEXs reais. Criptografia, LZX e delta continuam
+  explicitamente fora do perfil suportado.
 - APC: a terminação via trap PPC ExTerminateThread agora é adiada enquanto
   existirem APCs pendentes. Cada APC é removido da fila e desmarcado antes da
   execução da rundown routine como callback PPC; a thread só é finalizada após
