@@ -719,6 +719,7 @@ impl GuestThread {
     }
     pub fn terminate(&mut self, status: NtStatus) {
         self.state = GuestThreadState::Terminated;
+        self.suspend_count = 0;
         self.exit_status = Some(status);
     }
 }
@@ -3095,7 +3096,9 @@ impl KernelRuntime {
             let thread_id = binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
             preflight_guest_thread_state_for(&processes, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
-            let previous = scheduler.suspend_thread(thread_id).map_err(kernel_error_status)?;
+            let previous = scheduler
+                .suspend_thread(thread_id)
+                .map_err(kernel_error_status)?;
             sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
             Ok(previous as u64)
@@ -3116,7 +3119,9 @@ impl KernelRuntime {
             let thread_id = binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
             preflight_guest_thread_state_for(&processes, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
-            scheduler.resume_thread(thread_id).map_err(kernel_error_status)?;
+            scheduler
+                .resume_thread(thread_id)
+                .map_err(kernel_error_status)?;
             sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
             Ok(STATUS_SUCCESS as u32 as u64)
