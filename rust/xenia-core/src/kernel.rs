@@ -1406,11 +1406,7 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
-    pub fn unmap_memory(
-        &self,
-        process_id: u32,
-        base: GuestAddress,
-    ) -> Result<(), KernelError> {
+    pub fn unmap_memory(&self, process_id: u32, base: GuestAddress) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("process table poisoned");
         let process = inner
             .processes
@@ -7533,9 +7529,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(base, GuestAddress(0x10000));
-        processes
-            .write_memory(process, base, 0x1234_5678)
-            .unwrap();
+        processes.write_memory(process, base, 0x1234_5678).unwrap();
         processes
             .protect_memory(process, base, MemoryPermissions::READ_ONLY)
             .unwrap();
