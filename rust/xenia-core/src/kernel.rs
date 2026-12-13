@@ -7351,11 +7351,11 @@ mod apc_dpc_queue_tests {
             scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address,
             0xA000
         );
-        assert_eq!(scheduler.remove_dpc(0x8000), Ok(false));
         assert_eq!(
             scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address,
             0x8000
         );
+        assert_eq!(scheduler.remove_dpc(0x8000), Ok(false));
         assert_eq!(scheduler.pending_dpc_count(2), Ok(0));
     }
 
