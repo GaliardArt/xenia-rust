@@ -10355,7 +10355,7 @@ mod tests {
             i32::MIN as u32
         );
         assert_ne!(cpu.state.vscr & (1 << 31), 0);
-    } 
+    }
     #[test]
     fn vmx128_float_minmax_preserves_nan_precedence_signed_zero_and_vscr_nj() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
@@ -10398,5 +10398,4 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[1][12..16], &[0, 0, 0, 0]);
     }
-
 }
