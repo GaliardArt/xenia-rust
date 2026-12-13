@@ -3724,18 +3724,19 @@ impl KernelRuntime {
             } else {
                 PAGE_READWRITE
             };
+            let allocation_protection = if !region.allocation_permissions.read
+                && !region.allocation_permissions.write
+            {
+                PAGE_NOACCESS
+            } else if region.allocation_permissions.read && !region.allocation_permissions.write {
+                PAGE_READONLY
+            } else {
+                PAGE_READWRITE
+            };
             let fields = [
                 region.base.0,
                 region.base.0,
-                if !region.allocation_permissions.read && !region.allocation_permissions.write {
-                    PAGE_NOACCESS
-                } else if region.allocation_permissions.read
-                    && !region.allocation_permissions.write
-                {
-                    PAGE_READONLY
-                } else {
-                    PAGE_READWRITE
-                },
+                allocation_protection,
                 region.size as u32,
                 MEM_COMMIT,
                 protection,
