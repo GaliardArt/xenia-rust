@@ -164,13 +164,13 @@ The kernel module contains focused tests for:
 - X_KPCR/X_KPRCB size, embedded offset, big-endian scheduler/IPI field codecs and opaque-byte preservation;
 - X_KSEMAPHORE/X_KMUTANT/X_KTIMER size, field offsets, list initialization and guest-memory lifecycle writeback;
 - manual and auto-reset event semantics;
-- semaphore count and maximum handling;
-- recursive mutant ownership;
+- semaphore count and maximum handling plus guest X_KSEMAPHORE limit writeback;
+- recursive mutant ownership, guest owner-pointer synchronization, abandonment on thread termination and abandoned-wait acquisition;
 - handle generation and stale handles;
 - named object lookup/close;
 - wait-all atomic consumption;
 - waking a blocked waiter from another host thread;
-- timer expiration and auto-reset;
+- timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback and timer-DPC processor affinity;
 - guest-thread lifecycle validation;
 - kernel export registration and dispatch.
 
