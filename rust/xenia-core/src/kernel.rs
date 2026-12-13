@@ -3745,6 +3745,72 @@ impl KernelRuntime {
         )?;
 
         let bindings = self.guest_objects.clone();
+        let processes = self.processes.clone();
+        let enter_critical_region: ContextualKernelCall = Arc::new(move |context, _| {
+            let address = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id
+                        && binding.thread_id == Some(context.thread_id)
+                })
+                .map(|binding| binding.address)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            let bytes = processes
+                .read_guest_bytes(context.process_id, address, GUEST_KTHREAD_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_thread =
+                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            guest_thread.set_apc_disable_count(
+                guest_thread.apc_disable_count().saturating_sub(1),
+            );
+            processes
+                .write_guest_bytes(context.process_id, address, &guest_thread.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeEnterCriticalRegion".to_owned()),
+            enter_critical_region,
+        )?;
+
+        let bindings = self.guest_objects.clone();
+        let processes = self.processes.clone();
+        let leave_critical_region: ContextualKernelCall = Arc::new(move |context, _| {
+            let address = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id
+                        && binding.thread_id == Some(context.thread_id)
+                })
+                .map(|binding| binding.address)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            let bytes = processes
+                .read_guest_bytes(context.process_id, address, GUEST_KTHREAD_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_thread =
+                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            guest_thread.set_apc_disable_count(
+                guest_thread.apc_disable_count().saturating_add(1),
+            );
+            processes
+                .write_guest_bytes(context.process_id, address, &guest_thread.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeLeaveCriticalRegion".to_owned()),
+            leave_critical_region,
+        )?;
+
+        let bindings = self.guest_objects.clone();
         let scheduler = self.scheduler.clone();
         let processes = self.processes.clone();
         let set_affinity: ContextualKernelCall = Arc::new(move |context, arguments| {
