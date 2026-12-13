@@ -3682,7 +3682,10 @@ impl KernelClock {
     }
 
     fn interrupt_time_ticks(&self) -> u64 {
-        (self.boot_instant.elapsed().as_nanos()
+        (self
+            .boot_instant
+            .elapsed()
+            .as_nanos()
             .saturating_mul(self.tick_frequency as u128)
             / 1_000_000_000)
             .min(u64::MAX as u128) as u64
@@ -11081,7 +11084,6 @@ mod tests {
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         assert!(context.gpr[3] > first);
     }
-
 
     #[test]
     fn kernel_clock_uses_configured_guest_tick_frequency_for_all_tick_queries() {
