@@ -921,7 +921,6 @@ mod apc_kpcr_abi_tests {
             normal_context: 0x5060_7080,
             argument1: 0x90A0_B0C0,
             argument2: 0xD0E0_F000,
-            ..GuestApc::default()
         };
         let encoded = apc.encode();
         assert_eq!(encoded.len(), GUEST_APC_SIZE);
