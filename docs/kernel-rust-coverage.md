@@ -18,8 +18,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   selection, affinity, preemption/yield, suspend/resume and termination.
 - Per-title process table with independent guest address spaces, process
   lifecycle, and exclusive thread-to-process ownership.
-- Named kernel-export registry with argument forwarding and explicit unsupported
-  export status.
+- Named kernel-export registry and syscall-ID dispatch table with argument
+  forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
