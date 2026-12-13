@@ -102,7 +102,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
   KeInitializeMutant/KeReleaseMutant, KeInitializeTimerEx/KeSetTimerEx/KeSetTimer/
   KeCancelTimer, KeQuerySystemTime/KeQueryInterruptTime/
-  KeQueryPerformanceFrequency/KeStallExecutionProcessor,
+  KeQueryPerformanceFrequency/KeStallExecutionProcessor/NtYieldExecution,
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
   KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetPriorityThread/
