@@ -11816,17 +11816,20 @@ mod guest_apc_dpc_export_tests {
 
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
+        let scheduled_kpcr_address =
+            GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
+        assert_ne!(scheduled_kpcr_address, GuestAddress(0xB000));
         let mut interpreter = PpcInterpreter::default();
         kernel
             .restore_thread_context(&mut interpreter, thread_id)
             .unwrap();
-        assert_eq!(interpreter.state.gpr[13], 0xB000);
+        assert_eq!(interpreter.state.gpr[13], scheduled_kpcr_address.0 as u64);
         let scheduled_kpcr = GuestKpcr::decode(
             &kernel
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    scheduled_kpcr_address,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
@@ -11851,7 +11854,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    scheduled_kpcr_address,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
@@ -11867,7 +11870,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    scheduled_kpcr_address,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
