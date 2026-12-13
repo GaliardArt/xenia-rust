@@ -5,7 +5,8 @@
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::kernel_abi::{
-    GuestDispatcherHeader, GuestObjectHeader, GuestObjectType, KernelAbiError,
+    GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestObjectHeader, GuestObjectType,
+    KernelAbiError, GUEST_KTHREAD_SIZE,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
@@ -982,6 +983,41 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    pub fn read_guest_bytes(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        size: usize,
+    ) -> Result<Vec<u8>, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        Ok(process
+            .address_space
+            .read_bytes(address, size)
+            .map_err(KernelError::AddressSpace)?
+            .to_vec())
+    }
+
+    pub fn write_guest_bytes(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        bytes: &[u8],
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .write_bytes(address, bytes)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn read_dispatcher_header(
         &self,
         process_id: u32,
@@ -1745,20 +1781,32 @@ impl KernelRuntime {
         thread: GuestThread,
     ) -> Result<Handle, KernelError> {
         let thread_id = thread.id;
-        let header = GuestDispatcherHeader {
+        let mut guest_thread = GuestKThread::default();
+        guest_thread.set_dispatcher_header(GuestDispatcherHeader {
             object_type: GuestObjectType::Thread as u8,
             signal_state: 0,
             ..GuestDispatcherHeader::default()
-        };
+        });
+        guest_thread.set_stack_base(
+            thread
+                .stack_base
+                .checked_add(thread.stack_size)
+                .ok_or(KernelError::InvalidParameter)?,
+        );
+        guest_thread.set_stack_limit(thread.stack_base);
+        guest_thread.set_thread_state(GuestKThreadState::Initialized);
+        guest_thread.set_priority(thread.priority as u8);
+        guest_thread.set_thread_id(thread.id);
+        guest_thread.set_start_address(thread.start_address);
         self.processes
-            .write_dispatcher_header(process_id, address, header)?;
+            .write_guest_bytes(process_id, address, &guest_thread.encode())?;
         let handle = self.objects.create_thread_object(false, None)?;
         if let Err(error) = self.create_thread(process_id, thread) {
             let _ = self.objects.close(handle);
-            let _ = self.processes.write_dispatcher_header(
+            let _ = self.processes.write_guest_bytes(
                 process_id,
                 address,
-                GuestDispatcherHeader::default(),
+                &GuestKThread::default().encode(),
             );
             return Err(error);
         }
@@ -1783,16 +1831,26 @@ impl KernelRuntime {
     ) -> Result<(), KernelError> {
         let binding = self.guest_object_binding(handle)?;
         let thread_id = binding.thread_id.ok_or(KernelError::ObjectTypeMismatch)?;
-        let mut header = self
-            .processes
-            .read_dispatcher_header(binding.process_id, binding.address)?;
+        let bytes = self.processes.read_guest_bytes(
+            binding.process_id,
+            binding.address,
+            GUEST_KTHREAD_SIZE,
+        )?;
+        let mut guest_thread = GuestKThread::decode(&bytes)?;
         self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+            .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
         self.terminate_thread(thread_id, status)?;
         self.objects.terminate_thread_object(handle)?;
+        guest_thread.set_thread_state(GuestKThreadState::Terminated);
+        guest_thread.set_exit_status(status);
+        let mut header = guest_thread.dispatcher_header()?;
         header.signal_state = 1;
-        self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)
+        guest_thread.set_dispatcher_header(header);
+        self.processes.write_guest_bytes(
+            binding.process_id,
+            binding.address,
+            &guest_thread.encode(),
+        )
     }
 
     pub fn make_thread_ready(&self, thread_id: ThreadId) -> Result<(), KernelError> {
@@ -1848,23 +1906,33 @@ impl KernelRuntime {
                     .map(|_| (*handle, *binding))
             })
             .collect::<Vec<_>>();
-        let mut guest_headers = Vec::with_capacity(bindings.len());
+        let mut guest_threads = Vec::with_capacity(bindings.len());
         for (handle, binding) in bindings {
-            let header = self
-                .processes
-                .read_dispatcher_header(binding.process_id, binding.address)?;
+            let bytes = self.processes.read_guest_bytes(
+                binding.process_id,
+                binding.address,
+                GUEST_KTHREAD_SIZE,
+            )?;
+            let guest_thread = GuestKThread::decode(&bytes)?;
             self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)?;
-            guest_headers.push((handle, binding, header));
+                .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
+            guest_threads.push((handle, binding, guest_thread));
         }
         for thread_id in &process.threads {
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
-        for (handle, binding, mut header) in guest_headers {
+        for (handle, binding, mut guest_thread) in guest_threads {
             self.objects.terminate_thread_object(handle)?;
+            guest_thread.set_thread_state(GuestKThreadState::Terminated);
+            guest_thread.set_exit_status(status);
+            let mut header = guest_thread.dispatcher_header()?;
             header.signal_state = 1;
-            self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)?;
+            guest_thread.set_dispatcher_header(header);
+            self.processes.write_guest_bytes(
+                binding.process_id,
+                binding.address,
+                &guest_thread.encode(),
+            )?;
         }
         self.processes.terminate_process(process_id, status)
     }
@@ -1898,7 +1966,7 @@ mod tests {
             .map_memory(
                 process,
                 GuestAddress(0x8000),
-                0x100,
+                GUEST_KTHREAD_SIZE,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
@@ -1906,6 +1974,18 @@ mod tests {
         let handle = kernel
             .create_thread_at(process, GuestAddress(0x8000), thread)
             .unwrap();
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.thread_id(), 91);
+        assert_eq!(guest_thread.start_address(), 0x8200_1000);
+        assert_eq!(guest_thread.stack_limit(), 0x30000);
+        assert_eq!(guest_thread.stack_base(), 0x34000);
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Initialized));
         assert_eq!(
             kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
             Ok(WaitResult::Timeout)
@@ -1925,6 +2005,15 @@ mod tests {
                 .signal_state,
             1
         );
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(guest_thread.exit_status(), STATUS_SUCCESS);
     }
 
     #[test]
@@ -2139,7 +2228,7 @@ mod tests {
             .map_memory(
                 process,
                 GuestAddress(0x9000),
-                0x100,
+                GUEST_KTHREAD_SIZE,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
@@ -2148,6 +2237,15 @@ mod tests {
             .create_thread_at(process, GuestAddress(0x9000), thread)
             .unwrap();
         kernel.terminate_process(process, STATUS_SUCCESS).unwrap();
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(guest_thread.exit_status(), STATUS_SUCCESS);
         assert_eq!(
             kernel.wait_guest_object(handle, 2, Some(Duration::ZERO)),
             Ok(WaitResult::Signaled(0))
