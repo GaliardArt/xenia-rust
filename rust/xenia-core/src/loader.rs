@@ -775,4 +775,58 @@ mod tests {
             Err(XexLoadError::UnsupportedCompression(2))
         );
     }
+    #[test]
+    fn maps_and_patches_kernel_function_import_thunks_transactionally() {
+        use crate::imports::{XexImportLibrary, XexImportTable};
+        use crate::kernel::{
+            KernelExportDescriptor, KernelExportKind, KernelModuleRegistry,
+        };
+
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&0x0100_0001_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100],
+            }],
+        });
+
+        let registry = KernelModuleRegistry::new();
+        registry.register_module("xboxkrnl.exe").unwrap();
+        registry
+            .register_export(
+                "xboxkrnl.exe",
+                KernelExportDescriptor {
+                    name: "DbgBreakPoint".to_owned(),
+                    ordinal: 1,
+                    kind: KernelExportKind::Function,
+                    syscall_id: 0x0001_0001,
+                    implemented: true,
+                },
+            )
+            .unwrap();
+
+        let mut memory = GuestAddressSpace::new();
+        let resolved = loaded
+            .map_and_resolve_into(&mut memory, &registry)
+            .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].library_name, "xboxkrnl.exe");
+        assert_eq!(resolved[0].ordinal, 1);
+        assert_eq!(resolved[0].record_address, 0x8200_0100);
+        assert_eq!(resolved[0].syscall_id, 0x0001_0001);
+        assert!(resolved[0].implemented);
+        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0100)), Ok(0x4400_0042));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0104)), Ok(0x4E80_0020));
+        assert_eq!(
+            memory.query_region(GuestAddress(0x8200_0100)).unwrap().permissions,
+            MemoryPermissions::READ_EXECUTE
+        );
+    }
+
 }
