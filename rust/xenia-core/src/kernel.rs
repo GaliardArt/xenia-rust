@@ -2279,11 +2279,10 @@ impl KernelRuntime {
             initialize_timer.clone(),
         )?;
         let initialize_timer_legacy = initialize_timer;
-        let initialize_timer_legacy: ContextualKernelCall =
-            Arc::new(move |context, arguments| {
-                let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
-                initialize_timer_legacy(context, &[address, 0])
-            });
+        let initialize_timer_legacy: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+            initialize_timer_legacy(context, &[address, 0])
+        });
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -2332,10 +2331,7 @@ impl KernelRuntime {
             if arguments.len() < 3 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            set_timer_legacy(
-                context,
-                &[arguments[0], arguments[1], 0, arguments[2]],
-            )
+            set_timer_legacy(context, &[arguments[0], arguments[1], 0, arguments[2]])
         });
         self.exports.bind_contextual_export(
             &self.modules,
