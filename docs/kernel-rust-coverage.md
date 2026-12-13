@@ -32,6 +32,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
   processes, thread ownership and the Xenon scheduler; thread/process termination
   is propagated across those subsystems.
+- PPC syscall register-window bridge that forwards guest r3-r10 to a bound
+  syscall and writes the 64-bit result or zero-extended NTSTATUS to r3. This is
+  the register-only bridge; stack argument decoding is not yet implemented.
+- Process termination prevalidates scheduler membership and guest KTHREAD write
+  access before mutating thread states, preventing partial termination when the
+  process table contains a stale thread entry.
 - Guest-backed event, semaphore, mutant, timer and thread objects, with wait
   consumption, termination signaling and close keeping X_DISPATCH_HEADER state
   synchronized with dispatcher state.
@@ -71,7 +77,8 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
-  stubs, guest import-table patching and guest-to-host call marshalling;
+  stubs, guest import-table patching, PPC `sc` trap dispatch, and complete
+  guest-to-host call marshalling (including typed stack-passed arguments);
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
