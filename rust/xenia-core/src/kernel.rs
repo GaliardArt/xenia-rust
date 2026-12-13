@@ -6,7 +6,7 @@
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::cpu::PpcState;
 use crate::kernel_abi::{
-    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestDispatcherHeader, GuestKThread,
+    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestKThread,
     GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader, GuestObjectType,
     KernelAbiError,
 };
@@ -1237,7 +1237,6 @@ pub struct KernelDpc {
     pub context: u32,
     pub argument1: u32,
     pub argument2: u32,
-    sequence: u64,
 }
 
 #[derive(Default)]
@@ -1246,7 +1245,6 @@ struct SchedulerInner {
     running: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
     apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
     dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
-    next_dpc_sequence: u64,
 }
 
 /// Deterministic cooperative scheduler model for the six Xenon hardware
@@ -1352,8 +1350,6 @@ impl GuestScheduler {
         }) {
             return Ok(false);
         }
-        dpc.sequence = inner.next_dpc_sequence;
-        inner.next_dpc_sequence = inner.next_dpc_sequence.wrapping_add(1);
         let queue = &mut inner.dpc_queues[dpc.target_cpu as usize];
         let position = queue
             .iter()
@@ -7009,7 +7005,6 @@ mod apc_dpc_queue_tests {
             context: 0,
             argument1: 0,
             argument2: 0,
-            sequence: 0,
         };
         assert_eq!(scheduler.insert_dpc(dpc(0x8000, 0)), Ok(true));
         assert_eq!(scheduler.insert_dpc(dpc(0x9000, 2)), Ok(true));
