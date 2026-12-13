@@ -11819,7 +11819,7 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(attached_thread.prcb_pointer_copy(), 0xB100);
 
         kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
+        assert_eq!(kernel.schedule_next(3).unwrap(), Some(thread_id));
         let scheduled_kpcr_address =
             GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_ne!(scheduled_kpcr_address, GuestAddress(0xB000));
@@ -12672,7 +12672,7 @@ mod guest_apc_dpc_export_tests {
     fn queued_dpc_executes_guest_callback_and_restores_interrupted_context() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(2).unwrap(), Some(thread_id));
+        assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
         let kpcr_address =
             GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_eq!(
