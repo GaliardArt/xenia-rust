@@ -787,7 +787,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn runtime_process_loader_resolves_and_patches_kernel_import_thunks() {
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
