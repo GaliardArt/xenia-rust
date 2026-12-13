@@ -8758,10 +8758,11 @@ impl KernelRuntime {
             }
         }
 
-        let mut tracked_memory = FaultTrackingMemory::new(memory);
-        let step_result = interpreter.step(&mut tracked_memory);
-        let memory_fault = tracked_memory.fault();
-        drop(tracked_memory);
+        let (step_result, memory_fault) = {
+            let mut tracked_memory = FaultTrackingMemory::new(memory);
+            let step_result = interpreter.step(&mut tracked_memory);
+            (step_result, tracked_memory.fault())
+        };
         match step_result {
             Ok(()) => self
                 .scheduler
