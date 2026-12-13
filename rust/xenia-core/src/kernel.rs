@@ -6478,7 +6478,9 @@ impl KernelRuntime {
         ) {
             Ok(address) => address,
             Err(error) => {
-                let _ = self.processes.terminate_process(process_id, STATUS_NO_MEMORY);
+                let _ = self
+                    .processes
+                    .terminate_process(process_id, STATUS_NO_MEMORY);
                 return Err(XexLoadError::Kernel(error));
             }
         };
