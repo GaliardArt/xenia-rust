@@ -3623,54 +3623,6 @@ impl KernelRuntime {
             query_system_time,
         )?;
 
-        let bindings = self.guest_objects.clone();
-        let get_current_thread: ContextualKernelCall = Arc::new(move |context, _| {
-            let address = bindings
-                .lock()
-                .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .values()
-                .find(|binding| {
-                    binding.process_id == context.process_id
-                        && binding.thread_id == Some(context.thread_id)
-                })
-                .map(|binding| binding.address.0)
-                .ok_or(STATUS_INVALID_HANDLE)?;
-            Ok(address as u64)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("KeGetCurrentThread".to_owned()),
-            get_current_thread,
-        )?;
-
-        let irql_by_thread = self.irql_by_thread.clone();
-        let get_current_irql: ContextualKernelCall = Arc::new(move |context, _| {
-            Ok(irql_by_thread
-                .lock()
-                .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .get(&context.thread_id)
-                .copied()
-                .unwrap_or(0) as u64)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("KeGetCurrentIrql".to_owned()),
-            get_current_irql,
-        )?;
-
-        let scheduler = self.scheduler.clone();
-        let get_current_processor: ContextualKernelCall = Arc::new(move |context, _| {
-            Ok(scheduler.active_cpu(context.thread_id).unwrap_or(0) as u64)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("KeGetCurrentProcessorNumber".to_owned()),
-            get_current_processor,
-        )?;
-
         let process_type = self.process_type.clone();
         let get_process_type: ContextualKernelCall =
             Arc::new(
@@ -9586,55 +9538,6 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
-    }
-
-    #[test]
-    fn current_thread_irql_and_processor_exports_reflect_guest_execution_context() {
-        let (kernel, process_id, thread_id) = runtime_with_thread();
-        assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KeGetCurrentThread", &[]),
-            0x8000
-        );
-        assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KeGetCurrentIrql", &[]),
-            0
-        );
-        assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[2]),
-            0
-        );
-        assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KeGetCurrentIrql", &[]),
-            2
-        );
-        assert_eq!(
-            call_export(&kernel, process_id, thread_id, "KfLowerIrql", &[0]),
-            0
-        );
-
-        kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
-        assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "KeGetCurrentProcessorNumber",
-                &[],
-            ),
-            3
-        );
-        kernel.scheduler.yield_thread(thread_id).unwrap();
-        assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "KeGetCurrentProcessorNumber",
-                &[],
-            ),
-            0
-        );
     }
 
     #[test]
