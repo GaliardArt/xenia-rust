@@ -20,6 +20,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
+- Process-backed read/write access to those headers, routed through guest
+  address-space permission checks rather than host pointers.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
