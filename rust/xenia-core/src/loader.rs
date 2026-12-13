@@ -600,16 +600,20 @@ mod tests {
         bytes
     }
 
-
     #[test]
     fn runtime_loads_xex_maps_image_and_starts_initial_guest_thread() {
         use crate::kernel::{GuestProcessState, GuestThreadState, KernelRuntime};
 
         let loaded_image = load_xex2_image(&valid_xex()).unwrap();
         let runtime = KernelRuntime::new().unwrap();
-        let loaded_process = runtime.load_xex_process(0x4D53_0804, &loaded_image).unwrap();
+        let loaded_process = runtime
+            .load_xex_process(0x4D53_0804, &loaded_image)
+            .unwrap();
 
-        let process = runtime.processes.process(loaded_process.process_id).unwrap();
+        let process = runtime
+            .processes
+            .process(loaded_process.process_id)
+            .unwrap();
         assert_eq!(process.state, GuestProcessState::Running);
         assert_eq!(process.title_id, 0x4D53_0804);
         assert_eq!(process.image_base, loaded_image.layout.load_base);
