@@ -8883,7 +8883,7 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[10] = 0xCAFE;
-        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 0x104);
         memory
             .write_u32_be(GuestAddress(0x8400), 0x4E80_0020)
             .unwrap();
