@@ -1794,7 +1794,10 @@ impl KernelRuntime {
         }
         let bindings = handles
             .iter()
-            .map(|handle| self.guest_object_binding(*handle).map(|binding| (*handle, binding)))
+            .map(|handle| {
+                self.guest_object_binding(*handle)
+                    .map(|binding| (*handle, binding))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         for (_, binding) in &bindings {
             if self
@@ -1817,7 +1820,9 @@ impl KernelRuntime {
             self.scheduler.wait_thread(thread_id)?;
             self.sync_guest_thread_state(thread_id)?;
         }
-        let wait_result = self.objects.wait_many(handles, thread_id, wait_all, timeout);
+        let wait_result = self
+            .objects
+            .wait_many(handles, thread_id, wait_all, timeout);
         if scheduled_thread {
             self.scheduler.wake_thread(thread_id)?;
             self.sync_guest_thread_state(thread_id)?;
@@ -1829,8 +1834,11 @@ impl KernelRuntime {
                     .processes
                     .read_dispatcher_header(binding.process_id, binding.address)?;
                 header.signal_state = self.objects.signal_state(handle)?;
-                self.processes
-                    .write_dispatcher_header(binding.process_id, binding.address, header)?;
+                self.processes.write_dispatcher_header(
+                    binding.process_id,
+                    binding.address,
+                    header,
+                )?;
             }
         }
         Ok(result)
@@ -2541,7 +2549,9 @@ mod tests {
     #[test]
     fn guest_wait_any_consumes_only_the_selected_auto_reset_signal() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
