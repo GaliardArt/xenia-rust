@@ -1772,8 +1772,7 @@ fn terminate_guest_thread_for_runtime(
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
         objects.terminate_thread_object(handle)?;
-        let mut header =
-            processes.read_dispatcher_header(binding.process_id, binding.address)?;
+        let mut header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
         header.signal_state = 1;
         processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
     }
@@ -2357,10 +2356,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let terminate_system_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let status = arguments
-                .first()
-                .copied()
-                .ok_or(STATUS_INVALID_PARAMETER)? as u32 as i32;
+            let status = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32 as i32;
             terminate_guest_thread_for_runtime(
                 &objects,
                 &processes,
@@ -4615,7 +4611,14 @@ mod tests {
             kernel.scheduler.thread(917).unwrap().state,
             GuestThreadState::Terminated
         );
-        assert!(!kernel.processes.process(process).unwrap().threads.contains(&917));
+        assert!(
+            !kernel
+                .processes
+                .process(process)
+                .unwrap()
+                .threads
+                .contains(&917)
+        );
         let guest_thread = kernel
             .processes
             .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
