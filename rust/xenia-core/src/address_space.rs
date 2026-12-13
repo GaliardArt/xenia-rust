@@ -102,6 +102,56 @@ impl GuestAddressSpace {
         Self::default()
     }
 
+    /// Finds an aligned free range in [range_start, range_end) and maps it.
+    pub fn map_first_fit(
+        &mut self,
+        size: usize,
+        alignment: u32,
+        range_start: GuestAddress,
+        range_end: u64,
+        permissions: MemoryPermissions,
+    ) -> Result<GuestAddress, AddressSpaceError> {
+        if size == 0 {
+            return Err(AddressSpaceError::EmptyRegion);
+        }
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        let lower = range_start.0 as u64;
+        let upper = range_end.min((u32::MAX as u64) + 1);
+        let size = size as u64;
+        if lower >= upper || size > upper - lower {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        let align_up = |value: u64| -> Option<u64> {
+            value
+                .checked_add(alignment as u64 - 1)
+                .map(|value| value & !((alignment as u64) - 1))
+        };
+        let mut candidate = align_up(lower).ok_or(AddressSpaceError::AddressRangeOverflow)?;
+        for region in &self.regions {
+            if region.end() <= candidate || region.start() >= upper {
+                continue;
+            }
+            let candidate_end = candidate
+                .checked_add(size)
+                .ok_or(AddressSpaceError::AddressRangeOverflow)?;
+            if candidate_end <= region.start() {
+                break;
+            }
+            candidate = align_up(region.end()).ok_or(AddressSpaceError::AddressRangeOverflow)?;
+        }
+        let end = candidate
+            .checked_add(size)
+            .ok_or(AddressSpaceError::AddressRangeOverflow)?;
+        if end > upper || candidate > u32::MAX as u64 {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        let base = GuestAddress(candidate as u32);
+        self.map(base, size as usize, permissions)?;
+        Ok(base)
+    }
+
     /// Maps a zero-initialized region. Region end may equal 2^32, but not exceed it.
     pub fn map(
         &mut self,
@@ -367,6 +417,38 @@ mod tests {
             .write_u32_be(GuestAddress(0x1004), 0x1234_ABCD)
             .unwrap();
         assert_eq!(space.read_u32_be(GuestAddress(0x1004)), Ok(0x1234_ABCD));
+    }
+
+    #[test]
+    fn first_fit_allocator_respects_alignment_and_existing_regions() {
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(GuestAddress(0x10000), 0x3000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0x20000), 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+
+        let allocated = space
+            .map_first_fit(
+                0x5000,
+                0x10000,
+                GuestAddress(0x10000),
+                0x40000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(allocated, GuestAddress(0x30000));
+        assert_eq!(
+            space.map_first_fit(
+                0x20000,
+                0x10000,
+                GuestAddress(0x10000),
+                0x40000,
+                MemoryPermissions::READ_WRITE,
+            ),
+            Err(AddressSpaceError::AddressRangeOverflow)
+        );
     }
 
     #[test]
