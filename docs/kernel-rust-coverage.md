@@ -109,9 +109,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   as STATUS_TOO_MANY_POSTS.
   Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
   and restore the caller's original bytes afterward; live per-object wait-list
-  linking remains host-managed. KeSetEventBoostPriority signals without a priority
-  boost. Alertable waits/delays, abandoned-mutant release and timer DPC callbacks
-  remain unsupported.
+  linking remains host-managed. User-mode alertable single/multiple waits and
+  delays now return STATUS_USER_APC when a user APC is queued; APC insertion wakes
+  the host wait condition without a lost-notification race. Kernel-mode waits are
+  not aborted by user APCs. KeSetEventBoostPriority signals without a priority
+  boost. STATUS_ALERTED/thread-termination interruption, kernel-APC continuation
+  inside waits, abandoned-mutant release and timer DPC callbacks remain unsupported.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -147,9 +150,10 @@ Remaining work includes:
   scheduler-driven current-CPU/PRCB updates and processor-control integration remain
   outstanding; process creation still needs loader, kernel heap and process ABI
   structures;
-- full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
-  wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
-  raise/lower/DPC-level handling, and spin-lock behavior;
+- full NT/Xbox dispatcher semantics and live guest wait-list linking; STATUS_ALERTED
+  and thread-termination wait interruption, kernel-APC continuation inside waits,
+  wait-reason fidelity, abandoned-object status, IRQL semantics beyond basic
+  per-thread raise/lower/DPC-level handling, and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
