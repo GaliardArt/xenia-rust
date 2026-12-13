@@ -519,7 +519,7 @@ mod tests {
     use super::{XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image};
     use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
     use crate::imports::{XexImportLibrary, XexImportTable};
-    use crate::kernel::{GuestProcessState, GuestThreadState, KernelRuntime};
+    use crate::kernel::KernelRuntime;
     use crate::memory::GuestAddress;
 
     fn put_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
