@@ -8282,6 +8282,10 @@ impl XenonExecutionLoop {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
 
     #[test]
     fn xenon_execution_loop_runs_one_bounded_round_on_all_six_processors() {
@@ -8341,11 +8345,6 @@ impl XenonExecutionLoop {
             assert!(execution.interpreter(cpu).is_some());
         }
     }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::thread;
 
     #[test]
     fn periodic_timer_deadline_advances_from_previous_deadline_without_drift() {
