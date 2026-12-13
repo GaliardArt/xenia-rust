@@ -3,6 +3,7 @@
 
 pub mod address_space;
 pub mod cpu;
+pub mod kernel;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -15,6 +16,12 @@ pub use cpu::{
     PPC_FP_UNAVAILABLE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_PROGRAM_EXCEPTION_VECTOR,
     PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError, PpcException, PpcFpExceptionMode,
     PpcInterpreter, PpcState,
+};
+pub use kernel::{
+    GuestThread, GuestThreadState, Handle, KernelError, KernelExportTable, KernelCall, NtStatus,
+    ObjectTable, ThreadId, WaitResult, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT,
+    STATUS_TOO_MANY_POSTS,
 };
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
