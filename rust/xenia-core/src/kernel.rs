@@ -1941,9 +1941,7 @@ impl KernelRuntime {
             let previous = objects
                 .release_semaphore(handle, adjustment)
                 .map_err(kernel_error_status)?;
-            header.signal_state = objects
-                .signal_state(handle)
-                .map_err(kernel_error_status)?;
+            header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
             processes
                 .write_dispatcher_header(binding.process_id, binding.address, header)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -3908,7 +3906,9 @@ mod tests {
         assert!(initialize.implemented);
         assert!(release.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -3956,11 +3956,14 @@ mod tests {
         context.gpr[5] = 2;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 910, release.syscall_id);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
-        assert_eq!(kernel.objects.signal_state(
-            guest_object_binding_at(&kernel.guest_objects, process, GuestAddress(0xA000))
-                .unwrap()
-                .0
-        ), Ok(2));
+        assert_eq!(
+            kernel.objects.signal_state(
+                guest_object_binding_at(&kernel.guest_objects, process, GuestAddress(0xA000))
+                    .unwrap()
+                    .0
+            ),
+            Ok(2)
+        );
     }
 
     #[test]
