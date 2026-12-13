@@ -5200,9 +5200,10 @@ impl PpcInterpreter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PPC_FP_UNAVAILABLE_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1,
-        PPC_MSR_FP, PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION,
-        PPC_SRR1_IMPRECISE, PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter,
+        PPC_DATA_STORAGE_VECTOR, PPC_DSISR_STORE, PPC_FP_UNAVAILABLE_VECTOR,
+        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
+        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE,
+        PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
