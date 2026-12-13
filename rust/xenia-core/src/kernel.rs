@@ -9100,6 +9100,71 @@ mod tests {
     }
 
     #[test]
+    fn guest_wait_updates_kthread_wait_mode_reason_and_result_fields() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(process, GuestAddress(0x8000), scheduler_thread(917, 8, 1))
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process,
+                917,
+                "KeInitializeEvent",
+                &[0xA000, 0, 1],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(kernel.schedule_next(0).unwrap(), Some(917));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process,
+                917,
+                "KeWaitForSingleObject",
+                &[0xA000, 5, 1, 1, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+
+        let thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(thread.wait_result(), STATUS_SUCCESS);
+        assert_eq!(thread.wait_irql(), 0);
+        assert_eq!(thread.processor_mode(), 1);
+        assert_eq!(thread.wait_reason(), 5);
+        assert!(!thread.wait_next());
+        assert!(!thread.alertable());
+        assert_eq!(thread.wait_blocks(), 0);
+    }
+
+    #[test]
     fn kernel_runtime_initializes_and_releases_guest_semaphore_through_native_shims() {
         let kernel = KernelRuntime::new().unwrap();
         let initialize = kernel
