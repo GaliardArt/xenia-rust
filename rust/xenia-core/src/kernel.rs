@@ -6334,13 +6334,7 @@ mod tests {
         context.gpr[4] = 32;
         let instruction_pc = context.pc;
         kernel
-            .complete_ppc_trap_for_thread(
-                &mut context,
-                926,
-                instruction_pc,
-                0,
-                0x1_234B,
-            )
+            .complete_ppc_trap_for_thread(&mut context, 926, instruction_pc, 0, 0x1_234B)
             .unwrap();
         assert_eq!(context.gpr[3], 42);
         assert_eq!(context.pc, 0x8200_1004);
