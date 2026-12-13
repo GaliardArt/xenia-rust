@@ -649,10 +649,14 @@ impl GuestThread {
             .checked_add(stack_size)
             .ok_or(KernelError::InvalidParameter)?
             & !0xF;
-        let mut context = PpcState::default();
-        context.pc = start_address;
-        context.gpr[1] = stack_top as u64;
-        context.gpr[3] = start_context as u64;
+        let mut gpr = [0; 32];
+        gpr[1] = stack_top as u64;
+        gpr[3] = start_context as u64;
+        let context = PpcState {
+            pc: start_address,
+            gpr,
+            ..PpcState::default()
+        };
         Ok(Self {
             id,
             state: GuestThreadState::Initialized,
