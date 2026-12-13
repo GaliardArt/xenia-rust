@@ -68,9 +68,12 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   de integração verifica seleção por afinidade, execução PPC e persistência de
   contexto nos seis. Ainda falta conectá-lo a um loop de aplicação/front-end
   persistente e validar preempção temporal sob carga real.
-- Exceções: o caminho FP pendente é encaminhado aos vetores FP correspondentes,
-  e falhas de fetch de instrução agora entram no vetor Instruction Storage
-  (0x400), com SRR0 e PC de vetor testados. Exceções de Data Storage,
+- Exceções: FP pendente é encaminhada aos vetores FP correspondentes;
+  falhas de fetch entram no vetor Instruction Storage (0x400); falhas de
+  leitura/escrita de dados entram no vetor Data Storage (0x300), preservando
+  SRR0, DAR e DSISR, com o bit de store identificado. DAR/DSISR também são
+  acessíveis por mfspr/mtspr. Testes de integração executam lwz/stw contra
+  endereços não mapeados e verificam o vetor e o estado salvo. Exceções de
   alinhamento, programa, interrupção externa, decrementer e demais causas
   Xenon continuam incompletas.
 - XEX: o parser do optional header ImportLibraries valida limites, nomes,
@@ -102,8 +105,9 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   FILETIME derivado, frequência de ticks configurável e escala temporal
   racional aplicada a deadlines NT relativos/absolutos, períodos e progressão
   do system time, incluindo o limite UINT32_MAX de ScaleGuestDurationMillis.
-  Testes cobrem bundle, atualização sem guest quanta, decaimento temporal,
-  cadence, zero-period, frequência e escala. Ainda faltam acumulador de boost,
+  Testes cobrem bundle, atualização sem guest quanta, decaimento temporal
+  com 20 ticks determinísticos, cadence, zero-period, frequência e escala.
+  Ainda faltam acumulador de boost,
   regras completas por wait reason, tratamento especial de prioridades
   realtime, quantum em tempo real, transições IRQL e comparação diferencial
   temporal contra Canary.
