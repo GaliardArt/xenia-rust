@@ -12059,6 +12059,57 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(resumed.suspend_count, 0);
 
         assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtSuspendThread",
+                &[handle as u64, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtResumeThread",
+                &[handle as u64, 0xDEAD],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+        let resume_rolled_back = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(resume_rolled_back.state, GuestThreadState::Suspended);
+        assert_eq!(resume_rolled_back.suspend_count, 1);
+
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtSuspendThread",
+                &[u32::MAX as u64, 0],
+            ),
+            Err(STATUS_INVALID_HANDLE)
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtResumeThread",
+                &[handle as u64, 0xC004],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC004)),
+            Ok(1)
+        );
+
+        assert_eq!(
             call_export_result(
                 &kernel,
                 process_id,
