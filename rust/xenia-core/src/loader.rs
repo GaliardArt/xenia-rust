@@ -805,7 +805,7 @@ mod tests {
                 .processes
                 .read_guest_bytes(
                     boot.process_id,
-                    GuestAddress(loaded.layout.entry_point),
+                    GuestAddress(loaded.layout.load_base + 0x200),
                     4,
                 )
                 .unwrap(),
