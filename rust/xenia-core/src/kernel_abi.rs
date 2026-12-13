@@ -149,7 +149,6 @@ impl GuestObjectHeader {
     }
 }
 
-
 pub const GUEST_LIST_ENTRY_SIZE: usize = 0x08;
 pub const GUEST_KWAIT_BLOCK_SIZE: usize = 0x18;
 
@@ -648,6 +647,4 @@ mod tests {
             })
         );
     }
-
-
 }
