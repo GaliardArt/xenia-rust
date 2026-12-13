@@ -5149,7 +5149,7 @@ impl KernelRuntime {
             {
                 let _ = scheduler.suspend_thread(target);
                 let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
-                return Err(status);
+                return Err(kernel_error_status(status));
             }
             if output.0 != 0
                 && processes
