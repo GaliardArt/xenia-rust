@@ -11388,12 +11388,22 @@ mod tests {
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
             .unwrap();
         for thread_id in [0xA11, 0xA12] {
-            let mut thread =
-                GuestThread::new(thread_id, 0x30000 + thread_id * 0x1000, 0x4000, 0x1000, 0, 8, 1)
-                    .unwrap();
+            let mut thread = GuestThread::new(
+                thread_id,
+                0x30000 + thread_id * 0x1000,
+                0x4000,
+                0x1000,
+                0,
+                8,
+                1,
+            )
+            .unwrap();
             thread.make_ready().unwrap();
             kernel.create_thread(process, thread).unwrap();
-            kernel.scheduler.set_dynamic_priority(thread_id, 12).unwrap();
+            kernel
+                .scheduler
+                .set_dynamic_priority(thread_id, 12)
+                .unwrap();
         }
         assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(0xA11)));
 
