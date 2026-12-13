@@ -513,6 +513,7 @@ pub const GUEST_KTHREAD_STACK_KERNEL_OFFSET: usize = 0x64;
 pub const GUEST_KTHREAD_TLS_ADDRESS_OFFSET: usize = 0x68;
 pub const GUEST_KTHREAD_STATE_OFFSET: usize = 0x6C;
 pub const GUEST_KTHREAD_PRIORITY_OFFSET: usize = 0x70;
+pub const GUEST_KTHREAD_APC_DISABLE_COUNT_OFFSET: usize = 0xB0;
 pub const GUEST_KTHREAD_PRIORITY_DECREMENT_OFFSET: usize = 0xBA;
 pub const GUEST_KTHREAD_BOOST_DISABLED_OFFSET: usize = 0xBB;
 pub const GUEST_KTHREAD_SUSPEND_COUNT_OFFSET: usize = 0xBC;
@@ -654,6 +655,14 @@ impl GuestKThread {
 
     pub fn set_priority(&mut self, value: u8) {
         self.bytes[GUEST_KTHREAD_PRIORITY_OFFSET] = value;
+    }
+
+    pub fn apc_disable_count(&self) -> i32 {
+        self.read_u32(GUEST_KTHREAD_APC_DISABLE_COUNT_OFFSET) as i32
+    }
+
+    pub fn set_apc_disable_count(&mut self, value: i32) {
+        self.write_u32(GUEST_KTHREAD_APC_DISABLE_COUNT_OFFSET, value as u32);
     }
 
     pub fn priority_decrement(&self) -> u8 {
