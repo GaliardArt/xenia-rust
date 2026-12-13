@@ -8402,6 +8402,27 @@ mod tests {
         context.gpr[4] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, initialize.syscall_id);
         assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let initialized_timer = GuestKTimer::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KTIMER_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initialized_timer.due_time(), 0);
+        assert_eq!(initialized_timer.dpc(), 0);
+        assert_eq!(initialized_timer.period(), 0);
+        assert_eq!(
+            initialized_timer.table_bucket_entry().unwrap(),
+            GuestListEntry {
+                forward: 0xA018,
+                backward: 0xA018,
+            }
+        );
 
         context.gpr[3] = 0xA000;
         context.gpr[4] = 0xA100;
@@ -8409,8 +8430,33 @@ mod tests {
         context.gpr[6] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, set.syscall_id);
         assert_eq!(context.gpr[3], 0);
+        let armed_timer = GuestKTimer::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KTIMER_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(armed_timer.due_time(), (-10_000_000_i64) as u64);
+        assert_eq!(armed_timer.period(), 0);
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
+        let cancelled_timer = GuestKTimer::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KTIMER_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cancelled_timer.due_time(), 0);
         assert_eq!(context.gpr[3], 1);
         assert_eq!(
             kernel
@@ -8725,6 +8771,18 @@ mod tests {
                 .signal_state,
             1
         );
+        let initialized_semaphore = GuestKSemaphore::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KSEMAPHORE_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initialized_semaphore.limit(), 3);
 
         context.gpr[3] = 0xA000;
         context.gpr[4] = 0;
