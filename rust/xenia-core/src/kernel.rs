@@ -687,7 +687,11 @@ impl ObjectTable {
                 ..
             } => {
                 *signaled = false;
-                *due_at = Some(Instant::now() + due_after);
+                *due_at = Some(
+                    Instant::now()
+                        .checked_add(due_after)
+                        .ok_or(KernelError::InvalidParameter)?,
+                );
                 *timer_period = period.filter(|p| !p.is_zero());
                 *timer_dpc = dpc_address;
                 *timer_guest_address = guest_timer_address;
