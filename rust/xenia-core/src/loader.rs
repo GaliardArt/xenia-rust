@@ -861,7 +861,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn patches_variable_imports_with_registered_guest_addresses() {
         use crate::kernel::{KernelExportDescriptor, KernelModuleRegistry};
@@ -899,9 +898,7 @@ mod tests {
             .unwrap();
 
         let mut memory = GuestAddressSpace::new();
-        let resolved = loaded
-            .map_and_resolve_into(&mut memory, &registry)
-            .unwrap();
+        let resolved = loaded.map_and_resolve_into(&mut memory, &registry).unwrap();
 
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].ordinal, 1);
@@ -948,7 +945,9 @@ mod tests {
         let mut memory = GuestAddressSpace::new();
         assert_eq!(
             loaded.map_and_resolve_into(&mut memory, &registry),
-            Err(XexLoadError::Kernel(crate::kernel::KernelError::ExportNotFound))
+            Err(XexLoadError::Kernel(
+                crate::kernel::KernelError::ExportNotFound
+            ))
         );
         assert!(memory.query_region(GuestAddress(0x8200_0000)).is_err());
     }
