@@ -8697,15 +8697,6 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
-        kernel
-            .processes
-            .map_memory(
-                process_id,
-                GuestAddress(0xC000),
-                0x100,
-                MemoryPermissions::READ_WRITE,
-            )
-            .unwrap();
         let thread_id = 91;
         kernel
             .create_thread_at(
@@ -8744,6 +8735,15 @@ mod guest_apc_dpc_export_tests {
     #[test]
     fn expired_guest_timer_queues_and_dispatches_its_dpc() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
         assert_eq!(
             call_export(
                 &kernel,
