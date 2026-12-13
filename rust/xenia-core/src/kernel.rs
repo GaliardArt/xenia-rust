@@ -4450,7 +4450,11 @@ mod tests {
             .unwrap();
         kernel
             .processes
-            .write_guest_bytes(process, GuestAddress(0xA000), &0_i64.to_be_bytes())
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA000),
+                &(-1_000_000_i64).to_be_bytes(),
+            )
             .unwrap();
         kernel
             .create_thread_at(
@@ -4461,12 +4465,39 @@ mod tests {
             .unwrap();
         kernel.schedule_next(0).unwrap();
 
-        let mut context = PpcState::default();
-        context.gpr[3] = 0;
-        context.gpr[4] = 0;
-        context.gpr[5] = 0xA000;
-        kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, delay.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let worker_kernel = kernel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut context = PpcState::default();
+            context.gpr[3] = 0;
+            context.gpr[4] = 0;
+            context.gpr[5] = 0xA000;
+            worker_kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, delay.syscall_id);
+            context.gpr[3]
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_waiting = false;
+        while Instant::now() < deadline {
+            let scheduler_waiting = kernel
+                .scheduler
+                .thread(915)
+                .is_some_and(|thread| thread.state == GuestThreadState::Waiting);
+            let guest_thread = kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+                .unwrap();
+            let guest_waiting = GuestKThread::decode(&guest_thread)
+                .unwrap()
+                .thread_state()
+                == Some(GuestKThreadState::Waiting);
+            if scheduler_waiting && guest_waiting {
+                observed_waiting = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(observed_waiting, "guest thread never entered Waiting state");
+        assert_eq!(worker.join().unwrap(), STATUS_SUCCESS as u32 as u64);
         assert_eq!(
             kernel.scheduler.thread(915).unwrap().state,
             GuestThreadState::Ready
