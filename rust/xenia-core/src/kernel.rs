@@ -623,6 +623,7 @@ pub struct GuestThread {
     pub start_address: u32,
     pub start_context: u32,
     pub exit_status: Option<NtStatus>,
+    pub context: PpcState,
     tls_values: HashMap<u32, u32>,
 }
 
@@ -644,6 +645,14 @@ impl GuestThread {
         {
             return Err(KernelError::InvalidParameter);
         }
+        let stack_top = stack_base
+            .checked_add(stack_size)
+            .ok_or(KernelError::InvalidParameter)?
+            & !0xF;
+        let mut context = PpcState::default();
+        context.pc = start_address;
+        context.gpr[1] = stack_top as u64;
+        context.gpr[3] = start_context as u64;
         Ok(Self {
             id,
             state: GuestThreadState::Initialized,
@@ -654,6 +663,7 @@ impl GuestThread {
             start_address,
             start_context,
             exit_status: None,
+            context,
             tls_values: HashMap::new(),
         })
     }
@@ -1410,6 +1420,26 @@ impl GuestScheduler {
 
     pub fn thread(&self, id: ThreadId) -> Option<GuestThread> {
         self.inner.lock().ok()?.threads.get(&id).cloned()
+    }
+
+    pub fn save_context(&self, id: ThreadId, context: PpcState) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        thread.context = context;
+        Ok(())
+    }
+
+    pub fn load_context(&self, id: ThreadId) -> Result<PpcState, KernelError> {
+        self.inner
+            .lock()
+            .expect("guest scheduler poisoned")
+            .threads
+            .get(&id)
+            .map(|thread| thread.context.clone())
+            .ok_or(KernelError::InvalidParameter)
     }
 
     pub fn tls_value(&self, id: ThreadId, slot: u32) -> Option<u32> {
@@ -3469,6 +3499,47 @@ impl KernelRuntime {
             self.sync_guest_thread_state(thread_id)?;
         }
         Ok(next)
+    }
+
+    pub fn schedule_next_context(
+        &self,
+        hardware_thread: u8,
+    ) -> Result<Option<(ThreadId, PpcState)>, KernelError> {
+        self.schedule_next(hardware_thread)?
+            .map(|thread_id| {
+                self.scheduler
+                    .load_context(thread_id)
+                    .map(|context| (thread_id, context))
+            })
+            .transpose()
+    }
+
+    pub fn yield_current_context(
+        &self,
+        hardware_thread: u8,
+        thread_id: ThreadId,
+        context: PpcState,
+    ) -> Result<Option<(ThreadId, PpcState)>, KernelError> {
+        self.scheduler.save_context(thread_id, context)?;
+        self.scheduler.yield_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)?;
+        self.schedule_next_context(hardware_thread)
+    }
+
+    pub fn preempt_current_context(
+        &self,
+        hardware_thread: u8,
+        thread_id: ThreadId,
+        context: PpcState,
+    ) -> Result<Option<(ThreadId, PpcState)>, KernelError> {
+        self.scheduler.save_context(thread_id, context)?;
+        self.preempt(hardware_thread)?
+            .map(|next_id| {
+                self.scheduler
+                    .load_context(next_id)
+                    .map(|next_context| (next_id, next_context))
+            })
+            .transpose()
     }
 
     pub fn preempt(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
@@ -5630,6 +5701,29 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
         assert_eq!(context.gpr[3], 0);
+    }
+
+    #[test]
+    fn guest_threads_initialize_and_preserve_ppc_context_across_scheduling() {
+        let thread = scheduler_thread(930, 8, 0x3F);
+        assert_eq!(thread.context.pc, thread.start_address);
+        assert_eq!(
+            thread.context.gpr[1],
+            (thread.stack_base + thread.stack_size) as u64 & !0xF
+        );
+        assert_eq!(thread.context.gpr[3], thread.start_context as u64);
+
+        let scheduler = GuestScheduler::default();
+        scheduler.create_thread(thread).unwrap();
+        let scheduled = scheduler.schedule_next(0).unwrap().unwrap();
+        assert_eq!(scheduled, 930);
+
+        let mut saved = scheduler.load_context(930).unwrap();
+        saved.gpr[7] = 0x1234_5678;
+        saved.fpr[3] = 3.5;
+        saved.vr[4] = [0xA5; 16];
+        scheduler.save_context(930, saved.clone()).unwrap();
+        assert_eq!(scheduler.load_context(930).unwrap(), saved);
     }
 
     #[test]
