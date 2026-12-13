@@ -1207,15 +1207,8 @@ impl KernelExportTable {
     }
 
     /// Binds an emulator-internal syscall key to a native Rust kernel shim.
-    pub fn register_syscall(
-        &self,
-        syscall_id: u32,
-        call: KernelCall,
-    ) -> Result<(), KernelError> {
-        let mut syscalls = self
-            .syscalls
-            .lock()
-            .expect("kernel syscall table poisoned");
+    pub fn register_syscall(&self, syscall_id: u32, call: KernelCall) -> Result<(), KernelError> {
+        let mut syscalls = self.syscalls.lock().expect("kernel syscall table poisoned");
         if syscalls.contains_key(&syscall_id) {
             return Err(KernelError::DuplicateSyscall);
         }
@@ -1223,11 +1216,7 @@ impl KernelExportTable {
         Ok(())
     }
 
-    pub fn dispatch_syscall(
-        &self,
-        syscall_id: u32,
-        arguments: &[u64],
-    ) -> Result<u64, NtStatus> {
+    pub fn dispatch_syscall(&self, syscall_id: u32, arguments: &[u64]) -> Result<u64, NtStatus> {
         let call = self
             .syscalls
             .lock()
