@@ -1429,7 +1429,9 @@ impl ProcessTable {
         if let Some(base) = preferred_base {
             let end = (base.0 as u64)
                 .checked_add(size as u64)
-                .ok_or(KernelError::AddressSpace(AddressSpaceError::AddressRangeOverflow))?;
+                .ok_or(KernelError::AddressSpace(
+                    AddressSpaceError::AddressRangeOverflow,
+                ))?;
             if base.0 >= 0xF000_0000 || end > 0xF000_0000 {
                 return Err(KernelError::AddressSpace(
                     AddressSpaceError::AddressRangeOverflow,
