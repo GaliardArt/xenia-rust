@@ -3852,7 +3852,11 @@ impl KernelRuntime {
                 .copied();
             if let Some(kpcr_address) = kpcr_address {
                 let bytes = processes
-                    .read_guest_bytes(binding.process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                    .read_guest_bytes(
+                        binding.process_id,
+                        kpcr_address,
+                        crate::kernel_abi::GUEST_KPCR_SIZE,
+                    )
                     .map_err(kernel_error_status)?;
                 let mut kpcr = GuestKpcr::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
                 if kpcr.current_thread() == binding.address.0 {
