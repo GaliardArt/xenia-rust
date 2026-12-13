@@ -5147,8 +5147,7 @@ impl KernelRuntime {
             0,
         )
         .map_err(|_| KernelError::InvalidParameter)?;
-        if update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, true)
-            .is_err()
+        if update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, true).is_err()
         {
             update_guest_irql(
                 &self.processes,
