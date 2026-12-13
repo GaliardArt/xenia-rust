@@ -816,6 +816,52 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn runtime_process_loader_patches_registered_kernel_variable_import() {
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&1_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100],
+            }],
+        });
+
+        let runtime = KernelRuntime::new().unwrap();
+        let variable_address = runtime
+            .processes
+            .allocate_shared_kernel_memory(4, 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        runtime
+            .modules
+            .register_variable_address("xboxkrnl.exe", 12, variable_address.0)
+            .unwrap();
+
+        let boot = runtime.load_xex_process(0xCAFE, &loaded).unwrap();
+        assert_eq!(boot.imports.len(), 1);
+        assert_eq!(boot.imports[0].ordinal, 12);
+        assert_eq!(boot.imports[0].variable_address, Some(variable_address.0));
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(boot.process_id, GuestAddress(0x8200_0100), 4)
+                .unwrap(),
+            variable_address.0.to_be_bytes()
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(boot.process_id, variable_address, 4)
+                .unwrap(),
+            [0; 4]
+        );
+    }
+
     #[test]
     fn process_loader_rolls_back_image_when_import_resolution_fails() {
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
