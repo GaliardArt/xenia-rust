@@ -1283,11 +1283,11 @@ impl GuestKThread {
     }
 
     pub fn wait_result(&self) -> i32 {
-        self.read_i32(GUEST_KTHREAD_WAIT_RESULT_OFFSET)
+        self.read_u32(GUEST_KTHREAD_WAIT_RESULT_OFFSET) as i32
     }
 
     pub fn set_wait_result(&mut self, value: i32) {
-        self.write_i32(GUEST_KTHREAD_WAIT_RESULT_OFFSET, value);
+        self.write_u32(GUEST_KTHREAD_WAIT_RESULT_OFFSET, value as u32);
     }
 
     pub fn wait_irql(&self) -> u8 {
@@ -1331,11 +1331,11 @@ impl GuestKThread {
     }
 
     pub fn quantum(&self) -> i32 {
-        self.read_i32(GUEST_KTHREAD_QUANTUM_OFFSET)
+        self.read_u32(GUEST_KTHREAD_QUANTUM_OFFSET) as i32
     }
 
     pub fn set_quantum(&mut self, value: i32) {
-        self.write_i32(GUEST_KTHREAD_QUANTUM_OFFSET, value);
+        self.write_u32(GUEST_KTHREAD_QUANTUM_OFFSET, value as u32);
     }
 
     pub fn was_preempted(&self) -> bool {
