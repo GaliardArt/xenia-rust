@@ -5078,19 +5078,6 @@ impl KernelRuntime {
         if thread.state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
-        if let Some(hardware_thread) = self.scheduler.active_cpu(thread_id) {
-            self.sync_guest_kpcr_cpu(thread_id, hardware_thread)
-                .map_err(KernelExecutionError::Kernel)?;
-        }
-        if let Some(kpcr) = self
-            .kpcr_by_thread
-            .lock()
-            .expect("guest KPCR table poisoned")
-            .get(&thread_id)
-            .copied()
-        {
-            interpreter.state.gpr[13] = kpcr.0 as u64;
-        }
         if self.restore_callback_if_returned(interpreter, thread_id)? {
             return Ok(());
         }
