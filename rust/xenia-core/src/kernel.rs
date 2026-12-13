@@ -1418,7 +1418,6 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
-
     pub fn write_memory(
         &self,
         process_id: u32,
