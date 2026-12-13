@@ -816,7 +816,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn process_loader_rolls_back_image_when_import_resolution_fails() {
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
@@ -835,7 +834,10 @@ mod tests {
         let runtime = KernelRuntime::new().unwrap();
         assert!(runtime.load_xex_process(0xCAFE, &loaded).is_err());
         let failed_process = runtime.processes.process(1).unwrap();
-        assert_eq!(failed_process.state, crate::kernel::GuestProcessState::Terminated);
+        assert_eq!(
+            failed_process.state,
+            crate::kernel::GuestProcessState::Terminated
+        );
         assert!(
             failed_process
                 .address_space
