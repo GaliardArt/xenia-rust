@@ -777,12 +777,13 @@ mod tests {
         );
     }
 
-
     #[test]
     fn runtime_loads_xex_maps_image_and_starts_initial_guest_thread() {
         let loaded = load_xex2_image(&valid_xex()).unwrap();
         let runtime = KernelRuntime::new().unwrap();
-        let boot = runtime.load_xex_process_from_bytes(0xCAFE, &valid_xex()).unwrap();
+        let boot = runtime
+            .load_xex_process_from_bytes(0xCAFE, &valid_xex())
+            .unwrap();
 
         let process = runtime.processes.process(boot.process_id).unwrap();
         assert_eq!(process.state, GuestProcessState::Running);
