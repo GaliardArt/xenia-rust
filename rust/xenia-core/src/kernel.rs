@@ -12555,6 +12555,33 @@ mod guest_apc_dpc_export_tests {
             })
             .unwrap();
         assert_eq!(interpreter.state.pc, APC_KERNEL_RETURN_TRAMPOLINE);
+        // The kernel APC routine may rewrite the pointer-to-local parameters.
+        // Model those guest stores and verify the chained normal routine sees
+        // the modified values rather than the originally queued arguments.
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(stack_address + 4),
+                &0x9900u32.to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(stack_address + 8),
+                &0x5566u32.to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(stack_address + 12),
+                &0x7788u32.to_be_bytes(),
+            )
+            .unwrap();
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                 Err(STATUS_NOT_SUPPORTED)
@@ -12562,9 +12589,9 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         assert_eq!(interpreter.state.pc, 0x8700);
         assert_eq!(interpreter.state.lr, APC_RETURN_TRAMPOLINE as u64);
-        assert_eq!(interpreter.state.gpr[3], 0x8800);
-        assert_eq!(interpreter.state.gpr[4], 0x1122);
-        assert_eq!(interpreter.state.gpr[5], 0x3344);
+        assert_eq!(interpreter.state.gpr[3], 0x9900);
+        assert_eq!(interpreter.state.gpr[4], 0x5566);
+        assert_eq!(interpreter.state.gpr[5], 0x7788);
         assert_eq!(kernel.current_irql(thread_id), 0);
         let kpcr_normal_apc = GuestKpcr::decode(
             &kernel
