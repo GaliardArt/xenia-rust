@@ -16,6 +16,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest-thread metadata and validated lifecycle transitions.
 - Cooperative six-hardware-thread Xenon scheduler state machine with priority
   selection, affinity, preemption/yield, suspend/resume and termination.
+- Per-title process table with independent guest address spaces, process
+  lifecycle, and exclusive thread-to-process ownership.
 - Named kernel-export registry with argument forwarding and explicit unsupported
   export status.
 - Kernel module registry with case-insensitive module/export lookup and both
@@ -41,7 +43,8 @@ The kernel module contains focused tests for:
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - actual guest PPC thread creation and context switching, preemptive scheduling,
-  APC delivery, TLS and per-thread KPCR/KPRCB state;
+  APC delivery, TLS and per-thread KPCR/KPRCB state; process creation still
+  needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
   abandoned-object status, IRQL and spin-lock behavior;
 - guest-memory-backed object headers and ABI layouts;
