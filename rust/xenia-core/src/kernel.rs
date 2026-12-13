@@ -9608,7 +9608,9 @@ mod tests {
                 &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
             )
             .unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -9629,11 +9631,7 @@ mod tests {
             .unwrap();
         kernel
             .processes
-            .write_guest_bytes(
-                process,
-                GuestAddress(0xA000),
-                &i64::MIN.to_be_bytes(),
-            )
+            .write_guest_bytes(process, GuestAddress(0xA000), &i64::MIN.to_be_bytes())
             .unwrap();
         kernel
             .create_thread_at(
@@ -9667,7 +9665,10 @@ mod tests {
             }
             std::thread::yield_now();
         }
-        assert!(observed_waiting, "guest thread did not enter the delay wait");
+        assert!(
+            observed_waiting,
+            "guest thread did not enter the delay wait"
+        );
         kernel.terminate_thread(917, STATUS_SUCCESS).unwrap();
         assert_eq!(
             worker.join().unwrap(),
