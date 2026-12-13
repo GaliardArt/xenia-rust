@@ -3898,6 +3898,30 @@ fn write_ke_timestamp_bundle(
     processes.write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
 }
 
+fn run_kernel_clock_tick(
+    processes: &ProcessTable,
+    clock: &KernelClock,
+    scheduler: &GuestScheduler,
+    guest_objects: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    ticks_until_decay: &mut u8,
+) {
+    let _ = write_ke_timestamp_bundle(processes, clock);
+    *ticks_until_decay += 1;
+    if *ticks_until_decay >= 20 {
+        *ticks_until_decay = 0;
+        for thread_id in scheduler.take_recently_running_threads() {
+            if scheduler.decay_priority(thread_id).is_ok() {
+                let _ = sync_guest_thread_state_for(
+                    processes,
+                    scheduler,
+                    guest_objects,
+                    thread_id,
+                );
+            }
+        }
+    }
+}
+
 struct KernelClockWorker {
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -3917,21 +3941,13 @@ impl KernelClockWorker {
             .spawn(move || {
                 let mut ticks_until_decay = 0;
                 while !thread_stop.load(Ordering::Acquire) {
-                    let _ = write_ke_timestamp_bundle(&processes, &clock);
-                    ticks_until_decay += 1;
-                    if ticks_until_decay >= 20 {
-                        ticks_until_decay = 0;
-                        for thread_id in scheduler.take_recently_running_threads() {
-                            if scheduler.decay_priority(thread_id).is_ok() {
-                                let _ = sync_guest_thread_state_for(
-                                    &processes,
-                                    &scheduler,
-                                    &guest_objects,
-                                    thread_id,
-                                );
-                            }
-                        }
-                    }
+                    run_kernel_clock_tick(
+                        &processes,
+                        &clock,
+                        &scheduler,
+                        &guest_objects,
+                        &mut ticks_until_decay,
+                    );
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -11490,11 +11506,18 @@ mod tests {
     }
 
     #[test]
-    fn clock_worker_decays_runnable_thread_priority_on_twenty_millisecond_ticks() {
-        let kernel = KernelRuntime::new().unwrap();
-        let process = kernel
-            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+    fn clock_tick_decays_only_threads_scheduled_during_the_twenty_tick_interval() {
+        let processes = ProcessTable::new();
+        processes
+            .map_shared_kernel_memory_at(
+                KE_TIMESTAMP_BUNDLE_ADDRESS,
+                KE_TIMESTAMP_BUNDLE_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
+        let clock = KernelClock::new(1_000_000_000, 1, 1).unwrap();
+        let scheduler = GuestScheduler::new();
+        let guest_objects = Arc::new(Mutex::new(HashMap::new()));
         for thread_id in [0xA11, 0xA12] {
             let mut thread = GuestThread::new(
                 thread_id,
@@ -11507,20 +11530,25 @@ mod tests {
             )
             .unwrap();
             thread.make_ready().unwrap();
-            kernel.create_thread(process, thread).unwrap();
-            kernel
-                .scheduler
-                .set_dynamic_priority(thread_id, 12)
-                .unwrap();
+            scheduler.register_thread(thread).unwrap();
+            scheduler.set_dynamic_priority(thread_id, 12).unwrap();
         }
-        assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(0xA11)));
+        assert_eq!(scheduler.schedule_next(0), Ok(Some(0xA11)));
 
-        std::thread::sleep(Duration::from_millis(30));
+        let mut ticks_until_decay = 0;
+        for _ in 0..20 {
+            run_kernel_clock_tick(
+                &processes,
+                &clock,
+                &scheduler,
+                &guest_objects,
+                &mut ticks_until_decay,
+            );
+        }
 
-        let scheduled = kernel.scheduler.thread(0xA11).unwrap();
-        let never_scheduled = kernel.scheduler.thread(0xA12).unwrap();
-        assert!(scheduled.priority < 12);
-        assert!(scheduled.priority >= scheduled.base_priority);
+        let scheduled = scheduler.thread(0xA11).unwrap();
+        let never_scheduled = scheduler.thread(0xA12).unwrap();
+        assert_eq!(scheduled.priority, 11);
         assert_eq!(never_scheduled.priority, 12);
     }
 
