@@ -44,10 +44,25 @@ pub enum WaitResult {
 
 #[derive(Clone, Debug)]
 enum DispatcherObject {
-    Event { manual_reset: bool, signaled: bool },
-    Semaphore { count: u32, maximum: u32 },
-    Mutant { owner: Option<ThreadId>, recursion: u32, abandoned: bool },
-    Timer { manual_reset: bool, signaled: bool, due_at: Option<Instant>, period: Option<Duration> },
+    Event {
+        manual_reset: bool,
+        signaled: bool,
+    },
+    Semaphore {
+        count: u32,
+        maximum: u32,
+    },
+    Mutant {
+        owner: Option<ThreadId>,
+        recursion: u32,
+        abandoned: bool,
+    },
+    Timer {
+        manual_reset: bool,
+        signaled: bool,
+        due_at: Option<Instant>,
+        period: Option<Duration>,
+    },
 }
 
 impl DispatcherObject {
@@ -61,10 +76,21 @@ impl DispatcherObject {
 
     fn consume_signal(&mut self, thread: ThreadId) {
         match self {
-            Self::Event { manual_reset: false, signaled } => *signaled = false,
-            Self::Timer { manual_reset: false, signaled, .. } => *signaled = false,
+            Self::Event {
+                manual_reset: false,
+                signaled,
+            } => *signaled = false,
+            Self::Timer {
+                manual_reset: false,
+                signaled,
+                ..
+            } => *signaled = false,
             Self::Semaphore { count, .. } => *count -= 1,
-            Self::Mutant { owner, recursion, abandoned } => {
+            Self::Mutant {
+                owner,
+                recursion,
+                abandoned,
+            } => {
                 if *owner == Some(thread) {
                     *recursion = recursion.saturating_add(1);
                 } else {
@@ -99,53 +125,125 @@ pub struct ObjectTable {
 }
 
 impl ObjectTable {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     fn insert(&self, object: DispatcherObject, name: Option<&str>) -> Result<Handle, KernelError> {
         let (lock, changed) = &*self.inner;
         let mut inner = lock.lock().expect("kernel object table poisoned");
         if let Some(name) = name {
-            if name.is_empty() { return Err(KernelError::InvalidParameter); }
-            if inner.names.contains_key(name) { return Err(KernelError::InvalidParameter); }
+            if name.is_empty() {
+                return Err(KernelError::InvalidParameter);
+            }
+            if inner.names.contains_key(name) {
+                return Err(KernelError::InvalidParameter);
+            }
         }
-        let index = inner.slots.iter().position(Option::is_none).unwrap_or(inner.slots.len());
-        if index >= u16::MAX as usize { return Err(KernelError::HandleSpaceExhausted); }
+        let index = inner
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(inner.slots.len());
+        if index >= u16::MAX as usize {
+            return Err(KernelError::HandleSpaceExhausted);
+        }
         if index == inner.slots.len() {
             inner.slots.push(None);
             inner.generations.push(1);
         }
         let generation = inner.generations[index].max(1);
         let handle = ((generation as u32) << 16) | (index as u32 + 1);
-        inner.slots[index] = Some(HandleEntry { generation, object: Arc::new(Mutex::new(object)) });
-        if let Some(name) = name { inner.names.insert(name.to_owned(), handle); }
+        inner.slots[index] = Some(HandleEntry {
+            generation,
+            object: Arc::new(Mutex::new(object)),
+        });
+        if let Some(name) = name {
+            inner.names.insert(name.to_owned(), handle);
+        }
         changed.notify_all();
         Ok(handle)
     }
 
     fn object(&self, handle: Handle) -> Result<Arc<Mutex<DispatcherObject>>, KernelError> {
-        let index = (handle & 0xFFFF).checked_sub(1).ok_or(KernelError::InvalidHandle)? as usize;
+        let index = (handle & 0xFFFF)
+            .checked_sub(1)
+            .ok_or(KernelError::InvalidHandle)? as usize;
         let generation = (handle >> 16) as u16;
         let inner = self.inner.0.lock().expect("kernel object table poisoned");
-        let entry = inner.slots.get(index).and_then(Option::as_ref).ok_or(KernelError::InvalidHandle)?;
-        if entry.generation != generation { return Err(KernelError::InvalidHandle); }
+        let entry = inner
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(KernelError::InvalidHandle)?;
+        if entry.generation != generation {
+            return Err(KernelError::InvalidHandle);
+        }
         Ok(Arc::clone(&entry.object))
     }
 
-    pub fn create_event(&self, manual_reset: bool, initial_state: bool, name: Option<&str>) -> Result<Handle, KernelError> {
-        self.insert(DispatcherObject::Event { manual_reset, signaled: initial_state }, name)
+    pub fn create_event(
+        &self,
+        manual_reset: bool,
+        initial_state: bool,
+        name: Option<&str>,
+    ) -> Result<Handle, KernelError> {
+        self.insert(
+            DispatcherObject::Event {
+                manual_reset,
+                signaled: initial_state,
+            },
+            name,
+        )
     }
 
-    pub fn create_semaphore(&self, initial: u32, maximum: u32, name: Option<&str>) -> Result<Handle, KernelError> {
-        if maximum == 0 || initial > maximum { return Err(KernelError::InvalidParameter); }
-        self.insert(DispatcherObject::Semaphore { count: initial, maximum }, name)
+    pub fn create_semaphore(
+        &self,
+        initial: u32,
+        maximum: u32,
+        name: Option<&str>,
+    ) -> Result<Handle, KernelError> {
+        if maximum == 0 || initial > maximum {
+            return Err(KernelError::InvalidParameter);
+        }
+        self.insert(
+            DispatcherObject::Semaphore {
+                count: initial,
+                maximum,
+            },
+            name,
+        )
     }
 
-    pub fn create_mutant(&self, initial_owner: Option<ThreadId>, name: Option<&str>) -> Result<Handle, KernelError> {
-        self.insert(DispatcherObject::Mutant { owner: initial_owner, recursion: u32::from(initial_owner.is_some()), abandoned: false }, name)
+    pub fn create_mutant(
+        &self,
+        initial_owner: Option<ThreadId>,
+        name: Option<&str>,
+    ) -> Result<Handle, KernelError> {
+        self.insert(
+            DispatcherObject::Mutant {
+                owner: initial_owner,
+                recursion: u32::from(initial_owner.is_some()),
+                abandoned: false,
+            },
+            name,
+        )
     }
 
-    pub fn create_timer(&self, manual_reset: bool, name: Option<&str>) -> Result<Handle, KernelError> {
-        self.insert(DispatcherObject::Timer { manual_reset, signaled: false, due_at: None, period: None }, name)
+    pub fn create_timer(
+        &self,
+        manual_reset: bool,
+        name: Option<&str>,
+    ) -> Result<Handle, KernelError> {
+        self.insert(
+            DispatcherObject::Timer {
+                manual_reset,
+                signaled: false,
+                due_at: None,
+                period: None,
+            },
+            name,
+        )
     }
 
     pub fn lookup_name(&self, name: &str) -> Option<Handle> {
@@ -155,9 +253,15 @@ impl ObjectTable {
     pub fn close(&self, handle: Handle) -> Result<(), KernelError> {
         let (lock, changed) = &*self.inner;
         let mut inner = lock.lock().expect("kernel object table poisoned");
-        let index = (handle & 0xFFFF).checked_sub(1).ok_or(KernelError::InvalidHandle)? as usize;
+        let index = (handle & 0xFFFF)
+            .checked_sub(1)
+            .ok_or(KernelError::InvalidHandle)? as usize;
         let generation = (handle >> 16) as u16;
-        let entry = inner.slots.get_mut(index).and_then(Option::take).ok_or(KernelError::InvalidHandle)?;
+        let entry = inner
+            .slots
+            .get_mut(index)
+            .and_then(Option::take)
+            .ok_or(KernelError::InvalidHandle)?;
         if entry.generation != generation {
             inner.slots[index] = Some(entry);
             return Err(KernelError::InvalidHandle);
@@ -172,7 +276,9 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
-            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => *signaled = true,
+            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
+                *signaled = true
+            }
             _ => return Err(KernelError::ObjectTypeMismatch),
         }
         drop(object);
@@ -184,21 +290,31 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
-            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => *signaled = false,
+            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
+                *signaled = false
+            }
             _ => return Err(KernelError::ObjectTypeMismatch),
         }
         Ok(())
     }
 
     pub fn release_semaphore(&self, handle: Handle, adjustment: u32) -> Result<u32, KernelError> {
-        if adjustment == 0 { return Err(KernelError::InvalidParameter); }
+        if adjustment == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         let previous = match &mut *object {
             DispatcherObject::Semaphore { count, maximum } => {
-                let next = count.checked_add(adjustment).ok_or(KernelError::InvalidParameter)?;
-                if next > *maximum { return Err(KernelError::InvalidParameter); }
-                let old = *count; *count = next; old
+                let next = count
+                    .checked_add(adjustment)
+                    .ok_or(KernelError::InvalidParameter)?;
+                if next > *maximum {
+                    return Err(KernelError::InvalidParameter);
+                }
+                let old = *count;
+                *count = next;
+                old
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
         };
@@ -211,9 +327,15 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
-            DispatcherObject::Mutant { owner, recursion, .. } if *owner == Some(thread) => {
+            DispatcherObject::Mutant {
+                owner, recursion, ..
+            } if *owner == Some(thread) => {
                 *recursion = recursion.saturating_sub(1);
-                if *recursion == 0 { *owner = None; drop(object); self.inner.1.notify_all(); }
+                if *recursion == 0 {
+                    *owner = None;
+                    drop(object);
+                    self.inner.1.notify_all();
+                }
                 Ok(true)
             }
             DispatcherObject::Mutant { .. } => Ok(false),
@@ -221,12 +343,23 @@ impl ObjectTable {
         }
     }
 
-    pub fn arm_timer(&self, handle: Handle, due_after: Duration, period: Option<Duration>) -> Result<(), KernelError> {
+    pub fn arm_timer(
+        &self,
+        handle: Handle,
+        due_after: Duration,
+        period: Option<Duration>,
+    ) -> Result<(), KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
-            DispatcherObject::Timer { signaled, due_at, period: timer_period, .. } => {
-                *signaled = false; *due_at = Some(Instant::now() + due_after);
+            DispatcherObject::Timer {
+                signaled,
+                due_at,
+                period: timer_period,
+                ..
+            } => {
+                *signaled = false;
+                *due_at = Some(Instant::now() + due_after);
                 *timer_period = period.filter(|p| !p.is_zero());
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
@@ -237,15 +370,31 @@ impl ObjectTable {
     }
 
     /// Waits for one object. A zero timeout polls; None waits indefinitely.
-    pub fn wait_one(&self, handle: Handle, thread: ThreadId, timeout: Option<Duration>) -> Result<WaitResult, KernelError> {
+    pub fn wait_one(
+        &self,
+        handle: Handle,
+        thread: ThreadId,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, KernelError> {
         self.wait_many(&[handle], thread, false, timeout)
     }
 
     /// Waits for any or all objects. Wait-all consumes signals only after every
     /// object is ready, avoiding partial consumption on timeout.
-    pub fn wait_many(&self, handles: &[Handle], thread: ThreadId, wait_all: bool, timeout: Option<Duration>) -> Result<WaitResult, KernelError> {
-        if handles.is_empty() || handles.len() > 64 { return Err(KernelError::InvalidParameter); }
-        let objects = handles.iter().map(|h| self.object(*h)).collect::<Result<Vec<_>, _>>()?;
+    pub fn wait_many(
+        &self,
+        handles: &[Handle],
+        thread: ThreadId,
+        wait_all: bool,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, KernelError> {
+        if handles.is_empty() || handles.len() > 64 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let objects = handles
+            .iter()
+            .map(|h| self.object(*h))
+            .collect::<Result<Vec<_>, _>>()?;
         let deadline = timeout.and_then(|duration| Instant::now().checked_add(duration));
         let (table_lock, changed) = &*self.inner;
         let mut table_guard = table_lock.lock().expect("kernel object table poisoned");
@@ -253,35 +402,69 @@ impl ObjectTable {
             let mut ready = Vec::new();
             for (index, object) in objects.iter().enumerate() {
                 let mut state = object.lock().expect("dispatcher object poisoned");
-                if let DispatcherObject::Timer { signaled, due_at, period, .. } = &mut *state {
+                if let DispatcherObject::Timer {
+                    signaled,
+                    due_at,
+                    period,
+                    ..
+                } = &mut *state
+                {
                     if due_at.is_some_and(|due| Instant::now() >= due) {
                         *signaled = true;
-                        if let Some(period) = period { *due_at = Some(Instant::now() + *period); } else { *due_at = None; }
+                        if let Some(period) = period {
+                            *due_at = Some(Instant::now() + *period);
+                        } else {
+                            *due_at = None;
+                        }
                     }
                 }
-                if state.is_signaled(thread) { ready.push(index); }
+                if state.is_signaled(thread) {
+                    ready.push(index);
+                }
             }
-            let satisfied = if wait_all { ready.len() == handles.len() } else { !ready.is_empty() };
+            let satisfied = if wait_all {
+                ready.len() == handles.len()
+            } else {
+                !ready.is_empty()
+            };
             if satisfied {
-                let selected = if wait_all { (0..handles.len()).collect::<Vec<_>>() } else { vec![ready[0]] };
+                let selected = if wait_all {
+                    (0..handles.len()).collect::<Vec<_>>()
+                } else {
+                    vec![ready[0]]
+                };
                 for index in &selected {
-                    objects[*index].lock().expect("dispatcher object poisoned").consume_signal(thread);
+                    objects[*index]
+                        .lock()
+                        .expect("dispatcher object poisoned")
+                        .consume_signal(thread);
                 }
                 return Ok(WaitResult::Signaled(selected[0]));
             }
             let remaining = match deadline {
-                Some(end) => match end.checked_duration_since(Instant::now()) { Some(value) if !value.is_zero() => Some(value), _ => return Ok(WaitResult::Timeout) },
+                Some(end) => match end.checked_duration_since(Instant::now()) {
+                    Some(value) if !value.is_zero() => Some(value),
+                    _ => return Ok(WaitResult::Timeout),
+                },
                 None => None,
             };
-            if timeout == Some(Duration::ZERO) { return Ok(WaitResult::Timeout); }
-            let next_timer = objects.iter().filter_map(|object| {
-                let state = object.lock().expect("dispatcher object poisoned");
-                match &*state {
-                    DispatcherObject::Timer { due_at: Some(due), .. } => Some(*due),
-                    _ => None,
-                }
-            }).min();
-            let timer_remaining = next_timer.and_then(|due| due.checked_duration_since(Instant::now()));
+            if timeout == Some(Duration::ZERO) {
+                return Ok(WaitResult::Timeout);
+            }
+            let next_timer = objects
+                .iter()
+                .filter_map(|object| {
+                    let state = object.lock().expect("dispatcher object poisoned");
+                    match &*state {
+                        DispatcherObject::Timer {
+                            due_at: Some(due), ..
+                        } => Some(*due),
+                        _ => None,
+                    }
+                })
+                .min();
+            let timer_remaining =
+                next_timer.and_then(|due| due.checked_duration_since(Instant::now()));
             let sleep_for = match (remaining, timer_remaining) {
                 (Some(user), Some(timer)) => Some(user.min(timer)),
                 (Some(user), None) => Some(user),
@@ -290,20 +473,31 @@ impl ObjectTable {
             };
             match sleep_for {
                 Some(duration) => {
-                    let (guard, result) = changed.wait_timeout(table_guard, duration).expect("kernel wait poisoned");
+                    let (guard, result) = changed
+                        .wait_timeout(table_guard, duration)
+                        .expect("kernel wait poisoned");
                     table_guard = guard;
                     if result.timed_out() && deadline.is_some_and(|end| Instant::now() >= end) {
                         return Ok(WaitResult::Timeout);
                     }
                 }
-                None => { table_guard = changed.wait(table_guard).expect("kernel wait poisoned"); }
+                None => {
+                    table_guard = changed.wait(table_guard).expect("kernel wait poisoned");
+                }
             }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GuestThreadState { Initialized, Ready, Running, Waiting, Suspended, Terminated }
+pub enum GuestThreadState {
+    Initialized,
+    Ready,
+    Running,
+    Waiting,
+    Suspended,
+    Terminated,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestThread {
@@ -319,37 +513,80 @@ pub struct GuestThread {
 }
 
 impl GuestThread {
-    pub fn new(id: ThreadId, stack_base: u32, stack_size: u32, start_address: u32, start_context: u32, priority: i8, affinity_mask: u32) -> Result<Self, KernelError> {
-        if id == 0 || stack_size == 0 || start_address == 0 || affinity_mask == 0 || stack_base.checked_add(stack_size).is_none() {
+    pub fn new(
+        id: ThreadId,
+        stack_base: u32,
+        stack_size: u32,
+        start_address: u32,
+        start_context: u32,
+        priority: i8,
+        affinity_mask: u32,
+    ) -> Result<Self, KernelError> {
+        if id == 0
+            || stack_size == 0
+            || start_address == 0
+            || affinity_mask == 0
+            || stack_base.checked_add(stack_size).is_none()
+        {
             return Err(KernelError::InvalidParameter);
         }
-        Ok(Self { id, state: GuestThreadState::Initialized, priority, affinity_mask, stack_base, stack_size, start_address, start_context, exit_status: None })
+        Ok(Self {
+            id,
+            state: GuestThreadState::Initialized,
+            priority,
+            affinity_mask,
+            stack_base,
+            stack_size,
+            start_address,
+            start_context,
+            exit_status: None,
+        })
     }
     pub fn make_ready(&mut self) -> Result<(), KernelError> {
-        if self.state != GuestThreadState::Initialized && self.state != GuestThreadState::Suspended { return Err(KernelError::InvalidParameter); }
-        self.state = GuestThreadState::Ready; Ok(())
+        if self.state != GuestThreadState::Initialized && self.state != GuestThreadState::Suspended
+        {
+            return Err(KernelError::InvalidParameter);
+        }
+        self.state = GuestThreadState::Ready;
+        Ok(())
     }
     pub fn terminate(&mut self, status: NtStatus) {
-        self.state = GuestThreadState::Terminated; self.exit_status = Some(status);
+        self.state = GuestThreadState::Terminated;
+        self.exit_status = Some(status);
     }
 }
 
 pub type KernelCall = Arc<dyn Fn(&[u64]) -> Result<u64, NtStatus> + Send + Sync>;
 
 #[derive(Default, Clone)]
-pub struct KernelExportTable { exports: Arc<Mutex<HashMap<String, KernelCall>>> }
+pub struct KernelExportTable {
+    exports: Arc<Mutex<HashMap<String, KernelCall>>>,
+}
 
 impl KernelExportTable {
     pub fn register(&self, name: impl Into<String>, call: KernelCall) -> Result<(), KernelError> {
         let name = name.into();
-        if name.is_empty() { return Err(KernelError::InvalidParameter); }
+        if name.is_empty() {
+            return Err(KernelError::InvalidParameter);
+        }
         let mut exports = self.exports.lock().expect("kernel export table poisoned");
-        if exports.contains_key(&name) { return Err(KernelError::DuplicateExport); }
-        exports.insert(name, call); Ok(())
+        if exports.contains_key(&name) {
+            return Err(KernelError::DuplicateExport);
+        }
+        exports.insert(name, call);
+        Ok(())
     }
-    pub fn contains(&self, name: &str) -> bool { self.exports.lock().is_ok_and(|map| map.contains_key(name)) }
+    pub fn contains(&self, name: &str) -> bool {
+        self.exports.lock().is_ok_and(|map| map.contains_key(name))
+    }
     pub fn dispatch(&self, name: &str, arguments: &[u64]) -> Result<u64, NtStatus> {
-        let call = self.exports.lock().map_err(|_| STATUS_NOT_SUPPORTED)?.get(name).cloned().ok_or(STATUS_NOT_SUPPORTED)?;
+        let call = self
+            .exports
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?
+            .get(name)
+            .cloned()
+            .ok_or(STATUS_NOT_SUPPORTED)?;
         call(arguments)
     }
 }
@@ -363,20 +600,38 @@ mod tests {
     fn manual_event_stays_signaled_until_reset() {
         let table = ObjectTable::new();
         let event = table.create_event(true, false, None).unwrap();
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
         table.set_event(event).unwrap();
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
         table.reset_event(event).unwrap();
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
     }
 
     #[test]
     fn synchronization_event_is_consumed_once() {
         let table = ObjectTable::new();
         let event = table.create_event(false, true, None).unwrap();
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(event, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
     }
 
     #[test]
@@ -384,18 +639,36 @@ mod tests {
         let table = ObjectTable::new();
         let sem = table.create_semaphore(1, 2, None).unwrap();
         assert_eq!(table.release_semaphore(sem, 1), Ok(1));
-        assert_eq!(table.release_semaphore(sem, 1), Err(KernelError::InvalidParameter));
-        assert_eq!(table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table.release_semaphore(sem, 1),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(sem, 7, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
     }
 
     #[test]
     fn mutant_is_owned_and_recursive() {
         let table = ObjectTable::new();
         let mutant = table.create_mutant(None, None).unwrap();
-        assert_eq!(table.wait_one(mutant, 10, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(mutant, 11, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table.wait_one(mutant, 10, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(mutant, 11, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
         table.wait_one(mutant, 10, Some(Duration::ZERO)).unwrap();
         assert!(table.release_mutant(mutant, 10).unwrap());
         assert!(table.release_mutant(mutant, 10).unwrap());
@@ -415,7 +688,9 @@ mod tests {
     #[test]
     fn named_objects_are_resolved_and_removed_on_close() {
         let table = ObjectTable::new();
-        let handle = table.create_event(true, false, Some("Global\\Ready")).unwrap();
+        let handle = table
+            .create_event(true, false, Some("Global\\Ready"))
+            .unwrap();
         assert_eq!(table.lookup_name("Global\\Ready"), Some(handle));
         table.close(handle).unwrap();
         assert_eq!(table.lookup_name("Global\\Ready"), None);
@@ -426,10 +701,23 @@ mod tests {
         let table = ObjectTable::new();
         let a = table.create_event(false, true, None).unwrap();
         let b = table.create_event(false, false, None).unwrap();
-        assert_eq!(table.wait_many(&[a, b], 1, true, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table
+                .wait_many(&[a, b], 1, true, Some(Duration::ZERO))
+                .unwrap(),
+            WaitResult::Timeout
+        );
         table.set_event(b).unwrap();
-        assert_eq!(table.wait_many(&[a, b], 1, true, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(a, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        assert_eq!(
+            table
+                .wait_many(&[a, b], 1, true, Some(Duration::ZERO))
+                .unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(a, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
     }
 
     #[test]
@@ -441,7 +729,12 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             signaling.set_event(event).unwrap();
         });
-        assert_eq!(table.wait_one(event, 3, Some(Duration::from_secs(1))).unwrap(), WaitResult::Signaled(0));
+        assert_eq!(
+            table
+                .wait_one(event, 3, Some(Duration::from_secs(1)))
+                .unwrap(),
+            WaitResult::Signaled(0)
+        );
         worker.join().unwrap();
     }
 
@@ -449,9 +742,19 @@ mod tests {
     fn timer_fires_and_auto_reset_timer_consumes_signal() {
         let table = ObjectTable::new();
         let timer = table.create_timer(false, None).unwrap();
-        table.arm_timer(timer, Duration::from_millis(1), None).unwrap();
-        assert_eq!(table.wait_one(timer, 1, Some(Duration::from_secs(1))).unwrap(), WaitResult::Signaled(0));
-        assert_eq!(table.wait_one(timer, 1, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout);
+        table
+            .arm_timer(timer, Duration::from_millis(1), None)
+            .unwrap();
+        assert_eq!(
+            table
+                .wait_one(timer, 1, Some(Duration::from_secs(1)))
+                .unwrap(),
+            WaitResult::Signaled(0)
+        );
+        assert_eq!(
+            table.wait_one(timer, 1, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        );
     }
 
     #[test]
@@ -468,12 +771,22 @@ mod tests {
     #[test]
     fn kernel_exports_dispatch_registered_guest_calls() {
         let exports = KernelExportTable::default();
-        exports.register("NtClose", Arc::new(|args| {
-            if args.len() != 1 { return Err(STATUS_INVALID_PARAMETER); }
-            Ok(args[0] ^ 0x55AA)
-        })).unwrap();
+        exports
+            .register(
+                "NtClose",
+                Arc::new(|args| {
+                    if args.len() != 1 {
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    Ok(args[0] ^ 0x55AA)
+                }),
+            )
+            .unwrap();
         assert_eq!(exports.dispatch("NtClose", &[0x1234]), Ok(0x1234 ^ 0x55AA));
         assert_eq!(exports.dispatch("Missing", &[]), Err(STATUS_NOT_SUPPORTED));
-        assert_eq!(exports.dispatch("NtClose", &[]), Err(STATUS_INVALID_PARAMETER));
+        assert_eq!(
+            exports.dispatch("NtClose", &[]),
+            Err(STATUS_INVALID_PARAMETER)
+        );
     }
 }
