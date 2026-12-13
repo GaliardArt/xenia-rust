@@ -119,7 +119,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  46 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  48 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
@@ -135,10 +135,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc, plus basic
   NtAllocateVirtualMemory/NtFreeVirtualMemory support for zero-filled, process-
-  private reserve+commit regions and whole-region release. These memory shims
-  marshal guest base/size pointers, page-round requests, preserve region permissions,
-  and roll back failed allocation output writeback. Reserve-only, commit-only,
-  decommit, arbitrary-range protection/query and pool semantics remain unsupported.
+  private reserve+commit regions and whole-region release, plus whole-region
+  NtProtectVirtualMemory and NtQueryVirtualMemory. These memory shims marshal
+  guest pointers, page-round requests, preserve original allocation protection
+  separately from current protection, and roll back failed allocation/protection
+  writeback. Reserve-only, commit-only, decommit, partial-range protection and pool
+  semantics remain unsupported.
   The shims write guest dispatcher state, enforce process and mutant ownership,
   support wait-any/wait-all over up to 64 objects, handle NT relative/absolute
   timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
