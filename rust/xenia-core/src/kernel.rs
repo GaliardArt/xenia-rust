@@ -9351,7 +9351,7 @@ mod guest_apc_dpc_export_tests {
             .map_memory(
                 process_id,
                 GuestAddress(0xC000),
-                crate::kernel_abi::GUEST_DISPATCH_HEADER_SIZE,
+                0x200,
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
@@ -9411,6 +9411,105 @@ mod guest_apc_dpc_export_tests {
                 .signal_state,
             0
         );
+
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xC100),
+                &0i64.to_be_bytes(),
+            )
+            .unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeWaitForSingleObject",
+                &[0xC000, 0, 0, 1, 0xC100],
+            ),
+            STATUS_TIMEOUT as u32 as u64
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+    }
+
+    #[test]
+    fn alertable_kernel_wait_and_delay_return_kernel_apc_status() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xC100),
+                &(-10_000_000i64).to_be_bytes(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeEvent",
+                &[0xC000, 0, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 0, 0x8700],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeWaitForSingleObject",
+                &[0xC000, 0, 0, 1, 0],
+            ),
+            STATUS_KERNEL_APC as u32 as u64
+        );
+        assert_eq!(kernel.scheduler.pending_kernel_apc_count(thread_id), Ok(1));
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeDelayExecutionThread",
+                &[0, 1, 0xC100],
+            ),
+            STATUS_KERNEL_APC as u32 as u64
+        );
+        assert_eq!(kernel.scheduler.pending_kernel_apc_count(thread_id), Ok(1));
     }
 
     #[test]
