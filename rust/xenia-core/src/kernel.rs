@@ -2305,11 +2305,7 @@ impl GuestScheduler {
         Ok(previous)
     }
 
-    pub fn set_dynamic_priority(
-        &self,
-        id: ThreadId,
-        priority: i8,
-    ) -> Result<i8, KernelError> {
+    pub fn set_dynamic_priority(&self, id: ThreadId, priority: i8) -> Result<i8, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
@@ -7992,12 +7988,10 @@ mod tests {
         assert_eq!(scheduler.schedule_next(0).unwrap(), Some(10));
     }
 
-
     #[test]
     fn dynamic_priority_boost_decays_to_base_without_crossing_it() {
         let scheduler = GuestScheduler::new();
-        let mut thread = GuestThread::new(30, 0x20000, 0x1000, 0x8200_1000, 0, 8, 1)
-            .unwrap();
+        let mut thread = GuestThread::new(30, 0x20000, 0x1000, 0x8200_1000, 0, 8, 1).unwrap();
         thread.make_ready().unwrap();
         scheduler.register_thread(thread).unwrap();
 
