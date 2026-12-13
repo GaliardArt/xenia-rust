@@ -8767,9 +8767,7 @@ impl KernelRuntime {
                 .scheduler
                 .save_interpreter_state(thread_id, interpreter)
                 .map_err(KernelExecutionError::Kernel),
-            Err(PpcError::Memory(_) | PpcError::AddressSpace(_))
-                if memory_fault.is_some() =>
-            {
+            Err(PpcError::Memory(_) | PpcError::AddressSpace(_)) if memory_fault.is_some() => {
                 let fault = memory_fault.expect("guarded memory fault");
                 interpreter.raise_data_storage_exception(
                     interpreter.state.pc,
@@ -15903,7 +15901,6 @@ mod guest_apc_dpc_export_tests {
         }
     }
 
-
     #[test]
     fn guest_data_load_and_store_faults_route_to_data_storage_vector() {
         let kernel = KernelRuntime::new().unwrap();
@@ -15936,14 +15933,12 @@ mod guest_apc_dpc_export_tests {
             )
             .unwrap();
 
-        let mut load_thread =
-            GuestThread::new(0xA20, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
+        let mut load_thread = GuestThread::new(0xA20, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
         load_thread.context.gpr[4] = 0xDEAD_BEEF;
         kernel.create_thread(process, load_thread).unwrap();
         kernel.scheduler.make_ready(0xA20).unwrap();
 
-        let mut store_thread =
-            GuestThread::new(0xA21, 0x35000, 0x4000, 0x1100, 0, 8, 2).unwrap();
+        let mut store_thread = GuestThread::new(0xA21, 0x35000, 0x4000, 0x1100, 0, 8, 2).unwrap();
         store_thread.context.gpr[4] = 0xCAFE_BABE;
         kernel.create_thread(process, store_thread).unwrap();
         kernel.scheduler.make_ready(0xA21).unwrap();
