@@ -3959,13 +3959,8 @@ impl KernelRuntime {
                 scheduler
                     .yield_thread(context.thread_id)
                     .map_err(kernel_error_status)?;
-                sync_guest_thread_state_for(
-                    &processes,
-                    &scheduler,
-                    &bindings,
-                    context.thread_id,
-                )
-                .map_err(kernel_error_status)?;
+                sync_guest_thread_state_for(&processes, &scheduler, &bindings, context.thread_id)
+                    .map_err(kernel_error_status)?;
             }
             Ok(STATUS_SUCCESS as u32 as u64)
         });
