@@ -119,7 +119,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  44 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  46 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
@@ -133,10 +133,15 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeSetAffinityThread/KeEnterCriticalRegion/
   KeLeaveCriticalRegion,
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
-  KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc. They write guest dispatcher
-  state, enforce process and mutant ownership, support wait-any/wait-all over up to
-  64 objects, handle NT relative/absolute timeouts and report semaphore overflow
-  as STATUS_TOO_MANY_POSTS.
+  KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc, plus basic
+  NtAllocateVirtualMemory/NtFreeVirtualMemory support for zero-filled, process-
+  private reserve+commit regions and whole-region release. These memory shims
+  marshal guest base/size pointers, page-round requests, preserve region permissions,
+  and roll back failed allocation output writeback. Reserve-only, commit-only,
+  decommit, arbitrary-range protection/query and pool semantics remain unsupported.
+  The shims write guest dispatcher state, enforce process and mutant ownership,
+  support wait-any/wait-all over up to 64 objects, handle NT relative/absolute
+  timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
   Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
   and restore the caller's original bytes afterward; live per-object wait-list
   linking remains host-managed. Alertable waits/delays return STATUS_KERNEL_APC for
@@ -211,8 +216,8 @@ Remaining work includes:
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
   patching and automatic routing of surfaced PPC traps from the live CPU loop;
   complete call marshalling still needs typed stack arguments;
-- NT virtual-memory syscall semantics (reserve/commit/decommit, allocation flags,
-  page-size rounding, arbitrary-range protection/query and output-pointer ABI),
+- complete NT virtual-memory syscall semantics (reserve-only/commit-only/decommit,
+  the full allocation-flag set, arbitrary-range protection/query and pool behavior),
   kernel pool allocators, MMIO and page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
   title-specific services;
