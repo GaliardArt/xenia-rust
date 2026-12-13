@@ -12030,7 +12030,9 @@ mod guest_apc_dpc_export_tests {
             .write_memory(process_id, GuestAddress(0xC000), 0xABCD)
             .unwrap();
         assert_eq!(
-            kernel.processes.read_memory(process_id, GuestAddress(0xC000)),
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC000)),
             Ok(0xABCD)
         );
 
