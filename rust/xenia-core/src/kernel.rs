@@ -1937,7 +1937,9 @@ impl GuestScheduler {
             .ok()?
             .threads
             .get(&id)
-            .map(|thread| thread.active_cpu)
+            .and_then(|thread| {
+                (thread.state == GuestThreadState::Running).then_some(thread.active_cpu)
+            })
     }
 
     pub fn save_context(&self, id: ThreadId, context: PpcState) -> Result<(), KernelError> {
