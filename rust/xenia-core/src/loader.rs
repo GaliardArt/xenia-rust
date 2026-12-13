@@ -787,6 +787,36 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn runtime_process_loader_resolves_and_patches_kernel_import_thunks() {
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&0x0100_0001_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100],
+            }],
+        });
+
+        let runtime = KernelRuntime::new().unwrap();
+        let boot = runtime.load_xex_process(0xCAFE, &loaded).unwrap();
+        assert_eq!(boot.imports.len(), 1);
+        assert_eq!(boot.imports[0].ordinal, 1);
+        assert_eq!(boot.imports[0].record_address, 0x8200_0100);
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(boot.process_id, GuestAddress(0x8200_0100), 8)
+                .unwrap(),
+            [0x44, 0x00, 0x00, 0x42, 0x4E, 0x80, 0x00, 0x20]
+        );
+    }
+
     #[test]
     fn xex_bootstrap_executes_guest_entrypoint_through_kernel_quantum() {
         use crate::cpu::PpcInterpreter;
