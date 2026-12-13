@@ -129,8 +129,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   STATUS_ALERTED/thread-termination interruption and APC rundown callbacks remain
   unsupported. Kernel APCs are dispatched at the next guest instruction boundary
   after the alertable wait returns. Guest timer expirations now enqueue their associated
-  DPCs at PPC instruction boundaries, preserving the timer address as argument 1
-  and dispatching the callback through the guest DPC trampoline.
+  DPCs at PPC instruction boundaries, preserve the guest-requested target CPU and
+  timer address as argument 1, and dispatch the callback through the guest DPC
+  trampoline only on the selected Xenon processor.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -140,8 +141,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
   rejection, dequeue/removal and guest-memory field writeback. Additional tests
   cover automatic callback delivery, IRQL/nesting behavior, callback cleanup on
-  thread teardown, alertable wait/delay interruption, and lossless APC wake
-  notification around condition-variable waits.
+  thread teardown, timer-DPC processor affinity, alertable wait/delay interruption,
+  and lossless APC wake notification around condition-variable waits.
 
 ## Current automated tests
 
