@@ -161,6 +161,7 @@ pub struct XexResolvedImport {
     pub record_address: u32,
     pub syscall_id: u32,
     pub implemented: bool,
+    pub variable_address: Option<u32>,
 }
 
 impl XexLoadedImage {
@@ -201,13 +202,20 @@ impl XexLoadedImage {
 
                     match record_type {
                         0 => {
-                            let value = match export.kind {
-                                KernelExportKind::Function => 0xDEAD_C0DE,
-                                KernelExportKind::Variable => {
-                                    0xD000_BEEF | ((ordinal as u32 & 0x0FFF) << 16)
-                                }
-                            };
-                            staged.write_u32_be(address, value)?;
+                            if export.kind != KernelExportKind::Variable {
+                                return Err(XexLoadError::InvalidImportRecordType(record_type));
+                            }
+                            let variable_address =
+                                registry.resolve_variable_address(&library.name, ordinal)?;
+                            staged.write_u32_be(address, variable_address)?;
+                            resolved.push(XexResolvedImport {
+                                library_name: library.name.clone(),
+                                ordinal,
+                                record_address: *record_address,
+                                syscall_id: 0,
+                                implemented: true,
+                                variable_address: Some(variable_address),
+                            });
                         }
                         1 => {
                             if export.kind != KernelExportKind::Function {
@@ -247,6 +255,7 @@ impl XexLoadedImage {
                                 record_address: *record_address,
                                 syscall_id: export.syscall_id,
                                 implemented: export.implemented,
+                                variable_address: None,
                             });
                         }
                         other => return Err(XexLoadError::InvalidImportRecordType(other)),
