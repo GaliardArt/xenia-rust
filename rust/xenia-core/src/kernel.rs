@@ -11130,6 +11130,28 @@ mod guest_apc_dpc_export_tests {
             MemoryPermissions::READ_ONLY
         );
         assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtQueryVirtualMemory",
+                &[base as u64, 0xC100, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let protected_info = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xC100), 28)
+            .unwrap();
+        assert_eq!(
+            u32::from_be_bytes(protected_info[8..12].try_into().unwrap()),
+            0x04
+        );
+        assert_eq!(
+            u32::from_be_bytes(protected_info[20..24].try_into().unwrap()),
+            0x02
+        );
+        assert_eq!(
             kernel
                 .processes
                 .write_memory(process_id, GuestAddress(base), 0x8765_4321),
