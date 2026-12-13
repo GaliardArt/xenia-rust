@@ -3015,7 +3015,7 @@ impl KernelRuntime {
             let timeout =
                 nt_timeout_from_guest(&processes, context.process_id, arguments[2] as u32)?
                     .ok_or(STATUS_INVALID_PARAMETER)?;
-            delay_guest_thread(
+            match delay_guest_thread(
                 GuestWaitContext {
                     objects: &objects,
                     processes: &processes,
