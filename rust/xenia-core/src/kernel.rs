@@ -2303,27 +2303,6 @@ impl KernelRuntime {
             delay_thread,
         )?;
 
-        let processes = self.processes.clone();
-        let query_system_time: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
-            const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
-            let elapsed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let ticks = (elapsed.as_nanos() / 100 + WINDOWS_EPOCH_OFFSET_100NS)
-                .min(i64::MAX as u128) as i64;
-            processes
-                .write_guest_bytes(context.process_id, address, &ticks.to_be_bytes())
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            Ok(0)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
-            query_system_time,
-        )?;
-
         let query_interrupt_time: ContextualKernelCall =
             Arc::new(|_, _| Ok(kernel_interrupt_time_100ns()));
         self.exports.bind_contextual_export(
