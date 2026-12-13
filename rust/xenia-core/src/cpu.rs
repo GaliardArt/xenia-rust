@@ -214,6 +214,7 @@ pub const PPC_MSR_FE1: u64 = 1 << 8;
 /// MSR[FP], which enables execution of scalar floating-point instructions.
 pub const PPC_MSR_FP: u64 = 1 << 50;
 /// Effective address of the Xenon Program Exception vector.
+pub const PPC_INSTRUCTION_STORAGE_VECTOR: u32 = 0x400;
 pub const PPC_PROGRAM_EXCEPTION_VECTOR: u32 = 0x700;
 /// Effective address of the Xenon Floating-Point Unavailable vector.
 pub const PPC_FP_UNAVAILABLE_VECTOR: u32 = 0x800;
@@ -329,6 +330,8 @@ pub enum PpcFpExceptionMode {
 /// in imprecise modes it is not necessarily the architecturally saved SRR0.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PpcException {
+    /// Instruction fetch failed for the current guest PC.
+    InstructionStorage { instruction_pc: u32 },
     /// An FP instruction was attempted while MSR[FP] was clear.
     FloatingPointUnavailable { instruction_pc: u32 },
     FloatingPoint {
@@ -399,6 +402,12 @@ impl PpcInterpreter {
 
         let exception = self.pending_exception.take()?;
         let (saved_pc, subsequent_instruction, fp_enabled_exception, vector) = match exception {
+            PpcException::InstructionStorage { instruction_pc } => (
+                instruction_pc as u64,
+                false,
+                false,
+                PPC_INSTRUCTION_STORAGE_VECTOR,
+            ),
             PpcException::FloatingPointUnavailable { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -1380,7 +1389,18 @@ impl PpcInterpreter {
             return Err(PpcError::PendingException(exception));
         }
         let pc = self.state.pc;
-        let instruction = memory.fetch_u32_be(GuestAddress(pc)).map_err(Into::into)?;
+        let instruction = match memory.fetch_u32_be(GuestAddress(pc)) {
+            Ok(instruction) => instruction,
+            Err(error) => {
+                let error = error.into();
+                if matches!(error, PpcError::Memory(_) | PpcError::AddressSpace(_)) {
+                    let exception = PpcException::InstructionStorage { instruction_pc: pc };
+                    self.pending_exception = Some(exception);
+                    return Err(PpcError::PendingException(exception));
+                }
+                return Err(error);
+            }
+        };
         let opcode = instruction >> 26;
         if Self::is_fpu_instruction(opcode, instruction) && self.state.msr & PPC_MSR_FP == 0 {
             let exception = PpcException::FloatingPointUnavailable { instruction_pc: pc };
@@ -5128,7 +5148,8 @@ impl PpcInterpreter {
 mod tests {
     use super::{
         PPC_FP_UNAVAILABLE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
-        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError,
+        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION,
+        PPC_SRR1_IMPRECISE, PpcError,
         PpcException, PpcFpExceptionMode, PpcInterpreter, decode_vmx128_register_fields,
         f16_bits_to_f32, f32_to_f16_bits, f32_to_f16_bits_toward_zero,
     };
@@ -5144,6 +5165,30 @@ mod tests {
 
     fn put_instruction(memory: &mut GuestMemory, pc: u32, instruction: u32) {
         memory.write_u32_be(GuestAddress(pc), instruction).unwrap();
+    }
+
+
+    #[test]
+    fn instruction_fetch_fault_enters_instruction_storage_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        memory.write_u32_be(GuestAddress(0x1000), 0x6000_0000).unwrap();
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x2000;
+
+        assert!(matches!(
+            interpreter.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::InstructionStorage {
+                instruction_pc: 0x2000
+            }))
+        ));
+        assert!(matches!(
+            interpreter.enter_pending_exception(),
+            Some(PpcException::InstructionStorage {
+                instruction_pc: 0x2000
+            })
+        ));
+        assert_eq!(interpreter.state.srr0, 0x2000);
+        assert_eq!(interpreter.state.pc, PPC_INSTRUCTION_STORAGE_VECTOR);
     }
 
     #[test]
