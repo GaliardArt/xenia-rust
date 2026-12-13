@@ -16,6 +16,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest-thread metadata and validated lifecycle transitions.
 - Named kernel-export registry with argument forwarding and explicit unsupported
   export status.
+- Kernel module registry with case-insensitive module/export lookup and both
+  name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Thread-safe object/export tables that are independent of the host OS.
 
 ## Current automated tests
@@ -41,8 +43,8 @@ Remaining work includes:
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
   abandoned-object status, IRQL and spin-lock behavior;
 - guest-memory-backed object headers and ABI layouts;
-- kernel module lifecycle, import resolution, xboxkrnl/xam export inventories,
-  syscall stubs and guest-to-host call marshalling;
+- kernel module lifecycle and full xboxkrnl/xam export inventories, syscall
+  stubs, guest import-table patching and guest-to-host call marshalling;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
