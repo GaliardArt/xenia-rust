@@ -692,7 +692,11 @@ mod tests {
         let handle = table
             .create_event(true, false, Some("Global\\Ready"))
             .unwrap();
-        assert_eq!(table.lookup_name("Global\\Ready"), Some(handle));
+        assert_eq!(table.lookup_name("global\\ready"), Some(handle));
+        assert_eq!(
+            table.create_event(true, false, Some("GLOBAL\\READY")),
+            Err(KernelError::InvalidParameter)
+        );
         table.close(handle).unwrap();
         assert_eq!(table.lookup_name("Global\\Ready"), None);
     }
