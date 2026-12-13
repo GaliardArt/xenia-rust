@@ -47,11 +47,15 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   guest structures, update enqueued/argument/CPU fields and roll back host queue
   insertion if guest-memory writeback fails. Guest routine execution is not yet
   connected to the live PPC loop.
-- Full PPC register snapshots are now stored per guest thread. Thread creation seeds
-  PC from the entry point, r1 from the 16-byte-aligned stack top, and r3 from the start
-  context; scheduler APIs save/restore GPR, FPR, VMX, LR/CTR/XER/CR and machine state
-  across schedule, yield and preemption handoffs. Wiring these snapshots into the live
-  CPU execution loop and exception-return path remains outstanding.
+- Full PPC register snapshots and deferred FP exception state are stored per guest
+  thread. Thread creation seeds PC from the entry point, r1 from the 16-byte-aligned
+  stack top, and r3 from the start context; scheduler APIs save/restore GPR, FPR, VMX,
+  LR/CTR/XER/CR, machine state and pending exceptions across handoffs.
+- KernelRuntime::restore_thread_context restores a scheduled thread into a
+  PpcInterpreter, and step_guest_thread executes one instruction, routes LEV=0/LEV=2
+  traps through the thread-aware syscall dispatcher, and saves the resulting context.
+  The outer CPU loop still owns schedule/restore cadence and non-syscall exception
+  entry/return.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
@@ -123,11 +127,11 @@ The kernel module contains focused tests for:
 
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
-- live CPU-loop integration of saved guest PPC contexts, hardware exception entry,
-  fully preemptive scheduling, APC delivery and DPC callback execution; KPCR/KPRCB
-  storage codecs exist, but per-thread allocation, live r13 binding, context updates
-  and processor-control integration remain outstanding; process creation still
-  needs loader, kernel heap and process ABI structures;
+- automatic CPU-loop scheduling/context-switch ownership, hardware exception
+  entry/return, fully preemptive scheduling, APC delivery and DPC callback execution;
+  KPCR/KPRCB storage codecs exist, but per-thread allocation, live r13 binding,
+  context updates and processor-control integration remain outstanding; process
+  creation still needs loader, kernel heap and process ABI structures;
 - full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
   raise/lower/DPC-level handling, and spin-lock behavior;
