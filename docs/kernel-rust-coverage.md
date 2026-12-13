@@ -93,8 +93,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   processes, thread ownership and the Xenon scheduler; thread/process termination
   is propagated across those subsystems.
 - PPC syscall register-window bridge that forwards guest r3-r10 to a bound
-  syscall and writes the 64-bit result or zero-extended NTSTATUS to r3. This is
-  the register-only bridge; stack argument decoding is not yet implemented.
+  syscall and writes the 64-bit result or zero-extended NTSTATUS to r3; A separate
+  ABI-accurate argument reader now decodes typed 32/64-bit parameters from r3-r10
+  and the Xenon stack slots at r1 + 0x54 + (index - 8) * 8, with checked address
+  arithmetic and big-endian memory reads. The export registry still needs typed
+  signature metadata and integration of this reader into automatic dispatch.
 - PPC interpreter trap reporting for `sc` LEV=0 system calls and LEV=2 import
   thunks, preserving the faulting PC so the host can resolve and dispatch them.
 - Kernel trap completion for LEV=0 and LEV=2: the host supplies the resolved
@@ -150,6 +153,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   retaining ordinals, names and function/variable classifications; all catalog
   entries remain explicitly unimplemented until a native Rust shim is bound.
 - Thread-safe object/export tables that are independent of the host OS.
+- PPC call-argument reader tests verify the Xenon stack offset, 32/64-bit
+  big-endian argument widths, register truncation and unmapped-stack rejection;
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
   rejection, dequeue/removal and guest-memory field writeback. Additional tests
   cover automatic callback delivery, IRQL/nesting behavior, callback cleanup on
@@ -172,7 +177,7 @@ The kernel module contains focused tests for:
 - waking a blocked waiter from another host thread;
 - timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback and timer-DPC processor affinity;
 - guest-thread lifecycle validation;
-- kernel export registration and dispatch.
+- kernel export registration and dispatch;
 
 ## Not yet implemented
 
