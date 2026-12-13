@@ -4564,7 +4564,8 @@ impl KernelRuntime {
             }
         };
         let mut guest_dpc = GuestDpc::decode(&bytes)?;
-        if guest_dpc.object_type != GuestObjectType::Dpc as u16 || guest_dpc.routine != dpc.routine {
+        if guest_dpc.object_type != GuestObjectType::Dpc as u16 || guest_dpc.routine != dpc.routine
+        {
             let _ = self.scheduler.insert_dpc(dpc);
             return Err(KernelError::InvalidParameter);
         }
@@ -7990,10 +7991,7 @@ mod guest_apc_dpc_export_tests {
     fn queued_dpc_executes_guest_callback_and_restores_interrupted_context() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(
-            kernel.scheduler.schedule_next(0).unwrap(),
-            Some(thread_id)
-        );
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
             call_export(
                 &kernel,
