@@ -681,7 +681,6 @@ impl KernelModuleRegistry {
     }
 }
 
-
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 
 #[derive(Default)]
@@ -714,7 +713,11 @@ impl GuestScheduler {
 
     pub fn make_ready(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?.make_ready()
+        inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?
+            .make_ready()
     }
 
     pub fn schedule_next(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
@@ -734,12 +737,18 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right.priority.cmp(&left.priority).then(left.id.cmp(&right.id))
+                right
+                    .priority
+                    .cmp(&left.priority)
+                    .then(left.id.cmp(&right.id))
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
-            inner.threads.get_mut(&id).expect("selected thread exists").state =
-                GuestThreadState::Running;
+            inner
+                .threads
+                .get_mut(&id)
+                .expect("selected thread exists")
+                .state = GuestThreadState::Running;
             inner.running[core] = Some(id);
         }
         Ok(selected)
@@ -747,8 +756,14 @@ impl GuestScheduler {
 
     pub fn yield_thread(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let core = inner.running.iter().position(|current| *current == Some(id));
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let core = inner
+            .running
+            .iter()
+            .position(|current| *current == Some(id));
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         if thread.state != GuestThreadState::Running || core.is_none() {
             return Err(KernelError::InvalidParameter);
         }
@@ -778,12 +793,18 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right.priority.cmp(&left.priority).then(left.id.cmp(&right.id))
+                right
+                    .priority
+                    .cmp(&left.priority)
+                    .then(left.id.cmp(&right.id))
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
-            inner.threads.get_mut(&id).expect("selected thread exists").state =
-                GuestThreadState::Running;
+            inner
+                .threads
+                .get_mut(&id)
+                .expect("selected thread exists")
+                .state = GuestThreadState::Running;
             inner.running[core] = Some(id);
         }
         Ok(selected)
@@ -791,8 +812,14 @@ impl GuestScheduler {
 
     pub fn suspend_thread(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
-        if !matches!(thread.state, GuestThreadState::Ready | GuestThreadState::Running) {
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if !matches!(
+            thread.state,
+            GuestThreadState::Ready | GuestThreadState::Running
+        ) {
             return Err(KernelError::InvalidParameter);
         }
         thread.state = GuestThreadState::Suspended;
@@ -806,7 +833,10 @@ impl GuestScheduler {
 
     pub fn resume_thread(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         if thread.state != GuestThreadState::Suspended {
             return Err(KernelError::InvalidParameter);
         }
@@ -816,7 +846,10 @@ impl GuestScheduler {
 
     pub fn terminate_thread(&self, id: ThreadId, status: NtStatus) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         thread.terminate(status);
         for current in &mut inner.running {
             if *current == Some(id) {
@@ -828,7 +861,10 @@ impl GuestScheduler {
 
     pub fn set_priority(&self, id: ThreadId, priority: i8) -> Result<i8, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
         thread.priority = priority;
         Ok(previous)
@@ -839,7 +875,10 @@ impl GuestScheduler {
             return Err(KernelError::InvalidParameter);
         }
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.affinity_mask;
         thread.affinity_mask = affinity_mask;
         for (core, current) in inner.running.iter_mut().enumerate() {
@@ -1152,7 +1191,6 @@ mod tests {
         );
     }
 
-
     fn scheduler_thread(id: u32, priority: i8, affinity: u32) -> GuestThread {
         let mut thread = GuestThread::new(
             id,
@@ -1171,9 +1209,15 @@ mod tests {
     #[test]
     fn scheduler_selects_highest_priority_eligible_thread() {
         let scheduler = GuestScheduler::new();
-        scheduler.register_thread(scheduler_thread(1, 4, 0b000001)).unwrap();
-        scheduler.register_thread(scheduler_thread(2, 12, 0b000001)).unwrap();
-        scheduler.register_thread(scheduler_thread(3, 20, 0b000010)).unwrap();
+        scheduler
+            .register_thread(scheduler_thread(1, 4, 0b000001))
+            .unwrap();
+        scheduler
+            .register_thread(scheduler_thread(2, 12, 0b000001))
+            .unwrap();
+        scheduler
+            .register_thread(scheduler_thread(3, 20, 0b000010))
+            .unwrap();
         assert_eq!(scheduler.schedule_next(0), Ok(Some(2)));
         assert_eq!(scheduler.schedule_next(1), Ok(Some(3)));
         assert_eq!(scheduler.running_thread(0), Ok(Some(2)));
@@ -1183,8 +1227,12 @@ mod tests {
     #[test]
     fn scheduler_preemption_yield_and_suspend_update_states() {
         let scheduler = GuestScheduler::new();
-        scheduler.register_thread(scheduler_thread(1, 4, 0b000001)).unwrap();
-        scheduler.register_thread(scheduler_thread(2, 12, 0b000001)).unwrap();
+        scheduler
+            .register_thread(scheduler_thread(1, 4, 0b000001))
+            .unwrap();
+        scheduler
+            .register_thread(scheduler_thread(2, 12, 0b000001))
+            .unwrap();
         assert_eq!(scheduler.schedule_next(0), Ok(Some(2)));
         assert_eq!(scheduler.preempt(0), Ok(Some(2)));
         scheduler.suspend_thread(2).unwrap();
@@ -1198,15 +1246,23 @@ mod tests {
     #[test]
     fn scheduler_enforces_affinity_and_terminates_running_threads() {
         let scheduler = GuestScheduler::new();
-        scheduler.register_thread(scheduler_thread(7, 8, 0b000001)).unwrap();
+        scheduler
+            .register_thread(scheduler_thread(7, 8, 0b000001))
+            .unwrap();
         assert_eq!(scheduler.schedule_next(0), Ok(Some(7)));
         assert_eq!(scheduler.set_affinity(7, 0b000010), Ok(0b000001));
         assert_eq!(scheduler.running_thread(0), Ok(None));
         assert_eq!(scheduler.schedule_next(1), Ok(Some(7)));
         scheduler.terminate_thread(7, STATUS_SUCCESS).unwrap();
-        assert_eq!(scheduler.thread(7).unwrap().state, GuestThreadState::Terminated);
+        assert_eq!(
+            scheduler.thread(7).unwrap().state,
+            GuestThreadState::Terminated
+        );
         assert_eq!(scheduler.running_thread(1), Ok(None));
-        assert_eq!(scheduler.schedule_next(6), Err(KernelError::InvalidParameter));
+        assert_eq!(
+            scheduler.schedule_next(6),
+            Err(KernelError::InvalidParameter)
+        );
     }
 
     #[test]
