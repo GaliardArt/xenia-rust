@@ -4259,6 +4259,7 @@ mod tests {
 
         let mut context = PpcState::default();
         context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, initialize.syscall_id);
         assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
 
