@@ -3403,7 +3403,7 @@ impl KernelRuntime {
                     crate::kernel_abi::GUEST_APC_SIZE,
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if apc.object_type != GuestObjectType::Apc as u16 || apc.enqueued != 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
