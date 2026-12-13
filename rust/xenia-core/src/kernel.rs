@@ -3331,7 +3331,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let initialize_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 8 || arguments[6] > 1 {
+            if arguments.len() < 7 || arguments[5] > 1 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let apc_address = GuestAddress(arguments[0] as u32);
@@ -3357,16 +3357,16 @@ impl KernelRuntime {
                 .ok_or(STATUS_INVALID_PARAMETER)?;
             let apc = GuestApc {
                 object_type: GuestObjectType::Apc as u16,
-                processor_mode: arguments[6] as u8,
+                processor_mode: arguments[5] as u8,
                 thread: thread_address.0,
                 list_entry: GuestListEntry {
                     forward: list,
                     backward: list,
                 },
-                kernel_routine: arguments[3] as u32,
-                rundown_routine: arguments[4] as u32,
-                normal_routine: arguments[5] as u32,
-                normal_context: arguments[7] as u32,
+                kernel_routine: arguments[2] as u32,
+                rundown_routine: arguments[3] as u32,
+                normal_routine: arguments[4] as u32,
+                normal_context: arguments[6] as u32,
                 ..GuestApc::default()
             };
             // Validate the destination before committing the initialized image.
