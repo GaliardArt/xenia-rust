@@ -4754,7 +4754,7 @@ impl KernelRuntime {
             let _ = self.scheduler.insert_dpc(dpc);
             return Err(KernelError::InvalidParameter);
         }
-        guest_dpc.selected_cpu_number = 0;
+        guest_dpc.selected_cpu_number = hardware_thread;
         let list = dpc
             .dpc_address
             .checked_add(4)
