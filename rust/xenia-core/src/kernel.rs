@@ -3525,6 +3525,13 @@ impl KernelTlsAllocator {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KernelPoolAllocation {
+    size: usize,
+    pool_type: u32,
+    tag: u32,
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
@@ -3539,6 +3546,7 @@ pub struct KernelRuntime {
     irql_by_thread: Arc<Mutex<HashMap<ThreadId, u8>>>,
     kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
     kpcr_by_processor: Arc<Mutex<HashMap<u8, GuestAddress>>>,
+    pool_allocations: Arc<Mutex<HashMap<u32, KernelPoolAllocation>>>,
 }
 
 impl KernelRuntime {
@@ -3558,10 +3566,111 @@ impl KernelRuntime {
             irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
             kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
             kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
+            pool_allocations: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.register_default_event_shims()?;
         runtime.register_default_memory_shims()?;
+        runtime.register_default_pool_shims()?;
         Ok(runtime)
+    }
+
+    fn register_default_pool_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let allocations = self.pool_allocations.clone();
+        let allocate_pool: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let pool_type = arguments[0] as u32;
+            let requested_size = arguments[1] as u32;
+            let tag = arguments.get(2).copied().unwrap_or(0) as u32;
+            // Xbox 360's classic pool types occupy 0..=6. Session and
+            // executable pool variants are deliberately not advertised yet.
+            if pool_type > 6 || requested_size == 0 || (requested_size as i32) < 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let size = (requested_size as usize)
+                .checked_add(15)
+                .map(|value| value & !15)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let address = processes
+                .allocate_shared_kernel_memory(size, 16, MemoryPermissions::READ_WRITE)
+                .map_err(|_| STATUS_NO_MEMORY)?;
+            let mut table = allocations.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            if table
+                .insert(
+                    address.0,
+                    KernelPoolAllocation {
+                        size,
+                        pool_type,
+                        tag,
+                    },
+                )
+                .is_some()
+            {
+                let _ = processes.unmap_shared_kernel_memory(address);
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            Ok(address.0 as u64)
+        });
+        for name in ["ExAllocatePool", "ExAllocatePoolWithTag", "ExAllocatePoolTypeWithTag"] {
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                allocate_pool.clone(),
+            )?;
+        }
+
+        let processes = self.processes.clone();
+        let allocations = self.pool_allocations.clone();
+        let free_pool: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            let Some(address) = arguments.first().map(|value| *value as u32) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            if address == 0 {
+                return Ok(0);
+            }
+            let allocation = allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&address)
+                .copied()
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            processes
+                .unmap_shared_kernel_memory(GuestAddress(address))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .remove(&address);
+            let _ = allocation;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("ExFreePool".to_owned()),
+            free_pool,
+        )?;
+
+        let allocations = self.pool_allocations.clone();
+        let query_pool: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            let Some(address) = arguments.first().map(|value| *value as u32) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            let table = allocations.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            let allocation = table.get(&address).ok_or(STATUS_INVALID_PARAMETER)?;
+            let _pool_metadata = (allocation.pool_type, allocation.tag);
+            Ok(allocation.size as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("ExQueryPoolBlockSize".to_owned()),
+            query_pool,
+        )?;
+        Ok(())
     }
 
     fn register_default_memory_shims(&self) -> Result<(), KernelError> {
