@@ -2881,8 +2881,7 @@ fn wait_guest_objects_at(
             if acquired_indices.contains(&index)
                 && header.object_type == GuestObjectType::Mutant as u8
             {
-                let thread_address =
-                    current_thread_address.ok_or(STATUS_INVALID_HANDLE)?;
+                let thread_address = current_thread_address.ok_or(STATUS_INVALID_HANDLE)?;
                 let bytes = processes
                     .read_guest_bytes(
                         binding.process_id,
