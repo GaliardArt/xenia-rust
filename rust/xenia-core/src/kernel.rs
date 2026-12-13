@@ -3533,6 +3533,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
+        let irql_by_thread = self.irql_by_thread.clone();
         let wait_single: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 5 || arguments[2] > 1 || arguments[3] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -3553,6 +3554,13 @@ impl KernelRuntime {
                 timeout,
                 arguments[3] != 0,
                 arguments[2] == 1,
+                arguments[1] as u8,
+                irql_by_thread
+                    .lock()
+                    .map_err(|_| STATUS_NOT_SUPPORTED)?
+                    .get(&context.thread_id)
+                    .copied()
+                    .unwrap_or(0),
             )? {
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
                 WaitResult::Abandoned(index) => {
@@ -3574,6 +3582,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
+        let irql_by_thread = self.irql_by_thread.clone();
         let wait_multiple: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 || arguments[0] == 0 || arguments[0] > 64 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -3621,6 +3630,14 @@ impl KernelRuntime {
                 timeout,
                 arguments[5] != 0,
                 arguments[4] == 1,
+                arguments[3] as u8,
+                irql_by_thread
+                    .lock()
+                    .map_err(|_| STATUS_NOT_SUPPORTED)?
+                    .get(&context.thread_id)
+                    .copied()
+                    .unwrap_or(0),
+                wait_block_array,
             );
             restore_guest_wait_blocks(
                 &processes,
