@@ -7288,9 +7288,17 @@ mod tests {
                 &KernelImportSymbol::Name("KeSetPriorityThread".to_owned()),
             )
             .unwrap();
+        let set_disable_boost = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetDisableBoostThread".to_owned()),
+            )
+            .unwrap();
         assert!(query.implemented);
         assert!(set.implemented);
         assert!(set_priority.implemented);
+        assert!(set_disable_boost.implemented);
 
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
@@ -7340,6 +7348,40 @@ mod tests {
         context.gpr[3] = 0x9000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
         assert_eq!(context.gpr[3], 14);
+
+        context.gpr[3] = 0x9000;
+        context.gpr[4] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(
+            &mut context,
+            923,
+            set_disable_boost.syscall_id,
+        );
+        assert_eq!(context.gpr[3], 0);
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.boost_disabled(), 1);
+
+        context.gpr[3] = 0x9000;
+        context.gpr[4] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(
+            &mut context,
+            923,
+            set_disable_boost.syscall_id,
+        );
+        assert_eq!(context.gpr[3], 1);
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.boost_disabled(), 0);
     }
 
     #[test]
