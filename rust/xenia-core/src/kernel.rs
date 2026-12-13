@@ -1865,6 +1865,26 @@ impl KernelRuntime {
         )
     }
 
+    fn preflight_guest_thread_state(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        let binding = self
+            .guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .values()
+            .find(|binding| binding.thread_id == Some(thread_id))
+            .copied();
+        if let Some(binding) = binding {
+            let bytes = self.processes.read_guest_bytes(
+                binding.process_id,
+                binding.address,
+                GUEST_KTHREAD_SIZE,
+            )?;
+            self.processes
+                .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
+        }
+        Ok(())
+    }
+
     fn sync_guest_thread_state(&self, thread_id: ThreadId) -> Result<(), KernelError> {
         let thread = self
             .scheduler
@@ -1968,6 +1988,7 @@ impl KernelRuntime {
         thread_id: ThreadId,
         status: NtStatus,
     ) -> Result<(), KernelError> {
+        self.preflight_guest_thread_state(thread_id)?;
         self.scheduler.terminate_thread(thread_id, status)?;
         self.sync_guest_thread_state(thread_id)?;
         if let Some(process_id) = self.processes.thread_owner(thread_id) {
@@ -1993,6 +2014,15 @@ impl KernelRuntime {
                     .map(|_| (*handle, *binding))
             })
             .collect::<Vec<_>>();
+        // Validate the complete scheduler/guest-memory set before mutating any
+        // thread. A stale process membership must not leave half its threads dead.
+        for thread_id in &process.threads {
+            if self.scheduler.thread(*thread_id).is_none()
+                || self.processes.thread_owner(*thread_id) != Some(process_id)
+            {
+                return Err(KernelError::InvalidParameter);
+            }
+        }
         let mut guest_threads = Vec::with_capacity(bindings.len());
         for (handle, binding) in bindings {
             let bytes = self.processes.read_guest_bytes(
@@ -2385,6 +2415,31 @@ mod tests {
                 .threads
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn process_termination_prevalidates_all_threads_before_mutating_scheduler() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(901, 8, 0x3F))
+            .unwrap();
+        // Simulate a stale process-table entry that has no scheduler context.
+        kernel.processes.attach_thread(process, 902).unwrap();
+
+        assert_eq!(
+            kernel.terminate_process(process, STATUS_SUCCESS),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            kernel.scheduler.thread(901).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(
+            kernel.processes.process(process).unwrap().state,
+            GuestProcessState::Created
+        );
+        assert_eq!(kernel.processes.thread_owner(901), Some(process));
     }
 
     #[test]
