@@ -3445,6 +3445,7 @@ pub struct KernelRuntime {
     tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
     irql_by_thread: Arc<Mutex<HashMap<ThreadId, u8>>>,
     kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
+    kpcr_by_processor: Arc<Mutex<HashMap<(u32, u8), GuestAddress>>>,
 }
 
 impl KernelRuntime {
@@ -3463,6 +3464,7 @@ impl KernelRuntime {
             tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
             irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
             kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
+            kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.register_default_event_shims()?;
         runtime.register_default_memory_shims()?;
@@ -5821,42 +5823,34 @@ impl KernelRuntime {
         if hardware_thread >= XENON_HARDWARE_THREADS {
             return Err(KernelError::InvalidParameter);
         }
-        let kpcr_address = self
-            .kpcr_by_thread
-            .lock()
-            .expect("guest KPCR table poisoned")
-            .get(&thread_id)
-            .copied();
-        let Some(kpcr_address) = kpcr_address else {
-            return Ok(());
-        };
         let process_id = self
             .processes
             .thread_owner(thread_id)
             .ok_or(KernelError::InvalidParameter)?;
-        let bytes = self.processes.read_guest_bytes(
-            process_id,
-            kpcr_address,
-            crate::kernel_abi::GUEST_KPCR_SIZE,
-        )?;
-        let mut kpcr = GuestKpcr::decode(&bytes)?;
-        kpcr.set_current_cpu(hardware_thread);
-        kpcr.set_current_irql(self.current_irql(thread_id));
-        let prcb_address = kpcr.prcb_pointer();
-        let prcb_bytes = self.processes.read_guest_bytes(
-            process_id,
-            GuestAddress(prcb_address),
-            crate::kernel_abi::GUEST_KPRCB_SIZE,
-        )?;
-        let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)?;
-        prcb.set_current_thread(kpcr.current_thread());
-        prcb.set_current_cpu(hardware_thread);
-        prcb.set_processor_mask(1u32 << hardware_thread);
-        prcb.set_dpc_active(kpcr.dpc_active());
-        self.processes
-            .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
-        self.processes
-            .write_guest_bytes(process_id, GuestAddress(prcb_address), &prcb.encode())?;
+        let thread_address = self
+            .guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .values()
+            .find(|binding| {
+                binding.process_id == process_id && binding.thread_id == Some(thread_id)
+            })
+            .map(|binding| binding.address);
+        let Some(thread_address) = thread_address else {
+            return Ok(());
+        };
+        let processor_kpcr = self
+            .kpcr_by_processor
+            .lock()
+            .expect("guest processor KPCR table poisoned")
+            .get(&(process_id, hardware_thread))
+            .copied();
+        if let Some(kpcr_address) = processor_kpcr {
+            self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)
+                .map_err(|error| error)?;
+        } else {
+            self.allocate_and_attach_thread_kpcr(process_id, thread_id, thread_address)?;
+        }
         Ok(())
     }
 
@@ -6075,9 +6069,7 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
             .remove(&thread_id);
-        if let (Some(process_id), Some(kpcr_address)) = (process_id, kpcr_address) {
-            self.processes.unmap_memory(process_id, kpcr_address)?;
-        }
+        let _ = (process_id, kpcr_address);
         Ok(())
     }
 
@@ -6409,6 +6401,10 @@ impl KernelRuntime {
             .lock()
             .expect("guest KPCR table poisoned")
             .insert(thread_id, kpcr_address);
+        self.kpcr_by_processor
+            .lock()
+            .expect("guest processor KPCR table poisoned")
+            .insert((process_id, current_cpu), kpcr_address);
         Ok(())
     }
 
@@ -6420,6 +6416,17 @@ impl KernelRuntime {
         thread_id: ThreadId,
         thread_address: GuestAddress,
     ) -> Result<GuestAddress, KernelError> {
+        let current_cpu = self.scheduler.active_cpu(thread_id).unwrap_or(0);
+        if let Some(kpcr_address) = self
+            .kpcr_by_processor
+            .lock()
+            .expect("guest processor KPCR table poisoned")
+            .get(&(process_id, current_cpu))
+            .copied()
+        {
+            self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)?;
+            return Ok(kpcr_address);
+        }
         let kpcr_address = self.processes.allocate_memory(
             process_id,
             None,
