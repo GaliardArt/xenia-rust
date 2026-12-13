@@ -149,6 +149,205 @@ impl GuestObjectHeader {
     }
 }
 
+
+/// Guest-visible Xenon KTHREAD layout from Xenia Canary's X_KTHREAD.
+/// Unknown bytes are retained verbatim so fields not yet modeled are not lost.
+pub const GUEST_KTHREAD_SIZE: usize = 0xAB0;
+
+pub const GUEST_KTHREAD_STACK_BASE_OFFSET: usize = 0x5C;
+pub const GUEST_KTHREAD_STACK_LIMIT_OFFSET: usize = 0x60;
+pub const GUEST_KTHREAD_STACK_KERNEL_OFFSET: usize = 0x64;
+pub const GUEST_KTHREAD_TLS_ADDRESS_OFFSET: usize = 0x68;
+pub const GUEST_KTHREAD_STATE_OFFSET: usize = 0x6C;
+pub const GUEST_KTHREAD_PRIORITY_OFFSET: usize = 0x70;
+pub const GUEST_KTHREAD_PROCESS_OFFSET: usize = 0x84;
+pub const GUEST_KTHREAD_EXIT_STATUS_OFFSET: usize = 0x140;
+pub const GUEST_KTHREAD_THREAD_ID_OFFSET: usize = 0x14C;
+pub const GUEST_KTHREAD_START_ADDRESS_OFFSET: usize = 0x150;
+pub const GUEST_KTHREAD_LAST_ERROR_OFFSET: usize = 0x160;
+pub const GUEST_KTHREAD_CREATION_FLAGS_OFFSET: usize = 0x16C;
+pub const GUEST_KTHREAD_VSCR_OFFSET: usize = 0x170;
+pub const GUEST_KTHREAD_VMX_CONTEXT_OFFSET: usize = 0x180;
+pub const GUEST_KTHREAD_FPSCR_OFFSET: usize = 0x980;
+pub const GUEST_KTHREAD_FPU_CONTEXT_OFFSET: usize = 0x988;
+
+/// Values observed in X_KTHREAD::thread_state (not the host scheduler enum).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum GuestKThreadState {
+    Initialized = 0,
+    Ready = 1,
+    Running = 2,
+    Standby = 3,
+    Terminated = 4,
+    Waiting = 5,
+    Unknown = 6,
+}
+
+impl GuestKThreadState {
+    pub fn from_raw(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::Initialized,
+            1 => Self::Ready,
+            2 => Self::Running,
+            3 => Self::Standby,
+            4 => Self::Terminated,
+            5 => Self::Waiting,
+            6 => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+/// Exact 0xAB0-byte X_KTHREAD image. All multi-byte fields use guest big-endian
+/// byte order; opaque scheduler/APC/VMX/FPU regions survive decode/encode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestKThread {
+    bytes: [u8; GUEST_KTHREAD_SIZE],
+}
+
+impl Default for GuestKThread {
+    fn default() -> Self {
+        Self {
+            bytes: [0; GUEST_KTHREAD_SIZE],
+        }
+    }
+}
+
+impl GuestKThread {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KTHREAD_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KTHREAD_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        let mut value = Self::default();
+        value.bytes.copy_from_slice(&bytes[..GUEST_KTHREAD_SIZE]);
+        Ok(value)
+    }
+
+    pub fn encode(&self) -> [u8; GUEST_KTHREAD_SIZE] {
+        self.bytes
+    }
+
+    pub fn dispatcher_header(&self) -> Result<GuestDispatcherHeader, KernelAbiError> {
+        GuestDispatcherHeader::decode(&self.bytes[..GUEST_DISPATCH_HEADER_SIZE])
+    }
+
+    pub fn set_dispatcher_header(&mut self, header: GuestDispatcherHeader) {
+        self.bytes[..GUEST_DISPATCH_HEADER_SIZE].copy_from_slice(&header.encode());
+    }
+
+    pub fn read_u32(&self, offset: usize) -> u32 {
+        u32::from_be_bytes(
+            self.bytes[offset..offset + 4]
+                .try_into()
+                .expect("validated KTHREAD field offset"),
+        )
+    }
+
+    pub fn write_u32(&mut self, offset: usize, value: u32) {
+        self.bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    pub fn stack_base(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_STACK_BASE_OFFSET)
+    }
+
+    pub fn set_stack_base(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_STACK_BASE_OFFSET, value);
+    }
+
+    pub fn stack_limit(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_STACK_LIMIT_OFFSET)
+    }
+
+    pub fn set_stack_limit(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_STACK_LIMIT_OFFSET, value);
+    }
+
+    pub fn stack_kernel(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_STACK_KERNEL_OFFSET)
+    }
+
+    pub fn set_stack_kernel(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_STACK_KERNEL_OFFSET, value);
+    }
+
+    pub fn tls_address(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_TLS_ADDRESS_OFFSET)
+    }
+
+    pub fn set_tls_address(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_TLS_ADDRESS_OFFSET, value);
+    }
+
+    pub fn thread_state(&self) -> Option<GuestKThreadState> {
+        GuestKThreadState::from_raw(self.bytes[GUEST_KTHREAD_STATE_OFFSET])
+    }
+
+    pub fn set_thread_state(&mut self, value: GuestKThreadState) {
+        self.bytes[GUEST_KTHREAD_STATE_OFFSET] = value as u8;
+    }
+
+    pub fn priority(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_PRIORITY_OFFSET]
+    }
+
+    pub fn set_priority(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_PRIORITY_OFFSET] = value;
+    }
+
+    pub fn process(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_PROCESS_OFFSET)
+    }
+
+    pub fn set_process(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_PROCESS_OFFSET, value);
+    }
+
+    pub fn exit_status(&self) -> i32 {
+        self.read_u32(GUEST_KTHREAD_EXIT_STATUS_OFFSET) as i32
+    }
+
+    pub fn set_exit_status(&mut self, value: i32) {
+        self.write_u32(GUEST_KTHREAD_EXIT_STATUS_OFFSET, value as u32);
+    }
+
+    pub fn thread_id(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_THREAD_ID_OFFSET)
+    }
+
+    pub fn set_thread_id(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_THREAD_ID_OFFSET, value);
+    }
+
+    pub fn start_address(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_START_ADDRESS_OFFSET)
+    }
+
+    pub fn set_start_address(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_START_ADDRESS_OFFSET, value);
+    }
+
+    pub fn last_error(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_LAST_ERROR_OFFSET)
+    }
+
+    pub fn set_last_error(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_LAST_ERROR_OFFSET, value);
+    }
+
+    pub fn creation_flags(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_CREATION_FLAGS_OFFSET)
+    }
+
+    pub fn set_creation_flags(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_CREATION_FLAGS_OFFSET, value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,4 +415,73 @@ mod tests {
         assert_eq!(header.known_object_type(), None);
         assert_eq!(GuestDispatcherHeader::decode(&header.encode()), Ok(header));
     }
+    #[test]
+    fn kthread_layout_uses_xenon_offsets_and_big_endian_fields() {
+        let mut thread = GuestKThread::default();
+        thread.set_dispatcher_header(GuestDispatcherHeader {
+            object_type: GuestObjectType::Thread as u8,
+            signal_state: 0,
+            ..GuestDispatcherHeader::default()
+        });
+        thread.set_stack_base(0x8123_4000);
+        thread.set_stack_limit(0x8123_0000);
+        thread.set_stack_kernel(0x8122_F000);
+        thread.set_tls_address(0x8200_1000);
+        thread.set_thread_state(GuestKThreadState::Running);
+        thread.set_priority(0x2A);
+        thread.set_process(0x8200_2000);
+        thread.set_exit_status(0xC000_0001u32 as i32);
+        thread.set_thread_id(0x1234_5678);
+        thread.set_start_address(0x8200_ABCD);
+        thread.set_last_error(5);
+        thread.set_creation_flags(1);
+
+        let bytes = thread.encode();
+        assert_eq!(bytes.len(), 0xAB0);
+        assert_eq!(&bytes[0x5C..0x60], &0x8123_4000u32.to_be_bytes());
+        assert_eq!(&bytes[0x14C..0x150], &0x1234_5678u32.to_be_bytes());
+        assert_eq!(GuestKThread::decode(&bytes).unwrap(), thread);
+        assert_eq!(thread.thread_state(), Some(GuestKThreadState::Running));
+        assert_eq!(thread.exit_status(), 0xC000_0001u32 as i32);
+        assert_eq!(
+            thread.dispatcher_header().unwrap().known_object_type(),
+            Some(GuestObjectType::Thread)
+        );
+    }
+
+    #[test]
+    fn kthread_round_trip_preserves_opaque_vmx_and_fpu_contexts() {
+        let mut bytes = vec![0u8; GUEST_KTHREAD_SIZE];
+        bytes[GUEST_KTHREAD_VSCR_OFFSET..GUEST_KTHREAD_VMX_CONTEXT_OFFSET]
+            .copy_from_slice(&[0xA5; 16]);
+        bytes[GUEST_KTHREAD_VMX_CONTEXT_OFFSET..GUEST_KTHREAD_FPSCR_OFFSET]
+            .copy_from_slice(&[0x5A; GUEST_KTHREAD_FPSCR_OFFSET - GUEST_KTHREAD_VMX_CONTEXT_OFFSET]);
+        bytes[GUEST_KTHREAD_FPSCR_OFFSET..GUEST_KTHREAD_FPU_CONTEXT_OFFSET]
+            .copy_from_slice(&[0x3C; 8]);
+        bytes[GUEST_KTHREAD_FPU_CONTEXT_OFFSET..0xA88]
+            .copy_from_slice(&[0xC3; 0xA88 - GUEST_KTHREAD_FPU_CONTEXT_OFFSET]);
+
+        let decoded = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().as_slice(), bytes.as_slice());
+    }
+
+    #[test]
+    fn kthread_decoder_rejects_truncated_guest_memory() {
+        assert_eq!(
+            GuestKThread::decode(&[0; GUEST_KTHREAD_SIZE - 1]),
+            Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KTHREAD_SIZE,
+                actual: GUEST_KTHREAD_SIZE - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn kthread_state_values_match_xenon_guest_abi_not_host_enum_order() {
+        assert_eq!(GuestKThreadState::Terminated as u8, 4);
+        assert_eq!(GuestKThreadState::Waiting as u8, 5);
+        assert_eq!(GuestKThreadState::from_raw(3), Some(GuestKThreadState::Standby));
+        assert_eq!(GuestKThreadState::from_raw(7), None);
+    }
+
 }
