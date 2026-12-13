@@ -37,6 +37,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   X_KPCR is 0x2D8 bytes with the 64-bit PCR pointer and verified IRQL, PRCB,
   current-thread/current-CPU and DPC-active offsets. Unknown KPCR bytes survive
   decode/encode updates.
+- Threads can attach a guest KPCR explicitly. The runtime initializes the guest
+  thread/PRCB pointers, processor number and current IRQL, binds the KPCR address
+  into PPC r13 on context restore and instruction stepping, and synchronizes
+  KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel plus APC/DPC callback IRQL
+  transitions back into guest KPCR memory. Automatic KPCR allocation is not yet
+  implemented.
 - APC queues are maintained per guest thread with duplicate rejection, FIFO
   ordering, explicit removal and cleanup on thread termination. DPC queues are
   maintained per Xenon hardware thread, reject duplicate guest DPC addresses,
@@ -134,10 +140,10 @@ This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic CPU-loop scheduling/context-switch ownership, hardware exception
   entry/return, fully preemptive scheduling, APC rundown callbacks and automatic
-  DPC draining on IRQL transitions; KPCR/KPRCB storage codecs exist, but per-thread allocation,
-  live r13 binding, context updates and processor-control integration remain
-  outstanding; process creation still needs loader, kernel heap and process ABI
-  structures;
+  DPC draining on IRQL transitions; KPCR/KPRCB codecs and explicit thread attachment
+  exist, but automatic per-thread allocation, scheduler-driven current-CPU/PRCB
+  updates and processor-control integration remain outstanding; process creation
+  still needs loader, kernel heap and process ABI structures;
 - full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
   raise/lower/DPC-level handling, and spin-lock behavior;
