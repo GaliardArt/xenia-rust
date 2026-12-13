@@ -2159,7 +2159,10 @@ mod tests {
 
         assert_eq!(kernel.schedule_next(0), Ok(Some(101)));
         kernel.yield_thread(101).unwrap();
-        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Ready));
+        assert_eq!(
+            read_guest_thread().thread_state(),
+            Some(GuestKThreadState::Ready)
+        );
 
         kernel
             .terminate_guest_thread(handle, STATUS_SUCCESS)
