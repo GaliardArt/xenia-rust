@@ -1431,18 +1431,12 @@ mod tests {
             .find(|export| export.name == "KeSetEvent")
             .unwrap();
         let resolved = modules
-            .resolve(
-                "XBOXKRNL.EXE",
-                &KernelImportSymbol::Ordinal(known.ordinal),
-            )
+            .resolve("XBOXKRNL.EXE", &KernelImportSymbol::Ordinal(known.ordinal))
             .unwrap();
         assert_eq!(resolved.name, "KeSetEvent");
         assert_eq!(resolved.kind, KernelExportKind::Function);
         assert!(!resolved.implemented);
-        assert_eq!(
-            resolved.syscall_id,
-            (1 << 16) | known.ordinal as u32
-        );
+        assert_eq!(resolved.syscall_id, (1 << 16) | known.ordinal as u32);
     }
 
     #[test]
