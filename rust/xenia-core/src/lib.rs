@@ -62,7 +62,7 @@ pub use imports::{XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary,
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
     XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
-    load_xex2_image,
+    load_xex2_image, XexResolvedImport,
 };
 pub use memory::{GuestAddress, GuestMemory, GuestMemoryAccess, MemoryError};
 pub use pe::{PeError, PeSection, XboxPeImage, parse_xbox_pe32};
