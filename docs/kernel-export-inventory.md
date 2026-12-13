@@ -39,11 +39,11 @@ Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
   Rust runtime provides a register-window dispatch bridge plus thread-aware syscall
   dispatch. Automatic live CPU-loop trap routing and guest import-table patching
   remain pending.
-- 50 native Rust shims are bound for dispatcher objects, timing, TLS, thread priority/
+- 55 native Rust shims are bound for dispatcher objects, timing, TLS, thread priority/
   affinity, event wake boosts with KTHREAD boost-disable/decay gating, critical-region
   APC disable/enable, cooperative scheduler yield, APC initialization/queue/removal,
   and DPC initialization/queue/removal, handle-based NtSuspendThread/NtResumeThread,
-  plus the supported reserve+commit/release/
+  shared classic kernel-pool allocate/free/query, plus the supported reserve+commit/release/
   whole-region-protect/query subset of Nt virtual memory. Catalog entries outside
   the bound set remain explicitly unimplemented.
 
