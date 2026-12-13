@@ -1262,10 +1262,7 @@ pub struct KernelDpc {
 #[derive(Clone, Debug)]
 enum GuestCallbackKind {
     Restore,
-    KernelApc {
-        process_id: u32,
-        stack_address: u32,
-    },
+    KernelApc { process_id: u32, stack_address: u32 },
 }
 
 #[derive(Clone, Debug)]
@@ -4744,7 +4741,8 @@ impl KernelRuntime {
             interpreter.state.gpr[5] = stack_address.wrapping_add(4) as u64;
             interpreter.state.gpr[6] = stack_address.wrapping_add(8) as u64;
             interpreter.state.gpr[7] = stack_address.wrapping_add(12) as u64;
-            self.scheduler.save_interpreter_state(thread_id, interpreter)?;
+            self.scheduler
+                .save_interpreter_state(thread_id, interpreter)?;
             return Ok(true);
         }
         if apc.normal_routine == 0 {
@@ -4827,10 +4825,13 @@ impl KernelRuntime {
                     .map_err(KernelExecutionError::Kernel)?;
                 return Err(KernelExecutionError::Status(STATUS_INVALID_PARAMETER));
             }
-            let normal_routine = u32::from_be_bytes(locals[0..4].try_into().expect("fixed APC locals"));
-            let normal_context = u32::from_be_bytes(locals[4..8].try_into().expect("fixed APC locals"));
+            let normal_routine =
+                u32::from_be_bytes(locals[0..4].try_into().expect("fixed APC locals"));
+            let normal_context =
+                u32::from_be_bytes(locals[4..8].try_into().expect("fixed APC locals"));
             let argument1 = u32::from_be_bytes(locals[8..12].try_into().expect("fixed APC locals"));
-            let argument2 = u32::from_be_bytes(locals[12..16].try_into().expect("fixed APC locals"));
+            let argument2 =
+                u32::from_be_bytes(locals[12..16].try_into().expect("fixed APC locals"));
             if normal_routine != 0 {
                 self.callback_frames
                     .lock()
