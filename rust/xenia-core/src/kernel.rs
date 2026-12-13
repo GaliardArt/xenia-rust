@@ -3792,6 +3792,17 @@ impl KernelClock {
     }
 }
 
+fn write_ke_timestamp_bundle(
+    processes: &ProcessTable,
+    clock: &KernelClock,
+) -> Result<(), KernelError> {
+    let mut bytes = [0_u8; KE_TIMESTAMP_BUNDLE_SIZE];
+    bytes[0..8].copy_from_slice(&clock.interrupt_time_ticks().to_be_bytes());
+    bytes[8..16].copy_from_slice(&clock.system_time_100ns().to_be_bytes());
+    bytes[16..20].copy_from_slice(&clock.uptime_millis().to_be_bytes());
+    processes.write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
@@ -3871,12 +3882,7 @@ impl KernelRuntime {
     }
 
     fn refresh_ke_timestamp_bundle(&self) -> Result<(), KernelError> {
-        let mut bytes = [0_u8; KE_TIMESTAMP_BUNDLE_SIZE];
-        bytes[0..8].copy_from_slice(&self.clock.interrupt_time_ticks().to_be_bytes());
-        bytes[8..16].copy_from_slice(&self.clock.system_time_100ns().to_be_bytes());
-        bytes[16..20].copy_from_slice(&self.clock.uptime_millis().to_be_bytes());
-        self.processes
-            .write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
+        write_ke_timestamp_bundle(&self.processes, &self.clock)
     }
 
     fn register_default_thread_shims(&self) -> Result<(), KernelError> {
@@ -5135,8 +5141,16 @@ impl KernelRuntime {
         )?;
 
         let clock = self.clock.clone();
-        let query_interrupt_time: ContextualKernelCall =
-            Arc::new(move |_, _| Ok(clock.interrupt_time_ticks()));
+        let processes = self.processes.clone();
+        let query_interrupt_time: ContextualKernelCall = Arc::new(move |_, _| {
+            write_ke_timestamp_bundle(&processes, &clock).map_err(kernel_error_status)?;
+            let bytes = processes
+                .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, 8)
+                .map_err(kernel_error_status)?;
+            Ok(u64::from_be_bytes(
+                bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?,
+            ))
+        });
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -5367,12 +5381,15 @@ impl KernelRuntime {
             if address == 0 {
                 return Ok(0);
             }
-            let ticks = clock.system_time_100ns();
+            write_ke_timestamp_bundle(&processes, &clock).map_err(kernel_error_status)?;
+            let bytes = processes
+                .read_shared_kernel_bytes(GuestAddress(KE_TIMESTAMP_BUNDLE_ADDRESS.0 + 8), 8)
+                .map_err(kernel_error_status)?;
             processes
                 .write_guest_bytes(
                     context.process_id,
                     GuestAddress(address),
-                    &ticks.to_be_bytes(),
+                    &bytes,
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
