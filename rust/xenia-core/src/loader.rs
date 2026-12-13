@@ -600,6 +600,43 @@ mod tests {
         bytes
     }
 
+
+    #[test]
+    fn runtime_loads_xex_maps_image_and_starts_initial_guest_thread() {
+        use crate::kernel::{GuestProcessState, GuestThreadState, KernelRuntime};
+
+        let loaded_image = load_xex2_image(&valid_xex()).unwrap();
+        let runtime = KernelRuntime::new().unwrap();
+        let loaded_process = runtime.load_xex_process(0x4D53_0804, &loaded_image).unwrap();
+
+        let process = runtime.processes.process(loaded_process.process_id).unwrap();
+        assert_eq!(process.state, GuestProcessState::Running);
+        assert_eq!(process.title_id, 0x4D53_0804);
+        assert_eq!(process.image_base, loaded_image.layout.load_base);
+        assert_eq!(process.entry_point, loaded_image.layout.entry_point);
+        assert_eq!(process.threads, vec![loaded_process.main_thread_id]);
+
+        let thread = runtime
+            .scheduler
+            .thread(loaded_process.main_thread_id)
+            .unwrap();
+        assert_eq!(thread.state, GuestThreadState::Ready);
+        assert_eq!(thread.start_address, loaded_image.layout.entry_point);
+        assert_ne!(thread.stack_base, 0);
+        assert_ne!(thread.context.gpr[13], 0);
+
+        let entry = runtime
+            .processes
+            .read_guest_bytes(
+                loaded_process.process_id,
+                GuestAddress(loaded_image.layout.entry_point),
+                4,
+            )
+            .unwrap();
+        assert_eq!(entry, 0x6000_0000_u32.to_be_bytes());
+        assert!(loaded_process.imports.is_empty());
+    }
+
     #[test]
     fn loads_unencrypted_uncompressed_xex2_and_plans_image() {
         let loaded = load_xex2_image(&valid_xex()).unwrap();
