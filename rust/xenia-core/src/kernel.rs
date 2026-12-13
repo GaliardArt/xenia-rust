@@ -1853,11 +1853,8 @@ impl KernelRuntime {
             let header = self
                 .processes
                 .read_dispatcher_header(binding.process_id, binding.address)?;
-            self.processes.write_dispatcher_header(
-                binding.process_id,
-                binding.address,
-                header,
-            )?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)?;
             guest_headers.push((handle, binding, header));
         }
         for thread_id in &process.threads {
@@ -2137,10 +2134,17 @@ mod tests {
     #[test]
     fn terminating_process_signals_all_guest_thread_objects() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x9000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let thread = GuestThread::new(88, 0x40000, 0x4000, 0x8200_1000, 0, 4, 0x3F).unwrap();
         let handle = kernel
