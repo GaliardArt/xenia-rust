@@ -45,6 +45,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   thread pointers, processor number/mask, DPC and interrupt clocks, IPI arguments,
   DPC-active state and ready-thread mask. Unknown KPCR/KPRCB bytes survive
   decode/encode updates.
+- Guest X_KSEMAPHORE (0x14), X_KMUTANT (0x20) and X_KTIMER (0x28) codecs now
+  preserve their dispatcher headers and model the semaphore limit, mutant owner/
+  abandoned/list state, and timer due-time/list/DPC/period fields. Initialization
+  writes complete guest structures with self-linked list entries; timer set/cancel
+  updates due-time, DPC and period data; mutant release and successful waits
+  synchronize the guest owner KTHREAD pointer.
 - Threads can attach a guest KPCR explicitly. The runtime initializes the guest
   thread/PRCB pointers, processor number and current IRQL, binds the KPCR address
   into PPC r13 on context restore and instruction stepping, and synchronizes
@@ -156,6 +162,7 @@ The kernel module contains focused tests for:
 - X_KWAIT_BLOCK/LIST_ENTRY endian and size checks, unknown wait-type preservation, and truncated-buffer rejection;
 - X_KTHREAD size/offset/state validation, current-CPU/PRCB pointer big-endian layout, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
 - X_KPCR/X_KPRCB size, embedded offset, big-endian scheduler/IPI field codecs and opaque-byte preservation;
+- X_KSEMAPHORE/X_KMUTANT/X_KTIMER size, field offsets, list initialization and guest-memory lifecycle writeback;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling;
 - recursive mutant ownership;
@@ -173,15 +180,17 @@ This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic integration of the quantum API into the emulator's main CPU loop,
   hardware exception entry/return, fully preemptive scheduling and APC rundown
-  callbacks; KPCR/KPRCB codecs and explicit thread attachment exist, but automatic per-thread allocation,
-  scheduler-driven current-CPU/PRCB updates and processor-control integration remain
-  outstanding; process creation still needs loader, kernel heap and process ABI
-  structures;
+  callbacks; KPCR/KPRCB codecs, explicit thread attachment and KTHREAD current-CPU/
+  PRCB pointer synchronization exist, but per-CPU KPCR allocation, canonical
+  processor/PRCB ownership and processor-control integration remain outstanding;
+  process creation still needs loader, kernel heap and process ABI structures;
 - full NT/Xbox dispatcher semantics and live guest wait-list linking; STATUS_ALERTED
   and thread-termination wait interruption, kernel-APC continuation inside waits,
   wait-reason fidelity, IRQL semantics beyond basic per-thread raise/lower/DPC-level
   handling, and spin-lock behavior;
-- remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
+- live guest wait-list manipulation, full wait-block linking/rundown, remaining dispatcher
+  object lifecycle edge cases, and ABI layouts beyond the currently modeled
+  X_KTHREAD/X_KWAIT_BLOCK/X_KPCR/X_KPRCB/X_KSEMAPHORE/X_KMUTANT/X_KTIMER structures;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
   patching and automatic routing of surfaced PPC traps from the live CPU loop;
