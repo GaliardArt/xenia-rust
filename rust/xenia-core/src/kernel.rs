@@ -2989,6 +2989,15 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeStallExecutionProcessor".to_owned()),
             stall_execution,
         )?;
+
+        let query_performance_frequency: ContextualKernelCall =
+            Arc::new(|_, _| Ok(10_000_000));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
+            query_performance_frequency,
+        )?;
         Ok(())
     }
 
@@ -5070,6 +5079,29 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_reports_performance_frequency_matching_100ns_clock() {
+        let kernel = KernelRuntime::new().unwrap();
+        let frequency = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
+            )
+            .unwrap();
+        assert!(frequency.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(927, 8, 0x3F))
+            .unwrap();
+        let mut context = PpcState::default();
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 927, frequency.syscall_id);
+        assert_eq!(context.gpr[3], 10_000_000);
     }
 
     #[test]
