@@ -1727,16 +1727,28 @@ fn nt_timeout_from_guest(
     Ok(Some(Duration::from_nanos(ticks_100ns.saturating_mul(100))))
 }
 
-fn wait_guest_object_at(
-    objects: &ObjectTable,
-    processes: &ProcessTable,
-    scheduler: &GuestScheduler,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+struct GuestWaitContext<'a> {
+    objects: &'a ObjectTable,
+    processes: &'a ProcessTable,
+    scheduler: &'a GuestScheduler,
+    bindings: &'a Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_id: u32,
     thread_id: ThreadId,
+}
+
+fn wait_guest_object_at(
+    context: GuestWaitContext<'_>,
     address: GuestAddress,
     timeout: Option<Duration>,
 ) -> Result<WaitResult, NtStatus> {
+    let GuestWaitContext {
+        objects,
+        processes,
+        scheduler,
+        bindings,
+        process_id,
+        thread_id,
+    } = context;
     let (handle, binding) = guest_object_binding_at(bindings, process_id, address)?;
     if processes
         .thread_owner(thread_id)
@@ -1865,12 +1877,14 @@ impl KernelRuntime {
             let timeout =
                 nt_timeout_from_guest(&processes, context.process_id, arguments[4] as u32)?;
             match wait_guest_object_at(
-                &objects,
-                &processes,
-                &scheduler,
-                &bindings,
-                context.process_id,
-                context.thread_id,
+                GuestWaitContext {
+                    objects: &objects,
+                    processes: &processes,
+                    scheduler: &scheduler,
+                    bindings: &bindings,
+                    process_id: context.process_id,
+                    thread_id: context.thread_id,
+                },
                 GuestAddress(address),
                 timeout,
             )? {
