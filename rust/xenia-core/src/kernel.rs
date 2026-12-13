@@ -511,6 +511,17 @@ impl ObjectTable {
         Ok(previous)
     }
 
+    pub fn mutant_state(&self, handle: Handle) -> Result<(Option<ThreadId>, bool), KernelError> {
+        let object = self.object(handle)?;
+        let object = object.lock().expect("dispatcher object poisoned");
+        match &*object {
+            DispatcherObject::Mutant {
+                owner, abandoned, ..
+            } => Ok((*owner, *abandoned)),
+            _ => Err(KernelError::ObjectTypeMismatch),
+        }
+    }
+
     pub fn release_mutant(&self, handle: Handle, thread: ThreadId) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
@@ -2481,6 +2492,52 @@ fn kernel_interrupt_time_100ns() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
+fn abandon_guest_mutants_for_thread(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+) -> Result<usize, KernelError> {
+    let candidates = bindings
+        .lock()
+        .expect("guest object bindings poisoned")
+        .iter()
+        .filter_map(|(handle, binding)| {
+            (binding.process_id == process_id && binding.thread_id.is_none())
+                .then_some((*handle, *binding))
+        })
+        .collect::<Vec<_>>();
+    let mut owned_mutants = Vec::new();
+    for (handle, binding) in candidates {
+        let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
+        if header.object_type != GuestObjectType::Mutant as u8 {
+            continue;
+        }
+        if objects.mutant_state(handle)?.0 == Some(thread_id) {
+            let bytes = processes.read_guest_bytes(
+                binding.process_id,
+                binding.address,
+                crate::kernel_abi::GUEST_KMUTANT_SIZE,
+            )?;
+            let mutant = GuestKMutant::decode(&bytes)?;
+            processes.write_guest_bytes(binding.process_id, binding.address, &bytes)?;
+            owned_mutants.push((binding, mutant));
+        }
+    }
+
+    let abandoned_count = objects.abandon_mutants_owned_by(thread_id);
+    for (binding, mut mutant) in owned_mutants {
+        mutant.set_owner(0);
+        mutant.set_abandoned(true);
+        let mut header = mutant.dispatcher_header()?;
+        header.signal_state = 1;
+        mutant.set_dispatcher_header(header);
+        processes.write_guest_bytes(binding.process_id, binding.address, &mutant.encode())?;
+    }
+    Ok(abandoned_count)
+}
+
 fn terminate_guest_thread_for_runtime(
     objects: &ObjectTable,
     processes: &ProcessTable,
@@ -2521,7 +2578,7 @@ fn terminate_guest_thread_for_runtime(
         processes.write_guest_bytes(process_id, GuestAddress(apc.apc_address), &bytes)?;
         guest_apcs.push((apc.apc_address, guest_apc));
     }
-    objects.abandon_mutants_owned_by(thread_id);
+    abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id)?;
     scheduler.terminate_thread(thread_id, status)?;
     for (apc_address, mut guest_apc) in guest_apcs {
         guest_apc.enqueued = 0;
@@ -5287,7 +5344,13 @@ impl KernelRuntime {
             guest_threads.push((handle, binding, guest_thread));
         }
         for thread_id in &process.threads {
-            self.objects.abandon_mutants_owned_by(*thread_id);
+            abandon_guest_mutants_for_thread(
+                &self.objects,
+                &self.processes,
+                &self.guest_objects,
+                process_id,
+                *thread_id,
+            )?;
             self.scheduler.terminate_thread(*thread_id, status)?;
         }
         for (handle, binding, mut guest_thread) in guest_threads {
