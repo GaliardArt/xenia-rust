@@ -2210,14 +2210,10 @@ impl KernelRuntime {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let address = GuestAddress(arguments[0] as u32);
-            let due_after = nt_timeout_from_guest(
-                &processes,
-                context.process_id,
-                arguments[1] as u32,
-            )?
-            .ok_or(STATUS_INVALID_PARAMETER)?;
-            let period = (arguments[2] != 0)
-                .then(|| Duration::from_millis(arguments[2]));
+            let due_after =
+                nt_timeout_from_guest(&processes, context.process_id, arguments[1] as u32)?
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+            let period = (arguments[2] != 0).then(|| Duration::from_millis(arguments[2]));
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
             let mut header = processes
@@ -2226,9 +2222,7 @@ impl KernelRuntime {
             processes
                 .write_dispatcher_header(binding.process_id, binding.address, header)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let was_armed = objects
-                .timer_armed(handle)
-                .map_err(kernel_error_status)?;
+            let was_armed = objects.timer_armed(handle).map_err(kernel_error_status)?;
             objects
                 .arm_timer(handle, due_after, period)
                 .map_err(kernel_error_status)?;
@@ -2249,9 +2243,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let cancel_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = GuestAddress(
-                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
-            );
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
             let mut header = processes
@@ -4163,7 +4155,9 @@ mod tests {
         assert!(set.implemented);
         assert!(cancel.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
