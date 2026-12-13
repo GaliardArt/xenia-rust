@@ -258,8 +258,7 @@ pub const GUEST_APC_SIZE: usize = 0x28;
 /// All multi-byte values are stored in guest big-endian byte order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GuestApc {
-    pub object_type: u8,
-    pub unknown: u8,
+    pub object_type: u16,
     pub processor_mode: u8,
     pub enqueued: u8,
     pub thread: u32,
@@ -281,8 +280,7 @@ impl GuestApc {
             });
         }
         Ok(Self {
-            object_type: bytes[0],
-            unknown: bytes[1],
+            object_type: u16::from_be_bytes(bytes[0..2].try_into().expect("checked APC size")),
             processor_mode: bytes[2],
             enqueued: bytes[3],
             thread: u32::from_be_bytes(bytes[4..8].try_into().expect("checked APC size")),
@@ -300,8 +298,7 @@ impl GuestApc {
 
     pub fn encode(self) -> [u8; GUEST_APC_SIZE] {
         let mut bytes = [0; GUEST_APC_SIZE];
-        bytes[0] = self.object_type;
-        bytes[1] = self.unknown;
+        bytes[0..2].copy_from_slice(&self.object_type.to_be_bytes());
         bytes[2] = self.processor_mode;
         bytes[3] = self.enqueued;
         bytes[4..8].copy_from_slice(&self.thread.to_be_bytes());
@@ -316,7 +313,56 @@ impl GuestApc {
     }
 }
 
-pub const GUEST_KPCR_SIZE: usize = 0x154;
+pub const GUEST_DPC_SIZE: usize = 0x1C;
+
+/// Guest XDPC layout from Xenia Canary (0x1C bytes).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestDpc {
+    pub object_type: u16,
+    pub selected_cpu_number: u8,
+    pub desired_cpu_number: u8,
+    pub list_entry: GuestListEntry,
+    pub routine: u32,
+    pub context: u32,
+    pub argument1: u32,
+    pub argument2: u32,
+}
+
+impl GuestDpc {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_DPC_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_DPC_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            object_type: u16::from_be_bytes(bytes[0..2].try_into().expect("checked DPC size")),
+            selected_cpu_number: bytes[2],
+            desired_cpu_number: bytes[3],
+            list_entry: GuestListEntry::decode(&bytes[4..12])?,
+            routine: u32::from_be_bytes(bytes[12..16].try_into().expect("checked DPC size")),
+            context: u32::from_be_bytes(bytes[16..20].try_into().expect("checked DPC size")),
+            argument1: u32::from_be_bytes(bytes[20..24].try_into().expect("checked DPC size")),
+            argument2: u32::from_be_bytes(bytes[24..28].try_into().expect("checked DPC size")),
+        })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_DPC_SIZE] {
+        let mut bytes = [0; GUEST_DPC_SIZE];
+        bytes[0..2].copy_from_slice(&self.object_type.to_be_bytes());
+        bytes[2] = self.selected_cpu_number;
+        bytes[3] = self.desired_cpu_number;
+        bytes[4..12].copy_from_slice(&self.list_entry.encode());
+        bytes[12..16].copy_from_slice(&self.routine.to_be_bytes());
+        bytes[16..20].copy_from_slice(&self.context.to_be_bytes());
+        bytes[20..24].copy_from_slice(&self.argument1.to_be_bytes());
+        bytes[24..28].copy_from_slice(&self.argument2.to_be_bytes());
+        bytes
+    }
+}
+
+pub const GUEST_KPCR_SIZE: usize = 0x2D8;
 pub const GUEST_KPCR_TLS_POINTER_OFFSET: usize = 0x00;
 pub const GUEST_KPCR_PCR_POINTER_OFFSET: usize = 0x30;
 pub const GUEST_KPCR_STACK_BASE_OFFSET: usize = 0x70;
@@ -376,12 +422,17 @@ impl GuestKpcr {
         self.write_u32(GUEST_KPCR_TLS_POINTER_OFFSET, value);
     }
 
-    pub fn pcr_pointer(&self) -> u32 {
-        self.read_u32(GUEST_KPCR_PCR_POINTER_OFFSET)
+    pub fn pcr_pointer(&self) -> u64 {
+        u64::from_be_bytes(
+            self.bytes[GUEST_KPCR_PCR_POINTER_OFFSET..GUEST_KPCR_PCR_POINTER_OFFSET + 8]
+                .try_into()
+                .expect("KPCR PCR pointer offset is in range"),
+        )
     }
 
-    pub fn set_pcr_pointer(&mut self, value: u32) {
-        self.write_u32(GUEST_KPCR_PCR_POINTER_OFFSET, value);
+    pub fn set_pcr_pointer(&mut self, value: u64) {
+        self.bytes[GUEST_KPCR_PCR_POINTER_OFFSET..GUEST_KPCR_PCR_POINTER_OFFSET + 8]
+            .copy_from_slice(&value.to_be_bytes());
     }
 
     pub fn stack_base(&self) -> u32 {
@@ -829,7 +880,7 @@ mod apc_kpcr_abi_tests {
     #[test]
     fn guest_apc_round_trips_big_endian_fields() {
         let apc = GuestApc {
-            object_type: 0x12,
+            object_type: 0x0012,
             processor_mode: 1,
             enqueued: 1,
             thread: 0x1020_3040,
@@ -847,6 +898,7 @@ mod apc_kpcr_abi_tests {
         };
         let encoded = apc.encode();
         assert_eq!(encoded.len(), GUEST_APC_SIZE);
+        assert_eq!(&encoded[0..2], &[0x00, 0x12]);
         assert_eq!(&encoded[4..8], &[0x10, 0x20, 0x30, 0x40]);
         assert_eq!(GuestApc::decode(&encoded), Ok(apc));
     }
@@ -857,7 +909,7 @@ mod apc_kpcr_abi_tests {
         bytes[0x40] = 0x3C;
         let mut kpcr = GuestKpcr::decode(&bytes).unwrap();
         kpcr.set_tls_pointer(0x1020_3040);
-        kpcr.set_pcr_pointer(0x5060_7080);
+        kpcr.set_pcr_pointer(0x5060_7080_90A0_B0C0);
         kpcr.set_stack_base(0x9000_0000);
         kpcr.set_stack_end(0x8FFF_0000);
         kpcr.set_current_thread(0x1234_5678);
@@ -865,7 +917,7 @@ mod apc_kpcr_abi_tests {
         kpcr.set_dpc_active(1);
         let decoded = GuestKpcr::decode(&kpcr.encode()).unwrap();
         assert_eq!(decoded.tls_pointer(), 0x1020_3040);
-        assert_eq!(decoded.pcr_pointer(), 0x5060_7080);
+        assert_eq!(decoded.pcr_pointer(), 0x5060_7080_90A0_B0C0);
         assert_eq!(decoded.stack_base(), 0x9000_0000);
         assert_eq!(decoded.stack_end(), 0x8FFF_0000);
         assert_eq!(decoded.current_thread(), 0x1234_5678);
@@ -874,3 +926,29 @@ mod apc_kpcr_abi_tests {
         assert_eq!(decoded.encode()[0x40], 0x3C);
     }
 }
+#[cfg(test)]
+mod dpc_abi_tests {
+    use super::{GUEST_DPC_SIZE, GuestDpc, GuestListEntry};
+
+    #[test]
+    fn guest_dpc_round_trips_big_endian_fields_and_cpu_selection() {
+        let dpc = GuestDpc {
+            object_type: 0x0013,
+            selected_cpu_number: 2,
+            desired_cpu_number: 4,
+            list_entry: GuestListEntry {
+                forward: 0x8123_0000,
+                backward: 0x8123_0000,
+            },
+            routine: 0x8200_1000,
+            context: 0x8200_2000,
+            argument1: 0x1122_3344,
+            argument2: 0x5566_7788,
+        };
+        let bytes = dpc.encode();
+        assert_eq!(bytes.len(), GUEST_DPC_SIZE);
+        assert_eq!(&bytes[0..4], &[0x00, 0x13, 0x02, 0x04]);
+        assert_eq!(GuestDpc::decode(&bytes), Ok(dpc));
+    }
+}
+
