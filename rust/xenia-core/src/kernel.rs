@@ -5885,7 +5885,9 @@ impl KernelRuntime {
             .expect("guest processor KPCR table poisoned")
             .get(&(process_id, hardware_thread))
             .copied();
-        if let Some(previous_kpcr) = previous_kpcr.filter(|address| Some(*address) != processor_kpcr) {
+        if let Some(previous_kpcr) =
+            previous_kpcr.filter(|address| Some(*address) != processor_kpcr)
+        {
             self.clear_thread_from_kpcr(process_id, thread_address, previous_kpcr)?;
         }
         if let Some(kpcr_address) = processor_kpcr {
@@ -7557,17 +7559,15 @@ mod tests {
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
-        let cpu2_kpcr = GuestAddress(
-            kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32
-        );
+        let cpu2_kpcr =
+            GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_ne!(cpu2_kpcr, cpu0_kpcr);
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
 
         kernel.scheduler.yield_thread(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(4).unwrap(), Some(thread_id));
-        let cpu4_kpcr = GuestAddress(
-            kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32
-        );
+        let cpu4_kpcr =
+            GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_ne!(cpu4_kpcr, cpu2_kpcr);
         let kpcr = GuestKpcr::decode(
             &kernel
@@ -7672,7 +7672,11 @@ mod tests {
 
         kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
         assert_eq!(
-            kernel.processes.query_memory(process_id, kpcr_address).unwrap().base,
+            kernel
+                .processes
+                .query_memory(process_id, kpcr_address)
+                .unwrap()
+                .base,
             kpcr_address
         );
         assert!(
