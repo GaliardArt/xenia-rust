@@ -9688,6 +9688,29 @@ mod guest_apc_dpc_export_tests {
         );
 
         assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeEnterCriticalRegion", &[]),
+            0
+        );
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0xC100), &(-10_000i64).to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeWaitForSingleObject",
+                &[0xC000, 0, 0, 1, 0xC100],
+            ),
+            STATUS_TIMEOUT as u32 as u64
+        );
+        assert_eq!(kernel.scheduler.pending_kernel_apc_count(thread_id), Ok(1));
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeLeaveCriticalRegion", &[]),
+            0
+        );
+        assert_eq!(
             call_export(
                 &kernel,
                 process_id,
@@ -9699,6 +9722,24 @@ mod guest_apc_dpc_export_tests {
         );
         assert_eq!(kernel.scheduler.pending_kernel_apc_count(thread_id), Ok(1));
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeEnterCriticalRegion", &[]),
+            0
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeDelayExecutionThread",
+                &[0, 1, 0xC100],
+            ),
+            STATUS_TIMEOUT as u32 as u64
+        );
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeLeaveCriticalRegion", &[]),
+            0
+        );
         assert_eq!(
             call_export(
                 &kernel,
