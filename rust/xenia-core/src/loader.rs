@@ -509,6 +509,7 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 mod tests {
     use super::{XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image};
     use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+    use crate::kernel::{GuestProcessState, GuestThreadState, KernelRuntime};
     use crate::memory::GuestAddress;
 
     fn put_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
@@ -773,6 +774,42 @@ mod tests {
         assert_eq!(
             load_xex2_image(&compressed),
             Err(XexLoadError::UnsupportedCompression(2))
+        );
+    }
+
+
+    #[test]
+    fn runtime_loads_xex_maps_image_and_starts_initial_guest_thread() {
+        let loaded = load_xex2_image(&valid_xex()).unwrap();
+        let runtime = KernelRuntime::new().unwrap();
+        let boot = runtime.load_xex_process(0xCAFE, &loaded).unwrap();
+
+        let process = runtime.processes.process(boot.process_id).unwrap();
+        assert_eq!(process.state, GuestProcessState::Running);
+        assert_eq!(process.image_base, loaded.layout.load_base);
+        assert_eq!(process.entry_point, loaded.layout.entry_point);
+        assert_eq!(process.threads, vec![boot.main_thread_id]);
+        assert!(boot.imports.is_empty());
+
+        let thread = runtime.scheduler.thread(boot.main_thread_id).unwrap();
+        assert_eq!(thread.state, GuestThreadState::Ready);
+        assert_eq!(thread.context.pc, loaded.layout.entry_point);
+        assert_eq!(thread.stack_size, 0x1_0000);
+        let entry_region = process
+            .address_space
+            .query_region(GuestAddress(loaded.layout.entry_point))
+            .unwrap();
+        assert!(entry_region.permissions.execute);
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(
+                    boot.process_id,
+                    GuestAddress(loaded.layout.entry_point),
+                    4,
+                )
+                .unwrap(),
+            vec![0xA5; 4]
         );
     }
 
