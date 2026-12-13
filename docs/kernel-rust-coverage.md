@@ -25,6 +25,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
   processes, thread ownership and the Xenon scheduler; thread/process termination
   is propagated across those subsystems.
+- Guest-backed event creation, set/reset, wait consumption and close, keeping
+  X_DISPATCH_HEADER signal state synchronized with the dispatcher model.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
@@ -55,8 +57,8 @@ Remaining work includes:
 - guest PPC context allocation and switching, hardware exception entry, and preemptive scheduling,
   APC delivery, TLS and per-thread KPCR/KPRCB state; process creation still
   needs loader, kernel heap, process ABI structures and runtime integration;
-- full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
-  abandoned-object status, IRQL and spin-lock behavior;
+- full NT/Xbox dispatcher semantics, guest wait-list linking, alertable waits,
+  wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed object bodies, wait-list manipulation and ABI layouts;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
   stubs, guest import-table patching and guest-to-host call marshalling;
