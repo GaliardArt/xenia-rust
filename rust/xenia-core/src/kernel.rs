@@ -5077,6 +5077,98 @@ impl KernelRuntime {
             resume_thread,
         )?;
 
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let nt_suspend_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as Handle;
+            let output = GuestAddress(arguments[1] as u32);
+            let target = bindings
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .get(&handle)
+                .filter(|binding| binding.process_id == context.process_id)
+                .and_then(|binding| binding.thread_id)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            preflight_guest_thread_state_for(&processes, &bindings, target)
+                .map_err(kernel_error_status)?;
+            let previous = scheduler
+                .suspend_thread(target)
+                .map_err(kernel_error_status)?;
+            if let Err(status) =
+                sync_guest_thread_state_for(&processes, &scheduler, &bindings, target)
+            {
+                let _ = scheduler.resume_thread(target);
+                let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
+                return Err(status);
+            }
+            if output.0 != 0
+                && processes
+                    .write_memory(context.process_id, output, previous as u32)
+                    .is_err()
+            {
+                let _ = scheduler.resume_thread(target);
+                let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtSuspendThread".to_owned()),
+            nt_suspend_thread,
+        )?;
+
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let nt_resume_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as Handle;
+            let output = GuestAddress(arguments[1] as u32);
+            let target = bindings
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .get(&handle)
+                .filter(|binding| binding.process_id == context.process_id)
+                .and_then(|binding| binding.thread_id)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            preflight_guest_thread_state_for(&processes, &bindings, target)
+                .map_err(kernel_error_status)?;
+            let previous = scheduler
+                .resume_thread(target)
+                .map_err(kernel_error_status)?;
+            if let Err(status) =
+                sync_guest_thread_state_for(&processes, &scheduler, &bindings, target)
+            {
+                let _ = scheduler.suspend_thread(target);
+                let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
+                return Err(status);
+            }
+            if output.0 != 0
+                && processes
+                    .write_memory(context.process_id, output, previous as u32)
+                    .is_err()
+            {
+                let _ = scheduler.suspend_thread(target);
+                let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtResumeThread".to_owned()),
+            nt_resume_thread,
+        )?;
+
         let scheduler = self.scheduler.clone();
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
