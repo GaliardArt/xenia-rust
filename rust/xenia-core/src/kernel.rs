@@ -13780,6 +13780,151 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn ex_create_thread_builds_guest_stack_kthread_and_ready_scheduler_entry() {
+        let (kernel, process_id, caller_thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                0x1000,
+                MemoryPermissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                caller_thread_id,
+                "ExCreateThread",
+                &[0xC000, 0x4000, 0xC004, 0, 0xB000, 0x1234, 0],
+            ),
+            0
+        );
+        let outputs = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xC000), 8)
+            .unwrap();
+        let handle = u32::from_be_bytes(outputs[0..4].try_into().unwrap());
+        let thread_id = u32::from_be_bytes(outputs[4..8].try_into().unwrap());
+        assert_ne!(handle, 0);
+        assert_ne!(thread_id, 0);
+        let thread = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(thread.state, GuestThreadState::Ready);
+        assert_eq!(thread.start_address, 0xB000);
+        assert_eq!(thread.start_context, 0x1234);
+        assert_eq!(thread.context.pc, 0xB000);
+        assert_eq!(thread.context.gpr[3], 0x1234);
+        assert_eq!(thread.stack_size, 0x4000);
+
+        let binding = kernel.guest_object_binding(handle).unwrap();
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
+            .unwrap();
+        let guest_thread = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Ready));
+        assert_eq!(guest_thread.stack_limit(), thread.stack_base);
+        assert_eq!(guest_thread.stack_base(), thread.stack_base + thread.stack_size);
+
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "ExTerminateThread", &[0x55]),
+            0
+        );
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
+            .unwrap();
+        let terminated = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(terminated.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(terminated.exit_status(), 0x55);
+    }
+
+    #[test]
+    fn ex_create_thread_honors_initially_suspended_and_rejects_non_executable_entry() {
+        let (kernel, process_id, caller_thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                0x1000,
+                MemoryPermissions {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                caller_thread_id,
+                "ExCreateThread",
+                &[0xC000, 0x4000, 0xC004, 0, 0xB000, 0, 1],
+            ),
+            0
+        );
+        let outputs = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xC000), 8)
+            .unwrap();
+        let handle = u32::from_be_bytes(outputs[0..4].try_into().unwrap());
+        let thread_id = u32::from_be_bytes(outputs[4..8].try_into().unwrap());
+        let thread = kernel.scheduler.thread(thread_id).unwrap();
+        assert_eq!(thread.state, GuestThreadState::Suspended);
+        assert_eq!(thread.suspend_count, 1);
+        let binding = kernel.guest_object_binding(handle).unwrap();
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
+            .unwrap();
+        let guest_thread = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Waiting));
+        assert_eq!(guest_thread.suspend_count(), 1);
+
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                caller_thread_id,
+                "ExCreateThread",
+                &[0, 0x4000, 0, 0, 0x8000, 0, 0],
+            ),
+            Err(STATUS_ACCESS_DENIED)
+        );
+    }
+
+    #[test]
     fn kernel_pool_allocations_are_shared_aligned_zeroed_and_queryable() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         let address = call_export(
