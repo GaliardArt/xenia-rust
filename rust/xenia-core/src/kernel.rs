@@ -5,8 +5,8 @@
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::kernel_abi::{
-    GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestObjectHeader, GuestObjectType,
-    KernelAbiError, GUEST_KTHREAD_SIZE,
+    GUEST_KTHREAD_SIZE, GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestObjectHeader,
+    GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
@@ -1798,9 +1798,14 @@ impl KernelRuntime {
         guest_thread.set_priority(thread.priority as u8);
         guest_thread.set_thread_id(thread.id);
         guest_thread.set_start_address(thread.start_address);
-        self.processes
-            .write_guest_bytes(process_id, address, &guest_thread.encode())?;
         let handle = self.objects.create_thread_object(false, None)?;
+        if let Err(error) =
+            self.processes
+                .write_guest_bytes(process_id, address, &guest_thread.encode())
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
         if let Err(error) = self.create_thread(process_id, thread) {
             let _ = self.objects.close(handle);
             let _ = self.processes.write_guest_bytes(
@@ -1985,7 +1990,10 @@ mod tests {
         assert_eq!(guest_thread.start_address(), 0x8200_1000);
         assert_eq!(guest_thread.stack_limit(), 0x30000);
         assert_eq!(guest_thread.stack_base(), 0x34000);
-        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Initialized));
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Initialized)
+        );
         assert_eq!(
             kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
             Ok(WaitResult::Timeout)
@@ -2012,7 +2020,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
         assert_eq!(guest_thread.exit_status(), STATUS_SUCCESS);
     }
 
