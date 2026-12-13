@@ -1932,14 +1932,9 @@ impl GuestScheduler {
     }
 
     pub fn active_cpu(&self, id: ThreadId) -> Option<u8> {
-        self.inner
-            .lock()
-            .ok()?
-            .threads
-            .get(&id)
-            .and_then(|thread| {
-                (thread.state == GuestThreadState::Running).then_some(thread.active_cpu)
-            })
+        self.inner.lock().ok()?.threads.get(&id).and_then(|thread| {
+            (thread.state == GuestThreadState::Running).then_some(thread.active_cpu)
+        })
     }
 
     pub fn save_context(&self, id: ThreadId, context: PpcState) -> Result<(), KernelError> {
