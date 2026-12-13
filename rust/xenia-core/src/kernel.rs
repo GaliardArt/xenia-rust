@@ -14782,7 +14782,7 @@ mod guest_apc_dpc_export_tests {
             object_type: GuestObjectType::Apc as u16,
             processor_mode: 1,
             enqueued: 1,
-            thread: thread_id,
+            thread: 0x9000,
             list_entry: GuestListEntry {
                 forward: apc_list,
                 backward: apc_list,
