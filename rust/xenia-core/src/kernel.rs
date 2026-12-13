@@ -20,6 +20,8 @@ pub type Handle = u32;
 pub type ThreadId = u32;
 pub type NtStatus = i32;
 
+const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
+
 static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub const STATUS_SUCCESS: NtStatus = 0;
@@ -620,6 +622,7 @@ pub struct GuestThread {
     pub start_address: u32,
     pub start_context: u32,
     pub exit_status: Option<NtStatus>,
+    tls_values: HashMap<u32, u32>,
 }
 
 impl GuestThread {
@@ -650,6 +653,7 @@ impl GuestThread {
             start_address,
             start_context,
             exit_status: None,
+            tls_values: HashMap::new(),
         })
     }
     pub fn make_ready(&mut self) -> Result<(), KernelError> {
@@ -1407,6 +1411,41 @@ impl GuestScheduler {
         self.inner.lock().ok()?.threads.get(&id).cloned()
     }
 
+    pub fn tls_value(&self, id: ThreadId, slot: u32) -> Option<u32> {
+        if slot >= KERNEL_TLS_SLOT_COUNT {
+            return None;
+        }
+        let inner = self.inner.lock().ok()?;
+        let thread = inner.threads.get(&id)?;
+        Some(*thread.tls_values.get(&slot).unwrap_or(&0))
+    }
+
+    pub fn set_tls_value(
+        &self,
+        id: ThreadId,
+        slot: u32,
+        value: u32,
+    ) -> Result<bool, KernelError> {
+        if slot >= KERNEL_TLS_SLOT_COUNT {
+            return Ok(false);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        thread.tls_values.insert(slot, value);
+        Ok(true)
+    }
+
+    pub fn clear_tls_value(&self, slot: u32) {
+        if let Ok(mut inner) = self.inner.lock() {
+            for thread in inner.threads.values_mut() {
+                thread.tls_values.remove(&slot);
+            }
+        }
+    }
+
     pub fn running_thread(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
         self.inner
             .lock()
@@ -1931,6 +1970,33 @@ fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Resul
     Ok(())
 }
 
+#[derive(Default)]
+struct KernelTlsAllocator {
+    allocated: [bool; KERNEL_TLS_SLOT_COUNT as usize],
+    next_hint: usize,
+}
+
+impl KernelTlsAllocator {
+    fn allocate(&mut self) -> u32 {
+        for offset in 0..KERNEL_TLS_SLOT_COUNT as usize {
+            let slot = (self.next_hint + offset) % KERNEL_TLS_SLOT_COUNT as usize;
+            if !self.allocated[slot] {
+                self.allocated[slot] = true;
+                self.next_hint = (slot + 1) % KERNEL_TLS_SLOT_COUNT as usize;
+                return slot as u32;
+            }
+        }
+        u32::MAX
+    }
+
+    fn release(&mut self, slot: u32) {
+        if slot < KERNEL_TLS_SLOT_COUNT {
+            self.allocated[slot as usize] = false;
+            self.next_hint = self.next_hint.min(slot as usize);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     pub objects: ObjectTable,
@@ -1940,6 +2006,7 @@ pub struct KernelRuntime {
     pub exports: KernelExportTable,
     guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_type: Arc<Mutex<u32>>,
+    tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
 }
 
 impl KernelRuntime {
@@ -1954,6 +2021,7 @@ impl KernelRuntime {
             exports: KernelExportTable::default(),
             guest_objects: Arc::new(Mutex::new(HashMap::new())),
             process_type: Arc::new(Mutex::new(0)),
+            tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
         };
         runtime.register_default_event_shims()?;
         Ok(runtime)
@@ -2534,6 +2602,98 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeSetCurrentProcessType".to_owned()),
             set_process_type,
+        )?;
+
+        let allocator = self.tls_allocator.clone();
+        let scheduler = self.scheduler.clone();
+        let allocate_tls: ContextualKernelCall = Arc::new(move |context, _| {
+            let slot = allocator
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .allocate();
+            if slot == u32::MAX {
+                return Ok(u32::MAX as u64);
+            }
+            match scheduler.set_tls_value(context.thread_id, slot, 0) {
+                Ok(true) => Ok(slot as u64),
+                Ok(false) => {
+                    allocator
+                        .lock()
+                        .map_err(|_| STATUS_NOT_SUPPORTED)?
+                        .release(slot);
+                    Err(STATUS_INVALID_PARAMETER)
+                }
+                Err(error) => {
+                    allocator
+                        .lock()
+                        .map_err(|_| STATUS_NOT_SUPPORTED)?
+                        .release(slot);
+                    Err(kernel_error_status(error))
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeTlsAlloc".to_owned()),
+            allocate_tls,
+        )?;
+
+        let allocator = self.tls_allocator.clone();
+        let scheduler = self.scheduler.clone();
+        let free_tls: ContextualKernelCall = Arc::new(move |_, arguments| {
+            let slot = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if slot == u32::MAX {
+                return Ok(0);
+            }
+            if slot >= KERNEL_TLS_SLOT_COUNT {
+                return Ok(0);
+            }
+            allocator
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .release(slot);
+            scheduler.clear_tls_value(slot);
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeTlsFree".to_owned()),
+            free_tls,
+        )?;
+
+        let scheduler = self.scheduler.clone();
+        let get_tls: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let slot = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            Ok(scheduler
+                .tls_value(context.thread_id, slot)
+                .unwrap_or(0) as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeTlsGetValue".to_owned()),
+            get_tls,
+        )?;
+
+        let scheduler = self.scheduler.clone();
+        let set_tls: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let slot = arguments[0] as u32;
+            let value = arguments[1] as u32;
+            scheduler
+                .set_tls_value(context.thread_id, slot, value)
+                .map(u64::from)
+                .map_err(kernel_error_status)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeTlsSetValue".to_owned()),
+            set_tls,
         )?;
         Ok(())
     }
@@ -4501,6 +4661,83 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_manages_thread_local_storage_per_guest_thread() {
+        let kernel = KernelRuntime::new().unwrap();
+        let allocate = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeTlsAlloc".to_owned()),
+            )
+            .unwrap();
+        let free = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeTlsFree".to_owned()),
+            )
+            .unwrap();
+        let get = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeTlsGetValue".to_owned()),
+            )
+            .unwrap();
+        let set = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeTlsSetValue".to_owned()),
+            )
+            .unwrap();
+        assert!(allocate.implemented);
+        assert!(free.implemented);
+        assert!(get.implemented);
+        assert!(set.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(920, 8, 0x3F))
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(921, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, allocate.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        let slot = context.gpr[3];
+
+        context.gpr[3] = slot;
+        context.gpr[4] = 0xDEAD_BEEF;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, set.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+
+        context.gpr[3] = slot;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, get.syscall_id);
+        assert_eq!(context.gpr[3], 0xDEAD_BEEF);
+
+        context.gpr[3] = slot;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, get.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = slot;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, free.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+
+        context.gpr[3] = slot;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, get.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = u32::MAX as u64;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, free.syscall_id);
+        assert_eq!(context.gpr[3], 0);
     }
 
     #[test]
