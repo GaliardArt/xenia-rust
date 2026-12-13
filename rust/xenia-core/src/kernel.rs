@@ -14490,8 +14490,7 @@ mod guest_apc_dpc_export_tests {
         code.extend_from_slice(&((19_u32 << 26) | (18 << 1)).to_be_bytes());
         code.resize(0x800, 0);
         code.extend_from_slice(
-            &((63_u32 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1))
-                .to_be_bytes(),
+            &((63_u32 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1)).to_be_bytes(),
         );
         kernel
             .processes
@@ -14510,9 +14509,7 @@ mod guest_apc_dpc_export_tests {
         let mut interpreter = PpcInterpreter::default();
         assert_eq!(
             kernel
-                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| { Err(STATUS_NOT_SUPPORTED) })
                 .unwrap(),
             Some((thread_id, 1))
         );
