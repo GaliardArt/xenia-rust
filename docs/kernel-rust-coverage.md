@@ -29,7 +29,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   big-endian pointer fields, wait result/type, and unknown wait-type preservation.
 - Exact 0xAB0-byte X_KTHREAD guest ABI image with Canary field offsets,
   explicit Xenon thread-state values, big-endian lifecycle accessors, APC-disable count,
-  priority-decrement/boost-disabled/max-dynamic-priority fields, suspend count, and
+  base-priority/base-priority-copy, priority-decrement/boost-disabled/
+  max-dynamic-priority fields, suspend count, and
   lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
   now initializes this image; ready/running/waiting/suspended transitions and thread
   termination update its guest-visible state, priority, suspend count, and exit status.
