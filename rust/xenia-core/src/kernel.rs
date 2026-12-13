@@ -12,7 +12,7 @@ use crate::kernel_abi::{
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1212,10 +1212,41 @@ impl ProcessTable {
 
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 
+/// A queued kernel APC. Routine addresses and arguments are guest virtual
+/// addresses/values; this record never stores host function pointers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelApc {
+    pub apc_address: u32,
+    pub thread_id: ThreadId,
+    pub kernel_routine: u32,
+    pub rundown_routine: u32,
+    pub normal_routine: u32,
+    pub normal_context: u32,
+    pub argument1: u32,
+    pub argument2: u32,
+    pub processor_mode: u8,
+}
+
+/// A queued DPC associated with one of the six Xenon hardware threads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelDpc {
+    pub dpc_address: u32,
+    pub target_cpu: u8,
+    pub importance: i8,
+    pub routine: u32,
+    pub context: u32,
+    pub argument1: u32,
+    pub argument2: u32,
+    sequence: u64,
+}
+
 #[derive(Default)]
 struct SchedulerInner {
     threads: HashMap<ThreadId, GuestThread>,
     running: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
+    apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
+    dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
+    next_dpc_sequence: u64,
 }
 
 /// Deterministic cooperative scheduler model for the six Xenon hardware
@@ -1238,6 +1269,129 @@ impl GuestScheduler {
         }
         inner.threads.insert(thread.id, thread);
         Ok(())
+    }
+
+    /// Inserts an APC into a live guest thread's FIFO delivery queue.
+    /// An APC object can be queued only once until removed or dequeued.
+    pub fn insert_apc(&self, apc: KernelApc) -> Result<bool, KernelError> {
+        if apc.apc_address == 0 || apc.thread_id == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner.threads.get(&apc.thread_id).ok_or(KernelError::InvalidParameter)?;
+        if thread.state == GuestThreadState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        let queue = inner.apc_queues.entry(apc.thread_id).or_default();
+        if queue.iter().any(|queued| queued.apc_address == apc.apc_address) {
+            return Ok(false);
+        }
+        queue.push_back(apc);
+        Ok(true)
+    }
+
+    /// Removes a pending APC by its guest KAPC address.
+    pub fn remove_apc(&self, thread_id: ThreadId, apc_address: u32) -> Result<bool, KernelError> {
+        if apc_address == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        if !inner.threads.contains_key(&thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        let Some(queue) = inner.apc_queues.get_mut(&thread_id) else {
+            return Ok(false);
+        };
+        let Some(index) = queue.iter().position(|apc| apc.apc_address == apc_address) else {
+            return Ok(false);
+        };
+        queue.remove(index);
+        if queue.is_empty() {
+            inner.apc_queues.remove(&thread_id);
+        }
+        Ok(true)
+    }
+
+    /// Takes the next queued APC. The caller is responsible for checking
+    /// guest IRQL/mode and executing the guest routines at a safe point.
+    pub fn dequeue_apc(&self, thread_id: ThreadId) -> Result<Option<KernelApc>, KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner.threads.get(&thread_id).ok_or(KernelError::InvalidParameter)?;
+        if thread.state == GuestThreadState::Terminated {
+            return Ok(None);
+        }
+        let apc = inner.apc_queues.get_mut(&thread_id).and_then(VecDeque::pop_front);
+        if inner.apc_queues.get(&thread_id).is_some_and(VecDeque::is_empty) {
+            inner.apc_queues.remove(&thread_id);
+        }
+        Ok(apc)
+    }
+
+    pub fn pending_apc_count(&self, thread_id: ThreadId) -> Result<usize, KernelError> {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        if !inner.threads.contains_key(&thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        Ok(inner.apc_queues.get(&thread_id).map_or(0, VecDeque::len))
+    }
+
+    /// Inserts a DPC into the target Xenon CPU queue. Higher importance values
+    /// are dequeued first; equal priorities retain FIFO order.
+    pub fn insert_dpc(&self, mut dpc: KernelDpc) -> Result<bool, KernelError> {
+        if dpc.dpc_address == 0
+            || dpc.routine == 0
+            || dpc.target_cpu >= XENON_HARDWARE_THREADS
+        {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        if inner.dpc_queues.iter().any(|queue| {
+            queue.iter().any(|queued| queued.dpc_address == dpc.dpc_address)
+        }) {
+            return Ok(false);
+        }
+        dpc.sequence = inner.next_dpc_sequence;
+        inner.next_dpc_sequence = inner.next_dpc_sequence.wrapping_add(1);
+        let queue = &mut inner.dpc_queues[dpc.target_cpu as usize];
+        let position = queue.iter().position(|queued| queued.importance < dpc.importance);
+        if let Some(index) = position {
+            queue.insert(index, dpc);
+        } else {
+            queue.push_back(dpc);
+        }
+        Ok(true)
+    }
+
+    pub fn remove_dpc(&self, dpc_address: u32) -> Result<bool, KernelError> {
+        if dpc_address == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        for queue in &mut inner.dpc_queues {
+            if let Some(index) = queue.iter().position(|dpc| dpc.dpc_address == dpc_address) {
+                queue.remove(index);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes the next DPC for a CPU. Execution remains the responsibility of
+    /// the runtime's guest safe-point dispatcher.
+    pub fn dequeue_dpc(&self, hardware_thread: u8) -> Result<Option<KernelDpc>, KernelError> {
+        if hardware_thread >= XENON_HARDWARE_THREADS {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        Ok(inner.dpc_queues[hardware_thread as usize].pop_front())
+    }
+
+    pub fn pending_dpc_count(&self, hardware_thread: u8) -> Result<usize, KernelError> {
+        if hardware_thread >= XENON_HARDWARE_THREADS {
+            return Err(KernelError::InvalidParameter);
+        }
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        Ok(inner.dpc_queues[hardware_thread as usize].len())
     }
 
     pub fn make_ready(&self, id: ThreadId) -> Result<(), KernelError> {
@@ -1418,6 +1572,7 @@ impl GuestScheduler {
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
         thread.terminate(status);
+        inner.apc_queues.remove(&id);
         for current in &mut inner.running {
             if *current == Some(id) {
                 *current = None;
@@ -6803,3 +6958,88 @@ mod wait_many_duplicate_handle_tests {
         assert_eq!(objects.signal_state(event), Ok(1));
     }
 }
+
+#[cfg(test)]
+mod apc_dpc_queue_tests {
+    use super::{GuestScheduler, GuestThread, KernelApc, KernelDpc};
+
+    fn scheduler_with_thread() -> GuestScheduler {
+        let scheduler = GuestScheduler::new();
+        scheduler
+            .register_thread(GuestThread::new(7, 0x1000, 0x1000, 0x2000, 0, 8, 0x3F).unwrap())
+            .unwrap();
+        scheduler
+    }
+
+    #[test]
+    fn apc_queue_rejects_duplicates_and_preserves_fifo_order() {
+        let scheduler = scheduler_with_thread();
+        let apc = |address| KernelApc {
+            apc_address: address,
+            thread_id: 7,
+            kernel_routine: 0x3000,
+            rundown_routine: 0,
+            normal_routine: 0x4000,
+            normal_context: 0,
+            argument1: 1,
+            argument2: 2,
+            processor_mode: 1,
+        };
+        assert_eq!(scheduler.insert_apc(apc(0x5000)), Ok(true));
+        assert_eq!(scheduler.insert_apc(apc(0x5000)), Ok(false));
+        assert_eq!(scheduler.insert_apc(apc(0x6000)), Ok(true));
+        assert_eq!(scheduler.pending_apc_count(7), Ok(2));
+        assert_eq!(scheduler.dequeue_apc(7), Ok(Some(apc(0x5000))));
+        assert_eq!(scheduler.remove_apc(7, 0x6000), Ok(true));
+        assert_eq!(scheduler.pending_apc_count(7), Ok(0));
+    }
+
+    #[test]
+    fn dpc_queue_orders_importance_and_keeps_fifo_for_ties() {
+        let scheduler = scheduler_with_thread();
+        let dpc = |address, importance| KernelDpc {
+            dpc_address: address,
+            target_cpu: 2,
+            importance,
+            routine: 0x7000,
+            context: 0,
+            argument1: 0,
+            argument2: 0,
+            sequence: 0,
+        };
+        assert_eq!(scheduler.insert_dpc(dpc(0x8000, 0)), Ok(true));
+        assert_eq!(scheduler.insert_dpc(dpc(0x9000, 2)), Ok(true));
+        assert_eq!(scheduler.insert_dpc(dpc(0xA000, 2)), Ok(true));
+        assert_eq!(scheduler.insert_dpc(dpc(0x8000, 3)), Ok(false));
+        assert_eq!(scheduler.pending_dpc_count(2), Ok(3));
+        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0x9000);
+        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0xA000);
+        assert_eq!(scheduler.remove_dpc(0x8000), Ok(false));
+        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0x8000);
+        assert_eq!(scheduler.pending_dpc_count(2), Ok(0));
+    }
+
+    #[test]
+    fn invalid_dpc_cpu_and_missing_apc_thread_are_rejected() {
+        let scheduler = scheduler_with_thread();
+        assert_eq!(
+            scheduler.pending_dpc_count(6),
+            Err(super::KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            scheduler.insert_apc(KernelApc {
+                apc_address: 0x5000,
+                thread_id: 99,
+                kernel_routine: 0,
+                rundown_routine: 0,
+                normal_routine: 0,
+                normal_context: 0,
+                argument1: 0,
+                argument2: 0,
+                processor_mode: 0,
+            }),
+            Err(super::KernelError::InvalidParameter)
+        );
+    }
+}
+
