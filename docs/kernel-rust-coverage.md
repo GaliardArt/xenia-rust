@@ -25,9 +25,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
   processes, thread ownership and the Xenon scheduler; thread/process termination
   is propagated across those subsystems.
-- Guest-backed event, semaphore, mutant and timer creation/control, wait
-  consumption and close, keeping X_DISPATCH_HEADER signal state synchronized
-  with dispatcher state.
+- Guest-backed event, semaphore, mutant, timer and thread objects, with wait
+  consumption, termination signaling and close keeping X_DISPATCH_HEADER state
+  synchronized with dispatcher state.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
