@@ -93,9 +93,16 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
 - Tempo: prioridade-base e dinâmica são separadas; boosts respeitam a base
   e a prioridade decai ao fim do quantum sem cruzá-la. Timers periódicos
   avançam a partir do deadline anterior, evitando drift acumulado quando a
-  expiração é observada tarde. Testes cobrem decaimento e cadence. Ainda faltam
-  fidelidade do quantum em tempo real, regras completas de boosts/decay por
-  wait reason, transições IRQL e comparação do relógio com referência.
+  expiração é observada tarde; prazos e multiplicações usam aritmética
+  verificada e período zero é one-shot. O KernelClock agora fornece uma base
+  monotônica por runtime, FILETIME derivado dessa base e frequência de ticks
+  configurável; a frequência padrão acompanha a resolução de relógio POSIX
+  Linux (1 GHz) e o perfil Windows de 10 MHz, podendo o host sobrescrever via
+  with_tick_frequency. Testes cobrem decaimento, cadence, zero-period e
+  frequência configurada. Ainda faltam escala temporal configurável equivalente
+  a Clock::ScaleGuestDuration*, timestamp bundle compartilhado com KPCR/PRCB,
+  regras completas de boosts/decay por wait reason, quantum em tempo real,
+  transições IRQL e comparação diferencial das APIs de tempo com Canary.
 - Diferencial/boot: a fixture XEX sintética agora percorre parsing, mapeamento,
   criação do processo/thread e execução PPC no entry point através de um
   quantum do kernel. O teste verifica o resultado do código convidado e o PC
