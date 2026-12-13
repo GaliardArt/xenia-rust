@@ -3762,9 +3762,7 @@ impl KernelRuntime {
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut guest_thread =
                 GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            guest_thread.set_apc_disable_count(
-                guest_thread.apc_disable_count().saturating_sub(1),
-            );
+            guest_thread.set_apc_disable_count(guest_thread.apc_disable_count().saturating_sub(1));
             processes
                 .write_guest_bytes(context.process_id, address, &guest_thread.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -3795,9 +3793,7 @@ impl KernelRuntime {
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut guest_thread =
                 GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            guest_thread.set_apc_disable_count(
-                guest_thread.apc_disable_count().saturating_add(1),
-            );
+            guest_thread.set_apc_disable_count(guest_thread.apc_disable_count().saturating_add(1));
             processes
                 .write_guest_bytes(context.process_id, address, &guest_thread.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -5368,9 +5364,9 @@ impl KernelRuntime {
                 .find(|binding| binding.thread_id == Some(thread_id))
                 .map(|binding| (binding.process_id, binding.address));
             if let Some((process_id, address)) = thread_address {
-                let bytes = self
-                    .processes
-                    .read_guest_bytes(process_id, address, GUEST_KTHREAD_SIZE)?;
+                let bytes =
+                    self.processes
+                        .read_guest_bytes(process_id, address, GUEST_KTHREAD_SIZE)?;
                 let guest_thread = GuestKThread::decode(&bytes)?;
                 if guest_thread.apc_disable_count() < 0 {
                     return Ok(false);
