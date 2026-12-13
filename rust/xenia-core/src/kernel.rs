@@ -8705,6 +8705,15 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
         let thread_id = 91;
         kernel
             .create_thread_at(
@@ -8738,6 +8747,79 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn expired_guest_timer_queues_and_dispatches_its_dpc() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeDpc",
+                &[0xA000, 0x8400, 0x8500],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeTimerEx",
+                &[0xC000, 0],
+            ),
+            0
+        );
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0xC100), &0i64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeSetTimerEx",
+                &[0xC000, 0xC100, 0, 0xA000],
+            ),
+            0
+        );
+
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
+        memory
+            .write_u32_be(GuestAddress(0x8400), 0x4E80_0020)
+            .unwrap();
+
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x8400);
+        assert_eq!(interpreter.state.gpr[3], 0x8500);
+        assert_eq!(interpreter.state.gpr[4], 0xC000);
+        assert_eq!(interpreter.state.gpr[5], 0);
+        assert_eq!(kernel.current_irql(thread_id), 2);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, DPC_RETURN_TRAMPOLINE);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x1000);
+        assert_eq!(kernel.current_irql(thread_id), 0);
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
     }
 
     #[test]
