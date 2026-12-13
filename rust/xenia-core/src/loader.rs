@@ -190,14 +190,13 @@ impl XexLoadedImage {
                     let export =
                         registry.resolve(&library.name, &KernelImportSymbol::Ordinal(ordinal))?;
                     let region = staged.query_region(address)?;
-                    if !region.permissions.write {
-                        if !original_permissions
+                    if !region.permissions.write
+                        && !original_permissions
                             .iter()
                             .any(|(base, _)| *base == region.base)
-                        {
-                            original_permissions.push((region.base, region.permissions));
-                            staged.protect(region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
-                        }
+                    {
+                        original_permissions.push((region.base, region.permissions));
+                        staged.protect(region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
                     }
 
                     match record_type {
