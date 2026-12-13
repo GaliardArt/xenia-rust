@@ -204,7 +204,11 @@ fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) -> Option<(u
                     .saturating_add(1);
                 let next_due = u32::try_from(intervals)
                     .ok()
-                    .and_then(|count| due_at.expect("expired timer has a deadline").checked_add(*period * count))
+                    .and_then(|count| {
+                        due_at
+                            .expect("expired timer has a deadline")
+                            .checked_add(*period * count)
+                    })
                     .filter(|deadline| *deadline > now)
                     .or_else(|| now.checked_add(*period));
                 *due_at = next_due;
@@ -8235,7 +8239,6 @@ impl KernelRuntime {
 mod tests {
     use super::*;
     use std::thread;
-
 
     #[test]
     fn periodic_timer_deadline_advances_from_previous_deadline_without_drift() {
