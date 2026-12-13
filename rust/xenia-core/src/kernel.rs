@@ -14517,7 +14517,7 @@ mod guest_apc_dpc_export_tests {
             Some((thread_id, 1))
         );
         let saved = kernel.scheduler.load_context(thread_id).unwrap();
-        assert_eq!(saved.pc, PPC_FP_UNAVAILABLE_VECTOR);
+        assert_eq!(saved.pc, crate::cpu::PPC_FP_UNAVAILABLE_VECTOR);
         assert_eq!(saved.srr0, 0x1000);
         assert_eq!(
             kernel.scheduler.thread(thread_id).unwrap().state,
