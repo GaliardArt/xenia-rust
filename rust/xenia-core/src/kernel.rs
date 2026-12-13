@@ -1808,6 +1808,7 @@ pub struct KernelApc {
 struct PendingThreadTermination {
     status: NtStatus,
     rundown_apcs: VecDeque<KernelApc>,
+    active_rundown: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1908,6 +1909,7 @@ enum GuestCallbackKind {
     Restore,
     Dpc,
     KernelApc { process_id: u32, stack_address: u32 },
+    ApcRundown,
 }
 
 #[derive(Clone, Debug)]
@@ -7772,7 +7774,7 @@ impl KernelRuntime {
             let guest_apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if guest_apc.object_type != GuestObjectType::Apc as u16
                 || guest_apc.enqueued == 0
-                || guest_apc.thread != thread_id
+                || guest_apc.thread != thread_address
             {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -7789,6 +7791,7 @@ impl KernelRuntime {
             PendingThreadTermination {
                 status,
                 rundown_apcs: queued.into(),
+                active_rundown: false,
             },
         );
         Ok(())
