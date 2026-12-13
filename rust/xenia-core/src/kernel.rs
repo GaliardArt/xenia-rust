@@ -4689,9 +4689,17 @@ impl KernelRuntime {
         let previous_irql = self.current_irql(thread_id);
         if apc.kernel_routine != 0 && apc.kernel_routine != APC_DUMMY_KERNEL_ROUTINE {
             let stack_top = interpreter.state.gpr[1] as u32;
-            let stack_address = stack_top
-                .checked_sub(16)
-                .ok_or(KernelError::InvalidParameter)?;
+            let Some(stack_address) = stack_top.checked_sub(16) else {
+                let mut restored = guest_apc;
+                restored.enqueued = 1;
+                let _ = self.processes.write_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    &restored.encode(),
+                );
+                let _ = self.scheduler.insert_apc(apc);
+                return Err(KernelError::InvalidParameter);
+            };
             let mut locals = [0u8; 16];
             locals[0..4].copy_from_slice(&apc.normal_routine.to_be_bytes());
             locals[4..8].copy_from_slice(&apc.normal_context.to_be_bytes());
