@@ -9517,6 +9517,14 @@ mod guest_apc_dpc_export_tests {
     #[test]
     fn kernel_apc_runs_kernel_then_normal_routine_with_guest_stack_arguments() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .attach_thread_kpcr(
+                process_id,
+                thread_id,
+                GuestAddress(0x8000),
+                GuestAddress(0xB000),
+            )
+            .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
@@ -9567,6 +9575,18 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[6], (stack_address + 8) as u64);
         assert_eq!(interpreter.state.gpr[7], (stack_address + 12) as u64);
         assert_eq!(kernel.current_irql(thread_id), 1);
+        let kpcr_kernel_apc = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr_kernel_apc.current_irql(), 1);
 
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
@@ -9585,6 +9605,18 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[4], 0x1122);
         assert_eq!(interpreter.state.gpr[5], 0x3344);
         assert_eq!(kernel.current_irql(thread_id), 0);
+        let kpcr_normal_apc = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xB000),
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr_normal_apc.current_irql(), 0);
 
         kernel
             .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
@@ -9759,6 +9791,7 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(kpcr_dpc.current_irql(), 2);
+        assert_eq!(kpcr_dpc.dpc_active(), 1);
         assert_eq!(
             call_export(
                 &kernel,
@@ -9811,6 +9844,7 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(kpcr_restored.current_irql(), 0);
+        assert_eq!(kpcr_restored.dpc_active(), 0);
         assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(1));
 
         // The queued second DPC is not nested inside the first callback.
