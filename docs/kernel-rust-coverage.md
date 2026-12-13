@@ -155,8 +155,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   retaining ordinals, names and function/variable classifications; all catalog
   entries remain explicitly unimplemented until a native Rust shim is bound.
 - Thread-safe object/export tables that are independent of the host OS.
-- PPC call-argument reader tests verify the Xenon stack offset, 32/64-bit
-  big-endian argument widths, register truncation and unmapped-stack rejection;
+- PPC call-argument reader and trap-completion tests verify the Xenon stack
+  offset, 32/64-bit big-endian argument widths, register truncation, contextual
+  syscall dispatch and unmapped-stack rejection;
 - integrated process-owned quantum tests verify execute-permission-aware fetch,
   PPC state restore/save, instruction-budget accounting and scheduler yield;
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
