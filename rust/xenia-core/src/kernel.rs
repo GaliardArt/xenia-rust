@@ -6265,6 +6265,8 @@ impl KernelRuntime {
         if binding.thread_id != Some(thread_id) {
             return Err(KernelError::InvalidParameter);
         }
+        let mut guest_context = self.scheduler.load_context(thread_id)?;
+        guest_context.gpr[13] = kpcr_address.0 as u64;
         let bytes = self.processes.read_guest_bytes(
             process_id,
             kpcr_address,
@@ -6273,30 +6275,71 @@ impl KernelRuntime {
         let mut kpcr = GuestKpcr::decode(&bytes)?;
         let prcb_address = kpcr_address
             .0
-            .checked_add(0x100)
+            .checked_add(crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32)
             .ok_or(KernelError::InvalidParameter)?;
+        let current_cpu = self.scheduler.active_cpu(thread_id).unwrap_or(0);
         kpcr.set_pcr_pointer(kpcr_address.0 as u64);
         kpcr.set_prcb_pointer(prcb_address);
         kpcr.set_current_thread(thread_address.0);
-        kpcr.set_current_cpu(self.scheduler.active_cpu(thread_id).unwrap_or(0));
+        kpcr.set_current_cpu(current_cpu);
         kpcr.set_current_irql(self.current_irql(thread_id));
         kpcr.set_dpc_active(0);
+        let prcb_bytes = self.processes.read_guest_bytes(
+            process_id,
+            GuestAddress(prcb_address),
+            crate::kernel_abi::GUEST_KPRCB_SIZE,
+        )?;
+        let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)?;
+        prcb.set_current_thread(thread_address.0);
+        prcb.set_current_cpu(current_cpu);
+        prcb.set_processor_mask(1u32 << current_cpu);
+        prcb.set_dpc_active(0);
         self.processes
             .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
+        self.processes.write_guest_bytes(
+            process_id,
+            GuestAddress(prcb_address),
+            &prcb.encode(),
+        )?;
         let thread_bytes =
             self.processes
                 .read_guest_bytes(process_id, thread_address, GUEST_KTHREAD_SIZE)?;
         let mut guest_thread = GuestKThread::decode(&thread_bytes)?;
-        guest_thread.set_current_cpu(self.scheduler.active_cpu(thread_id).unwrap_or(0));
+        guest_thread.set_current_cpu(current_cpu);
         guest_thread.set_prcb_pointer(prcb_address);
         guest_thread.set_prcb_pointer_copy(prcb_address);
         self.processes
             .write_guest_bytes(process_id, thread_address, &guest_thread.encode())?;
+        self.scheduler.save_context(thread_id, guest_context)?;
         self.kpcr_by_thread
             .lock()
             .expect("guest KPCR table poisoned")
             .insert(thread_id, kpcr_address);
         Ok(())
+    }
+
+    /// Allocates a KPCR/KPRCB block in the process address space and binds it
+    /// to the guest thread, including the Xenon r13 register.
+    pub fn allocate_and_attach_thread_kpcr(
+        &self,
+        process_id: u32,
+        thread_id: ThreadId,
+        thread_address: GuestAddress,
+    ) -> Result<GuestAddress, KernelError> {
+        let kpcr_address = self.processes.allocate_memory(
+            process_id,
+            None,
+            crate::kernel_abi::GUEST_KPCR_SIZE,
+            0x1000,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        if let Err(error) =
+            self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)
+        {
+            let _ = self.processes.unmap_memory(process_id, kpcr_address);
+            return Err(error);
+        }
+        Ok(kpcr_address)
     }
 
     fn queue_expired_timer_dpcs(&self, _thread_id: ThreadId) -> Result<(), KernelExecutionError> {
@@ -7314,6 +7357,74 @@ mod tests {
             Err(KernelError::AddressSpace(
                 AddressSpaceError::UnmappedAddress
             ))
+        );
+    }
+
+    #[test]
+    fn automatic_kpcr_attachment_allocates_prcb_and_binds_guest_r13() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread_id = 76;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x8000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let kpcr_address = kernel
+            .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
+            .unwrap();
+        let kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    kpcr_address,
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr.pcr_pointer(), kpcr_address.0 as u64);
+        assert_eq!(
+            kpcr.prcb_pointer(),
+            kpcr_address.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32
+        );
+        assert_eq!(kpcr.current_thread(), 0x8000);
+        assert_eq!(kpcr.current_cpu(), 0);
+        assert_eq!(kpcr.current_irql(), 0);
+
+        let prcb_address = GuestAddress(kpcr.prcb_pointer());
+        let prcb = crate::kernel_abi::GuestKprcb::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    prcb_address,
+                    crate::kernel_abi::GUEST_KPRCB_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prcb.current_thread(), 0x8000);
+        assert_eq!(prcb.current_cpu(), 0);
+        assert_eq!(prcb.processor_mask(), 1);
+        assert_eq!(prcb.dpc_active(), 0);
+        assert_eq!(
+            kernel.scheduler.load_context(thread_id).unwrap().gpr[13],
+            kpcr_address.0 as u64
         );
     }
 
