@@ -3459,7 +3459,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let bytes = processes
-                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    apc_address,
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued == 0 {
