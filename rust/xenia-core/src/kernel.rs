@@ -8773,11 +8773,35 @@ mod tests {
             )
             .unwrap();
         kernel
-            .create_thread(process, scheduler_thread(906, 8, 0x3F))
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x30000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x8000),
+                GuestThread::new(906, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
+            )
             .unwrap();
         kernel
             .create_event(process, GuestAddress(0xA000), false, false)
             .unwrap();
+        kernel.scheduler.make_ready(906).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(906));
 
         let mut context = PpcState::default();
         context.gpr[3] = 0xA000;
@@ -8803,6 +8827,62 @@ mod tests {
                 .signal_state,
             0
         );
+
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 4;
+        context.gpr[5] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, boost_event.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        let wait = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.priority(), 12);
+        assert_eq!(guest_thread.base_priority(), 8);
+
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(906));
+        let disable_boost = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetDisableBoostThread".to_owned()),
+            )
+            .unwrap();
+        context.gpr[3] = 0x8000;
+        context.gpr[4] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, disable_boost.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 5;
+        context.gpr[5] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, boost_event.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
     }
 
     #[test]
