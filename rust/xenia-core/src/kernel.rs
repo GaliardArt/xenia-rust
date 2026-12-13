@@ -324,8 +324,9 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let object = object.lock().expect("dispatcher object poisoned");
         match &*object {
-            DispatcherObject::Event { signaled, .. }
-            | DispatcherObject::Timer { signaled, .. } => Ok(i32::from(*signaled)),
+            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
+                Ok(i32::from(*signaled))
+            }
             DispatcherObject::Semaphore { count, .. } => Ok(*count as i32),
             DispatcherObject::Mutant { owner, .. } => Ok(i32::from(owner.is_none())),
         }
@@ -871,16 +872,13 @@ impl ProcessTable {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         let previous = self.objects.set_event(handle)?;
         header.signal_state = 1;
-        if let Err(error) = self
-            .processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)
+        if let Err(error) =
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
         {
             if !previous {
                 let _ = self.objects.reset_event(handle);
@@ -895,16 +893,13 @@ impl ProcessTable {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         let previous = self.objects.reset_event(handle)?;
         header.signal_state = 0;
-        if let Err(error) = self
-            .processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)
+        if let Err(error) =
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)
         {
             if previous {
                 let _ = self.objects.set_event(handle);
@@ -931,11 +926,8 @@ impl ProcessTable {
         if matches!(result, WaitResult::Signaled(_)) {
             let mut updated = header;
             updated.signal_state = self.objects.signal_state(handle)?;
-            self.processes.write_dispatcher_header(
-                binding.process_id,
-                binding.address,
-                updated,
-            )?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, updated)?;
         }
         Ok(result)
     }
@@ -1623,10 +1615,17 @@ mod tests {
     #[test]
     fn kernel_runtime_keeps_guest_event_header_in_sync() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0x1234, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x3000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x3000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let event = kernel
             .create_event(process, GuestAddress(0x3000), false, false)
@@ -1670,7 +1669,9 @@ mod tests {
         let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
         assert_eq!(
             kernel.create_event(process, GuestAddress(0x4000), true, false),
-            Err(KernelError::AddressSpace(AddressSpaceError::UnmappedAddress))
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::UnmappedAddress
+            ))
         );
     }
 
