@@ -5359,20 +5359,15 @@ impl KernelRuntime {
         kpcr.set_dpc_active(0);
         self.processes
             .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
-        let thread_bytes = self.processes.read_guest_bytes(
-            process_id,
-            thread_address,
-            GUEST_KTHREAD_SIZE,
-        )?;
+        let thread_bytes =
+            self.processes
+                .read_guest_bytes(process_id, thread_address, GUEST_KTHREAD_SIZE)?;
         let mut guest_thread = GuestKThread::decode(&thread_bytes)?;
         guest_thread.set_current_cpu(self.scheduler.active_cpu(thread_id).unwrap_or(0));
         guest_thread.set_prcb_pointer(prcb_address);
         guest_thread.set_prcb_pointer_copy(prcb_address);
-        self.processes.write_guest_bytes(
-            process_id,
-            thread_address,
-            &guest_thread.encode(),
-        )?;
+        self.processes
+            .write_guest_bytes(process_id, thread_address, &guest_thread.encode())?;
         self.kpcr_by_thread
             .lock()
             .expect("guest KPCR table poisoned")
