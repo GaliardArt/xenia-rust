@@ -583,6 +583,20 @@ impl ObjectTable {
         due_after: Duration,
         period: Option<Duration>,
     ) -> Result<(), KernelError> {
+        self.arm_timer_with_dpc(handle, due_after, period, None, None)
+    }
+
+    pub fn arm_timer_with_dpc(
+        &self,
+        handle: Handle,
+        due_after: Duration,
+        period: Option<Duration>,
+        dpc_address: Option<u32>,
+        guest_timer_address: Option<u32>,
+    ) -> Result<(), KernelError> {
+        if dpc_address.is_some() != guest_timer_address.is_some() {
+            return Err(KernelError::InvalidParameter);
+        }
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
@@ -590,17 +604,50 @@ impl ObjectTable {
                 signaled,
                 due_at,
                 period: timer_period,
+                dpc_address: timer_dpc,
+                guest_timer_address: timer_guest_address,
                 ..
             } => {
                 *signaled = false;
                 *due_at = Some(Instant::now() + due_after);
                 *timer_period = period.filter(|p| !p.is_zero());
+                *timer_dpc = dpc_address;
+                *timer_guest_address = guest_timer_address;
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
         }
         drop(object);
         self.inner.1.notify_all();
         Ok(())
+    }
+
+    pub fn poll_timers(&self) {
+        let mut inner = self.inner.0.lock().expect("kernel object table poisoned");
+        let objects = inner
+            .slots
+            .iter()
+            .flatten()
+            .map(|entry| Arc::clone(&entry.object))
+            .collect::<Vec<_>>();
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        for object in objects {
+            let mut state = object.lock().expect("dispatcher object poisoned");
+            if let Some(dpc) = refresh_timer_state(&mut state, now) {
+                expired.push(dpc);
+            }
+        }
+        inner.expired_timer_dpcs.extend(expired);
+    }
+
+    pub fn take_expired_timer_dpcs(&self) -> Vec<(u32, u32)> {
+        self.inner
+            .0
+            .lock()
+            .expect("kernel object table poisoned")
+            .expired_timer_dpcs
+            .drain(..)
+            .collect()
     }
 
     /// Waits for one object. A zero timeout polls; None waits indefinitely.
@@ -669,7 +716,9 @@ impl ObjectTable {
             let mut ready = Vec::new();
             for (index, object) in objects.iter().enumerate() {
                 let mut state = object.lock().expect("dispatcher object poisoned");
-                refresh_timer_state(&mut state, Instant::now());
+                if let Some(expired_dpc) = refresh_timer_state(&mut state, Instant::now()) {
+                    table_guard.expired_timer_dpcs.push_back(expired_dpc);
+                }
                 if state.is_signaled(thread) {
                     ready.push(index);
                 }
