@@ -54,7 +54,7 @@ pub use kernel_abi::{
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
     GuestKpcr, GuestKprcb, GuestListEntry, GuestObjectHeader, GuestObjectType, GuestWaitType,
     KernelAbiError,
-};;
+};
 pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
