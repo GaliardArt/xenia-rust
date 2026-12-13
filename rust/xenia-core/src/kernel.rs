@@ -2107,6 +2107,7 @@ pub struct KernelRuntime {
     guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_type: Arc<Mutex<u32>>,
     tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
+    irql_by_thread: Arc<Mutex<HashMap<ThreadId, u8>>>,
 }
 
 impl KernelRuntime {
@@ -2122,6 +2123,7 @@ impl KernelRuntime {
             guest_objects: Arc::new(Mutex::new(HashMap::new())),
             process_type: Arc::new(Mutex::new(0)),
             tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
+            irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.register_default_event_shims()?;
         Ok(runtime)
@@ -2815,6 +2817,65 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeTlsSetValue".to_owned()),
             set_tls,
         )?;
+
+        let irql_by_thread = self.irql_by_thread.clone();
+        let raise_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u8;
+            if new_irql > 31 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            let current = *irqls.entry(context.thread_id).or_insert(0);
+            if new_irql < current {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            irqls.insert(context.thread_id, new_irql);
+            Ok(current as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KfRaiseIrql".to_owned()),
+            raise_irql,
+        )?;
+
+        let irql_by_thread = self.irql_by_thread.clone();
+        let lower_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u8;
+            if new_irql > 31 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            let current = *irqls.entry(context.thread_id).or_insert(0);
+            if new_irql > current {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            irqls.insert(context.thread_id, new_irql);
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KfLowerIrql".to_owned()),
+            lower_irql,
+        )?;
+
+        let irql_by_thread = self.irql_by_thread.clone();
+        let raise_to_dpc: ContextualKernelCall = Arc::new(move |context, _| {
+            let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            let current = *irqls.entry(context.thread_id).or_insert(0);
+            if current > 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            irqls.insert(context.thread_id, 2);
+            Ok(current as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeRaiseIrqlToDpcLevel".to_owned()),
+            raise_to_dpc,
+        )?;
         Ok(())
     }
 
@@ -3386,7 +3447,12 @@ impl KernelRuntime {
             &self.guest_objects,
             thread_id,
             status,
-        )
+        )?;
+        self.irql_by_thread
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .remove(&thread_id);
+        Ok(())
     }
 
     pub fn terminate_process(&self, process_id: u32, status: NtStatus) -> Result<(), KernelError> {
@@ -5421,6 +5487,61 @@ mod tests {
         );
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+    }
+
+    #[test]
+    fn kernel_runtime_tracks_irql_per_guest_thread() {
+        let kernel = KernelRuntime::new().unwrap();
+        let raise = kernel
+            .modules
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name("KfRaiseIrql".to_owned()))
+            .unwrap();
+        let lower = kernel
+            .modules
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name("KfLowerIrql".to_owned()))
+            .unwrap();
+        let raise_dpc = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeRaiseIrqlToDpcLevel".to_owned()),
+            )
+            .unwrap();
+        assert!(raise.implemented);
+        assert!(lower.implemented);
+        assert!(raise_dpc.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(921, 8, 0x3F))
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(922, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 2;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, raise.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, raise.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = 2;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, raise_dpc.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, lower.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = 3;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, raise.syscall_id);
+        assert_eq!(context.gpr[3], 2);
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, lower.syscall_id);
         assert_eq!(context.gpr[3], 0);
     }
 
