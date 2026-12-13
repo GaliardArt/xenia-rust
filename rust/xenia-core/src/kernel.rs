@@ -6476,13 +6476,14 @@ impl KernelRuntime {
         thread_address: GuestAddress,
     ) -> Result<GuestAddress, KernelError> {
         let current_cpu = self.scheduler.active_cpu(thread_id).unwrap_or(0);
-        if let Some(kpcr_address) = self
-            .kpcr_by_processor
-            .lock()
-            .expect("guest processor KPCR table poisoned")
-            .get(&(process_id, current_cpu))
-            .copied()
-        {
+        let existing_kpcr = {
+            self.kpcr_by_processor
+                .lock()
+                .expect("guest processor KPCR table poisoned")
+                .get(&(process_id, current_cpu))
+                .copied()
+        };
+        if let Some(kpcr_address) = existing_kpcr {
             self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)?;
             return Ok(kpcr_address);
         }
@@ -7633,6 +7634,12 @@ mod tests {
         let kpcr_address = kernel
             .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
             .unwrap();
+        assert_eq!(
+            kernel
+                .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
+                .unwrap(),
+            kpcr_address
+        );
         let kpcr = GuestKpcr::decode(
             &kernel
                 .processes
