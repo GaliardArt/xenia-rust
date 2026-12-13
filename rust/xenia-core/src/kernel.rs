@@ -3648,18 +3648,16 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
 
-            let stack_size = if requested_stack_size == 0 {
+            let requested_stack_size = if requested_stack_size == 0 {
                 0x1_0000
             } else {
                 requested_stack_size.max(0x4000)
             };
-            let stack_size = stack_size
+            let stack_size = requested_stack_size
                 .checked_add(0xFFF)
                 .map(|size| size & !0xFFF)
+                .filter(|size| *size <= 0x0400_0000)
                 .ok_or(STATUS_INVALID_PARAMETER)?;
-            if stack_size > 0x0400_0000 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
             let stack_base = processes
                 .allocate_memory(
                     context.process_id,
@@ -3682,6 +3680,7 @@ impl KernelRuntime {
                     return Err(STATUS_NO_MEMORY);
                 }
             };
+
             let thread_id = next_thread_id.fetch_add(1, Ordering::Relaxed);
             if thread_id == 0 || thread_id == u32::MAX {
                 let _ = processes.unmap_memory(context.process_id, kthread_address);
@@ -3689,7 +3688,7 @@ impl KernelRuntime {
                 return Err(STATUS_NO_MEMORY);
             }
             let mut affinity_mask = 0u32;
-            for cpu in 0..6 {
+            for cpu in 0..6u32 {
                 if flags & (1 << (24 + cpu)) != 0 {
                     affinity_mask |= 1 << cpu;
                 }
@@ -3704,7 +3703,7 @@ impl KernelRuntime {
             } else {
                 8
             };
-            let thread = GuestThread::new(
+            let thread = match GuestThread::new(
                 thread_id,
                 stack_base.0,
                 stack_size,
@@ -3712,15 +3711,41 @@ impl KernelRuntime {
                 start_context,
                 priority,
                 affinity_mask,
-            )
-            .map_err(kernel_error_status)?;
-            let handle = match {
-                // The XAPI startup thunk is currently catalogued but not run;
-                // execution begins at the supplied guest start address.
-                let _xapi_thread_startup = arguments[3] as u32;
-                let runtime_handle = objects.create_thread_object(false, None);
-                runtime_handle
-            } {
+            ) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    let _ = processes.unmap_memory(context.process_id, kthread_address);
+                    let _ = processes.unmap_memory(context.process_id, stack_base);
+                    return Err(kernel_error_status(error));
+                }
+            };
+            let mut guest_thread = GuestKThread::default();
+            guest_thread.set_dispatcher_header(
+                initialized_dispatcher_header(
+                    kthread_address,
+                    GuestObjectType::Thread as u8,
+                    0,
+                )
+                .map_err(kernel_error_status)?,
+            );
+            guest_thread.set_stack_base(stack_base.0 + stack_size);
+            guest_thread.set_stack_limit(stack_base.0);
+            guest_thread.set_thread_state(GuestKThreadState::Initialized);
+            guest_thread.set_priority(priority as u8);
+            guest_thread.set_base_priority(priority as u8);
+            guest_thread.set_base_priority_copy(priority as u8);
+            guest_thread.set_max_dynamic_priority(17);
+            guest_thread.set_thread_id(thread_id);
+            guest_thread.set_start_address(start_address);
+            if processes
+                .write_guest_bytes(context.process_id, kthread_address, &guest_thread.encode())
+                .is_err()
+            {
+                let _ = processes.unmap_memory(context.process_id, kthread_address);
+                let _ = processes.unmap_memory(context.process_id, stack_base);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = match objects.create_thread_object(false, None) {
                 Ok(handle) => handle,
                 Err(error) => {
                     let _ = processes.unmap_memory(context.process_id, kthread_address);
@@ -3728,73 +3753,30 @@ impl KernelRuntime {
                     return Err(kernel_error_status(error));
                 }
             };
-            // create_thread_at creates its own dispatcher handle. Discard the
-            // provisional handle and keep the canonical guest-backed one.
-            let _ = objects.close(handle);
-            let handle = match {
-                let mut guest_thread = GuestKThread::default();
-                guest_thread.set_dispatcher_header(initialized_dispatcher_header(
-                    kthread_address,
-                    GuestObjectType::Thread as u8,
-                    0,
-                ).map_err(kernel_error_status)?);
-                let _ = guest_thread;
-                // create_thread_at owns KTHREAD initialization and binding.
-                // Its return value is the handle exposed to Nt/Ke wait APIs.
-                Ok::<Handle, NtStatus>(0)
-            } {
-                Ok(_) => 0,
-                Err(status) => return Err(status),
-            };
-            let created_handle = match {
-                // The runtime helper is reproduced here so the allocation and
-                // scheduler registration remain transactional.
-                let mut guest_thread = GuestKThread::default();
-                guest_thread.set_dispatcher_header(initialized_dispatcher_header(
-                    kthread_address,
-                    GuestObjectType::Thread as u8,
-                    0,
-                ).map_err(kernel_error_status)?);
-                guest_thread.set_stack_base(stack_base.0 + stack_size);
-                guest_thread.set_stack_limit(stack_base.0);
-                guest_thread.set_thread_state(GuestKThreadState::Initialized);
-                guest_thread.set_priority(priority as u8);
-                guest_thread.set_base_priority(priority as u8);
-                guest_thread.set_base_priority_copy(priority as u8);
-                guest_thread.set_max_dynamic_priority(17);
-                guest_thread.set_thread_id(thread_id);
-                guest_thread.set_start_address(start_address);
-                processes
-                    .write_guest_bytes(context.process_id, kthread_address, &guest_thread.encode())
-                    .map_err(kernel_error_status)?;
-                let object_handle = objects.create_thread_object(false, None)
-                    .map_err(kernel_error_status)?;
-                if let Err(error) = processes.attach_thread(context.process_id, thread_id) {
-                    let _ = objects.close(object_handle);
-                    return Err(kernel_error_status(error));
-                }
-                if let Err(error) = scheduler.register_thread(thread) {
-                    let _ = processes.detach_thread(context.process_id, thread_id);
-                    let _ = objects.close(object_handle);
-                    return Err(kernel_error_status(error));
-                }
-                guest_objects.lock().map_err(|_| STATUS_NOT_SUPPORTED)?.insert(
-                    object_handle,
+            if let Err(error) = processes.attach_thread(context.process_id, thread_id) {
+                let _ = objects.close(handle);
+                let _ = processes.unmap_memory(context.process_id, kthread_address);
+                let _ = processes.unmap_memory(context.process_id, stack_base);
+                return Err(kernel_error_status(error));
+            }
+            if let Err(error) = scheduler.register_thread(thread) {
+                let _ = processes.detach_thread(context.process_id, thread_id);
+                let _ = objects.close(handle);
+                let _ = processes.unmap_memory(context.process_id, kthread_address);
+                let _ = processes.unmap_memory(context.process_id, stack_base);
+                return Err(kernel_error_status(error));
+            }
+            guest_objects
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .insert(
+                    handle,
                     GuestObjectBinding {
                         process_id: context.process_id,
                         address: kthread_address,
                         thread_id: Some(thread_id),
                     },
                 );
-                Ok::<Handle, NtStatus>(object_handle)
-            } {
-                Ok(handle) => handle,
-                Err(status) => {
-                    let _ = processes.unmap_memory(context.process_id, kthread_address);
-                    let _ = processes.unmap_memory(context.process_id, stack_base);
-                    return Err(status);
-                }
-            };
             if flags & CREATE_SUSPENDED == 0 {
                 scheduler
                     .make_ready(thread_id)
@@ -3802,17 +3784,17 @@ impl KernelRuntime {
                 sync_guest_thread_state_for(&processes, &scheduler, &guest_objects, thread_id)
                     .map_err(kernel_error_status)?;
             }
-            let guest_handle = if flags & RETURN_KTHREAD_PTR != 0 {
+            let returned_handle = if flags & RETURN_KTHREAD_PTR != 0 {
                 kthread_address.0
             } else {
-                created_handle
+                handle
             };
             if handle_pointer.0 != 0 {
                 processes
                     .write_guest_bytes(
                         context.process_id,
                         handle_pointer,
-                        &guest_handle.to_be_bytes(),
+                        &returned_handle.to_be_bytes(),
                     )
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
             }
@@ -3825,10 +3807,8 @@ impl KernelRuntime {
                     )
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
             }
-            let _ = handle;
-            let _ = TLS_STATIC;
-            let _ = TITLE_EXECUTION_THREAD;
-            let _ = HIDDEN;
+            let _ignored_creation_flags = flags & (TLS_STATIC | TITLE_EXECUTION_THREAD | HIDDEN);
+            let _xapi_thread_startup = arguments[3] as u32;
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -3838,6 +3818,7 @@ impl KernelRuntime {
             create_thread,
         )?;
 
+        let processes = self.processes.clone();
         let scheduler = self.scheduler.clone();
         let guest_objects = self.guest_objects.clone();
         let objects = self.objects.clone();
@@ -3846,28 +3827,33 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let status = arguments[0] as u32 as i32;
-            let handle = guest_objects
-                .lock()
-                .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .iter()
-                .find(|(_, binding)| binding.thread_id == Some(context.thread_id))
-                .map(|(handle, _)| *handle)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
             let binding = guest_objects
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .get(&handle)
-                .copied()
+                .iter()
+                .find(|(_, binding)| {
+                    binding.process_id == context.process_id
+                        && binding.thread_id == Some(context.thread_id)
+                })
+                .map(|(handle, binding)| (*handle, *binding))
                 .ok_or(STATUS_INVALID_PARAMETER)?;
+            let (handle, binding) = binding;
             let bytes = processes
                 .read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)
                 .map_err(kernel_error_status)?;
-            let mut guest_thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            scheduler.terminate_thread(context.thread_id, status).map_err(kernel_error_status)?;
-            objects.terminate_thread_object(handle).map_err(kernel_error_status)?;
+            let mut guest_thread =
+                GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            scheduler
+                .terminate_thread(context.thread_id, status)
+                .map_err(kernel_error_status)?;
+            objects
+                .terminate_thread_object(handle)
+                .map_err(kernel_error_status)?;
             guest_thread.set_thread_state(GuestKThreadState::Terminated);
             guest_thread.set_exit_status(status);
-            let mut header = guest_thread.dispatcher_header().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut header = guest_thread
+                .dispatcher_header()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             header.signal_state = 1;
             guest_thread.set_dispatcher_header(header);
             processes
