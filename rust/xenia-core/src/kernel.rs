@@ -13835,7 +13835,10 @@ mod guest_apc_dpc_export_tests {
         let guest_thread = GuestKThread::decode(&bytes).unwrap();
         assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Ready));
         assert_eq!(guest_thread.stack_limit(), thread.stack_base);
-        assert_eq!(guest_thread.stack_base(), thread.stack_base + thread.stack_size);
+        assert_eq!(
+            guest_thread.stack_base(),
+            thread.stack_base + thread.stack_size
+        );
 
         assert_eq!(
             call_export(&kernel, process_id, thread_id, "ExTerminateThread", &[0x55]),
@@ -13850,7 +13853,10 @@ mod guest_apc_dpc_export_tests {
             .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
             .unwrap();
         let terminated = GuestKThread::decode(&bytes).unwrap();
-        assert_eq!(terminated.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(
+            terminated.thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
         assert_eq!(terminated.exit_status(), 0x55);
     }
 
@@ -13905,7 +13911,10 @@ mod guest_apc_dpc_export_tests {
             .read_guest_bytes(process_id, binding.address, GUEST_KTHREAD_SIZE)
             .unwrap();
         let guest_thread = GuestKThread::decode(&bytes).unwrap();
-        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Waiting));
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Waiting)
+        );
         assert_eq!(guest_thread.suspend_count(), 1);
 
         assert_eq!(
