@@ -5467,9 +5467,35 @@ impl KernelRuntime {
         else {
             return Ok(None);
         };
-        self.restore_thread_context(interpreter, thread_id)
+        if let Err(error) = self.restore_thread_context(interpreter, thread_id) {
+            self.scheduler
+                .yield_thread(thread_id)
+                .map_err(KernelExecutionError::Kernel)?;
+            sync_guest_thread_state_for(
+                &self.processes,
+                &self.scheduler,
+                &self.guest_objects,
+                thread_id,
+            )
             .map_err(KernelExecutionError::Kernel)?;
-        let mut memory = memory_for_thread(thread_id)?;
+            return Err(KernelExecutionError::Kernel(error));
+        }
+        let mut memory = match memory_for_thread(thread_id) {
+            Ok(memory) => memory,
+            Err(error) => {
+                self.scheduler
+                    .yield_thread(thread_id)
+                    .map_err(KernelExecutionError::Kernel)?;
+                sync_guest_thread_state_for(
+                    &self.processes,
+                    &self.scheduler,
+                    &self.guest_objects,
+                    thread_id,
+                )
+                .map_err(KernelExecutionError::Kernel)?;
+                return Err(error);
+            }
+        };
         let mut executed = 0;
         for _ in 0..instruction_budget {
             let Some(thread) = self.scheduler.thread(thread_id) else {
@@ -8598,6 +8624,36 @@ mod interpreter_context_tests {
         let saved = kernel.scheduler.load_context(thread_id).unwrap();
         assert_eq!(saved.pc, 0x1008);
         assert_eq!(saved.gpr[3], 2);
+    }
+
+    #[test]
+    fn scheduled_guest_quantum_releases_thread_if_memory_provider_fails() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread_id = 74;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        let mut interpreter = PpcInterpreter::default();
+
+        assert!(kernel
+            .run_next_guest_quantum::<crate::memory::GuestMemory, _, _>(
+                0,
+                &mut interpreter,
+                1,
+                |_| Err(KernelExecutionError::Kernel(KernelError::InvalidParameter)),
+                |_, _| Err(STATUS_NOT_SUPPORTED),
+            )
+            .is_err());
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
     }
 
     #[test]
