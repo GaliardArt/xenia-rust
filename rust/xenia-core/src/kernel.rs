@@ -1007,6 +1007,15 @@ impl ProcessTable {
         self.inner.lock().ok()?.processes.get(&id).cloned()
     }
 
+    pub fn thread_owner(&self, thread_id: ThreadId) -> Option<u32> {
+        self.inner
+            .lock()
+            .ok()?
+            .thread_owners
+            .get(&thread_id)
+            .copied()
+    }
+
     pub fn process_count(&self) -> usize {
         self.inner
             .lock()
@@ -1344,10 +1353,155 @@ impl KernelExportTable {
     }
 }
 
+
+/// Top-level Rust kernel runtime that composes process, thread, dispatcher,
+/// module-export and syscall services. Guest PPC context execution is connected
+/// separately by the processor integration layer.
+#[derive(Clone)]
+pub struct KernelRuntime {
+    pub objects: ObjectTable,
+    pub processes: ProcessTable,
+    pub scheduler: GuestScheduler,
+    pub modules: KernelModuleRegistry,
+    pub exports: KernelExportTable,
+}
+
+impl KernelRuntime {
+    pub fn new() -> Result<Self, KernelError> {
+        let modules = KernelModuleRegistry::new();
+        modules.register_reference_catalog()?;
+        Ok(Self {
+            objects: ObjectTable::new(),
+            processes: ProcessTable::new(),
+            scheduler: GuestScheduler::new(),
+            modules,
+            exports: KernelExportTable::default(),
+        })
+    }
+
+    pub fn create_process(
+        &self,
+        title_id: u32,
+        image_base: u32,
+        entry_point: u32,
+    ) -> Result<u32, KernelError> {
+        self.processes.create_process(title_id, image_base, entry_point)
+    }
+
+    pub fn create_thread(
+        &self,
+        process_id: u32,
+        thread: GuestThread,
+    ) -> Result<(), KernelError> {
+        let thread_id = thread.id;
+        self.processes.attach_thread(process_id, thread_id)?;
+        if let Err(error) = self.scheduler.register_thread(thread) {
+            let _ = self.processes.detach_thread(process_id, thread_id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn make_thread_ready(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        self.scheduler.make_ready(thread_id)
+    }
+
+    pub fn schedule_next(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
+        self.scheduler.schedule_next(hardware_thread)
+    }
+
+    pub fn preempt(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
+        self.scheduler.preempt(hardware_thread)
+    }
+
+    pub fn yield_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        self.scheduler.yield_thread(thread_id)
+    }
+
+    pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        self.scheduler.suspend_thread(thread_id)
+    }
+
+    pub fn resume_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        self.scheduler.resume_thread(thread_id)
+    }
+
+    pub fn terminate_thread(
+        &self,
+        thread_id: ThreadId,
+        status: NtStatus,
+    ) -> Result<(), KernelError> {
+        self.scheduler.terminate_thread(thread_id, status)?;
+        if let Some(process_id) = self.processes.thread_owner(thread_id) {
+            self.processes.detach_thread(process_id, thread_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn terminate_process(&self, process_id: u32, status: NtStatus) -> Result<(), KernelError> {
+        let process = self
+            .processes
+            .process(process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        for thread_id in process.threads {
+            self.scheduler.terminate_thread(thread_id, status)?;
+        }
+        self.processes.terminate_process(process_id, status)
+    }
+
+    pub fn bind_export(
+        &self,
+        module_name: &str,
+        symbol: &KernelImportSymbol,
+        call: KernelCall,
+    ) -> Result<KernelExportDescriptor, KernelError> {
+        self.exports
+            .bind_export(&self.modules, module_name, symbol, call)
+    }
+
+    pub fn dispatch_syscall(
+        &self,
+        syscall_id: u32,
+        arguments: &[u64],
+    ) -> Result<u64, NtStatus> {
+        self.exports.dispatch_syscall(syscall_id, arguments)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
+
+
+    #[test]
+    fn kernel_runtime_connects_process_threads_and_scheduler() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread = GuestThread::new(77, 0x10000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        kernel.create_thread(process, thread).unwrap();
+        kernel.make_thread_ready(77).unwrap();
+        assert_eq!(kernel.schedule_next(0), Ok(Some(77)));
+        assert_eq!(kernel.processes.thread_owner(77), Some(process));
+        kernel.terminate_thread(77, STATUS_SUCCESS).unwrap();
+        assert_eq!(kernel.scheduler.thread(77).unwrap().state, GuestThreadState::Terminated);
+        assert_eq!(kernel.processes.thread_owner(77), None);
+        assert!(kernel.processes.process(process).unwrap().threads.is_empty());
+    }
+
+    #[test]
+    fn kernel_runtime_terminates_all_threads_with_the_process() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0x5678, 0x8300_0000, 0x8300_1000).unwrap();
+        for id in [80, 81] {
+            let thread = GuestThread::new(id, 0x20000 + id * 0x4000, 0x4000, 0x8300_1000, 0, 4, 0x3F).unwrap();
+            kernel.create_thread(process, thread).unwrap();
+        }
+        kernel.terminate_process(process, STATUS_SUCCESS).unwrap();
+        assert_eq!(kernel.scheduler.thread(80).unwrap().state, GuestThreadState::Terminated);
+        assert_eq!(kernel.scheduler.thread(81).unwrap().state, GuestThreadState::Terminated);
+        assert_eq!(kernel.processes.process(process).unwrap().state, GuestProcessState::Terminated);
+    }
 
     #[test]
     fn manual_event_stays_signaled_until_reset() {
