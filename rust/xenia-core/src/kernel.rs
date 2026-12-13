@@ -3067,6 +3067,7 @@ fn terminate_guest_thread_for_runtime(
 
 fn nt_timeout_from_guest(
     processes: &ProcessTable,
+    clock: &KernelClock,
     process_id: u32,
     timeout_address: u32,
 ) -> Result<Option<Duration>, NtStatus> {
@@ -3083,18 +3084,15 @@ fn nt_timeout_from_guest(
     let ticks_100ns = if raw < 0 {
         raw.unsigned_abs()
     } else {
-        const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let now_ticks = now.as_nanos() / 100 + WINDOWS_EPOCH_OFFSET_100NS;
+        let now_ticks = clock.system_time_100ns() as u128;
         let target_ticks = raw as u128;
         if target_ticks <= now_ticks {
             return Ok(Some(Duration::ZERO));
         }
         (target_ticks - now_ticks).min(u64::MAX as u128) as u64
     };
-    Ok(Some(Duration::from_nanos(ticks_100ns.saturating_mul(100))))
+    let duration = Duration::from_nanos(ticks_100ns.saturating_mul(100));
+    Ok(Some(clock.scale_duration(duration)))
 }
 
 struct GuestWaitContext<'a> {
@@ -4874,13 +4872,14 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let irql_by_thread = self.irql_by_thread.clone();
+        let wait_single_clock = self.clock.clone();
         let wait_single: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 5 || arguments[2] > 1 || arguments[3] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let address = arguments[0] as u32;
             let timeout =
-                nt_timeout_from_guest(&processes, context.process_id, arguments[4] as u32)?;
+                nt_timeout_from_guest(&processes, &wait_single_clock, context.process_id, arguments[4] as u32)?;
             match wait_guest_object_at(
                 GuestWaitContext {
                     objects: &objects,
@@ -4924,6 +4923,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let irql_by_thread = self.irql_by_thread.clone();
+        let wait_multiple_clock = self.clock.clone();
         let wait_multiple: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 || arguments[0] == 0 || arguments[0] > 64 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -4939,7 +4939,7 @@ impl KernelRuntime {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let timeout =
-                nt_timeout_from_guest(&processes, context.process_id, arguments[6] as u32)?;
+                nt_timeout_from_guest(&processes, &wait_multiple_clock, context.process_id, arguments[6] as u32)?;
             let bytes = processes
                 .read_guest_bytes(context.process_id, array_address, count * 4)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -5008,12 +5008,13 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
+        let delay_clock = self.clock.clone();
         let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let timeout =
-                nt_timeout_from_guest(&processes, context.process_id, arguments[2] as u32)?
+                nt_timeout_from_guest(&processes, &delay_clock, context.process_id, arguments[2] as u32)?
                     .ok_or(STATUS_INVALID_PARAMETER)?;
             match delay_guest_thread(
                 GuestWaitContext {
@@ -5119,6 +5120,7 @@ impl KernelRuntime {
         let objects = self.objects.clone();
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
+        let timer_clock = self.clock.clone();
         let set_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 4 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -5126,7 +5128,7 @@ impl KernelRuntime {
             let address = GuestAddress(arguments[0] as u32);
             let due_time_pointer = GuestAddress(arguments[1] as u32);
             let due_after =
-                nt_timeout_from_guest(&processes, context.process_id, due_time_pointer.0)?
+                nt_timeout_from_guest(&processes, &timer_clock, context.process_id, due_time_pointer.0)?
                     .ok_or(STATUS_INVALID_PARAMETER)?;
             let due_time_bytes = processes
                 .read_guest_bytes(context.process_id, due_time_pointer, 8)
@@ -5136,7 +5138,7 @@ impl KernelRuntime {
                     .try_into()
                     .map_err(|_| STATUS_INVALID_PARAMETER)?,
             );
-            let period_ms = arguments[2] as u32;
+            let period_ms = timer_clock.scale_guest_millis(arguments[2] as u32);
             let period = (period_ms != 0).then(|| Duration::from_millis(period_ms as u64));
             let dpc_address = if arguments[3] == 0 {
                 None
