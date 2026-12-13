@@ -276,6 +276,12 @@ pub enum PpcError {
         pc: u32,
         bo: u8,
     },
+    /// Host-visible trap for Xenon system calls (LEV=0) and Xenia import thunks (LEV=2).
+    /// The caller resolves the guest PC/import and resumes execution after dispatch.
+    SystemCall {
+        pc: u32,
+        level: u8,
+    },
     /// The caller must dispatch or explicitly consume this exception before stepping again.
     PendingException(PpcException),
 }
@@ -1486,6 +1492,14 @@ impl PpcInterpreter {
                     self.set_cr_field(0, (value as i64).cmp(&0));
                 }
                 self.state.pc = next_pc;
+            }
+            // sc LEV — hand system calls and import thunks to the host kernel bridge.
+            17 => {
+                let level = ((instruction >> 5) & 0x7F) as u8;
+                if level == 0 || level == 2 {
+                    return Err(PpcError::SystemCall { pc, level });
+                }
+                return Err(PpcError::UnsupportedInstruction { pc, opcode });
             }
             // bc BO,BI,BD,AA,LK — CR and CTR condition handling.
             16 => {
@@ -5124,6 +5138,40 @@ mod tests {
 
     fn put_instruction(memory: &mut GuestMemory, pc: u32, instruction: u32) {
         memory.write_u32_be(GuestAddress(pc), instruction).unwrap();
+    }
+
+    #[test]
+    fn sc_level_zero_surfaces_a_guest_system_call_without_advancing_pc() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x4400_0002);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+
+        assert_eq!(
+            cpu.step(&mut memory),
+            Err(PpcError::SystemCall {
+                pc: 0x1000,
+                level: 0,
+            })
+        );
+        assert_eq!(cpu.state.pc, 0x1000);
+    }
+
+    #[test]
+    fn sc_level_two_surfaces_an_import_thunk_without_advancing_pc() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x4400_0042);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+
+        assert_eq!(
+            cpu.step(&mut memory),
+            Err(PpcError::SystemCall {
+                pc: 0x1000,
+                level: 2,
+            })
+        );
+        assert_eq!(cpu.state.pc, 0x1000);
     }
 
     #[test]
