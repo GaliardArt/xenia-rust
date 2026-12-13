@@ -518,6 +518,7 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 mod tests {
     use super::{XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image};
     use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+    use crate::imports::{XexImportLibrary, XexImportTable};
     use crate::kernel::{GuestProcessState, GuestThreadState, KernelRuntime};
     use crate::memory::GuestAddress;
 
