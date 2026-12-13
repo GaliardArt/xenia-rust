@@ -2020,18 +2020,14 @@ impl KernelRuntime {
             processes
                 .write_dispatcher_header(binding.process_id, binding.address, header)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let previous_state = objects
-                .signal_state(handle)
-                .map_err(kernel_error_status)?;
+            let previous_state = objects.signal_state(handle).map_err(kernel_error_status)?;
             if !objects
                 .release_mutant(handle, context.thread_id)
                 .map_err(kernel_error_status)?
             {
                 return Err(STATUS_MUTANT_NOT_OWNED);
             }
-            header.signal_state = objects
-                .signal_state(handle)
-                .map_err(kernel_error_status)?;
+            header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
             processes
                 .write_dispatcher_header(binding.process_id, binding.address, header)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -3996,7 +3992,9 @@ mod tests {
         assert!(initialize.implemented);
         assert!(release.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
