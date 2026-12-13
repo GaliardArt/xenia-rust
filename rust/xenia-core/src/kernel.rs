@@ -2826,6 +2826,8 @@ fn sync_guest_thread_state_for(
         processes.read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)?;
     let mut guest_thread = GuestKThread::decode(&bytes)?;
     guest_thread.set_priority(thread.priority as u8);
+    guest_thread.set_base_priority(thread.base_priority as u8);
+    guest_thread.set_base_priority_copy(thread.base_priority as u8);
     guest_thread.set_current_cpu(thread.active_cpu);
     match thread.state {
         GuestThreadState::Initialized => {
