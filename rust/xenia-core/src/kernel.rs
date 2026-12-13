@@ -1346,14 +1346,18 @@ impl GuestScheduler {
         }
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         if inner.dpc_queues.iter().any(|queue| {
-            queue.iter().any(|queued| queued.dpc_address == dpc.dpc_address)
+            queue
+                .iter()
+                .any(|queued| queued.dpc_address == dpc.dpc_address)
         }) {
             return Ok(false);
         }
         dpc.sequence = inner.next_dpc_sequence;
         inner.next_dpc_sequence = inner.next_dpc_sequence.wrapping_add(1);
         let queue = &mut inner.dpc_queues[dpc.target_cpu as usize];
-        let position = queue.iter().position(|queued| queued.importance < dpc.importance);
+        let position = queue
+            .iter()
+            .position(|queued| queued.importance < dpc.importance);
         if let Some(index) = position {
             queue.insert(index, dpc);
         } else {
@@ -7012,10 +7016,19 @@ mod apc_dpc_queue_tests {
         assert_eq!(scheduler.insert_dpc(dpc(0xA000, 2)), Ok(true));
         assert_eq!(scheduler.insert_dpc(dpc(0x8000, 3)), Ok(false));
         assert_eq!(scheduler.pending_dpc_count(2), Ok(3));
-        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0x9000);
-        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0xA000);
+        assert_eq!(
+            scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address,
+            0x9000
+        );
+        assert_eq!(
+            scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address,
+            0xA000
+        );
         assert_eq!(scheduler.remove_dpc(0x8000), Ok(false));
-        assert_eq!(scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address, 0x8000);
+        assert_eq!(
+            scheduler.dequeue_dpc(2).unwrap().unwrap().dpc_address,
+            0x8000
+        );
         assert_eq!(scheduler.pending_dpc_count(2), Ok(0));
     }
 
