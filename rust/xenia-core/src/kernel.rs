@@ -440,10 +440,7 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let object = object.lock().expect("dispatcher object poisoned");
         match &*object {
-            DispatcherObject::Event {
-                priority_increment,
-                ..
-            } => Ok(*priority_increment),
+            DispatcherObject::Event { priority_increment, .. } => Ok(*priority_increment),
             DispatcherObject::Timer { .. } => Ok(0),
             _ => Err(KernelError::ObjectTypeMismatch),
         }
@@ -2645,9 +2642,7 @@ fn apply_guest_wait_priority_boost(
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
         .values()
-        .find(|binding| {
-            binding.process_id == process_id && binding.thread_id == Some(thread_id)
-        })
+        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
         .map(|binding| binding.address);
     let Some(address) = address else {
         return Ok(());
@@ -2755,15 +2750,7 @@ fn wait_guest_objects_at(
         });
     let result = wait_result.map_err(kernel_error_status)?;
     apply_guest_wait_priority_boost(
-        objects,
-        processes,
-        scheduler,
-        bindings,
-        process_id,
-        thread_id,
-        &handles,
-        wait_all,
-        result,
+        objects, processes, scheduler, bindings, process_id, thread_id, &handles, wait_all, result,
     )?;
     if scheduled_thread {
         scheduler
