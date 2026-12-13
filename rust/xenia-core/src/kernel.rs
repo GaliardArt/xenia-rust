@@ -2920,7 +2920,7 @@ impl KernelRuntime {
                 },
                 GuestAddress(address),
                 timeout,
-                arguments[3] != 0,
+                arguments[3] != 0 && arguments[2] == 1,
             )? {
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
@@ -2983,7 +2983,7 @@ impl KernelRuntime {
                 &addresses,
                 wait_all,
                 timeout,
-                arguments[5] != 0,
+                arguments[5] != 0 && arguments[4] == 1,
             );
             restore_guest_wait_blocks(
                 &processes,
@@ -3025,7 +3025,7 @@ impl KernelRuntime {
                     thread_id: context.thread_id,
                 },
                 timeout,
-                arguments[1] != 0,
+                arguments[1] != 0 && arguments[0] == 1,
             )? {
                 WaitResult::Timeout => Ok(STATUS_SUCCESS as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
