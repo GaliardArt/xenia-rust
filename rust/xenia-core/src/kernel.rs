@@ -1902,6 +1902,7 @@ pub struct KernelRuntime {
     pub modules: KernelModuleRegistry,
     pub exports: KernelExportTable,
     guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_type: Arc<Mutex<u32>>,
 }
 
 impl KernelRuntime {
@@ -1915,6 +1916,7 @@ impl KernelRuntime {
             modules,
             exports: KernelExportTable::default(),
             guest_objects: Arc::new(Mutex::new(HashMap::new())),
+            process_type: Arc::new(Mutex::new(0)),
         };
         runtime.register_default_event_shims()?;
         Ok(runtime)
@@ -2467,6 +2469,33 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
             query_system_time,
+        )?;
+
+        let process_type = self.process_type.clone();
+        let get_process_type: ContextualKernelCall = Arc::new(move |_, _| {
+            Ok(*process_type.lock().map_err(|_| STATUS_NOT_SUPPORTED)? as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeGetCurrentProcessType".to_owned()),
+            get_process_type,
+        )?;
+
+        let process_type = self.process_type.clone();
+        let set_process_type: ContextualKernelCall = Arc::new(move |_, arguments| {
+            let value = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+            if value > 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            *process_type.lock().map_err(|_| STATUS_NOT_SUPPORTED)? = value as u32;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetCurrentProcessType".to_owned()),
+            set_process_type,
         )?;
         Ok(())
     }
@@ -4433,6 +4462,50 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_gets_and_sets_current_process_type() {
+        let kernel = KernelRuntime::new().unwrap();
+        let get = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeGetCurrentProcessType".to_owned()),
+            )
+            .unwrap();
+        let set = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetCurrentProcessType".to_owned()),
+            )
+            .unwrap();
+        assert!(get.implemented);
+        assert!(set.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(917, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, get.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = 2;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, set.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, get.syscall_id);
+        assert_eq!(context.gpr[3], 2);
+
+        context.gpr[3] = 3;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, set.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
     }
 
     #[test]
