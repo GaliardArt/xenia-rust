@@ -54,14 +54,15 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  native xboxkrnl shims for event, semaphore, mutant and timer lifecycles:
-  KeInitializeEvent/KeSetEvent/KeResetEvent/KeWaitForSingleObject,
-  KeInitializeSemaphore/KeReleaseSemaphore, KeInitializeMutant/KeReleaseMutant,
-  and KeInitializeTimerEx/KeSetTimerEx/KeCancelTimer. These write back guest
-  dispatcher state, enforce process and mutant ownership, handle NT relative and
-  absolute timeout values, and report semaphore overflow as STATUS_TOO_MANY_POSTS.
-  Alertable waits, priority boosts, abandoned-mutant release and timer DPC callbacks
-  are not implemented yet.
+  native xboxkrnl shims for event, semaphore, mutant, timer and wait lifecycles:
+  KeInitializeEvent/KeSetEvent/KeResetEvent, KeWaitForSingleObject/
+  KeWaitForMultipleObjects, KeInitializeSemaphore/KeReleaseSemaphore,
+  KeInitializeMutant/KeReleaseMutant, KeInitializeTimerEx/KeSetTimerEx/
+  KeCancelTimer and the KeSetTimer legacy alias. They write guest dispatcher state,
+  enforce process and mutant ownership, support wait-any/wait-all over up to 64
+  objects, handle NT relative/absolute timeouts, and report semaphore overflow as
+  STATUS_TOO_MANY_POSTS. Alertable waits, priority boosts, abandoned-mutant release,
+  wait-block array semantics and timer DPC callbacks remain unsupported.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -96,7 +97,7 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these eleven dispatcher shims, syscall
+  beyond these thirteen dispatcher shims, syscall
   stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
