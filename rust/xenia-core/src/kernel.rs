@@ -11082,6 +11082,41 @@ mod tests {
         assert!(context.gpr[3] > first);
     }
 
+
+    #[test]
+    fn kernel_clock_uses_configured_guest_tick_frequency_for_all_tick_queries() {
+        assert_eq!(
+            KernelRuntime::with_tick_frequency(0).err(),
+            Some(KernelError::InvalidParameter)
+        );
+        let kernel = KernelRuntime::with_tick_frequency(1_000_000_000).unwrap();
+        let frequency = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
+            )
+            .unwrap();
+        let interrupt_time = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryInterruptTime".to_owned()),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 1, frequency.syscall_id);
+        assert_eq!(context.gpr[3], 1_000_000_000);
+
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 1, interrupt_time.syscall_id);
+        let first = context.gpr[3];
+        std::thread::sleep(Duration::from_millis(2));
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 1, interrupt_time.syscall_id);
+        assert!(context.gpr[3] > first);
+        assert!(context.gpr[3] - first >= 1_000_000);
+    }
+
     #[test]
     fn kernel_runtime_delays_guest_thread_and_restores_kthread_state() {
         let kernel = KernelRuntime::new().unwrap();
