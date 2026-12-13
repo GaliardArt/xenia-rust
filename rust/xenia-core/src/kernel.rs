@@ -1420,12 +1420,7 @@ impl GuestScheduler {
         Some(*thread.tls_values.get(&slot).unwrap_or(&0))
     }
 
-    pub fn set_tls_value(
-        &self,
-        id: ThreadId,
-        slot: u32,
-        value: u32,
-    ) -> Result<bool, KernelError> {
+    pub fn set_tls_value(&self, id: ThreadId, slot: u32, value: u32) -> Result<bool, KernelError> {
         if slot >= KERNEL_TLS_SLOT_COUNT {
             return Ok(false);
         }
@@ -2666,9 +2661,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let get_tls: ContextualKernelCall = Arc::new(move |context, arguments| {
             let slot = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
-            Ok(scheduler
-                .tls_value(context.thread_id, slot)
-                .unwrap_or(0) as u64)
+            Ok(scheduler.tls_value(context.thread_id, slot).unwrap_or(0) as u64)
         });
         self.exports.bind_contextual_export(
             &self.modules,
