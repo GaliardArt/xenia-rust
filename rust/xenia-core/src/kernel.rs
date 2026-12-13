@@ -2591,6 +2591,21 @@ impl GuestScheduler {
         }
     }
 
+    pub fn runnable_threads(&self) -> Vec<ThreadId> {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        inner
+            .threads
+            .values()
+            .filter(|thread| {
+                matches!(
+                    thread.state,
+                    GuestThreadState::Ready | GuestThreadState::Running
+                )
+            })
+            .map(|thread| thread.id)
+            .collect()
+    }
+
     pub fn running_thread(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
         self.inner
             .lock()
@@ -3810,14 +3825,34 @@ struct KernelClockWorker {
 }
 
 impl KernelClockWorker {
-    fn spawn(processes: ProcessTable, clock: Arc<KernelClock>) -> Result<Arc<Self>, KernelError> {
+    fn spawn(
+        processes: ProcessTable,
+        clock: Arc<KernelClock>,
+        scheduler: GuestScheduler,
+        guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    ) -> Result<Arc<Self>, KernelError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("xenia-kernel-clock".to_owned())
             .spawn(move || {
+                let mut ticks_until_decay = 0;
                 while !thread_stop.load(Ordering::Acquire) {
                     let _ = write_ke_timestamp_bundle(&processes, &clock);
+                    ticks_until_decay += 1;
+                    if ticks_until_decay >= 20 {
+                        ticks_until_decay = 0;
+                        for thread_id in scheduler.runnable_threads() {
+                            if scheduler.decay_priority(thread_id).is_ok() {
+                                let _ = sync_guest_thread_state_for(
+                                    &processes,
+                                    &scheduler,
+                                    &guest_objects,
+                                    thread_id,
+                                );
+                            }
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -3892,7 +3927,14 @@ impl KernelRuntime {
             MemoryPermissions::READ_WRITE,
         )?;
         write_ke_timestamp_bundle(&processes, &clock)?;
-        let clock_worker = KernelClockWorker::spawn(processes.clone(), clock.clone())?;
+        let scheduler = GuestScheduler::new();
+        let guest_objects = Arc::new(Mutex::new(HashMap::new()));
+        let clock_worker = KernelClockWorker::spawn(
+            processes.clone(),
+            clock.clone(),
+            scheduler.clone(),
+            guest_objects.clone(),
+        )?;
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
         let runtime = Self {
@@ -3902,10 +3944,10 @@ impl KernelRuntime {
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes,
-            scheduler: GuestScheduler::new(),
+            scheduler,
             modules,
             exports: KernelExportTable::default(),
-            guest_objects: Arc::new(Mutex::new(HashMap::new())),
+            guest_objects,
             process_type: Arc::new(Mutex::new(0)),
             tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
             irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
@@ -8520,9 +8562,6 @@ impl KernelRuntime {
         {
             self.scheduler
                 .yield_thread(thread_id)
-                .map_err(KernelExecutionError::Kernel)?;
-            self.scheduler
-                .decay_priority(thread_id)
                 .map_err(KernelExecutionError::Kernel)?;
             sync_guest_thread_state_for(
                 &self.processes,
