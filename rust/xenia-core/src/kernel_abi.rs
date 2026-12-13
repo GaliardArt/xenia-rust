@@ -130,9 +130,7 @@ impl GuestObjectHeader {
         Ok(Self {
             pointer_count: i32::from_be_bytes(bytes[0..4].try_into().expect("fixed slice")),
             handle_count: i32::from_be_bytes(bytes[4..8].try_into().expect("fixed slice")),
-            object_type_pointer: u32::from_be_bytes(
-                bytes[8..12].try_into().expect("fixed slice"),
-            ),
+            object_type_pointer: u32::from_be_bytes(bytes[8..12].try_into().expect("fixed slice")),
             flags: i16::from_be_bytes(bytes[12..14].try_into().expect("fixed slice")),
             hash_index: bytes[14] as i8,
             padding: bytes[15],
@@ -170,7 +168,10 @@ mod tests {
         assert_eq!(&bytes[4..8], &(-2i32).to_be_bytes());
         assert_eq!(&bytes[8..12], &0x8200_1234u32.to_be_bytes());
         assert_eq!(GuestDispatcherHeader::decode(&bytes), Ok(header));
-        assert_eq!(header.known_object_type(), Some(GuestObjectType::EventNotification));
+        assert_eq!(
+            header.known_object_type(),
+            Some(GuestObjectType::EventNotification)
+        );
     }
 
     #[test]
@@ -192,17 +193,26 @@ mod tests {
     fn abi_decoders_reject_short_guest_buffers() {
         assert_eq!(
             GuestDispatcherHeader::decode(&[0; 15]),
-            Err(KernelAbiError::BufferTooSmall { expected: 16, actual: 15 })
+            Err(KernelAbiError::BufferTooSmall {
+                expected: 16,
+                actual: 15
+            })
         );
         assert_eq!(
             GuestObjectHeader::decode(&[0; 8]),
-            Err(KernelAbiError::BufferTooSmall { expected: 16, actual: 8 })
+            Err(KernelAbiError::BufferTooSmall {
+                expected: 16,
+                actual: 8
+            })
         );
     }
 
     #[test]
     fn dispatcher_header_preserves_unknown_type_values() {
-        let header = GuestDispatcherHeader { object_type: 0xFE, ..GuestDispatcherHeader::default() };
+        let header = GuestDispatcherHeader {
+            object_type: 0xFE,
+            ..GuestDispatcherHeader::default()
+        };
         assert_eq!(header.known_object_type(), None);
         assert_eq!(GuestDispatcherHeader::decode(&header.encode()), Ok(header));
     }
