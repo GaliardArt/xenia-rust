@@ -3725,12 +3725,8 @@ impl KernelRuntime {
             }
             let mut guest_thread = GuestKThread::default();
             guest_thread.set_dispatcher_header(
-                initialized_dispatcher_header(
-                    kthread_address,
-                    GuestObjectType::Thread as u8,
-                    0,
-                )
-                .map_err(kernel_error_status)?,
+                initialized_dispatcher_header(kthread_address, GuestObjectType::Thread as u8, 0)
+                    .map_err(kernel_error_status)?,
             );
             guest_thread.set_stack_base(stack_base.0 + stack_size);
             guest_thread.set_stack_limit(stack_base.0);
