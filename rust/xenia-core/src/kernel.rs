@@ -37,6 +37,9 @@ pub const STATUS_TOO_MANY_POSTS: NtStatus = 0xC000_0047u32 as i32;
 pub const STATUS_MUTANT_NOT_OWNED: NtStatus = 0xC000_0046u32 as i32;
 pub const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xC000_0024u32 as i32;
 pub const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
+pub const STATUS_NO_MEMORY: NtStatus = 0xC000_0017u32 as i32;
+pub const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
+pub const STATUS_MEMORY_NOT_ALLOCATED: NtStatus = 0xC000_00A0u32 as i32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KernelError {
@@ -3444,7 +3447,173 @@ impl KernelRuntime {
             kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.register_default_event_shims()?;
+        runtime.register_default_memory_shims()?;
         Ok(runtime)
+    }
+
+    fn register_default_memory_shims(&self) -> Result<(), KernelError> {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const MEM_DECOMMIT: u32 = 0x4000;
+        const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+        let processes = self.processes.clone();
+        let allocate_virtual_memory: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 5 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let base_pointer = GuestAddress(arguments[0] as u32);
+            let size_pointer = GuestAddress(arguments[1] as u32);
+            if base_pointer.0 == 0 || size_pointer.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let requested_base = processes
+                .read_memory(context.process_id, base_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let requested_size = processes
+                .read_memory(context.process_id, size_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if requested_size == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let allocation_type = arguments[2] as u32;
+            if allocation_type & (MEM_COMMIT | MEM_RESERVE) != (MEM_COMMIT | MEM_RESERVE) {
+                return Err(if allocation_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
+                    STATUS_INVALID_PARAMETER
+                } else {
+                    STATUS_NOT_SUPPORTED
+                });
+            }
+            let supported_flags = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES;
+            if allocation_type & !supported_flags != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let protection = arguments[3] as u32;
+            let permissions = match protection & 0xFF {
+                PAGE_NOACCESS => MemoryPermissions {
+                    read: false,
+                    write: false,
+                    execute: false,
+                },
+                PAGE_READONLY | PAGE_EXECUTE_READ => MemoryPermissions::READ_ONLY,
+                PAGE_READWRITE | PAGE_EXECUTE_READWRITE => MemoryPermissions::READ_WRITE,
+                _ => return Err(STATUS_INVALID_PARAMETER),
+            };
+            let large_pages = allocation_type & MEM_LARGE_PAGES != 0;
+            let page_size = if large_pages { 0x10000u32 } else { 0x1000u32 };
+            let base = if requested_base == 0 {
+                None
+            } else {
+                Some(GuestAddress(requested_base & !(page_size - 1)))
+            };
+            let size = if (requested_size as i32) < 0 {
+                (requested_size as i32).unsigned_abs()
+            } else {
+                requested_size
+            };
+            let alignment = if base.is_none() { 0x10000 } else { page_size };
+            let rounding = if base.is_none() { 0x10000u32 } else { page_size };
+            let adjusted_size = size
+                .checked_add(rounding - 1)
+                .map(|value| value & !(rounding - 1))
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let address = processes
+                .allocate_memory(
+                    context.process_id,
+                    base,
+                    adjusted_size as usize,
+                    alignment,
+                    permissions,
+                )
+                .map_err(|error| match error {
+                    KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
+                        STATUS_ACCESS_DENIED
+                    }
+                    _ => STATUS_NO_MEMORY,
+                })?;
+            if processes
+                .write_memory(context.process_id, base_pointer, address.0)
+                .is_err()
+                || processes
+                    .write_memory(context.process_id, size_pointer, adjusted_size)
+                    .is_err()
+            {
+                let _ = processes.unmap_memory(context.process_id, address);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
+            allocate_virtual_memory,
+        )?;
+
+        let processes = self.processes.clone();
+        let free_virtual_memory: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 4 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let base_pointer = GuestAddress(arguments[0] as u32);
+            let size_pointer = GuestAddress(arguments[1] as u32);
+            if base_pointer.0 == 0 || size_pointer.0 == 0 || arguments[3] != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let base = processes
+                .read_memory(context.process_id, base_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if base == 0 {
+                return Err(STATUS_MEMORY_NOT_ALLOCATED);
+            }
+            let free_type = arguments[2] as u32;
+            if free_type == MEM_DECOMMIT {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            if free_type != MEM_RELEASE {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let region = processes
+                .query_memory(context.process_id, GuestAddress(base))
+                .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+            if region.base.0 != base {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let previous_size = processes
+                .read_memory(context.process_id, size_pointer)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_memory(context.process_id, base_pointer, base)
+                .and_then(|_| {
+                    processes.write_memory(
+                        context.process_id,
+                        size_pointer,
+                        region.size as u32,
+                    )
+                })
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if processes
+                .unmap_memory(context.process_id, GuestAddress(base))
+                .is_err()
+            {
+                let _ = processes.write_memory(context.process_id, size_pointer, previous_size);
+                return Err(STATUS_MEMORY_NOT_ALLOCATED);
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtFreeVirtualMemory".to_owned()),
+            free_virtual_memory,
+        )?;
+        Ok(())
     }
 
     fn register_default_event_shims(&self) -> Result<(), KernelError> {
