@@ -38,6 +38,13 @@ impl MemoryPermissions {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestMemoryRegionInfo {
+    pub base: GuestAddress,
+    pub size: usize,
+    pub permissions: MemoryPermissions,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressSpaceError {
     EmptyRegion,
     AddressRangeOverflow,
@@ -236,6 +243,19 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Returns the containing mapped region and its current access permissions.
+    pub fn query_region(
+        &self,
+        address: GuestAddress,
+    ) -> Result<GuestMemoryRegionInfo, AddressSpaceError> {
+        let region = self.find_region(address)?;
+        Ok(GuestMemoryRegionInfo {
+            base: region.memory.base(),
+            size: region.memory.len(),
+            permissions: region.permissions,
+        })
+    }
+
     /// Changes permissions for the region whose base address matches exactly.
     pub fn protect(
         &mut self,
@@ -417,6 +437,26 @@ mod tests {
             .write_u32_be(GuestAddress(0x1004), 0x1234_ABCD)
             .unwrap();
         assert_eq!(space.read_u32_be(GuestAddress(0x1004)), Ok(0x1234_ABCD));
+    }
+
+    #[test]
+    fn query_region_reports_base_size_and_permissions() {
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0x40000),
+                0x3000,
+                MemoryPermissions::READ_EXECUTE,
+            )
+            .unwrap();
+        assert_eq!(
+            space.query_region(GuestAddress(0x41000)),
+            Ok(GuestMemoryRegionInfo {
+                base: GuestAddress(0x40000),
+                size: 0x3000,
+                permissions: MemoryPermissions::READ_EXECUTE,
+            })
+        );
     }
 
     #[test]
