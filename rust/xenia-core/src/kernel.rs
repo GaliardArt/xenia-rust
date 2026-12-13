@@ -7517,15 +7517,9 @@ mod tests {
 
     #[test]
     fn nt_yield_execution_releases_the_current_guest_cpu() {
-        let kernel = KernelRuntime::new().unwrap();
-        let process_id = kernel
-            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
-            .unwrap();
-        kernel
-            .create_thread(process_id, scheduler_thread(926, 8, 0x3F))
-            .unwrap();
-        kernel.scheduler.make_ready(926).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(926));
+        let (kernel, _process_id, thread_id) = runtime_with_thread();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         let descriptor = kernel
             .modules
             .resolve(
@@ -7536,13 +7530,13 @@ mod tests {
         assert!(descriptor.implemented);
 
         let mut context = PpcState::default();
-        kernel.dispatch_ppc_syscall_for_thread(&mut context, 926, descriptor.syscall_id);
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, thread_id, descriptor.syscall_id);
         assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
         assert_eq!(
-            kernel.scheduler.thread(926).unwrap().state,
+            kernel.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Ready
         );
-        assert_eq!(kernel.scheduler.active_cpu(926), None);
+        assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
     }
 
     #[test]
