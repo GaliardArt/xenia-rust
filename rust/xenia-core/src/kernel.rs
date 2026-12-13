@@ -94,6 +94,7 @@ enum DispatcherObject {
     Event {
         manual_reset: bool,
         signaled: bool,
+        priority_increment: u8,
     },
     Semaphore {
         count: u32,
@@ -286,6 +287,7 @@ impl ObjectTable {
             DispatcherObject::Event {
                 manual_reset,
                 signaled: initial_state,
+                priority_increment: 0,
             },
             name,
         )
@@ -401,10 +403,28 @@ impl ObjectTable {
     }
 
     pub fn set_event(&self, handle: Handle) -> Result<bool, KernelError> {
+        self.set_event_with_priority(handle, 0)
+    }
+
+    pub fn set_event_with_priority(
+        &self,
+        handle: Handle,
+        priority_increment: u8,
+    ) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         let previous = match &mut *object {
-            DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
+            DispatcherObject::Event {
+                signaled,
+                priority_increment: stored_increment,
+                ..
+            } => {
+                let previous = *signaled;
+                *signaled = true;
+                *stored_increment = priority_increment;
+                previous
+            }
+            DispatcherObject::Timer { signaled, .. } => {
                 let previous = *signaled;
                 *signaled = true;
                 previous
@@ -414,6 +434,19 @@ impl ObjectTable {
         drop(object);
         self.inner.1.notify_all();
         Ok(previous)
+    }
+
+    pub fn event_priority_increment(&self, handle: Handle) -> Result<u8, KernelError> {
+        let object = self.object(handle)?;
+        let object = object.lock().expect("dispatcher object poisoned");
+        match &*object {
+            DispatcherObject::Event {
+                priority_increment,
+                ..
+            } => Ok(*priority_increment),
+            DispatcherObject::Timer { .. } => Ok(0),
+            _ => Err(KernelError::ObjectTypeMismatch),
+        }
     }
 
     pub fn reset_event(&self, handle: Handle) -> Result<bool, KernelError> {
