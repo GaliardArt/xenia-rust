@@ -13471,6 +13471,85 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn kernel_pool_allocations_are_shared_aligned_zeroed_and_queryable() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let address = call_export(
+            &kernel,
+            process_id,
+            thread_id,
+            "ExAllocatePoolWithTag",
+            &[0, 17, 0x5445_5354],
+        ) as u32;
+        assert_ne!(address, 0);
+        assert_eq!(address & 0xF, 0);
+
+        let other_process = kernel.create_process(2, 0x8300_0000, 0x8300_1000).unwrap();
+        assert_eq!(
+            kernel
+                .processes
+                .read_guest_bytes(other_process, GuestAddress(address), 32)
+                .unwrap(),
+            vec![0; 32]
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "ExQueryPoolBlockSize",
+                &[address as u64],
+            ),
+            32
+        );
+
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "ExFreePool", &[address as u64]),
+            0
+        );
+        assert!(kernel
+            .processes
+            .query_shared_kernel_memory(GuestAddress(address))
+            .is_err());
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "ExQueryPoolBlockSize",
+                &[address as u64],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn kernel_pool_rejects_invalid_sizes_types_and_unknown_frees() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        for args in [&[0, 0, 0][..], &[0, 0xFFFF_FFFF, 0][..], &[7, 64, 0][..]] {
+            assert_eq!(
+                call_export_result(
+                    &kernel,
+                    process_id,
+                    thread_id,
+                    "ExAllocatePoolWithTag",
+                    args,
+                ),
+                Err(STATUS_INVALID_PARAMETER)
+            );
+        }
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "ExFreePool",
+                &[0xF000_1230],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
     fn queued_user_apc_executes_normal_routine_and_restores_context() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
