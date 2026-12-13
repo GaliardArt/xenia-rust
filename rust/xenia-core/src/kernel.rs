@@ -2742,6 +2742,7 @@ fn apply_guest_wait_priority_boost(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_guest_wait_fields(
     processes: &ProcessTable,
     bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
@@ -2790,6 +2791,7 @@ fn wait_result_status(result: WaitResult) -> NtStatus {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_guest_objects_at(
     context: GuestWaitContext<'_>,
     addresses: &[GuestAddress],
