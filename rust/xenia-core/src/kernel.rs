@@ -75,7 +75,9 @@ enum DispatcherObject {
         due_at: Option<Instant>,
         period: Option<Duration>,
     },
-    Thread { terminated: bool },
+    Thread {
+        terminated: bool,
+    },
 }
 
 impl DispatcherObject {
@@ -1779,19 +1781,13 @@ impl KernelRuntime {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )?;
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
         self.terminate_thread(thread_id, status)?;
         self.objects.terminate_thread_object(handle)?;
         header.signal_state = 1;
-        self.processes.write_dispatcher_header(
-            binding.process_id,
-            binding.address,
-            header,
-        )
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)
     }
 
     pub fn make_thread_ready(&self, thread_id: ThreadId) -> Result<(), KernelError> {
@@ -1867,7 +1863,12 @@ mod tests {
         let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
         kernel
             .processes
-            .map_memory(process, GuestAddress(0x8000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x8000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let thread = GuestThread::new(91, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
         let handle = kernel
@@ -1877,7 +1878,9 @@ mod tests {
             kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
             Ok(WaitResult::Timeout)
         );
-        kernel.terminate_guest_thread(handle, STATUS_SUCCESS).unwrap();
+        kernel
+            .terminate_guest_thread(handle, STATUS_SUCCESS)
+            .unwrap();
         assert_eq!(
             kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
             Ok(WaitResult::Signaled(0))
