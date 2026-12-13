@@ -5505,11 +5505,17 @@ mod tests {
         let kernel = KernelRuntime::new().unwrap();
         let raise = kernel
             .modules
-            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name("KfRaiseIrql".to_owned()))
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KfRaiseIrql".to_owned()),
+            )
             .unwrap();
         let lower = kernel
             .modules
-            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name("KfLowerIrql".to_owned()))
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KfLowerIrql".to_owned()),
+            )
             .unwrap();
         let raise_dpc = kernel
             .modules
