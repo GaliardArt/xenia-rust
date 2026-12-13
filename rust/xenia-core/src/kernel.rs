@@ -1634,11 +1634,8 @@ fn preflight_guest_thread_state_for(
         .find(|binding| binding.thread_id == Some(thread_id))
         .copied();
     if let Some(binding) = binding {
-        let bytes = processes.read_guest_bytes(
-            binding.process_id,
-            binding.address,
-            GUEST_KTHREAD_SIZE,
-        )?;
+        let bytes =
+            processes.read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)?;
         processes.write_guest_bytes(binding.process_id, binding.address, &bytes)?;
     }
     Ok(())
@@ -1662,11 +1659,8 @@ fn sync_guest_thread_state_for(
     let Some(binding) = binding else {
         return Ok(());
     };
-    let bytes = processes.read_guest_bytes(
-        binding.process_id,
-        binding.address,
-        GUEST_KTHREAD_SIZE,
-    )?;
+    let bytes =
+        processes.read_guest_bytes(binding.process_id, binding.address, GUEST_KTHREAD_SIZE)?;
     let mut guest_thread = GuestKThread::decode(&bytes)?;
     guest_thread.set_priority(thread.priority as u8);
     match thread.state {
@@ -1698,11 +1692,7 @@ fn sync_guest_thread_state_for(
             }
         }
     }
-    processes.write_guest_bytes(
-        binding.process_id,
-        binding.address,
-        &guest_thread.encode(),
-    )
+    processes.write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
 }
 
 fn nt_timeout_from_guest(
@@ -1716,11 +1706,7 @@ fn nt_timeout_from_guest(
     let bytes = processes
         .read_guest_bytes(process_id, GuestAddress(timeout_address), 8)
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
-    let raw = i64::from_be_bytes(
-        bytes
-            .try_into()
-            .map_err(|_| STATUS_INVALID_PARAMETER)?,
-    );
+    let raw = i64::from_be_bytes(bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
     if raw == 0 {
         return Ok(Some(Duration::ZERO));
     }
@@ -1738,9 +1724,7 @@ fn nt_timeout_from_guest(
         }
         (target_ticks - now_ticks).min(u64::MAX as u128) as u64
     };
-    Ok(Some(Duration::from_nanos(
-        ticks_100ns.saturating_mul(100),
-    )))
+    Ok(Some(Duration::from_nanos(ticks_100ns.saturating_mul(100))))
 }
 
 fn wait_guest_object_at(
@@ -1790,9 +1774,7 @@ fn wait_guest_object_at(
         let mut updated = processes
             .read_dispatcher_header(binding.process_id, binding.address)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        updated.signal_state = objects
-            .signal_state(handle)
-            .map_err(kernel_error_status)?;
+        updated.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
         processes
             .write_dispatcher_header(binding.process_id, binding.address, updated)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
