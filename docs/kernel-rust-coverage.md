@@ -54,10 +54,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  native xboxkrnl shims for KeSetEvent, KeResetEvent and KeWaitForSingleObject.
-  They resolve guest objects within the calling process, synchronize dispatcher
-  state, and wait handles NT relative/absolute timeout values; alertable waits and
-  KeSetEvent priority boosts remain unsupported.
+  native xboxkrnl shims for KeInitializeEvent, KeSetEvent, KeResetEvent and
+  KeWaitForSingleObject. Event initialization supports notification/synchronization
+  types and initial signal state; wait handles NT relative/absolute timeouts.
+  Alertable waits and KeSetEvent priority boosts remain unsupported.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -92,7 +92,8 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond KeSetEvent/KeResetEvent/KeWaitForSingleObject, syscall stubs, guest import-table patching and
+  beyond KeInitializeEvent/KeSetEvent/KeResetEvent/KeWaitForSingleObject, syscall
+  stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
