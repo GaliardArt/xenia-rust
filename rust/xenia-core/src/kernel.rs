@@ -4222,17 +4222,70 @@ mod tests {
     }
 
     #[test]
-    fn kernel_runtime_binds_legacy_timer_aliases() {
+    fn kernel_runtime_binds_and_dispatches_legacy_timer_aliases() {
         let kernel = KernelRuntime::new().unwrap();
-        for name in ["KeInitializeTimer", "KeSetTimer"] {
-            assert!(
-                kernel
-                    .modules
-                    .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
-                    .unwrap()
-                    .implemented
-            );
-        }
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeTimer".to_owned()),
+            )
+            .unwrap();
+        let set = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetTimer".to_owned()),
+            )
+            .unwrap();
+        let cancel = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeCancelTimer".to_owned()),
+            )
+            .unwrap();
+        assert!(initialize.implemented);
+        assert!(set.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA100),
+                &(-10_000_000_i64).to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(914, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0xA100;
+        context.gpr[5] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, set.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
+        assert_eq!(context.gpr[3], 1);
     }
 
     #[test]
