@@ -1193,7 +1193,10 @@ mod tests {
 
 #[cfg(test)]
 mod apc_kpcr_abi_tests {
-    use super::{GUEST_APC_SIZE, GUEST_KPCR_SIZE, GuestApc, GuestKpcr, GuestListEntry};
+    use super::{
+        GUEST_APC_SIZE, GUEST_KPCR_SIZE, GUEST_KPRCB_SIZE, GuestApc, GuestKpcr, GuestKprcb,
+        GuestListEntry,
+    };
 
     #[test]
     fn guest_apc_round_trips_big_endian_fields() {
@@ -1218,6 +1221,55 @@ mod apc_kpcr_abi_tests {
         assert_eq!(&encoded[0..2], &[0x00, 0x12]);
         assert_eq!(&encoded[4..8], &[0x10, 0x20, 0x30, 0x40]);
         assert_eq!(GuestApc::decode(&encoded), Ok(apc));
+    }
+
+    #[test]
+    fn guest_kprcb_round_trips_scheduler_and_ipi_fields() {
+        let mut bytes = [0xA5; GUEST_KPRCB_SIZE];
+        bytes[0x40] = 0x3C;
+        let mut prcb = GuestKprcb::decode(&bytes).unwrap();
+        prcb.set_current_thread(0x8123_4000);
+        prcb.set_next_thread(0x8123_5000);
+        prcb.set_idle_thread(0x8123_6000);
+        prcb.set_current_cpu(5);
+        prcb.set_processor_mask(1 << 5);
+        prcb.set_dpc_clock(0x1122_3344);
+        prcb.set_interrupt_clock(0x5566_7788);
+        assert!(prcb.set_ipi_argument(0, 0x1020_3040));
+        assert!(prcb.set_ipi_argument(1, 0x5060_7080));
+        assert!(prcb.set_ipi_argument(2, 0x90A0_B0C0));
+        assert!(!prcb.set_ipi_argument(3, 0xDEAD_BEEF));
+        assert_eq!(prcb.ipi_argument(3), None);
+        prcb.set_targeted_ipi_cpus_mask(0x3F);
+        prcb.set_ipi_function(0x8200_1000);
+        prcb.set_ipi_initiator_prcb(0x8123_7000);
+        prcb.set_dpc_active(1);
+        prcb.set_running_idle_thread(0x8123_8000);
+        prcb.set_ready_thread_mask(0xA5A5_5A5A);
+
+        let encoded = prcb.encode();
+        assert_eq!(encoded.len(), 0x1A8);
+        assert_eq!(&encoded[0..4], &0x8123_4000u32.to_be_bytes());
+        assert_eq!(encoded[0x0C], 5);
+        assert_eq!(&encoded[0x10..0x14], &(1u32 << 5).to_be_bytes());
+        assert_eq!(encoded[0x40], 0x3C);
+        let decoded = GuestKprcb::decode(&encoded).unwrap();
+        assert_eq!(decoded.current_thread(), 0x8123_4000);
+        assert_eq!(decoded.next_thread(), 0x8123_5000);
+        assert_eq!(decoded.idle_thread(), 0x8123_6000);
+        assert_eq!(decoded.current_cpu(), 5);
+        assert_eq!(decoded.processor_mask(), 1 << 5);
+        assert_eq!(decoded.dpc_clock(), 0x1122_3344);
+        assert_eq!(decoded.interrupt_clock(), 0x5566_7788);
+        assert_eq!(decoded.ipi_argument(0), Some(0x1020_3040));
+        assert_eq!(decoded.ipi_argument(1), Some(0x5060_7080));
+        assert_eq!(decoded.ipi_argument(2), Some(0x90A0_B0C0));
+        assert_eq!(decoded.targeted_ipi_cpus_mask(), 0x3F);
+        assert_eq!(decoded.ipi_function(), 0x8200_1000);
+        assert_eq!(decoded.ipi_initiator_prcb(), 0x8123_7000);
+        assert_eq!(decoded.dpc_active(), 1);
+        assert_eq!(decoded.running_idle_thread(), 0x8123_8000);
+        assert_eq!(decoded.ready_thread_mask(), 0xA5A5_5A5A);
     }
 
     #[test]
@@ -1246,6 +1298,9 @@ mod apc_kpcr_abi_tests {
         assert_eq!(decoded.apc_software_interrupt_state(), 1);
         assert_eq!(decoded.prcb_pointer(), 0x8123_4000);
         assert_eq!(decoded.dpc_active(), 1);
+        let embedded_prcb = decoded.prcb_data().unwrap();
+        assert_eq!(embedded_prcb.current_thread(), 0x1234_5678);
+        assert_eq!(embedded_prcb.current_cpu(), 5);
         assert_eq!(decoded.encode()[0x40], 0x3C);
     }
 }
