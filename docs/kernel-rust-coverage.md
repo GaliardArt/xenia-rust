@@ -20,6 +20,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
+- Exact 0xAB0-byte X_KTHREAD guest ABI image with the Canary field offsets,
+  explicit Xenon thread-state values, big-endian accessors for lifecycle fields,
+  and lossless preservation of opaque APC/VMX/FPU context bytes.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
@@ -40,6 +43,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 ## Current automated tests
 
 The kernel module contains focused tests for:
+- X_KTHREAD size/offset/state validation, truncated-buffer rejection, and opaque VMX/FPU byte preservation;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling;
 - recursive mutant ownership;
@@ -60,7 +64,7 @@ Remaining work includes:
   needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
-- remaining guest-memory-backed object bodies, wait-list manipulation and ABI layouts;
+- remaining guest-memory-backed object bodies, wait-list manipulation, and ABI layouts beyond the initial X_KTHREAD image;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
   stubs, guest import-table patching and guest-to-host call marshalling;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
