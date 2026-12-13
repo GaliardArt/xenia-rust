@@ -7521,6 +7521,36 @@ mod tests {
     }
 
     #[test]
+    fn nt_yield_execution_releases_the_current_guest_cpu() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process_id, scheduler_thread(925, 8, 0x3F))
+            .unwrap();
+        kernel.scheduler.make_ready(925).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(925));
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtYieldExecution".to_owned()),
+            )
+            .unwrap();
+        assert!(descriptor.implemented);
+
+        let mut context = PpcState::default();
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 925, descriptor.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(925).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.active_cpu(925), None);
+    }
+
+    #[test]
     fn kernel_runtime_manages_thread_local_storage_per_guest_thread() {
         let kernel = KernelRuntime::new().unwrap();
         let allocate = kernel
