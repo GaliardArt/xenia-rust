@@ -16,7 +16,7 @@ use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_i
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,7 @@ pub enum KernelError {
     ExportNotFound,
     AddressSpace(AddressSpaceError),
     Abi(KernelAbiError),
+    ThreadCreationFailed,
 }
 
 impl fmt::Display for KernelError {
@@ -3803,9 +3804,52 @@ fn write_ke_timestamp_bundle(
     processes.write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
 }
 
+struct KernelClockWorker {
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl KernelClockWorker {
+    fn spawn(
+        processes: ProcessTable,
+        clock: Arc<KernelClock>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("xenia-kernel-clock".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    let _ = write_ke_timestamp_bundle(&processes, &clock);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+            .map_err(|_| KernelError::ThreadCreationFailed)?;
+        Ok(Arc::new(Self {
+            stop,
+            thread: Mutex::new(Some(thread)),
+        }))
+    }
+}
+
+impl Drop for KernelClockWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let thread = self
+            .thread
+            .lock()
+            .ok()
+            .and_then(|mut handle| handle.take());
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
+    _clock_worker: Arc<KernelClockWorker>,
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pub objects: ObjectTable,
@@ -3848,14 +3892,23 @@ impl KernelRuntime {
             time_scale_numerator,
             time_scale_denominator,
         )?);
+        let processes = ProcessTable::new();
+        processes.map_shared_kernel_memory_at(
+            KE_TIMESTAMP_BUNDLE_ADDRESS,
+            KE_TIMESTAMP_BUNDLE_SIZE,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        write_ke_timestamp_bundle(&processes, &clock)?;
+        let clock_worker = KernelClockWorker::spawn(processes.clone(), clock.clone())?;
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
         let runtime = Self {
             clock,
+            _clock_worker: clock_worker,
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
-            processes: ProcessTable::new(),
+            processes,
             scheduler: GuestScheduler::new(),
             modules,
             exports: KernelExportTable::default(),
@@ -3872,12 +3925,6 @@ impl KernelRuntime {
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
-        runtime.processes.map_shared_kernel_memory_at(
-            KE_TIMESTAMP_BUNDLE_ADDRESS,
-            KE_TIMESTAMP_BUNDLE_SIZE,
-            MemoryPermissions::READ_WRITE,
-        )?;
-        runtime.refresh_ke_timestamp_bundle()?;
         Ok(runtime)
     }
 
