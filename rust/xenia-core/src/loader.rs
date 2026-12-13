@@ -7,7 +7,8 @@ use core::fmt;
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::imports::{XexImportError, XexImportTable, parse_xex_import_table};
-use crate::kernel::{KernelError, KernelExportKind, KernelImportSymbol, KernelModuleRegistry};
+use crate::kernel::{KernelError, KernelImportSymbol, KernelModuleRegistry};
+use crate::kernel_exports::KernelExportKind;
 use crate::layout::{ImageLayout, LayoutError, plan_image_layout};
 use crate::memory::GuestAddress;
 use crate::pe::{PeError, XboxPeImage, parse_xbox_pe32};
@@ -779,7 +780,8 @@ mod tests {
     #[test]
     fn maps_and_patches_kernel_function_import_thunks_transactionally() {
         use crate::imports::{XexImportLibrary, XexImportTable};
-        use crate::kernel::{KernelExportDescriptor, KernelExportKind, KernelModuleRegistry};
+        use crate::kernel::{KernelExportDescriptor, KernelModuleRegistry};
+        use crate::kernel_exports::KernelExportKind;
 
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
         loaded.image[0x100..0x104].copy_from_slice(&0x0100_0001_u32.to_be_bytes());
