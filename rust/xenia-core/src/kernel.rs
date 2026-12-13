@@ -4506,7 +4506,8 @@ impl KernelRuntime {
         interpreter: &mut PpcInterpreter,
         thread_id: ThreadId,
     ) -> Result<(), KernelError> {
-        self.scheduler.load_interpreter_state(thread_id, interpreter)
+        self.scheduler
+            .load_interpreter_state(thread_id, interpreter)
     }
 
     /// Executes one PPC instruction for a running guest thread and routes
@@ -7433,7 +7434,9 @@ mod interpreter_context_tests {
         interpreter.state.pc = 0x9000_0000;
         interpreter.state.gpr[3] = 0;
         interpreter.restore_pending_exception(None);
-        scheduler.load_interpreter_state(73, &mut interpreter).unwrap();
+        scheduler
+            .load_interpreter_state(73, &mut interpreter)
+            .unwrap();
 
         assert_eq!(interpreter.state.pc, 0x8123_4560);
         assert_eq!(interpreter.state.gpr[3], 0x1122_3344);
