@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Cross-platform Xenia Dashboard built with Rust and Slint."
-license = "MIT"
 publish = false
 
 [dependencies]
