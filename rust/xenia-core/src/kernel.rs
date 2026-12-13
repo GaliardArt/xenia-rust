@@ -1369,6 +1369,17 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    pub fn unmap_shared_kernel_memory(
+        &self,
+        base: GuestAddress,
+    ) -> Result<(), KernelError> {
+        self.shared_kernel_space
+            .lock()
+            .expect("shared kernel address space poisoned")
+            .unmap(base)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn map_memory(
         &self,
         process_id: u32,
@@ -6574,7 +6585,7 @@ impl KernelRuntime {
         if let Err(error) =
             self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)
         {
-            let _ = self.processes.unmap_memory(process_id, kpcr_address);
+            let _ = self.processes.unmap_shared_kernel_memory(kpcr_address);
             return Err(error);
         }
         Ok(kpcr_address)
