@@ -684,7 +684,6 @@ impl KernelModuleRegistry {
     }
 }
 
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestProcessState {
     Created,
@@ -758,7 +757,10 @@ impl ProcessTable {
 
     pub fn start_process(&self, id: u32) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("process table poisoned");
-        let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        let process = inner
+            .processes
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
         if process.state != GuestProcessState::Created {
             return Err(KernelError::InvalidParameter);
         }
@@ -803,7 +805,10 @@ impl ProcessTable {
     pub fn terminate_process(&self, id: u32, status: NtStatus) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("process table poisoned");
         let thread_ids = {
-            let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+            let process = inner
+                .processes
+                .get_mut(&id)
+                .ok_or(KernelError::InvalidParameter)?;
             process.state = GuestProcessState::Terminated;
             process.exit_status = Some(status);
             process.threads.clone()
@@ -1392,20 +1397,38 @@ mod tests {
         );
     }
 
-
     #[test]
     fn processes_have_isolated_guest_address_spaces() {
         let processes = ProcessTable::new();
-        let first = processes.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
-        let second = processes.create_process(0x5678, 0x8300_0000, 0x8300_1000).unwrap();
-        processes
-            .map_memory(first, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+        let first = processes
+            .create_process(0x1234, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let second = processes
+            .create_process(0x5678, 0x8300_0000, 0x8300_1000)
             .unwrap();
         processes
-            .map_memory(second, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                first,
+                GuestAddress(0x1000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
-        processes.write_memory(first, GuestAddress(0x1000), 0x1234_ABCD).unwrap();
-        assert_eq!(processes.read_memory(first, GuestAddress(0x1000)), Ok(0x1234_ABCD));
+        processes
+            .map_memory(
+                second,
+                GuestAddress(0x1000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        processes
+            .write_memory(first, GuestAddress(0x1000), 0x1234_ABCD)
+            .unwrap();
+        assert_eq!(
+            processes.read_memory(first, GuestAddress(0x1000)),
+            Ok(0x1234_ABCD)
+        );
         assert_eq!(processes.read_memory(second, GuestAddress(0x1000)), Ok(0));
         assert_eq!(processes.process_count(), 2);
     }
@@ -1413,18 +1436,36 @@ mod tests {
     #[test]
     fn process_lifecycle_and_thread_ownership_are_validated() {
         let processes = ProcessTable::new();
-        let process = processes.create_process(0xCAFE, 0x8200_0000, 0x8200_2000).unwrap();
+        let process = processes
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_2000)
+            .unwrap();
         processes.attach_thread(process, 10).unwrap();
-        assert_eq!(processes.attach_thread(process, 10), Err(KernelError::InvalidParameter));
+        assert_eq!(
+            processes.attach_thread(process, 10),
+            Err(KernelError::InvalidParameter)
+        );
         assert_eq!(processes.start_process(process), Ok(()));
         assert_eq!(processes.detach_thread(process, 10), Ok(true));
         assert_eq!(processes.detach_thread(process, 10), Ok(false));
         processes.attach_thread(process, 11).unwrap();
-        processes.terminate_process(process, STATUS_SUCCESS).unwrap();
-        assert_eq!(processes.process(process).unwrap().state, GuestProcessState::Terminated);
-        assert_eq!(processes.attach_thread(process, 12), Err(KernelError::InvalidParameter));
+        processes
+            .terminate_process(process, STATUS_SUCCESS)
+            .unwrap();
         assert_eq!(
-            processes.map_memory(process, GuestAddress(0x2000), 0x100, MemoryPermissions::READ_WRITE),
+            processes.process(process).unwrap().state,
+            GuestProcessState::Terminated
+        );
+        assert_eq!(
+            processes.attach_thread(process, 12),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            processes.map_memory(
+                process,
+                GuestAddress(0x2000),
+                0x100,
+                MemoryPermissions::READ_WRITE
+            ),
             Err(KernelError::InvalidParameter)
         );
     }
