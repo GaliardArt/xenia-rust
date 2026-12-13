@@ -6,7 +6,7 @@ The visual target is the Xbox 360 dashboard generation from 2011–2012. This re
 
 ## Requirements
 
-- Rust 1.85 or newer (stable toolchain recommended).
+- Rust 1.95 or newer (stable toolchain recommended).
 - Linux development libraries for the selected Winit window-system backends.
 - Windows build tools supported by the Rust MSVC toolchain when building with the MSVC target.
 
@@ -36,6 +36,14 @@ sudo apt install build-essential pkg-config \
 ```bash
 cargo run
 ```
+
+Start in fullscreen mode using Slint's Winit backend option:
+
+```bash
+SLINT_FULLSCREEN=1 cargo run
+```
+
+Set the log level with `RUST_LOG`, for example `RUST_LOG=debug cargo run`.
 
 Release build:
 
