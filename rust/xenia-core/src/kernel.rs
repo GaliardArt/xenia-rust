@@ -3948,6 +3948,34 @@ impl KernelRuntime {
             resume_thread,
         )?;
 
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let yield_execution: ContextualKernelCall = Arc::new(move |context, _| {
+            if scheduler
+                .thread(context.thread_id)
+                .is_some_and(|thread| thread.state == GuestThreadState::Running)
+            {
+                scheduler
+                    .yield_thread(context.thread_id)
+                    .map_err(kernel_error_status)?;
+                sync_guest_thread_state_for(
+                    &processes,
+                    &scheduler,
+                    &bindings,
+                    context.thread_id,
+                )
+                .map_err(kernel_error_status)?;
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtYieldExecution".to_owned()),
+            yield_execution,
+        )?;
+
         let stall_execution: ContextualKernelCall = Arc::new(|_, arguments| {
             let microseconds = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             let duration = Duration::from_micros(microseconds as u64);
