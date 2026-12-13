@@ -119,8 +119,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   linking remains host-managed. Alertable waits/delays return STATUS_KERNEL_APC for
   pending kernel APCs; user APCs return STATUS_USER_APC only for user-mode waits.
   APC insertion wakes the host wait condition without a lost-notification race.
-  KeSetEventBoostPriority signals without a priority boost. Abandoned mutants are acquired with STATUS_ABANDONED_WAIT_0 plus the
-  selected object index, and guest dispatcher state is synchronized after acquisition.
+  KeSetEvent/KeSetEventBoostPriority retain the guest increment and apply a bounded
+  wake boost when the waiter has no pending priority decay and boost is enabled; the
+  boost is capped by KTHREAD max_dynamic_priority. Priority-decay timing and quantum
+  reset fidelity remain outstanding. Abandoned mutants are acquired with
+  STATUS_ABANDONED_WAIT_0 plus the selected object index, and guest dispatcher state
+  is synchronized after acquisition.
   STATUS_ALERTED/thread-termination interruption and APC rundown callbacks remain
   unsupported. Kernel APCs are dispatched at the next guest instruction boundary
   after the alertable wait returns. Guest timer expirations now enqueue their associated
