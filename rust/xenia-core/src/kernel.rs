@@ -3721,17 +3721,12 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let address = GuestAddress(arguments[0] as u32);
-            let (_, binding) =
-                guest_object_binding_at(&bindings, context.process_id, address)?;
+            let (_, binding) = guest_object_binding_at(&bindings, context.process_id, address)?;
             if binding.thread_id.is_none() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let bytes = processes
-                .read_guest_bytes(
-                    context.process_id,
-                    address,
-                    GUEST_KTHREAD_SIZE,
-                )
+                .read_guest_bytes(context.process_id, address, GUEST_KTHREAD_SIZE)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut guest_thread =
                 GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -7351,11 +7346,7 @@ mod tests {
 
         context.gpr[3] = 0x9000;
         context.gpr[4] = 1;
-        kernel.dispatch_ppc_syscall_for_thread(
-            &mut context,
-            923,
-            set_disable_boost.syscall_id,
-        );
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, set_disable_boost.syscall_id);
         assert_eq!(context.gpr[3], 0);
         let guest_thread = GuestKThread::decode(
             &kernel
