@@ -5,8 +5,9 @@
 - UI: **Slint**, com a interface declarada em arquivos `.slint` e a lógica da aplicação em Rust.
 - Prioridade: equilíbrio entre fidelidade visual ao Xbox 360 2011–2012, desempenho e manutenção.
 - Backend de janela: **Winit**.
-- Renderização a avaliar como caminho principal: **FemtoVG + WGPU**.
-- Renderização alternativa: **software renderer** do Slint, para compatibilidade e diagnóstico em ambientes sem aceleração funcional.
+- Renderização inicial: **FemtoVG (OpenGL)**, usando as features estáveis padrão do Slint.
+- Renderização alternativa: **software renderer** do Slint, habilitado como fallback de compatibilidade.
+- **FemtoVG + WGPU** fica fora da configuração inicial: será reavaliado depois de validar a stack estável, pois as features WGPU expostas pelo Slint podem depender de versões específicas/instáveis.
 - Gamepad: **gilrs**, isolado atrás de uma camada própria de entrada do Dashboard.
 
 Esta decisão é específica da branch `dashboard`. Não autoriza alterações ou dependências nas branches `rust-rewrite`, `hud`, `content-manager`, `integration` ou qualquer outra.
@@ -15,7 +16,7 @@ Esta decisão é específica da branch `dashboard`. Não autoriza alterações o
 
 O backend Winit do Slint documenta suporte a Windows e Linux, incluindo Wayland e X11. No Linux, a configuração de build deve habilitar explicitamente os backends de janela necessários para os ambientes que serão suportados. A CI deve compilar e testar ao menos Windows e Linux; no Linux, validar Wayland e X11 quando a infraestrutura de CI permitir.
 
-O renderer FemtoVG com WGPU utiliza APIs gráficas multiplataforma: Direct3D no Windows e Vulkan no Linux são os caminhos de referência. O renderer de software do Slint será mantido como opção de compatibilidade. A seleção e o fallback efetivos devem ser testados no executável final, e não presumidos apenas pela compilação.
+O backend Winit documenta suporte a Windows, Linux com Wayland e X11. A configuração inicial utiliza o renderer FemtoVG com OpenGL e mantém o renderer de software compilado como alternativa. O Slint também oferece FemtoVG com WGPU, que pode usar Direct3D, Vulkan ou Metal, mas essa opção não será habilitada antes de uma avaliação específica de estabilidade, dependências e compatibilidade nas duas plataformas. A seleção e o fallback efetivos devem ser testados no executável final, e não presumidos apenas pela compilação.
 
 ## Arquitetura proposta
 
@@ -58,13 +59,13 @@ A referência é o dashboard Xbox 360 2011–2012 indicado pelo usuário. Não u
 
 A CI da branch deve compilar e executar testes em Windows e Linux. No Linux, instalar as dependências de desenvolvimento do backend Winit para X11/Wayland conforme os recursos ativados. Incluir ao menos `cargo fmt --check`, `cargo clippy` e `cargo test`, além de build de release para as plataformas-alvo.
 
-Manter configuração de features do Slint explícita no `Cargo.toml`, evitando habilitar renderers/backends desnecessários. Verificar tamanho do artefato e dependências de runtime antes de decidir o renderer final.
+Manter configuração de features do Slint explícita no `Cargo.toml`, evitando habilitar renderers/backends desnecessários. A fundação usa a configuração padrão estável do Slint 1.19.x, com Winit, FemtoVG e software renderer. Verificar tamanho do artefato e dependências de runtime antes de decidir o renderer final.
 
 A licença do Slint precisa ser conferida em conjunto com a licença que o repositório adotar. As opções documentadas incluem GPLv3 e licença royalty-free para aplicações desktop; a decisão de distribuição deve ser registrada antes de publicar binários.
 
 ## Riscos e validações pendentes
 
-1. **Renderer e drivers:** medir a estabilidade do FemtoVG/WGPU nos drivers gráficos de Windows e Linux; testar software renderer como alternativa.
+1. **Renderer e drivers:** medir a estabilidade do FemtoVG/OpenGL nos drivers gráficos de Windows e Linux; testar software renderer como alternativa. Avaliar FemtoVG/WGPU separadamente antes de habilitá-lo.
 2. **Gamepad:** verificar latência, repetição de navegação, dead zones, hotplug e mapeamentos de diferentes controles.
 3. **Threading:** garantir que eventos de gamepad e tarefas assíncronas atualizem a UI apenas pelo mecanismo seguro do Slint.
 4. **Fidelidade:** construir um protótipo com navegação superior, tiles e painel de detalhes antes de implementar todas as seções.

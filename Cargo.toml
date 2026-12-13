@@ -1,0 +1,14 @@
+[package]
+name = "xenia-dashboard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Cross-platform Xenia Dashboard built with Rust and Slint."
+license = "MIT"
+publish = false
+
+[dependencies]
+slint = "~1.19.1"
+
+[build-dependencies]
+slint-build = "~1.19.1"

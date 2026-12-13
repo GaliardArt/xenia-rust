@@ -177,9 +177,16 @@ Este documento define as sete etapas de desenvolvimento do Xenia Dashboard na br
 
 O Dashboard será considerado completo quando as sete etapas tiverem seus critérios de conclusão atendidos, com evidências de testes/builds Windows e Linux e documentação atualizada. Uma etapa não será marcada como concluída apenas por ter arquivos criados ou uma tela demonstrativa: seus fluxos e critérios precisam estar validados.
 
-## Estado inicial
+## Registro de execução — Etapa 1
 
-- Etapa 1: não iniciada.
+- Criados `Cargo.toml`, `build.rs`, `src/main.rs` e `ui/main.slint`.
+- Criada CI própria para Windows e Linux com formatação, Clippy, testes e build de release.
+- Adicionadas instruções de dependências e execução para Fedora e Ubuntu/Debian.
+- A validação de runtime em Windows, X11 e Wayland permanece pendente até execução dos artefatos em ambientes gráficos reais; build verde, isoladamente, não comprova abertura/encerramento da janela.
+
+## Estado atual
+
+- Etapa 1: em andamento — esqueleto Cargo/Slint e CI Windows/Linux adicionados; aguardando validação automatizada e runtime.
 - Etapa 2: não iniciada.
 - Etapa 3: não iniciada.
 - Etapa 4: não iniciada.
