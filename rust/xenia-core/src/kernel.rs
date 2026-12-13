@@ -1228,6 +1228,7 @@ impl ProcessTable {
 
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 const DPC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFF0;
+const APC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFEC;
 
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
 /// addresses/values; this record never stores host function pointers.
@@ -4612,6 +4613,101 @@ impl KernelRuntime {
         interpreter.state.gpr[5] = dpc.argument2 as u64;
         self.scheduler
             .save_interpreter_state(thread_id, interpreter)?;
+        Ok(true)
+    }
+
+    /// Dispatches the next queued user-mode APC as a guest PPC call.
+    /// Kernel-mode APCs remain queued until their kernel-routine stack ABI is
+    /// implemented; user normal routines run at PASSIVE_LEVEL and return via
+    /// the same context-restoring callback mechanism as DPCs.
+    pub fn dispatch_next_apc(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+    ) -> Result<bool, KernelError> {
+        let thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if thread.state != GuestThreadState::Running || self.current_irql(thread_id) > 1 {
+            return Ok(false);
+        }
+        let Some(apc) = self.scheduler.dequeue_apc(thread_id)? else {
+            return Ok(false);
+        };
+        if apc.processor_mode != 1 {
+            let _ = self.scheduler.insert_apc(apc);
+            return Ok(false);
+        }
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(KernelError::InvalidHandle)?;
+        let bytes = match self.processes.read_guest_bytes(
+            process_id,
+            GuestAddress(apc.apc_address),
+            crate::kernel_abi::GUEST_APC_SIZE,
+        ) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = self.scheduler.insert_apc(apc);
+                return Err(KernelError::InvalidParameter);
+            }
+        };
+        let mut guest_apc = GuestApc::decode(&bytes)?;
+        if guest_apc.object_type != GuestObjectType::Apc as u16
+            || guest_apc.enqueued == 0
+            || guest_apc.processor_mode != 1
+        {
+            let _ = self.scheduler.insert_apc(apc);
+            return Err(KernelError::InvalidParameter);
+        }
+        guest_apc.enqueued = 0;
+        let list = apc
+            .apc_address
+            .checked_add(8)
+            .ok_or(KernelError::InvalidParameter)?;
+        guest_apc.list_entry = GuestListEntry {
+            forward: list,
+            backward: list,
+        };
+        if self
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(apc.apc_address),
+                &guest_apc.encode(),
+            )
+            .is_err()
+        {
+            let _ = self.scheduler.insert_apc(apc);
+            return Err(KernelError::InvalidParameter);
+        }
+        if apc.normal_routine == 0 {
+            return Ok(true);
+        }
+
+        let previous_irql = self.current_irql(thread_id);
+        self.callback_frames
+            .lock()
+            .expect("guest callback frame table poisoned")
+            .entry(thread_id)
+            .or_default()
+            .push(GuestCallbackFrame {
+                return_address: APC_RETURN_TRAMPOLINE,
+                saved_context: interpreter.state.clone(),
+                previous_irql,
+            });
+        self.irql_by_thread
+            .lock()
+            .expect("guest IRQL table poisoned")
+            .insert(thread_id, 0);
+        interpreter.state.pc = apc.normal_routine;
+        interpreter.state.lr = APC_RETURN_TRAMPOLINE as u64;
+        interpreter.state.gpr[3] = apc.normal_context as u64;
+        interpreter.state.gpr[4] = apc.argument1 as u64;
+        interpreter.state.gpr[5] = apc.argument2 as u64;
+        self.scheduler.save_interpreter_state(thread_id, interpreter)?;
         Ok(true)
     }
 
