@@ -5092,7 +5092,7 @@ impl KernelRuntime {
                 .get(&handle)
                 .filter(|binding| binding.process_id == context.process_id)
                 .and_then(|binding| binding.thread_id)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
+                .ok_or(STATUS_INVALID_HANDLE)?;
             preflight_guest_thread_state_for(&processes, &bindings, target)
                 .map_err(kernel_error_status)?;
             let previous = scheduler
@@ -5138,7 +5138,7 @@ impl KernelRuntime {
                 .get(&handle)
                 .filter(|binding| binding.process_id == context.process_id)
                 .and_then(|binding| binding.thread_id)
-                .ok_or(STATUS_INVALID_PARAMETER)?;
+                .ok_or(STATUS_INVALID_HANDLE)?;
             preflight_guest_thread_state_for(&processes, &bindings, target)
                 .map_err(kernel_error_status)?;
             let previous = scheduler
