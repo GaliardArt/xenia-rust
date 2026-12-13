@@ -61,7 +61,7 @@ pub use kernel_abi::{
     GuestKpcr, GuestKprcb, GuestListEntry, GuestObjectHeader, GuestObjectType, GuestWaitType,
     KernelAbiError,
 };
-pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
+pub use kernel_exports::{KernelExportInfo, KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
     XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
