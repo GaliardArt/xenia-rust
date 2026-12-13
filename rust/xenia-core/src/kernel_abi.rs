@@ -1693,3 +1693,93 @@ mod dpc_abi_tests {
         assert_eq!(GuestDpc::decode(&bytes), Ok(dpc));
     }
 }
+
+#[cfg(test)]
+mod kernel_object_abi_tests {
+    use super::{
+        GUEST_KMUTANT_SIZE, GUEST_KSEMAPHORE_SIZE, GUEST_KTIMER_SIZE, GuestDispatcherHeader,
+        GuestKMutant, GuestKSemaphore, GuestKTimer, GuestListEntry, GuestObjectType,
+    };
+
+    fn thread_dispatcher_header() -> GuestDispatcherHeader {
+        GuestDispatcherHeader {
+            object_type: GuestObjectType::Thread as u8,
+            signal_state: 1,
+            ..GuestDispatcherHeader::default()
+        }
+    }
+
+    #[test]
+    fn guest_semaphore_round_trips_header_and_limit() {
+        let mut semaphore = GuestKSemaphore::default();
+        semaphore.set_dispatcher_header(thread_dispatcher_header());
+        semaphore.set_limit(0x1234_5678);
+        let encoded = semaphore.encode();
+        assert_eq!(encoded.len(), GUEST_KSEMAPHORE_SIZE);
+        assert_eq!(&encoded[0x10..0x14], &0x1234_5678u32.to_be_bytes());
+        let decoded = GuestKSemaphore::decode(&encoded).unwrap();
+        assert_eq!(decoded.limit(), 0x1234_5678);
+        assert_eq!(
+            decoded.dispatcher_header().unwrap(),
+            thread_dispatcher_header()
+        );
+    }
+
+    #[test]
+    fn guest_mutant_round_trips_owner_abandoned_and_list_state() {
+        let mut bytes = [0xA5; GUEST_KMUTANT_SIZE];
+        let mut mutant = GuestKMutant::decode(&bytes).unwrap();
+        mutant.set_dispatcher_header(thread_dispatcher_header());
+        mutant.set_list_entry(GuestListEntry {
+            forward: 0x8123_4000,
+            backward: 0x8123_5000,
+        });
+        mutant.set_owner(0x8200_1000);
+        mutant.set_abandoned(true);
+        bytes = mutant.encode();
+        assert_eq!(bytes.len(), GUEST_KMUTANT_SIZE);
+        assert_eq!(&bytes[0x18..0x1C], &0x8200_1000u32.to_be_bytes());
+        assert_eq!(bytes[0x1C], 1);
+        let decoded = GuestKMutant::decode(&bytes).unwrap();
+        assert_eq!(decoded.owner(), 0x8200_1000);
+        assert!(decoded.abandoned());
+        assert_eq!(
+            decoded.list_entry().unwrap(),
+            GuestListEntry {
+                forward: 0x8123_4000,
+                backward: 0x8123_5000,
+            }
+        );
+        assert_eq!(bytes[0x1D..0x20], [0xA5; 3]);
+    }
+
+    #[test]
+    fn guest_timer_round_trips_due_time_list_dpc_and_period() {
+        let mut timer = GuestKTimer::default();
+        timer.set_dispatcher_header(thread_dispatcher_header());
+        timer.set_due_time(0x1122_3344_5566_7788);
+        timer.set_table_bucket_entry(GuestListEntry {
+            forward: 0x8123_4000,
+            backward: 0x8123_5000,
+        });
+        timer.set_dpc(0x8200_1000);
+        timer.set_period(250);
+        let encoded = timer.encode();
+        assert_eq!(encoded.len(), GUEST_KTIMER_SIZE);
+        assert_eq!(&encoded[0x10..0x18], &0x1122_3344_5566_7788u64.to_be_bytes());
+        assert_eq!(&encoded[0x20..0x24], &0x8200_1000u32.to_be_bytes());
+        assert_eq!(&encoded[0x24..0x28], &250u32.to_be_bytes());
+        let decoded = GuestKTimer::decode(&encoded).unwrap();
+        assert_eq!(decoded.due_time(), 0x1122_3344_5566_7788);
+        assert_eq!(
+            decoded.table_bucket_entry().unwrap(),
+            GuestListEntry {
+                forward: 0x8123_4000,
+                backward: 0x8123_5000,
+            }
+        );
+        assert_eq!(decoded.dpc(), 0x8200_1000);
+        assert_eq!(decoded.period(), 250);
+    }
+}
+
