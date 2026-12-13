@@ -169,7 +169,7 @@ impl DispatcherObject {
 fn refresh_timer_state(
     object: &mut DispatcherObject,
     now: Instant,
- ) -> Option<(u32, u32, u32)> {
+) -> Option<(u32, u32, u32)> {
     if let DispatcherObject::Timer {
         signaled,
         due_at,
@@ -4977,6 +4977,68 @@ impl KernelRuntime {
         Ok(())
     }
 
+    fn queue_expired_timer_dpcs(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<(), KernelExecutionError> {
+        self.objects.poll_timers();
+        let expired = self.objects.take_expired_timer_dpcs();
+        for (process_id, dpc_address, timer_address) in expired {
+            let address = GuestAddress(dpc_address);
+            let bytes = match self.processes.read_guest_bytes(
+                process_id,
+                address,
+                crate::kernel_abi::GUEST_DPC_SIZE,
+            ) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let mut guest_dpc = match GuestDpc::decode(&bytes) {
+                Ok(dpc)
+                    if dpc.object_type == GuestObjectType::Dpc as u16 && dpc.routine != 0 =>
+                {
+                    dpc
+                }
+                _ => continue,
+            };
+            let target_cpu = self
+                .scheduler
+                .active_cpu(thread_id)
+                .unwrap_or(guest_dpc.desired_cpu_number);
+            if target_cpu >= XENON_HARDWARE_THREADS {
+                continue;
+            }
+            let queued = KernelDpc {
+                dpc_address,
+                target_cpu,
+                importance: 0,
+                routine: guest_dpc.routine,
+                context: guest_dpc.context,
+                argument1: timer_address,
+                argument2: 0,
+            };
+            if !self
+                .scheduler
+                .insert_dpc(queued)
+                .map_err(KernelExecutionError::Kernel)?
+            {
+                continue;
+            }
+            guest_dpc.selected_cpu_number = target_cpu;
+            guest_dpc.argument1 = timer_address;
+            guest_dpc.argument2 = 0;
+            if self
+                .processes
+                .write_guest_bytes(process_id, address, &guest_dpc.encode())
+                .is_err()
+            {
+                let _ = self.scheduler.remove_dpc(dpc_address);
+                return Err(KernelExecutionError::Status(STATUS_INVALID_PARAMETER));
+            }
+        }
+        Ok(())
+    }
+
     /// Starts the next queued DPC as a guest PPC call on the selected Xenon
     /// hardware thread. The callback returns through a private trampoline that
     /// restores the interrupted guest context and previous IRQL.
@@ -5409,6 +5471,7 @@ impl KernelRuntime {
         if self.restore_callback_if_returned(interpreter, thread_id)? {
             return Ok(());
         }
+        self.queue_expired_timer_dpcs(thread_id)?;
         // Deliver deferred work at instruction boundaries, but never nest a
         // second APC/DPC callback inside an active guest callback frame.
         if !self.has_active_callback(thread_id) {
