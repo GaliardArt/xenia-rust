@@ -3735,6 +3735,9 @@ impl KernelRuntime {
             Ok(value) => value,
             Err(status) => status as u32 as u64,
         };
+        if self.scheduler.thread(thread_id).is_some() {
+            let _ = self.scheduler.save_context(thread_id, context.clone());
+        }
     }
 
     /// Completes a surfaced PPC system-call trap after the host resolves its syscall ID.
@@ -4893,6 +4896,28 @@ mod tests {
         }
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2345);
         assert_eq!(context.gpr[3], 36);
+    }
+
+    #[test]
+    fn kernel_runtime_persists_guest_context_after_thread_syscall() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(0x1_234A, Arc::new(|arguments| Ok(arguments[0] + arguments[1])))
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(925, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 19;
+        context.gpr[4] = 23;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 925, 0x1_234A);
+        assert_eq!(context.gpr[3], 42);
+        assert_eq!(kernel.scheduler.load_context(925).unwrap(), context);
     }
 
     #[test]
