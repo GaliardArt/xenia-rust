@@ -9,6 +9,7 @@ use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissio
 use crate::layout::{ImageLayout, LayoutError, plan_image_layout};
 use crate::memory::GuestAddress;
 use crate::imports::{XexImportError, XexImportTable, parse_xex_import_table};
+use crate::kernel::{KernelError, KernelExportKind, KernelImportSymbol, KernelModuleRegistry};
 use crate::pe::{PeError, XboxPeImage, parse_xbox_pe32};
 use crate::security::{SecurityInfoError, XexSecurityInfo, parse_xex2_security_info};
 use crate::xex::{XexError, XexHeader, parse_xex2_header};
@@ -42,6 +43,8 @@ pub enum XexLoadError {
     Layout(LayoutError),
     AddressSpace(AddressSpaceError),
     Imports(XexImportError),
+    Kernel(KernelError),
+    InvalidImportRecordType(u8),
     ImageSizeDoesNotMatchPageTable,
     SectionOutsideImage,
     MappedImageTooLarge,
@@ -66,6 +69,8 @@ impl fmt::Display for XexLoadError {
             Self::Layout(error) => write!(f, "PE image layout: {error}"),
             Self::AddressSpace(error) => write!(f, "guest memory mapping: {error}"),
             Self::Imports(error) => write!(f, "XEX imports: {error}"),
+            Self::Kernel(error) => write!(f, "XEX import resolution: {error}"),
+            Self::InvalidImportRecordType(value) => write!(f, "unsupported XEX import record type {value}"),
             Self::SectionOutsideImage => {
                 f.write_str("PE section extends beyond the loaded XEX image")
             }
@@ -121,6 +126,10 @@ impl From<PeError> for XexLoadError {
     }
 }
 
+impl From<KernelError> for XexLoadError {
+    fn from(value: KernelError) -> Self { Self::Kernel(value) }
+}
+
 impl From<XexImportError> for XexLoadError {
     fn from(value: XexImportError) -> Self { Self::Imports(value) }
 }
@@ -137,7 +146,109 @@ impl From<LayoutError> for XexLoadError {
     }
 }
 
+/// A function import patched to the Xenia LEV=2 syscall thunk convention.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct XexResolvedImport {
+    pub library_name: String,
+    pub ordinal: u16,
+    pub record_address: u32,
+    pub syscall_id: u32,
+    pub implemented: bool,
+}
+
 impl XexLoadedImage {
+    /// Maps the image and resolves every import record as one transaction.
+    ///
+    /// Function thunks are rewritten to the four-instruction LEV=2 bridge used
+    /// by the PPC runtime. The returned entries bind each thunk address to its
+    /// registered syscall ID. Variable imports receive explicit unresolved
+    /// sentinels until a guest-visible variable backing is registered.
+    pub fn map_and_resolve_into(
+        &self,
+        address_space: &mut GuestAddressSpace,
+        registry: &KernelModuleRegistry,
+    ) -> Result<Vec<XexResolvedImport>, XexLoadError> {
+        let mut staged = address_space.clone();
+        self.map_into(&mut staged)?;
+        let mut original_permissions: Vec<(GuestAddress, MemoryPermissions)> = Vec::new();
+        let mut resolved = Vec::new();
+
+        if let Some(imports) = &self.imports {
+            for library in &imports.libraries {
+                for record_address in &library.records {
+                    let address = GuestAddress(*record_address);
+                    let record_value = staged.read_u32_be(address)?;
+                    let record_type = (record_value >> 24) as u8;
+                    let ordinal = (record_value & 0xFFFF) as u16;
+                    let export = registry.resolve(
+                        &library.name,
+                        &KernelImportSymbol::Ordinal(ordinal),
+                    )?;
+                    let region = staged.query_region(address)?;
+                    if !region.permissions.write {
+                        if !original_permissions.iter().any(|(base, _)| *base == region.base) {
+                            original_permissions.push((region.base, region.permissions));
+                            staged.protect(region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
+                        }
+                    }
+
+                    match record_type {
+                        0 => {
+                            let value = match export.kind {
+                                KernelExportKind::Function => 0xDEAD_C0DE,
+                                KernelExportKind::Variable => {
+                                    0xD000_BEEF | ((ordinal as u32 & 0x0FFF) << 16)
+                                }
+                            };
+                            staged.write_u32_be(address, value)?;
+                        }
+                        1 => {
+                            if export.kind != KernelExportKind::Function {
+                                return Err(XexLoadError::InvalidImportRecordType(record_type));
+                            }
+                            for (offset, instruction) in [
+                                0x4400_0042_u32,
+                                0x4E80_0020_u32,
+                                0x6000_0000_u32,
+                                0x6000_0000_u32,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let target = record_address
+                                    .checked_add((offset * 4) as u32)
+                                    .ok_or(XexLoadError::MappedImageTooLarge)?;
+                                let target_address = GuestAddress(target);
+                                let target_region = staged.query_region(target_address)?;
+                                if !target_region.permissions.write
+                                    && !original_permissions.iter().any(|(base, _)| *base == target_region.base)
+                                {
+                                    original_permissions.push((target_region.base, target_region.permissions));
+                                    staged.protect(target_region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
+                                }
+                                staged.write_u32_be(target_address, instruction)?;
+                            }
+                            resolved.push(XexResolvedImport {
+                                library_name: library.name.clone(),
+                                ordinal,
+                                record_address: *record_address,
+                                syscall_id: export.syscall_id,
+                                implemented: export.implemented,
+                            });
+                        }
+                        other => return Err(XexLoadError::InvalidImportRecordType(other)),
+                    }
+                }
+            }
+        }
+
+        for (base, permissions) in original_permissions {
+            staged.protect(base, permissions)?;
+        }
+        *address_space = staged;
+        Ok(resolved)
+    }
+
     /// Maps the decompressed image using XEX page descriptors.
     ///
     /// The operation is transactional: on any invalid descriptor or mapping
