@@ -3544,6 +3544,8 @@ impl KernelRuntime {
                     .write_memory(context.process_id, size_pointer, adjusted_size)
                     .is_err()
             {
+                let _ = processes.write_memory(context.process_id, base_pointer, requested_base);
+                let _ = processes.write_memory(context.process_id, size_pointer, requested_size);
                 let _ = processes.unmap_memory(context.process_id, address);
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -3590,14 +3592,14 @@ impl KernelRuntime {
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             processes
                 .write_memory(context.process_id, base_pointer, base)
-                .and_then(|_| {
-                    processes.write_memory(
-                        context.process_id,
-                        size_pointer,
-                        region.size as u32,
-                    )
-                })
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if processes
+                .write_memory(context.process_id, size_pointer, region.size as u32)
+                .is_err()
+            {
+                let _ = processes.write_memory(context.process_id, base_pointer, base);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
             if processes
                 .unmap_memory(context.process_id, GuestAddress(base))
                 .is_err()
@@ -10879,6 +10881,125 @@ mod guest_apc_dpc_export_tests {
                 arguments,
             )
             .unwrap()
+    }
+
+    #[test]
+    fn nt_virtual_memory_allocate_and_release_round_trip_guest_pointers() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(0xC000), 0)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(0xC004), 0x1234)
+            .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtAllocateVirtualMemory",
+                &[0xC000, 0xC004, 0x3000, 0x04, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let base = kernel
+            .processes
+            .read_memory(process_id, GuestAddress(0xC000))
+            .unwrap();
+        let size = kernel
+            .processes
+            .read_memory(process_id, GuestAddress(0xC004))
+            .unwrap();
+        assert_eq!(base, 0x10000);
+        assert_eq!(size, 0x10000);
+        assert_eq!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base))
+                .unwrap()
+                .permissions,
+            MemoryPermissions::READ_WRITE
+        );
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(base), 0x1234_ABCD)
+            .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtFreeVirtualMemory",
+                &[0xC000, 0xC004, 0x8000, 0],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base)),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::UnmappedAddress
+            ))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC004)),
+            Ok(0x10000)
+        );
+    }
+
+    #[test]
+    fn nt_virtual_memory_rejects_partial_commit_and_unsupported_flags() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(0xC000), 0)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, GuestAddress(0xC004), 0x1000)
+            .unwrap();
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "NtAllocateVirtualMemory",
+                &[0xC000, 0xC004, 0x2000, 0x04, 0],
+            ),
+            STATUS_NOT_SUPPORTED as u32 as u64
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC000)),
+            Ok(0)
+        );
     }
 
     #[test]
