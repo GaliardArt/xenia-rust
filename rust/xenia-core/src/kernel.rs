@@ -5438,6 +5438,75 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Schedules one Xenon hardware thread and runs a bounded guest PPC quantum.
+    ///
+    /// The memory provider supplies the address-space view for the selected guest
+    /// thread. The runtime owns schedule/restore/step/yield cadence and persists the
+    /// complete PPC context at each instruction boundary.
+    pub fn run_next_guest_quantum<M, R, P>(
+        &self,
+        hardware_thread: u8,
+        interpreter: &mut PpcInterpreter,
+        instruction_budget: usize,
+        mut memory_for_thread: P,
+        mut resolve_syscall: R,
+    ) -> Result<Option<(ThreadId, usize)>, KernelExecutionError>
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+        R: FnMut(u32, u8) -> Result<u32, NtStatus>,
+        P: FnMut(ThreadId) -> Result<M, KernelExecutionError>,
+    {
+        if instruction_budget == 0 || hardware_thread >= XENON_HARDWARE_THREADS {
+            return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+        let Some(thread_id) = self
+            .scheduler
+            .schedule_next(hardware_thread)
+            .map_err(KernelExecutionError::Kernel)?
+        else {
+            return Ok(None);
+        };
+        self.restore_thread_context(interpreter, thread_id)
+            .map_err(KernelExecutionError::Kernel)?;
+        let mut memory = memory_for_thread(thread_id)?;
+        let mut executed = 0;
+        for _ in 0..instruction_budget {
+            let Some(thread) = self.scheduler.thread(thread_id) else {
+                break;
+            };
+            if thread.state != GuestThreadState::Running
+                || self.scheduler.active_cpu(thread_id) != Some(hardware_thread)
+            {
+                break;
+            }
+            self.step_guest_thread(
+                interpreter,
+                &mut memory,
+                thread_id,
+                &mut resolve_syscall,
+            )?;
+            executed += 1;
+        }
+        if self
+            .scheduler
+            .thread(thread_id)
+            .is_some_and(|thread| thread.state == GuestThreadState::Running)
+        {
+            self.scheduler
+                .yield_thread(thread_id)
+                .map_err(KernelExecutionError::Kernel)?;
+            sync_guest_thread_state_for(
+                &self.processes,
+                &self.scheduler,
+                &self.guest_objects,
+                thread_id,
+            )
+            .map_err(KernelExecutionError::Kernel)?;
+        }
+        Ok(Some((thread_id, executed)))
+    }
+
     /// Executes one PPC instruction for a running guest thread and routes
     /// surfaced LEV=0/LEV=2 traps through the registered kernel syscall bridge.
     /// The resolver maps the faulting guest PC and trap level to a catalog syscall ID.
@@ -8490,6 +8559,48 @@ mod interpreter_context_tests {
                 instruction_pc: 0x8123_4560,
             })
         );
+    }
+
+    #[test]
+    fn scheduled_guest_quantum_restores_steps_and_yields_thread_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread_id = 73;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+
+        let mut code = crate::memory::GuestMemory::new(GuestAddress(0x1000), 8);
+        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001).unwrap();
+        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001).unwrap();
+        let mut code = Some(code);
+        let mut interpreter = PpcInterpreter::default();
+
+        assert_eq!(
+            kernel
+                .run_next_guest_quantum(
+                    0,
+                    &mut interpreter,
+                    2,
+                    |_| Ok(code.take().unwrap()),
+                    |_, _| Err(STATUS_NOT_SUPPORTED),
+                )
+                .unwrap(),
+            Some((thread_id, 2))
+        );
+        assert_eq!(interpreter.state.pc, 0x1008);
+        assert_eq!(interpreter.state.gpr[3], 2);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, 0x1008);
+        assert_eq!(saved.gpr[3], 2);
     }
 
     #[test]
