@@ -950,6 +950,7 @@ pub struct GuestThread {
     pub id: ThreadId,
     pub state: GuestThreadState,
     pub priority: i8,
+    pub base_priority: i8,
     pub affinity_mask: u32,
     pub active_cpu: u8,
     pub suspend_count: u8,
@@ -997,6 +998,7 @@ impl GuestThread {
             id,
             state: GuestThreadState::Initialized,
             priority,
+            base_priority: priority,
             affinity_mask,
             active_cpu: 0,
             suspend_count: 0,
@@ -2299,6 +2301,36 @@ impl GuestScheduler {
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
         thread.priority = priority;
+        thread.base_priority = priority;
+        Ok(previous)
+    }
+
+    pub fn set_dynamic_priority(
+        &self,
+        id: ThreadId,
+        priority: i8,
+    ) -> Result<i8, KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let previous = thread.priority;
+        thread.priority = priority.max(thread.base_priority);
+        Ok(previous)
+    }
+
+    /// Applies one quantum of dynamic-priority decay, never below base priority.
+    pub fn decay_priority(&self, id: ThreadId) -> Result<i8, KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let previous = thread.priority;
+        if thread.priority > thread.base_priority {
+            thread.priority -= 1;
+        }
         Ok(previous)
     }
 
@@ -3078,7 +3110,7 @@ fn apply_guest_wait_priority_boost(
         return Ok(());
     }
     scheduler
-        .set_priority(thread_id, boosted as i8)
+        .set_dynamic_priority(thread_id, boosted as i8)
         .map_err(kernel_error_status)?;
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
         .map_err(kernel_error_status)?;
@@ -7767,6 +7799,9 @@ impl KernelRuntime {
             self.scheduler
                 .yield_thread(thread_id)
                 .map_err(KernelExecutionError::Kernel)?;
+            self.scheduler
+                .decay_priority(thread_id)
+                .map_err(KernelExecutionError::Kernel)?;
             sync_guest_thread_state_for(
                 &self.processes,
                 &self.scheduler,
@@ -7953,6 +7988,31 @@ mod tests {
         assert_eq!(scheduler.schedule_next(0).unwrap(), Some(20));
         scheduler.yield_thread(20).unwrap();
         assert_eq!(scheduler.schedule_next(0).unwrap(), Some(10));
+    }
+
+
+    #[test]
+    fn dynamic_priority_boost_decays_to_base_without_crossing_it() {
+        let scheduler = GuestScheduler::new();
+        let mut thread = GuestThread::new(30, 0x20000, 0x1000, 0x8200_1000, 0, 8, 1)
+            .unwrap();
+        thread.make_ready().unwrap();
+        scheduler.register_thread(thread).unwrap();
+
+        assert_eq!(scheduler.set_dynamic_priority(30, 12), Ok(8));
+        assert_eq!(scheduler.thread(30).unwrap().priority, 12);
+        assert_eq!(scheduler.decay_priority(30), Ok(12));
+        assert_eq!(scheduler.thread(30).unwrap().priority, 11);
+        for _ in 0..8 {
+            scheduler.decay_priority(30).unwrap();
+        }
+        assert_eq!(scheduler.thread(30).unwrap().priority, 8);
+        assert_eq!(scheduler.decay_priority(30), Ok(8));
+        assert_eq!(scheduler.thread(30).unwrap().priority, 8);
+
+        scheduler.set_priority(30, 6).unwrap();
+        assert_eq!(scheduler.thread(30).unwrap().base_priority, 6);
+        assert_eq!(scheduler.thread(30).unwrap().priority, 6);
     }
 
     #[test]
