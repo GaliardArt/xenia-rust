@@ -11690,7 +11690,7 @@ mod interpreter_context_tests {
 
 #[cfg(test)]
 mod apc_dpc_queue_tests {
-    use super::{GuestScheduler, GuestThread, KernelApc, KernelDpc};
+    use super::{GuestScheduler, GuestThread, KernelApc, KernelDpc, XENON_HARDWARE_THREADS};
 
     fn scheduler_with_thread() -> GuestScheduler {
         let scheduler = GuestScheduler::new();
