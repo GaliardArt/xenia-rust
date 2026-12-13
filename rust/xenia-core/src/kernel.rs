@@ -107,6 +107,8 @@ enum DispatcherObject {
         signaled: bool,
         due_at: Option<Instant>,
         period: Option<Duration>,
+        dpc_address: Option<u32>,
+        guest_timer_address: Option<u32>,
     },
     Thread {
         terminated: bool,
@@ -163,23 +165,32 @@ impl DispatcherObject {
     }
 }
 
-fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) {
+fn refresh_timer_state(
+    object: &mut DispatcherObject,
+    now: Instant,
+) -> Option<(u32, u32)> {
     if let DispatcherObject::Timer {
         signaled,
         due_at,
         period,
+        dpc_address,
+        guest_timer_address,
         ..
     } = object
     {
         if due_at.is_some_and(|due| now >= due) {
             *signaled = true;
+            let expired_dpc = dpc_address
+                .zip(*guest_timer_address);
             if let Some(period) = period {
                 *due_at = Some(now + *period);
             } else {
                 *due_at = None;
             }
+            return expired_dpc;
         }
     }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +204,7 @@ struct KernelInner {
     slots: Vec<Option<HandleEntry>>,
     generations: Vec<u16>,
     names: HashMap<String, Handle>,
+    expired_timer_dpcs: VecDeque<(u32, u32)>,
 }
 
 /// Thread-safe object table and wait dispatcher. Handles include a generation
@@ -320,6 +332,8 @@ impl ObjectTable {
                 signaled: false,
                 due_at: None,
                 period: None,
+                dpc_address: None,
+                guest_timer_address: None,
             },
             name,
         )
