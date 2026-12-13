@@ -7720,6 +7720,16 @@ impl KernelRuntime {
             .processes
             .thread_owner(thread_id)
             .ok_or(STATUS_INVALID_HANDLE)?;
+        let thread_address = self
+            .guest_objects
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?
+            .values()
+            .find(|binding| {
+                binding.process_id == process_id && binding.thread_id == Some(thread_id)
+            })
+            .map(|binding| binding.address.0)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
         let queued = self
             .scheduler
             .queued_apcs(thread_id)
