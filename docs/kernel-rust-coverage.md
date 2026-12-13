@@ -16,6 +16,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest-thread metadata and validated lifecycle transitions.
 - Cooperative six-hardware-thread Xenon scheduler state machine with priority
   selection, affinity, preemption/yield, suspend/resume and termination.
+- Guest wait/wake transitions integrated with dispatcher waits: blocked
+  scheduler threads leave their hardware-thread slot, update X_KTHREAD to
+  Waiting, and return to Ready on signal or timeout after guest-memory preflight.
 - Per-title process table with independent guest address spaces, process
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
