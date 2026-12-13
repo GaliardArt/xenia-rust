@@ -1548,6 +1548,62 @@ struct GuestObjectBinding {
     thread_id: Option<ThreadId>,
 }
 
+fn kernel_error_status(error: KernelError) -> NtStatus {
+    match error {
+        KernelError::InvalidHandle => STATUS_INVALID_HANDLE,
+        KernelError::ObjectTypeMismatch => STATUS_OBJECT_TYPE_MISMATCH,
+        KernelError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        _ => STATUS_NOT_SUPPORTED,
+    }
+}
+
+fn update_guest_event_at(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    address: GuestAddress,
+    set: bool,
+) -> Result<bool, NtStatus> {
+    let (handle, binding) = {
+        let bindings = bindings
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?;
+        let mut matches = bindings
+            .iter()
+            .filter(|(_, binding)| binding.process_id == process_id && binding.address == address);
+        let (handle, binding) = matches.next().ok_or(STATUS_INVALID_HANDLE)?;
+        if matches.next().is_some() {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        (*handle, *binding)
+    };
+    let mut header = processes
+        .read_dispatcher_header(binding.process_id, binding.address)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    processes
+        .write_dispatcher_header(binding.process_id, binding.address, header)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let previous = if set {
+        objects.set_event(handle).map_err(kernel_error_status)?
+    } else {
+        objects.reset_event(handle).map_err(kernel_error_status)?
+    };
+    header.signal_state = i32::from(set);
+    if processes
+        .write_dispatcher_header(binding.process_id, binding.address, header)
+        .is_err()
+    {
+        if set && !previous {
+            let _ = objects.reset_event(handle);
+        } else if !set && previous {
+            let _ = objects.set_event(handle);
+        }
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(previous)
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     pub objects: ObjectTable,
@@ -1562,14 +1618,69 @@ impl KernelRuntime {
     pub fn new() -> Result<Self, KernelError> {
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
-        Ok(Self {
+        let runtime = Self {
             objects: ObjectTable::new(),
             processes: ProcessTable::new(),
             scheduler: GuestScheduler::new(),
             modules,
             exports: KernelExportTable::default(),
             guest_objects: Arc::new(Mutex::new(HashMap::new())),
-        })
+        };
+        runtime.register_default_event_shims()?;
+        Ok(runtime)
+    }
+
+    fn register_default_event_shims(&self) -> Result<(), KernelError> {
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let set_event: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = arguments
+                .first()
+                .copied()
+                .ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            update_guest_event_at(
+                &objects,
+                &processes,
+                &bindings,
+                context.process_id,
+                GuestAddress(address),
+                true,
+            )
+            .map(u64::from)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetEvent".to_owned()),
+            set_event,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        let reset_event: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = arguments
+                .first()
+                .copied()
+                .ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            update_guest_event_at(
+                &objects,
+                &processes,
+                &bindings,
+                context.process_id,
+                GuestAddress(address),
+                false,
+            )
+            .map(u64::from)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeResetEvent".to_owned()),
+            reset_event,
+        )?;
+        Ok(())
     }
 
     pub fn create_event(
