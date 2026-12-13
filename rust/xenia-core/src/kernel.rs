@@ -440,7 +440,9 @@ impl ObjectTable {
         let object = self.object(handle)?;
         let object = object.lock().expect("dispatcher object poisoned");
         match &*object {
-            DispatcherObject::Event { priority_increment, .. } => Ok(*priority_increment),
+            DispatcherObject::Event {
+                priority_increment, ..
+            } => Ok(*priority_increment),
             DispatcherObject::Timer { .. } => Ok(0),
             _ => Err(KernelError::ObjectTypeMismatch),
         }
