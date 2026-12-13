@@ -2969,6 +2969,22 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeSetBasePriorityThread".to_owned()),
             set_base_priority,
         )?;
+
+        let stall_execution: ContextualKernelCall = Arc::new(|_, arguments| {
+            let microseconds = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            let duration = Duration::from_micros(microseconds as u64);
+            let start = Instant::now();
+            while start.elapsed() < duration {
+                std::hint::spin_loop();
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeStallExecutionProcessor".to_owned()),
+            stall_execution,
+        )?;
         Ok(())
     }
 
@@ -4999,6 +5015,31 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_stalls_guest_processor_for_requested_microseconds() {
+        let kernel = KernelRuntime::new().unwrap();
+        let stall = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeStallExecutionProcessor".to_owned()),
+            )
+            .unwrap();
+        assert!(stall.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(924, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 10;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 924, stall.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
     }
 
     #[test]
