@@ -12669,14 +12669,8 @@ mod guest_apc_dpc_export_tests {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(2).unwrap(), Some(thread_id));
-        kernel
-            .attach_thread_kpcr(
-                process_id,
-                thread_id,
-                GuestAddress(0x8000),
-                GuestAddress(0xB000),
-            )
-            .unwrap();
+        let kpcr_address =
+            GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_eq!(
             call_export(
                 &kernel,
@@ -12734,7 +12728,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    kpcr_address,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
@@ -12799,7 +12793,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    kpcr_address,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
