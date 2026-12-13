@@ -58,7 +58,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeInitializeEvent/KeSetEvent/KeSetEventBoostPriority/KeResetEvent,
   KeWaitForSingleObject/KeWaitForMultipleObjects/KeDelayExecutionThread,
   KeInitializeSemaphore/KeReleaseSemaphore, KeInitializeMutant/KeReleaseMutant,
-  KeInitializeTimerEx/KeSetTimerEx/KeCancelTimer and the KeSetTimer legacy alias.
+  KeInitializeTimerEx/KeSetTimerEx/KeCancelTimer and the KeSetTimer legacy alias,
+  plus KeQuerySystemTime and KeQueryInterruptTime. System time is written in the
+  guest NT epoch format; interrupt time is monotonic in 100-nanosecond units.
   They write guest dispatcher state, enforce process and mutant ownership, support
   wait-any/wait-all over up to 64 objects, handle NT relative/absolute timeouts,
   and report semaphore overflow as STATUS_TOO_MANY_POSTS. KeSetEventBoostPriority
@@ -99,7 +101,7 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these fifteen dispatcher shims, syscall
+  beyond these seventeen dispatcher shims, syscall
   stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
