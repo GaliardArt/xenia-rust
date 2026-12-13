@@ -4,7 +4,9 @@
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
-use crate::kernel_abi::{GuestDispatcherHeader, GuestObjectHeader, KernelAbiError};
+use crate::kernel_abi::{
+    GuestDispatcherHeader, GuestObjectHeader, GuestObjectType, KernelAbiError,
+};
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
 use std::collections::HashMap;
@@ -869,6 +871,11 @@ impl ProcessTable {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
         let previous = self.objects.set_event(handle)?;
         header.signal_state = 1;
         if let Err(error) = self
@@ -888,6 +895,11 @@ impl ProcessTable {
         let mut header = self
             .processes
             .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
         let previous = self.objects.reset_event(handle)?;
         header.signal_state = 0;
         if let Err(error) = self
