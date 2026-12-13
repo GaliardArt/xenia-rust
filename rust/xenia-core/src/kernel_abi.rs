@@ -878,11 +878,28 @@ mod tests {
         thread.set_start_address(0x8200_ABCD);
         thread.set_last_error(5);
         thread.set_creation_flags(1);
+        thread.set_current_cpu(5);
+        thread.set_prcb_pointer(0x8123_4000);
+        thread.set_prcb_pointer_copy(0x8123_8000);
 
         let bytes = thread.encode();
         assert_eq!(bytes.len(), 0xAB0);
         assert_eq!(&bytes[0x5C..0x60], &0x8123_4000u32.to_be_bytes());
         assert_eq!(&bytes[0x14C..0x150], &0x1234_5678u32.to_be_bytes());
+        assert_eq!(bytes[GUEST_KTHREAD_CURRENT_CPU_OFFSET], 5);
+        assert_eq!(
+            &bytes[GUEST_KTHREAD_PRCB_POINTER_OFFSET..GUEST_KTHREAD_PRCB_POINTER_OFFSET + 4],
+            &0x8123_4000u32.to_be_bytes()
+        );
+        assert_eq!(
+            &bytes[GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET
+                ..GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET + 4],
+            &0x8123_8000u32.to_be_bytes()
+        );
+        let decoded_thread = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(decoded_thread.current_cpu(), 5);
+        assert_eq!(decoded_thread.prcb_pointer(), 0x8123_4000);
+        assert_eq!(decoded_thread.prcb_pointer_copy(), 0x8123_8000);
         assert_eq!(GuestKThread::decode(&bytes).unwrap(), thread);
         assert_eq!(thread.thread_state(), Some(GuestKThreadState::Running));
         assert_eq!(thread.exit_status(), 0xC000_0001u32 as i32);
