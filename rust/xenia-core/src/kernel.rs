@@ -12730,11 +12730,7 @@ mod guest_apc_dpc_export_tests {
         let kpcr_dpc = GuestKpcr::decode(
             &kernel
                 .processes
-                .read_guest_bytes(
-                    process_id,
-                    kpcr_address,
-                    crate::kernel_abi::GUEST_KPCR_SIZE,
-                )
+                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
                 .unwrap(),
         )
         .unwrap();
