@@ -2269,12 +2269,9 @@ impl KernelRuntime {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] != 0 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let timeout = nt_timeout_from_guest(
-                &processes,
-                context.process_id,
-                arguments[2] as u32,
-            )?
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            let timeout =
+                nt_timeout_from_guest(&processes, context.process_id, arguments[2] as u32)?
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
             delay_guest_thread(
                 GuestWaitContext {
                     objects: &objects,
