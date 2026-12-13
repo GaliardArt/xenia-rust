@@ -121,8 +121,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  50 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
-  type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
+  57 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  type, system-time, TLS, pool allocation and guest thread lifecycle services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
   KeInitializeMutant/KeReleaseMutant, KeInitializeTimerEx/KeSetTimerEx/KeSetTimer/
@@ -134,7 +134,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeQueryBasePriorityThread/
   KeSetBasePriorityThread/KeSetPriorityThread/KeSetDisableBoostThread/
   KeSetAffinityThread/KeEnterCriticalRegion/
-  KeLeaveCriticalRegion,
+  KeLeaveCriticalRegion, ExCreateThread/ExTerminateThread, and shared classic-pool
+  ExAllocatePool/ExAllocatePoolWithTag/ExAllocatePoolTypeWithTag/ExFreePool/
+  ExQueryPoolBlockSize,
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc, plus basic
   NtAllocateVirtualMemory/NtFreeVirtualMemory support for zero-filled, process-
