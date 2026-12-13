@@ -1690,7 +1690,7 @@ impl ProcessTable {
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 const DPC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFF0;
 const APC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFEC;
-const APC_KERNEL_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE8;
+const APC_KERNEL_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE8;\nconst APC_RUNDOWN_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE4;
 const APC_DUMMY_KERNEL_ROUTINE: u32 = 0xF00D_FF00;
 
 fn update_guest_irql(
@@ -7014,18 +7014,31 @@ impl KernelRuntime {
             .ok_or(STATUS_INVALID_HANDLE)?;
         let arguments = collect_ppc_call_arguments(context, memory, argument_widths)
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let result = self.exports.dispatch_syscall_with_context(
-            KernelCallContext {
-                process_id,
-                thread_id,
-            },
-            syscall_id,
-            &arguments,
-        );
-        context.gpr[3] = match result {
-            Ok(value) => value,
-            Err(status) => status as u32 as u64,
-        };
+        let is_terminate_thread = self
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
+            )
+            .is_ok_and(|export| export.syscall_id == syscall_id);
+        if is_terminate_thread {
+            let status = arguments.first().copied().unwrap_or(0) as u32 as i32;
+            self.begin_guest_thread_termination(thread_id, status)?;
+            context.gpr[3] = 0;
+        } else {
+            let result = self.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                syscall_id,
+                &arguments,
+            );
+            context.gpr[3] = match result {
+                Ok(value) => value,
+                Err(status) => status as u32 as u64,
+            };
+        }
         context.pc = return_pc;
         if self.scheduler.thread(thread_id).is_some() {
             self.scheduler
