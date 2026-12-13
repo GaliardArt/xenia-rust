@@ -5837,11 +5837,8 @@ impl KernelRuntime {
         prcb.set_dpc_active(kpcr.dpc_active());
         self.processes
             .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
-        self.processes.write_guest_bytes(
-            process_id,
-            GuestAddress(prcb_address),
-            &prcb.encode(),
-        )?;
+        self.processes
+            .write_guest_bytes(process_id, GuestAddress(prcb_address), &prcb.encode())?;
         Ok(())
     }
 
@@ -7441,8 +7438,7 @@ mod tests {
             .create_thread_at(
                 process_id,
                 GuestAddress(0x8000),
-                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
-                    .unwrap(),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
         let kpcr_address = kernel
