@@ -612,7 +612,7 @@ pub enum GuestThreadState {
     Terminated,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GuestThread {
     pub id: ThreadId,
     pub state: GuestThreadState,
@@ -5755,7 +5755,7 @@ mod tests {
         assert_eq!(thread.context.gpr[3], thread.start_context as u64);
 
         let scheduler = GuestScheduler::default();
-        scheduler.create_thread(thread).unwrap();
+        scheduler.register_thread(thread).unwrap();
         let scheduled = scheduler.schedule_next(0).unwrap().unwrap();
         assert_eq!(scheduled, 930);
 
