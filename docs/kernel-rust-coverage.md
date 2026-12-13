@@ -121,7 +121,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  48 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  50 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
@@ -130,7 +130,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeQueryPerformanceFrequency/KeStallExecutionProcessor/NtYieldExecution,
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
-  KeSuspendThread/KeResumeThread, KeQueryBasePriorityThread/
+  KeSuspendThread/KeResumeThread, handle-based NtSuspendThread/NtResumeThread,
+  KeQueryBasePriorityThread/
   KeSetBasePriorityThread/KeSetPriorityThread/KeSetDisableBoostThread/
   KeSetAffinityThread/KeEnterCriticalRegion/
   KeLeaveCriticalRegion,
@@ -202,7 +203,8 @@ The kernel module contains focused tests for:
 - timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback, six-CPU DPC queue isolation, and timer-DPC execution on a selected nonzero Xenon processor;
 - guest-thread lifecycle validation and process-owned virtual-region allocate/
   query/protect/unmap behavior;
-- kernel export registration and dispatch;
+- kernel export registration and dispatch, including handle-based NtSuspendThread/
+  NtResumeThread with previous-count writeback and rollback on invalid output pointers;
 
 ## Not yet implemented
 
