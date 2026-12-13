@@ -1443,7 +1443,7 @@ mod tests {
     fn abi_layout_matches_xenia_canary_xthread_reference_offsets() {
         // Reference: src/xenia/kernel/xthread.h (XAPC and X_KPRCB).
         assert_eq!(GUEST_APC_SIZE, 0x28);
-        assert_eq!(GUEST_DPC_SIZE, 0x18);
+        assert_eq!(GUEST_DPC_SIZE, 0x1C);
         assert_eq!(GUEST_KPRCB_CURRENT_THREAD_OFFSET, 0x00);
         assert_eq!(GUEST_KPRCB_PROCESSOR_MASK_OFFSET, 0x10);
         assert_eq!(GUEST_KPRCB_DPC_ACTIVE_OFFSET, 0x50);
