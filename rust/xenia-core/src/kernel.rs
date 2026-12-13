@@ -3552,7 +3552,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let bytes = processes
-                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    address,
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut dpc = GuestDpc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if dpc.object_type != GuestObjectType::Dpc as u16 || dpc.routine == 0 {
@@ -3606,7 +3610,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let bytes = processes
-                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    address,
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut dpc = GuestDpc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if dpc.object_type != GuestObjectType::Dpc as u16 {
