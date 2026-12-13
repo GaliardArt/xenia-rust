@@ -274,11 +274,27 @@ impl ObjectTable {
                 None => None,
             };
             if timeout == Some(Duration::ZERO) { return Ok(WaitResult::Timeout); }
-            match remaining {
+            let next_timer = objects.iter().filter_map(|object| {
+                let state = object.lock().expect("dispatcher object poisoned");
+                match &*state {
+                    DispatcherObject::Timer { due_at: Some(due), .. } => Some(*due),
+                    _ => None,
+                }
+            }).min();
+            let timer_remaining = next_timer.and_then(|due| due.checked_duration_since(Instant::now()));
+            let sleep_for = match (remaining, timer_remaining) {
+                (Some(user), Some(timer)) => Some(user.min(timer)),
+                (Some(user), None) => Some(user),
+                (None, Some(timer)) => Some(timer),
+                (None, None) => None,
+            };
+            match sleep_for {
                 Some(duration) => {
                     let (guard, result) = changed.wait_timeout(table_guard, duration).expect("kernel wait poisoned");
                     table_guard = guard;
-                    if result.timed_out() { return Ok(WaitResult::Timeout); }
+                    if result.timed_out() && deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Ok(WaitResult::Timeout);
+                    }
                 }
                 None => { table_guard = changed.wait(table_guard).expect("kernel wait poisoned"); }
             }
