@@ -6573,7 +6573,6 @@ mod tests {
         );
     }
 }
-
 #[cfg(test)]
 mod wait_many_duplicate_handle_tests {
     use super::{KernelError, ObjectTable, WaitResult};
