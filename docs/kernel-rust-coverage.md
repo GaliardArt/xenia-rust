@@ -96,7 +96,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  39 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  44 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
@@ -105,8 +105,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeQueryPerformanceFrequency/KeStallExecutionProcessor/NtYieldExecution,
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
-  KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetPriorityThread/
-  KeSetDisableBoostThread/KeSetAffinityThread/KeEnterCriticalRegion/
+  KeSuspendThread/KeResumeThread, KeQueryBasePriorityThread/
+  KeSetBasePriorityThread/KeSetPriorityThread/KeSetDisableBoostThread/
+  KeSetAffinityThread/KeEnterCriticalRegion/
   KeLeaveCriticalRegion,
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc. They write guest dispatcher
