@@ -149,7 +149,6 @@ impl GuestObjectHeader {
     }
 }
 
-
 /// Guest-visible Xenon KTHREAD layout from Xenia Canary's X_KTHREAD.
 /// Unknown bytes are retained verbatim so fields not yet modeled are not lost.
 pub const GUEST_KTHREAD_SIZE: usize = 0xAB0;
@@ -454,8 +453,9 @@ mod tests {
         let mut bytes = vec![0u8; GUEST_KTHREAD_SIZE];
         bytes[GUEST_KTHREAD_VSCR_OFFSET..GUEST_KTHREAD_VMX_CONTEXT_OFFSET]
             .copy_from_slice(&[0xA5; 16]);
-        bytes[GUEST_KTHREAD_VMX_CONTEXT_OFFSET..GUEST_KTHREAD_FPSCR_OFFSET]
-            .copy_from_slice(&[0x5A; GUEST_KTHREAD_FPSCR_OFFSET - GUEST_KTHREAD_VMX_CONTEXT_OFFSET]);
+        bytes[GUEST_KTHREAD_VMX_CONTEXT_OFFSET..GUEST_KTHREAD_FPSCR_OFFSET].copy_from_slice(
+            &[0x5A; GUEST_KTHREAD_FPSCR_OFFSET - GUEST_KTHREAD_VMX_CONTEXT_OFFSET],
+        );
         bytes[GUEST_KTHREAD_FPSCR_OFFSET..GUEST_KTHREAD_FPU_CONTEXT_OFFSET]
             .copy_from_slice(&[0x3C; 8]);
         bytes[GUEST_KTHREAD_FPU_CONTEXT_OFFSET..0xA88]
@@ -480,8 +480,10 @@ mod tests {
     fn kthread_state_values_match_xenon_guest_abi_not_host_enum_order() {
         assert_eq!(GuestKThreadState::Terminated as u8, 4);
         assert_eq!(GuestKThreadState::Waiting as u8, 5);
-        assert_eq!(GuestKThreadState::from_raw(3), Some(GuestKThreadState::Standby));
+        assert_eq!(
+            GuestKThreadState::from_raw(3),
+            Some(GuestKThreadState::Standby)
+        );
         assert_eq!(GuestKThreadState::from_raw(7), None);
     }
-
 }
