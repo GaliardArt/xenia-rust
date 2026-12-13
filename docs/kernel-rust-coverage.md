@@ -45,8 +45,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc shims marshal their exact
   guest structures, update enqueued/argument/CPU fields and roll back host queue
-  insertion if guest-memory writeback fails. Guest routine execution is not yet
-  connected to the live PPC loop.
+  insertion if guest-memory writeback fails. DPC callbacks can now be dispatched as
+  guest PPC calls with r3-r5 arguments, DISPATCH_LEVEL elevation and interrupted
+  context/IRQL restoration through a return trampoline. APC routine delivery and
+  automatic DPC draining when IRQL is lowered remain outstanding.
 - Full PPC register snapshots and deferred FP exception state are stored per guest
   thread. Thread creation seeds PC from the entry point, r1 from the 16-byte-aligned
   stack top, and r3 from the start context; scheduler APIs save/restore GPR, FPR, VMX,
@@ -128,10 +130,11 @@ The kernel module contains focused tests for:
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic CPU-loop scheduling/context-switch ownership, hardware exception
-  entry/return, fully preemptive scheduling, APC delivery and DPC callback execution;
-  KPCR/KPRCB storage codecs exist, but per-thread allocation, live r13 binding,
-  context updates and processor-control integration remain outstanding; process
-  creation still needs loader, kernel heap and process ABI structures;
+  entry/return, fully preemptive scheduling, APC delivery and automatic DPC draining
+  on IRQL transitions; KPCR/KPRCB storage codecs exist, but per-thread allocation,
+  live r13 binding, context updates and processor-control integration remain
+  outstanding; process creation still needs loader, kernel heap and process ABI
+  structures;
 - full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
   raise/lower/DPC-level handling, and spin-lock behavior;
@@ -148,10 +151,12 @@ Remaining work includes:
 
 ## Compatibility boundary
 
-The current wait dispatcher is a deterministic host-side model. It models cooperative Xenon scheduling state but does not yet
-switch or execute guest PowerPC thread contexts. Timer precision is bounded by the
-host condition-variable scheduler. No claim of Xbox 360 game compatibility is
-made by these primitives alone.
+The wait dispatcher is a deterministic host-side model. Guest PPC register snapshots,
+one-instruction syscall stepping and queued DPC callback invocation are connected,
+but the outer CPU loop still owns scheduling/context-switch cadence and hardware
+exception entry/return. Timer precision is bounded by the host condition-variable
+scheduler. No claim of Xbox 360 game compatibility is made by these primitives
+alone.
 
 ## Acceptance gate for the full kernel stage
 
