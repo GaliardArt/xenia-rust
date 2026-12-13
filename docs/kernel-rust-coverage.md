@@ -32,6 +32,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
   now initializes this image; ready/running/waiting/suspended transitions and thread
   termination update its guest-visible state, priority, suspend count, and exit status.
+- Guest APC, DPC and KPCR ABI codecs now match the Xenia Canary reference layouts:
+  X_KAPC is 0x28 bytes with a big-endian 16-bit type, XDPC is 0x1C bytes, and
+  X_KPCR is 0x2D8 bytes with the 64-bit PCR pointer and verified IRQL, PRCB,
+  current-thread/current-CPU and DPC-active offsets. Unknown KPCR bytes survive
+  decode/encode updates.
 - Full PPC register snapshots are now stored per guest thread. Thread creation seeds
   PC from the entry point, r1 from the 16-byte-aligned stack top, and r3 from the start
   context; scheduler APIs save/restore GPR, FPR, VMX, LR/CTR/XER/CR and machine state
@@ -68,11 +73,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeQueryPerformanceFrequency/KeStallExecutionProcessor,
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
-  KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetAffinityThread. They
-  write guest dispatcher
-  state, enforce process
-  and mutant ownership, support wait-any/wait-all over up to 64 objects, handle NT
-  relative/absolute timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
+  KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetAffinityThread,
+  KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
+  KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc. They write guest dispatcher
+  state, enforce process and mutant ownership, support wait-any/wait-all over up to
+  64 objects, handle NT relative/absolute timeouts and report semaphore overflow
+  as STATUS_TOO_MANY_POSTS.
   Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
   and restore the caller's original bytes afterward; live per-object wait-list
   linking remains host-managed. KeSetEventBoostPriority signals without a priority
@@ -84,6 +90,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   retaining ordinals, names and function/variable classifications; all catalog
   entries remain explicitly unimplemented until a native Rust shim is bound.
 - Thread-safe object/export tables that are independent of the host OS.
+- APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
+  rejection, dequeue/removal and guest-memory field writeback.
 
 ## Current automated tests
 
@@ -106,17 +114,18 @@ The kernel module contains focused tests for:
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - live CPU-loop integration of saved guest PPC contexts, hardware exception entry,
-  fully preemptive scheduling and APC delivery; full TLS/KPCR/KPRCB integration and process creation still
-  needs loader, kernel heap, process ABI structures and runtime integration;
+  fully preemptive scheduling, APC delivery and DPC callback execution; KPCR/KPRCB
+  storage codecs exist, but per-thread allocation, live r13 binding, context updates
+  and processor-control integration remain outstanding; process creation still
+  needs loader, kernel heap and process ABI structures;
 - full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
   raise/lower/DPC-level handling, and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these twenty-eight dispatcher shims, syscall
-  stubs, guest import-table patching and
-  automatic routing of surfaced PPC traps from the live CPU loop; complete call
-  marshalling still needs typed stack arguments;
+  beyond the currently bound dispatcher, APC and DPC shims; guest import-table
+  patching and automatic routing of surfaced PPC traps from the live CPU loop;
+  complete call marshalling still needs typed stack arguments;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
