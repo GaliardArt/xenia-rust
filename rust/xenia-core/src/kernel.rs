@@ -1276,7 +1276,10 @@ impl GuestScheduler {
             return Err(KernelError::InvalidParameter);
         }
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get(&apc.thread_id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get(&apc.thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
         if thread.state == GuestThreadState::Terminated {
             return Err(KernelError::InvalidParameter);
         }
@@ -3394,7 +3397,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let bytes = processes
-                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    apc_address,
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued != 0 {
@@ -3458,11 +3465,8 @@ impl KernelRuntime {
             if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued == 0 {
                 return Ok(0);
             }
-            let (_, thread_binding) = guest_object_binding_at(
-                &bindings,
-                context.process_id,
-                GuestAddress(apc.thread),
-            )?;
+            let (_, thread_binding) =
+                guest_object_binding_at(&bindings, context.process_id, GuestAddress(apc.thread))?;
             let thread_id = thread_binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
             if !scheduler
                 .remove_apc(thread_id, apc_address.0)
@@ -3471,7 +3475,10 @@ impl KernelRuntime {
                 return Ok(0);
             }
             apc.enqueued = 0;
-            let list = apc_address.0.checked_add(8).ok_or(STATUS_INVALID_PARAMETER)?;
+            let list = apc_address
+                .0
+                .checked_add(8)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
             apc.list_entry = GuestListEntry {
                 forward: list,
                 backward: list,
