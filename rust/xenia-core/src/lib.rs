@@ -38,8 +38,8 @@ pub use kernel_abi::{
     GUEST_KTHREAD_STACK_LIMIT_OFFSET, GUEST_KTHREAD_START_ADDRESS_OFFSET,
     GUEST_KTHREAD_STATE_OFFSET, GUEST_KTHREAD_SUSPEND_COUNT_OFFSET, GUEST_KTHREAD_THREAD_ID_OFFSET,
     GUEST_KTHREAD_TLS_ADDRESS_OFFSET, GUEST_KTHREAD_VMX_CONTEXT_OFFSET, GUEST_KTHREAD_VSCR_OFFSET,
-    GUEST_KWAIT_BLOCK_SIZE, GUEST_LIST_ENTRY_SIZE, GUEST_OBJECT_HEADER_SIZE, GuestApc, GuestDpc,
-    GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestKpcr,
+    GUEST_KWAIT_BLOCK_SIZE, GUEST_LIST_ENTRY_SIZE, GUEST_OBJECT_HEADER_SIZE, GuestApc,
+    GuestDispatcherHeader, GuestDpc, GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestKpcr,
     GuestListEntry, GuestObjectHeader, GuestObjectType, GuestWaitType, KernelAbiError,
 };
 pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
