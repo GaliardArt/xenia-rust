@@ -11388,6 +11388,25 @@ mod tests {
         assert_eq!(half_speed_clock.scale_guest_millis(5), 2);
     }
 
+
+    #[test]
+    fn clock_worker_decays_runnable_thread_priority_on_twenty_millisecond_ticks() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let mut thread = GuestThread::new(0xA11, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
+        thread.make_ready().unwrap();
+        kernel.create_thread(process, thread).unwrap();
+        kernel.scheduler.set_dynamic_priority(0xA11, 12).unwrap();
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        let thread = kernel.scheduler.thread(0xA11).unwrap();
+        assert!(thread.priority < 12);
+        assert!(thread.priority >= thread.base_priority);
+    }
+
     #[test]
     fn timestamp_bundle_refreshes_without_guest_quanta() {
         let kernel = KernelRuntime::new().unwrap();
