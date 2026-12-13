@@ -8168,7 +8168,7 @@ mod alertable_wait_tests {
     }
 
     #[test]
-    fn APC_notification_cannot_be_lost_between_predicate_and_condvar_wait() {
+    fn apc_notification_cannot_be_lost_between_predicate_and_condvar_wait() {
         use std::sync::{
             Arc, Barrier,
             atomic::{AtomicBool, Ordering},
