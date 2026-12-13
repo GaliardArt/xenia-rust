@@ -38,6 +38,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - PPC syscall register-window bridge that forwards guest r3-r10 to a bound
   syscall and writes the 64-bit result or zero-extended NTSTATUS to r3. This is
   the register-only bridge; stack argument decoding is not yet implemented.
+- PPC interpreter trap reporting for `sc` LEV=0 system calls and LEV=2 import
+  thunks, preserving the faulting PC so the host can resolve and dispatch them.
 - Process termination prevalidates scheduler membership and guest KTHREAD write
   access before mutating thread states, preventing partial termination when the
   process table contains a stale thread entry.
@@ -80,8 +82,8 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
-  stubs, guest import-table patching, PPC `sc` trap dispatch, and complete
-  guest-to-host call marshalling (including typed stack-passed arguments);
+  stubs, guest import-table patching and routing the surfaced PPC `sc` traps into
+  the live CPU loop; complete call marshalling still needs typed stack arguments;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
