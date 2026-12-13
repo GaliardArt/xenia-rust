@@ -2498,6 +2498,15 @@ mod tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
         let thread = scheduler_thread(903, 8, 0x3F);
         kernel
             .create_thread_at(process, GuestAddress(0x9000), thread)
