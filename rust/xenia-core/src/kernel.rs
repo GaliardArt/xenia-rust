@@ -9547,6 +9547,95 @@ mod tests {
     }
 
     #[test]
+    fn terminating_guest_thread_interrupts_an_infinite_delay_wait() {
+        let kernel = KernelRuntime::new().unwrap();
+        let delay = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
+            )
+            .unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA000),
+                &i64::MIN.to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(917, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let worker_kernel = kernel.clone();
+        let worker = std::thread::spawn(move || {
+            let mut context = PpcState::default();
+            context.gpr[3] = 0;
+            context.gpr[4] = 0;
+            context.gpr[5] = 0xA000;
+            worker_kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, delay.syscall_id);
+            context.gpr[3]
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_waiting = false;
+        while Instant::now() < deadline {
+            if kernel
+                .scheduler
+                .thread(917)
+                .is_some_and(|thread| thread.state == GuestThreadState::Waiting)
+            {
+                observed_waiting = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(observed_waiting, "guest thread did not enter the delay wait");
+        kernel.terminate_thread(917, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            worker.join().unwrap(),
+            STATUS_THREAD_IS_TERMINATING as u32 as u64
+        );
+        assert_eq!(
+            kernel.scheduler.thread(917).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        assert_eq!(
+            GuestKThread::decode(&guest_thread).unwrap().thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
+    }
+
+    #[test]
     fn kernel_runtime_dispatches_ke_wait_for_multiple_objects_wait_any() {
         let kernel = KernelRuntime::new().unwrap();
         let wait_multiple = kernel
