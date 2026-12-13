@@ -1451,6 +1451,164 @@ impl KernelRuntime {
             .ok_or(KernelError::InvalidHandle)
     }
 
+    pub fn create_semaphore(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        initial_count: u32,
+        maximum_count: u32,
+    ) -> Result<Handle, KernelError> {
+        let handle = self
+            .objects
+            .create_semaphore(initial_count, maximum_count, None)?;
+        let header = GuestDispatcherHeader {
+            object_type: GuestObjectType::Semaphore as u8,
+            signal_state: initial_count as i32,
+            ..GuestDispatcherHeader::default()
+        };
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(process_id, address, header)
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(handle, GuestObjectBinding { process_id, address });
+        Ok(handle)
+    }
+
+    pub fn release_guest_semaphore(
+        &self,
+        handle: Handle,
+        adjustment: u32,
+    ) -> Result<u32, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
+        let previous = self.objects.release_semaphore(handle, adjustment)?;
+        header.signal_state = self.objects.signal_state(handle)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
+        Ok(previous)
+    }
+
+    pub fn create_mutant(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        initial_owner: Option<ThreadId>,
+    ) -> Result<Handle, KernelError> {
+        let handle = self.objects.create_mutant(initial_owner, None)?;
+        let header = GuestDispatcherHeader {
+            object_type: GuestObjectType::Mutant as u8,
+            signal_state: i32::from(initial_owner.is_none()),
+            ..GuestDispatcherHeader::default()
+        };
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(process_id, address, header)
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(handle, GuestObjectBinding { process_id, address });
+        Ok(handle)
+    }
+
+    pub fn release_guest_mutant(
+        &self,
+        handle: Handle,
+        thread_id: ThreadId,
+    ) -> Result<bool, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
+        let released = self.objects.release_mutant(handle, thread_id)?;
+        if released {
+            header.signal_state = self.objects.signal_state(handle)?;
+            self.processes.write_dispatcher_header(
+                binding.process_id,
+                binding.address,
+                header,
+            )?;
+        }
+        Ok(released)
+    }
+
+    pub fn create_timer(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        manual_reset: bool,
+    ) -> Result<Handle, KernelError> {
+        let handle = self.objects.create_timer(manual_reset, None)?;
+        let header = GuestDispatcherHeader {
+            object_type: if manual_reset {
+                GuestObjectType::TimerNotification as u8
+            } else {
+                GuestObjectType::TimerSynchronization as u8
+            },
+            ..GuestDispatcherHeader::default()
+        };
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(process_id, address, header)
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(handle, GuestObjectBinding { process_id, address });
+        Ok(handle)
+    }
+
+    pub fn arm_guest_timer(
+        &self,
+        handle: Handle,
+        due_after: Duration,
+        period: Option<Duration>,
+    ) -> Result<(), KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
+        self.objects.arm_timer(handle, due_after, period)?;
+        header.signal_state = 0;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )
+    }
+
     pub fn close_guest_object(&self, handle: Handle) -> Result<(), KernelError> {
         self.objects.close(handle)?;
         self.guest_objects
@@ -1661,6 +1819,102 @@ mod tests {
         );
         assert_eq!(kernel.reset_guest_event(event), Ok(false));
         kernel.close_guest_object(event).unwrap();
+    }
+
+    #[test]
+    fn kernel_runtime_synchronizes_guest_semaphore_counts() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x5000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let semaphore = kernel
+            .create_semaphore(process, GuestAddress(0x5000), 1, 3)
+            .unwrap();
+        assert_eq!(kernel.release_guest_semaphore(semaphore, 2), Ok(1));
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x5000))
+                .unwrap()
+                .signal_state,
+            3
+        );
+        assert_eq!(
+            kernel.wait_guest_object(semaphore, 10, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x5000))
+                .unwrap()
+                .signal_state,
+            2
+        );
+    }
+
+    #[test]
+    fn kernel_runtime_synchronizes_guest_mutant_ownership() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x6000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mutant = kernel
+            .create_mutant(process, GuestAddress(0x6000), None)
+            .unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(mutant, 11, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x6000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+        assert!(kernel.release_guest_mutant(mutant, 11).unwrap());
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x6000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+    }
+
+    #[test]
+    fn kernel_runtime_arms_guest_timers_and_updates_signal_state() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x7000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let timer = kernel
+            .create_timer(process, GuestAddress(0x7000), false)
+            .unwrap();
+        kernel
+            .arm_guest_timer(timer, Duration::from_millis(1), None)
+            .unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(timer, 12, Some(Duration::from_secs(1))),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x7000))
+                .unwrap()
+                .signal_state,
+            0
+        );
     }
 
     #[test]
