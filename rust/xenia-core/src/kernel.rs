@@ -8087,7 +8087,9 @@ mod tests {
             STATUS_SUCCESS as u32 as u64
         );
         assert_eq!(
-            kernel.processes.read_memory(process_id, GuestAddress(0xC000)),
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC000)),
             Ok(0)
         );
         let suspended = kernel.scheduler.thread(thread_id).unwrap();
@@ -8105,7 +8107,9 @@ mod tests {
             STATUS_SUCCESS as u32 as u64
         );
         assert_eq!(
-            kernel.processes.read_memory(process_id, GuestAddress(0xC004)),
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0xC004)),
             Ok(1)
         );
         let resumed = kernel.scheduler.thread(thread_id).unwrap();
