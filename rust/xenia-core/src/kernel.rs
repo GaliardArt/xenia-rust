@@ -1369,10 +1369,7 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
-    pub fn unmap_shared_kernel_memory(
-        &self,
-        base: GuestAddress,
-    ) -> Result<(), KernelError> {
+    pub fn unmap_shared_kernel_memory(&self, base: GuestAddress) -> Result<(), KernelError> {
         self.shared_kernel_space
             .lock()
             .expect("shared kernel address space poisoned")
@@ -7726,24 +7723,21 @@ mod tests {
             .create_thread_at(
                 first_process,
                 GuestAddress(0x8000),
-                GuestThread::new(first_thread, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
-                    .unwrap(),
+                GuestThread::new(first_thread, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
         kernel
             .create_thread_at(
                 second_process,
                 GuestAddress(0x9000),
-                GuestThread::new(second_thread, 0x40000, 0x4000, 0x8300_1000, 0, 8, 0x3F)
-                    .unwrap(),
+                GuestThread::new(second_thread, 0x40000, 0x4000, 0x8300_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
 
         kernel.scheduler.make_ready(first_thread).unwrap();
         assert_eq!(kernel.schedule_next(1).unwrap(), Some(first_thread));
-        let processor_kpcr = GuestAddress(
-            kernel.scheduler.load_context(first_thread).unwrap().gpr[13] as u32
-        );
+        let processor_kpcr =
+            GuestAddress(kernel.scheduler.load_context(first_thread).unwrap().gpr[13] as u32);
         kernel.scheduler.yield_thread(first_thread).unwrap();
         kernel.scheduler.suspend_thread(first_thread).unwrap();
 
@@ -8454,14 +8448,9 @@ mod tests {
         let shared = processes
             .allocate_shared_kernel_memory(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
             .unwrap();
-        processes
-            .write_memory(first, shared, 0x1234_5678)
-            .unwrap();
+        processes.write_memory(first, shared, 0x1234_5678).unwrap();
         assert_eq!(processes.read_memory(second, shared), Ok(0x1234_5678));
-        assert_eq!(
-            processes.query_memory(second, shared).unwrap().base,
-            shared
-        );
+        assert_eq!(processes.query_memory(second, shared).unwrap().base, shared);
         assert_eq!(
             processes.fetch_instruction(second, shared),
             Err(KernelError::AddressSpace(
@@ -12832,11 +12821,7 @@ mod guest_apc_dpc_export_tests {
         let kpcr_kernel_apc = GuestKpcr::decode(
             &kernel
                 .processes
-                .read_guest_bytes(
-                    process_id,
-                    cpu0_kpcr,
-                    crate::kernel_abi::GUEST_KPCR_SIZE,
-                )
+                .read_guest_bytes(process_id, cpu0_kpcr, crate::kernel_abi::GUEST_KPCR_SIZE)
                 .unwrap(),
         )
         .unwrap();
