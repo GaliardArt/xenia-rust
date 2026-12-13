@@ -1351,6 +1351,78 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    /// Allocates a process-owned region, using a 64 KiB-aligned first-fit
+    /// search when no preferred base is supplied.
+    pub fn allocate_memory(
+        &self,
+        process_id: u32,
+        preferred_base: Option<GuestAddress>,
+        size: usize,
+        alignment: u32,
+        permissions: MemoryPermissions,
+    ) -> Result<GuestAddress, KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.state == GuestProcessState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        if let Some(base) = preferred_base {
+            process
+                .address_space
+                .map(base, size, permissions)
+                .map_err(KernelError::AddressSpace)?;
+            Ok(base)
+        } else {
+            process
+                .address_space
+                .map_first_fit(
+                    size,
+                    alignment,
+                    GuestAddress(0x10000),
+                    0x4000_0000,
+                    permissions,
+                )
+                .map_err(KernelError::AddressSpace)
+        }
+    }
+
+    pub fn protect_memory(
+        &self,
+        process_id: u32,
+        base: GuestAddress,
+        permissions: MemoryPermissions,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .protect(base, permissions)
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn unmap_memory(
+        &self,
+        process_id: u32,
+        base: GuestAddress,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .unmap(base)
+            .map_err(KernelError::AddressSpace)
+    }
+
+
     pub fn write_memory(
         &self,
         process_id: u32,
@@ -7442,6 +7514,44 @@ mod tests {
         assert_eq!(
             modules.resolve("xam.xex", &KernelImportSymbol::Name("Missing".to_owned())),
             Err(KernelError::ExportNotFound)
+        );
+    }
+
+    #[test]
+    fn process_table_allocates_protects_and_releases_virtual_regions() {
+        let processes = ProcessTable::new();
+        let process = processes
+            .create_process(1, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let base = processes
+            .allocate_memory(
+                process,
+                None,
+                0x3000,
+                0x10000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(base, GuestAddress(0x10000));
+        processes
+            .write_memory(process, base, 0x1234_5678)
+            .unwrap();
+        processes
+            .protect_memory(process, base, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert_eq!(
+            processes.write_memory(process, base, 0x8765_4321),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::PermissionDenied
+            ))
+        );
+        assert_eq!(processes.read_memory(process, base), Ok(0x1234_5678));
+        processes.unmap_memory(process, base).unwrap();
+        assert_eq!(
+            processes.read_memory(process, base),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::UnmappedAddress
+            ))
         );
     }
 
