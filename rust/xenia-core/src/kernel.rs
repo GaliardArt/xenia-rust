@@ -14469,4 +14469,59 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.pc, 0x1000);
         assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(0));
     }
+
+    #[test]
+    fn integrated_quantum_routes_fp_unavailable_exception_to_guest_vector() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x800),
+                0x804,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+
+        // rfid at 0x800 is the guest handler's return instruction.
+        // fadd at 0x1000 must raise FP-unavailable while MSR[FP] is clear.
+        let mut code = Vec::new();
+        code.extend_from_slice(&((19_u32 << 26) | (18 << 1)).to_be_bytes());
+        code.resize(0x800, 0);
+        code.extend_from_slice(
+            &((63_u32 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1))
+                .to_be_bytes(),
+        );
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x800), &code)
+            .unwrap();
+
+        let thread_id = 0x515;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+
+        let mut interpreter = PpcInterpreter::default();
+        assert_eq!(
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .unwrap(),
+            Some((thread_id, 1))
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, PPC_FP_UNAVAILABLE_VECTOR);
+        assert_eq!(saved.srr0, 0x1000);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+    }
 }
