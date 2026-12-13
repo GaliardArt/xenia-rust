@@ -11988,7 +11988,6 @@ mod guest_apc_dpc_export_tests {
             .unwrap()
     }
 
-
     #[test]
     fn nt_suspend_resume_thread_shims_resolve_handles_and_rollback_bad_writeback() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
