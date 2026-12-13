@@ -1389,6 +1389,22 @@ impl ProcessTable {
         }
     }
 
+    pub fn query_memory(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+    ) -> Result<crate::address_space::GuestMemoryRegionInfo, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .query_region(address)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn protect_memory(
         &self,
         process_id: u32,
@@ -7528,6 +7544,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(base, GuestAddress(0x10000));
+        assert_eq!(
+            processes.query_memory(process, GuestAddress(0x10020)),
+            Ok(crate::address_space::GuestMemoryRegionInfo {
+                base,
+                size: 0x3000,
+                permissions: MemoryPermissions::READ_WRITE,
+            })
+        );
         processes.write_memory(process, base, 0x1234_5678).unwrap();
         processes
             .protect_memory(process, base, MemoryPermissions::READ_ONLY)
