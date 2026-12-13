@@ -379,6 +379,12 @@ impl PpcInterpreter {
         self.pending_exception
     }
 
+    /// Restores a thread's deferred exception state when its saved PPC
+    /// context is loaded onto a Xenon hardware thread.
+    pub fn restore_pending_exception(&mut self, exception: Option<PpcException>) {
+        self.pending_exception = exception;
+    }
+
     /// Enters the Xenon Program Exception handler for the pending FP event.
     ///
     /// The saved MSR fields follow the Xenon PPU exception-entry mask. SRR1
