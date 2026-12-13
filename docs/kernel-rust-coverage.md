@@ -24,8 +24,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Per-title process table with independent guest address spaces, process
   lifecycle, and exclusive thread-to-process ownership. Process-owned virtual
   regions can now be allocated at a requested base or through an aligned first-fit
-  allocator, protected and unmapped by exact region base; execute permission is
-  enforced on instruction fetch. This is a region allocator foundation, not yet
+  allocator, queried by guest address, protected and unmapped by exact region base;
+  execute permission is enforced on instruction fetch. This is a region allocator
+  foundation, not yet
   the Xbox NT reserve/commit/decommit or page-granular virtual-memory API.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
