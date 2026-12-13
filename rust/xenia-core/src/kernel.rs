@@ -854,7 +854,7 @@ impl ProcessTable {
         process
             .address_space
             .write_u32_be(address, value)
-            .map_err(|error| KernelError::AddressSpace(AddressSpaceError::from(error)))
+            .map_err(KernelError::AddressSpace)
     }
 
     pub fn read_memory(&self, process_id: u32, address: GuestAddress) -> Result<u32, KernelError> {
