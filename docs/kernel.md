@@ -43,12 +43,14 @@ This module implements functionality specific to the Xbox.
 
 ## Rust rewrite status
 
-The parallel Rust implementation has started in `rust/xenia-core/src/kernel.rs`.
-It currently provides a host-independent dispatcher-object table (events,
-semaphores, mutants and timers), generation-tagged handles, timed waits,
-guest-thread metadata, and a kernel-export dispatch registry. These are
-foundational runtime primitives; they do not yet execute guest PPC threads or
-provide full xboxkrnl/xam ABI coverage.
+The parallel Rust implementation in `rust/xenia-core/src/kernel.rs` now provides
+guest-backed dispatcher objects, generation-tagged handles, timed and alertable
+waits, six-processor cooperative Xenon scheduling, guest PPC thread quanta,
+shared KPCR/KPRCB state, APC/DPC queueing and callback execution, process-private
+virtual memory, shared kernel-pool allocation, guest thread creation/termination,
+and a catalog-backed xboxkrnl/xam export resolver with 57 bound xboxkrnl shims.
+The emulator's outer CPU loop, hardware exception routing, import-table patching,
+full loader/process ABI and broad title compatibility remain unfinished.
 
 See [Rust Kernel Runtime Coverage](kernel-rust-coverage.md) for implemented
 behavior, tests, remaining gaps, and the acceptance gate for this milestone.
