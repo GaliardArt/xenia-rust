@@ -7519,7 +7519,7 @@ mod tests {
     fn nt_yield_execution_releases_the_current_guest_cpu() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel
-            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .create_process(1, 0x8200_0000, 0x8200_1000)
             .unwrap();
         kernel
             .create_thread(process_id, scheduler_thread(925, 8, 0x3F))
