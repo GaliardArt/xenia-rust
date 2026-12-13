@@ -1243,6 +1243,37 @@ impl GuestScheduler {
         Ok(selected)
     }
 
+    pub fn wait_thread(&self, id: ThreadId) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if !matches!(thread.state, GuestThreadState::Ready | GuestThreadState::Running) {
+            return Err(KernelError::InvalidParameter);
+        }
+        thread.state = GuestThreadState::Waiting;
+        for current in &mut inner.running {
+            if *current == Some(id) {
+                *current = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn wake_thread(&self, id: ThreadId) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if thread.state != GuestThreadState::Waiting {
+            return Err(KernelError::InvalidParameter);
+        }
+        thread.state = GuestThreadState::Ready;
+        Ok(())
+    }
+
     pub fn suspend_thread(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
@@ -1751,7 +1782,17 @@ impl KernelRuntime {
         // Preflight write permission before consuming an auto-reset signal.
         self.processes
             .write_dispatcher_header(binding.process_id, binding.address, header)?;
-        let result = self.objects.wait_one(handle, thread_id, timeout)?;
+        let scheduled_thread = self.scheduler.thread(thread_id).is_some();
+        if scheduled_thread {
+            self.scheduler.wait_thread(thread_id)?;
+            self.sync_guest_thread_state(thread_id)?;
+        }
+        let wait_result = self.objects.wait_one(handle, thread_id, timeout);
+        if scheduled_thread {
+            self.scheduler.wake_thread(thread_id)?;
+            self.sync_guest_thread_state(thread_id)?;
+        }
+        let result = wait_result?;
         if matches!(result, WaitResult::Signaled(_)) {
             let mut updated = header;
             updated.signal_state = self.objects.signal_state(handle)?;
@@ -2445,6 +2486,47 @@ mod tests {
     }
 
     #[test]
+    fn guest_wait_timeout_restores_scheduler_and_kthread_ready_state() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread = scheduler_thread(903, 8, 0x3F);
+        kernel
+            .create_thread_at(process, GuestAddress(0x9000), thread)
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let event = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(event, 903, Some(Duration::ZERO)),
+            Ok(WaitResult::Timeout)
+        );
+        assert_eq!(
+            kernel.scheduler.thread(903).unwrap().state,
+            GuestThreadState::Ready
+        );
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        let guest_thread = GuestKThread::decode(&bytes).unwrap();
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Ready)
+        );
+    }
+
+    #[test]
     fn terminating_process_signals_all_guest_thread_objects() {
         let kernel = KernelRuntime::new().unwrap();
         let process = kernel
@@ -2946,6 +3028,20 @@ mod tests {
         assert_eq!(scheduler.preempt(0), Ok(Some(2)));
         scheduler.yield_thread(2).unwrap();
         assert_eq!(scheduler.thread(2).unwrap().state, GuestThreadState::Ready);
+    }
+
+    #[test]
+    fn scheduler_wait_and_wake_transition_guest_thread_states() {
+        let scheduler = GuestScheduler::new();
+        scheduler
+            .register_thread(scheduler_thread(44, 8, 0b000001))
+            .unwrap();
+        assert_eq!(scheduler.schedule_next(0), Ok(Some(44)));
+        scheduler.wait_thread(44).unwrap();
+        assert_eq!(scheduler.thread(44).unwrap().state, GuestThreadState::Waiting);
+        assert_eq!(scheduler.running_thread(0), Ok(None));
+        scheduler.wake_thread(44).unwrap();
+        assert_eq!(scheduler.thread(44).unwrap().state, GuestThreadState::Ready);
     }
 
     #[test]
