@@ -14779,6 +14779,7 @@ mod guest_apc_dpc_export_tests {
             Ok(true)
         );
 
+        assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(thread_id)));
         let terminate = kernel
             .modules
             .resolve(
