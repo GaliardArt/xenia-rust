@@ -618,6 +618,7 @@ pub struct GuestThread {
     pub state: GuestThreadState,
     pub priority: i8,
     pub affinity_mask: u32,
+    pub active_cpu: u8,
     pub stack_base: u32,
     pub stack_size: u32,
     pub start_address: u32,
@@ -662,6 +663,7 @@ impl GuestThread {
             state: GuestThreadState::Initialized,
             priority,
             affinity_mask,
+            active_cpu: 0,
             stack_base,
             stack_size,
             start_address,
@@ -1234,11 +1236,9 @@ impl GuestScheduler {
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
-            inner
-                .threads
-                .get_mut(&id)
-                .expect("selected thread exists")
-                .state = GuestThreadState::Running;
+            let thread = inner.threads.get_mut(&id).expect("selected thread exists");
+            thread.state = GuestThreadState::Running;
+            thread.active_cpu = hardware_thread;
             inner.running[core] = Some(id);
         }
         Ok(selected)
@@ -1424,6 +1424,10 @@ impl GuestScheduler {
 
     pub fn thread(&self, id: ThreadId) -> Option<GuestThread> {
         self.inner.lock().ok()?.threads.get(&id).cloned()
+    }
+
+    pub fn active_cpu(&self, id: ThreadId) -> Option<u8> {
+        self.inner.lock().ok()?.threads.get(&id).map(|thread| thread.active_cpu)
     }
 
     pub fn save_context(&self, id: ThreadId, context: PpcState) -> Result<(), KernelError> {
@@ -2974,6 +2978,68 @@ impl KernelRuntime {
             set_base_priority,
         )?;
 
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let set_affinity: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let affinity_mask = arguments[1] as u32;
+            if affinity_mask == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let thread_id = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id && binding.address == address
+                })
+                .and_then(|binding| binding.thread_id);
+            let Some(thread_id) = thread_id else {
+                return Ok(STATUS_SUCCESS as u32 as u64);
+            };
+            let previous_affinity_pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            let previous_active_cpu = scheduler.active_cpu(thread_id).unwrap_or(0);
+            if previous_affinity_pointer != 0 {
+                let pointer = GuestAddress(previous_affinity_pointer);
+                let original = processes
+                    .read_guest_bytes(context.process_id, pointer, 4)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .write_guest_bytes(context.process_id, pointer, &original)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            preflight_guest_thread_state_for(&processes, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            scheduler
+                .set_affinity(thread_id, affinity_mask)
+                .map_err(kernel_error_status)?;
+            sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            if previous_affinity_pointer != 0 {
+                let previous_affinity = 1u32
+                    .checked_shl(previous_active_cpu as u32)
+                    .unwrap_or(0);
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(previous_affinity_pointer),
+                        &previous_affinity.to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetAffinityThread".to_owned()),
+            set_affinity,
+        )?;
+
         let stall_execution: ContextualKernelCall = Arc::new(|_, arguments| {
             let microseconds = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             let duration = Duration::from_micros(microseconds as u64);
@@ -3603,6 +3669,16 @@ impl KernelRuntime {
         priority: i8,
     ) -> Result<i8, KernelError> {
         let previous = self.scheduler.set_priority(thread_id, priority)?;
+        self.sync_guest_thread_state(thread_id)?;
+        Ok(previous)
+    }
+
+    pub fn set_thread_affinity(
+        &self,
+        thread_id: ThreadId,
+        affinity_mask: u32,
+    ) -> Result<u32, KernelError> {
+        let previous = self.scheduler.set_affinity(thread_id, affinity_mask)?;
         self.sync_guest_thread_state(thread_id)?;
         Ok(previous)
     }
@@ -5078,6 +5154,65 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_sets_guest_thread_affinity_and_reports_previous_active_cpu() {
+        let kernel = KernelRuntime::new().unwrap();
+        let set_affinity = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetAffinityThread".to_owned()),
+            )
+            .unwrap();
+        assert!(set_affinity.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(928, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(1).unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0x9000;
+        context.gpr[4] = 1;
+        context.gpr[5] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 928, set_affinity.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let previous_affinity = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 4)
+            .unwrap();
+        assert_eq!(u32::from_be_bytes(previous_affinity.try_into().unwrap()), 2);
+        let thread = kernel.scheduler.thread(928).unwrap();
+        assert_eq!(thread.affinity_mask, 1);
+        assert_eq!(thread.state, GuestThreadState::Ready);
+        assert_eq!(kernel.scheduler.running_thread(1).unwrap(), None);
     }
 
     #[test]
