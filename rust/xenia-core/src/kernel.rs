@@ -2990,8 +2990,7 @@ impl KernelRuntime {
             stall_execution,
         )?;
 
-        let query_performance_frequency: ContextualKernelCall =
-            Arc::new(|_, _| Ok(10_000_000));
+        let query_performance_frequency: ContextualKernelCall = Arc::new(|_, _| Ok(10_000_000));
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
