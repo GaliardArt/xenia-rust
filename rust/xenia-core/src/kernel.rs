@@ -8238,6 +8238,110 @@ impl KernelRuntime {
     }
 }
 
+/// Coordinates one bounded execution round across all six Xenon processors.
+pub struct XenonExecutionLoop {
+    runtime: KernelRuntime,
+    interpreters: [PpcInterpreter; XENON_HARDWARE_THREADS as usize],
+    instruction_budget: usize,
+}
+
+impl XenonExecutionLoop {
+    pub fn new(runtime: KernelRuntime, instruction_budget: usize) -> Result<Self, KernelError> {
+        if instruction_budget == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        Ok(Self {
+            runtime,
+            interpreters: std::array::from_fn(|_| PpcInterpreter::default()),
+            instruction_budget,
+        })
+    }
+
+    pub fn runtime(&self) -> &KernelRuntime {
+        &self.runtime
+    }
+
+    pub fn interpreter(&self, hardware_thread: u8) -> Option<&PpcInterpreter> {
+        self.interpreters.get(hardware_thread as usize)
+    }
+
+    /// Runs one scheduler round in hardware-thread order, persisting every
+    /// selected guest context through the runtime's trap/exception dispatcher.
+    pub fn run_round<R>(
+        &mut self,
+        resolve_syscall: R,
+    ) -> Result<[Option<(ThreadId, usize)>; XENON_HARDWARE_THREADS as usize], KernelExecutionError>
+    where
+        R: FnMut(u8, u32, u8) -> Result<u32, NtStatus>,
+    {
+        self.runtime.run_guest_quanta_all_processors(
+            &mut self.interpreters,
+            self.instruction_budget,
+            resolve_syscall,
+        )
+    }
+}
+
+
+    #[test]
+    fn xenon_execution_loop_runs_one_bounded_round_on_all_six_processors() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        let code = 0x6000_0000_u32.to_be_bytes().repeat(0x400);
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x1000), &code)
+            .unwrap();
+
+        let mut expected = [0_u32; XENON_HARDWARE_THREADS as usize];
+        for cpu in 0..XENON_HARDWARE_THREADS {
+            let thread_id = 0x700 + cpu as u32;
+            expected[cpu as usize] = thread_id;
+            kernel
+                .create_thread(
+                    process_id,
+                    GuestThread::new(
+                        thread_id,
+                        0x30000 + cpu as u32 * 0x5000,
+                        0x4000,
+                        0x1000,
+                        0,
+                        8,
+                        1 << cpu,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            kernel.scheduler.make_ready(thread_id).unwrap();
+        }
+
+        let mut execution = XenonExecutionLoop::new(kernel.clone(), 2).unwrap();
+        let results = execution
+            .run_round(|_, _, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+        for cpu in 0..XENON_HARDWARE_THREADS {
+            assert_eq!(results[cpu as usize], Some((expected[cpu as usize], 2)));
+            assert_eq!(
+                kernel.scheduler.thread(expected[cpu as usize]).unwrap().context.pc,
+                0x1008
+            );
+            assert_eq!(
+                kernel.scheduler.thread(expected[cpu as usize]).unwrap().state,
+                GuestThreadState::Ready
+            );
+            assert!(execution.interpreter(cpu).is_some());
+        }
+    }
+
 #[cfg(test)]
 mod tests {
     use super::*;
