@@ -3758,6 +3758,29 @@ impl KernelRuntime {
         context.pc = return_pc;
         Ok(())
     }
+
+    pub fn complete_ppc_trap_for_thread(
+        &self,
+        context: &mut PpcState,
+        thread_id: ThreadId,
+        instruction_pc: u32,
+        level: u8,
+        syscall_id: u32,
+    ) -> Result<(), NtStatus> {
+        let return_pc = match level {
+            0 => instruction_pc.wrapping_add(4),
+            2 => context.lr as u32 & !3,
+            _ => return Err(STATUS_NOT_SUPPORTED),
+        };
+        self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+        context.pc = return_pc;
+        if self.scheduler.thread(thread_id).is_some() {
+            self.scheduler
+                .save_context(thread_id, context.clone())
+                .map_err(kernel_error_status)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -6289,6 +6312,39 @@ mod tests {
             .unwrap();
         assert_eq!(context.gpr[3], 42);
         assert_eq!(context.pc, 0x8200_1004);
+    }
+
+    #[test]
+    fn kernel_runtime_completes_contextual_ppc_traps_and_persists_thread_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(0x1_234B, Arc::new(|args| Ok(args[0] + args[1])))
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(926, 8, 0x3F))
+            .unwrap();
+
+        let mut context = kernel.scheduler.load_context(926).unwrap();
+        context.pc = 0x8200_1000;
+        context.gpr[3] = 10;
+        context.gpr[4] = 32;
+        let instruction_pc = context.pc;
+        kernel
+            .complete_ppc_trap_for_thread(
+                &mut context,
+                926,
+                instruction_pc,
+                0,
+                0x1_234B,
+            )
+            .unwrap();
+        assert_eq!(context.gpr[3], 42);
+        assert_eq!(context.pc, 0x8200_1004);
+        assert_eq!(kernel.scheduler.load_context(926).unwrap(), context);
     }
 
     #[test]
