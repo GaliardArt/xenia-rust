@@ -7954,14 +7954,16 @@ mod tests {
     }
 
     #[test]
-    fn instruction_fetch_reports_memory_errors() {
+    fn instruction_fetch_fault_becomes_pending_instruction_storage_exception() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0);
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
 
         assert_eq!(
             cpu.step(&mut memory),
-            Err(PpcError::Memory(MemoryError::OutOfBounds))
+            Err(PpcError::PendingException(PpcException::InstructionStorage {
+                instruction_pc: 0x1000
+            }))
         );
     }
 
