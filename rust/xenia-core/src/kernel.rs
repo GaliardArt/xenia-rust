@@ -289,30 +289,44 @@ impl ObjectTable {
         Ok(())
     }
 
-    pub fn set_event(&self, handle: Handle) -> Result<(), KernelError> {
+    pub fn set_event(&self, handle: Handle) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
-        match &mut *object {
+        let previous = match &mut *object {
             DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
-                *signaled = true
+                let previous = *signaled;
+                *signaled = true;
+                previous
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
-        }
+        };
         drop(object);
         self.inner.1.notify_all();
-        Ok(())
+        Ok(previous)
     }
 
-    pub fn reset_event(&self, handle: Handle) -> Result<(), KernelError> {
+    pub fn reset_event(&self, handle: Handle) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
         match &mut *object {
             DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
-                *signaled = false
+                let previous = *signaled;
+                *signaled = false;
+                Ok(previous)
             }
-            _ => return Err(KernelError::ObjectTypeMismatch),
+            _ => Err(KernelError::ObjectTypeMismatch),
         }
-        Ok(())
+    }
+
+    pub fn signal_state(&self, handle: Handle) -> Result<i32, KernelError> {
+        let object = self.object(handle)?;
+        let object = object.lock().expect("dispatcher object poisoned");
+        match &*object {
+            DispatcherObject::Event { signaled, .. }
+            | DispatcherObject::Timer { signaled, .. } => Ok(i32::from(*signaled)),
+            DispatcherObject::Semaphore { count, .. } => Ok(*count as i32),
+            DispatcherObject::Mutant { owner, .. } => Ok(i32::from(owner.is_none())),
+        }
     }
 
     pub fn release_semaphore(&self, handle: Handle, adjustment: u32) -> Result<u32, KernelError> {
@@ -791,6 +805,127 @@ impl ProcessTable {
                 ..ProcessTableInner::default()
             })),
         }
+    }
+
+    pub fn create_event(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        manual_reset: bool,
+        initial_state: bool,
+    ) -> Result<Handle, KernelError> {
+        let handle = self
+            .objects
+            .create_event(manual_reset, initial_state, None)?;
+        let header = GuestDispatcherHeader {
+            object_type: if manual_reset {
+                GuestObjectType::EventNotification as u8
+            } else {
+                GuestObjectType::EventSynchronization as u8
+            },
+            signal_state: i32::from(initial_state),
+            ..GuestDispatcherHeader::default()
+        };
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(process_id, address, header)
+        {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                },
+            );
+        Ok(handle)
+    }
+
+    fn guest_object_binding(&self, handle: Handle) -> Result<GuestObjectBinding, KernelError> {
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .get(&handle)
+            .copied()
+            .ok_or(KernelError::InvalidHandle)
+    }
+
+    pub fn close_guest_object(&self, handle: Handle) -> Result<(), KernelError> {
+        self.objects.close(handle)?;
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .remove(&handle);
+        Ok(())
+    }
+
+    pub fn set_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        let previous = self.objects.set_event(handle)?;
+        header.signal_state = 1;
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)
+        {
+            if !previous {
+                let _ = self.objects.reset_event(handle);
+            }
+            return Err(error);
+        }
+        Ok(previous)
+    }
+
+    pub fn reset_guest_event(&self, handle: Handle) -> Result<bool, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        let previous = self.objects.reset_event(handle)?;
+        header.signal_state = 0;
+        if let Err(error) = self
+            .processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)
+        {
+            if previous {
+                let _ = self.objects.set_event(handle);
+            }
+            return Err(error);
+        }
+        Ok(previous)
+    }
+
+    pub fn wait_guest_object(
+        &self,
+        handle: Handle,
+        thread_id: ThreadId,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        // Preflight write permission before consuming an auto-reset signal.
+        self.processes
+            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        let result = self.objects.wait_one(handle, thread_id, timeout)?;
+        if matches!(result, WaitResult::Signaled(_)) {
+            let mut updated = header;
+            updated.signal_state = self.objects.signal_state(handle)?;
+            self.processes.write_dispatcher_header(
+                binding.process_id,
+                binding.address,
+                updated,
+            )?;
+        }
+        Ok(result)
     }
 
     pub fn create_process(
@@ -1356,6 +1491,12 @@ impl KernelExportTable {
 /// Top-level Rust kernel runtime that composes process, thread, dispatcher,
 /// module-export and syscall services. Guest PPC context execution is connected
 /// separately by the processor integration layer.
+#[derive(Clone, Copy, Debug)]
+struct GuestObjectBinding {
+    process_id: u32,
+    address: GuestAddress,
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     pub objects: ObjectTable,
@@ -1363,6 +1504,7 @@ pub struct KernelRuntime {
     pub scheduler: GuestScheduler,
     pub modules: KernelModuleRegistry,
     pub exports: KernelExportTable,
+    guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
 }
 
 impl KernelRuntime {
@@ -1375,6 +1517,7 @@ impl KernelRuntime {
             scheduler: GuestScheduler::new(),
             modules,
             exports: KernelExportTable::default(),
+            guest_objects: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1464,6 +1607,60 @@ impl KernelRuntime {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn kernel_runtime_keeps_guest_event_header_in_sync() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x3000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let event = kernel
+            .create_event(process, GuestAddress(0x3000), false, false)
+            .unwrap();
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x3000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+        assert_eq!(kernel.set_guest_event(event), Ok(false));
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x3000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+        assert_eq!(
+            kernel.wait_guest_object(event, 9, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x3000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+        assert_eq!(kernel.reset_guest_event(event), Ok(false));
+        kernel.close_guest_object(event).unwrap();
+    }
+
+    #[test]
+    fn kernel_runtime_rolls_back_event_creation_on_guest_memory_failure() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        assert_eq!(
+            kernel.create_event(process, GuestAddress(0x4000), true, false),
+            Err(KernelError::AddressSpace(AddressSpaceError::UnmappedAddress))
+        );
+    }
 
     #[test]
     fn kernel_runtime_connects_process_threads_and_scheduler() {
