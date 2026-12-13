@@ -159,6 +159,7 @@ pub const GUEST_KTHREAD_STACK_KERNEL_OFFSET: usize = 0x64;
 pub const GUEST_KTHREAD_TLS_ADDRESS_OFFSET: usize = 0x68;
 pub const GUEST_KTHREAD_STATE_OFFSET: usize = 0x6C;
 pub const GUEST_KTHREAD_PRIORITY_OFFSET: usize = 0x70;
+pub const GUEST_KTHREAD_SUSPEND_COUNT_OFFSET: usize = 0xBC;
 pub const GUEST_KTHREAD_PROCESS_OFFSET: usize = 0x84;
 pub const GUEST_KTHREAD_EXIT_STATUS_OFFSET: usize = 0x140;
 pub const GUEST_KTHREAD_THREAD_ID_OFFSET: usize = 0x14C;
@@ -296,6 +297,14 @@ impl GuestKThread {
 
     pub fn set_priority(&mut self, value: u8) {
         self.bytes[GUEST_KTHREAD_PRIORITY_OFFSET] = value;
+    }
+
+    pub fn suspend_count(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_SUSPEND_COUNT_OFFSET]
+    }
+
+    pub fn set_suspend_count(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_SUSPEND_COUNT_OFFSET] = value;
     }
 
     pub fn process(&self) -> u32 {
