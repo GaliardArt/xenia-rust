@@ -103,7 +103,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
   KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
   KeQueryBasePriorityThread/KeSetBasePriorityThread/KeSetPriorityThread/
-  KeSetAffinityThread,
+  KeSetDisableBoostThread/KeSetAffinityThread,
   KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc, and
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc. They write guest dispatcher
   state, enforce process and mutant ownership, support wait-any/wait-all over up to
