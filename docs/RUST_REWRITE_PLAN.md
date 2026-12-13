@@ -89,9 +89,18 @@ The current loader extension is being revalidated after its final allocation gua
 See [CPU Interpreter Coverage Audit](CPU_INTERPRETER_COVERAGE.md) for the inspected opcode-family inventory, correctness risks, source map, and completion gates.
 
 ### M4 — Kernel and runtime
-- [ ] Model threads, scheduling, synchronization, virtual objects, and guest API dispatch.
-- [ ] Add module loading and required system-call behavior.
-- [ ] Track API coverage and known gaps.
+- [x] Model threads, scheduling, synchronization, virtual objects, and guest API dispatch foundations.
+- [ ] Add module loading and complete required system-call behavior.
+- [x] Track API coverage and known gaps in `docs/kernel-rust-coverage.md` and `docs/kernel-export-inventory.md`.
+
+Progress: the Rust kernel now has guest-backed dispatcher objects, cooperative scheduling
+across all six Xenon hardware threads, guest PPC quanta, shared KPCR/KPRCB state,
+APC/DPC delivery, process-private virtual memory, shared classic kernel-pool
+allocation, ExCreateThread/ExTerminateThread, and 57 bound xboxkrnl shims. Linux,
+Windows and workspace CI are used as acceptance gates. The milestone remains open
+until the CPU loop owns quantum scheduling and trap/exception routing, import
+patching and loader/process ABI integration are connected, and differential
+kernel tests plus title boot validation are available..
 
 ### M5 — Graphics, audio, and input
 - [ ] Define graphics command/state interfaces and backend boundary.
