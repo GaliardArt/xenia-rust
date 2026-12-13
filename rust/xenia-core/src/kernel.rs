@@ -1625,6 +1625,24 @@ struct GuestObjectBinding {
     thread_id: Option<ThreadId>,
 }
 
+fn initialized_dispatcher_header(
+    address: GuestAddress,
+    object_type: u8,
+    signal_state: i32,
+) -> Result<GuestDispatcherHeader, KernelError> {
+    let list_head = address
+        .0
+        .checked_add(8)
+        .ok_or(KernelError::InvalidParameter)?;
+    Ok(GuestDispatcherHeader {
+        object_type,
+        signal_state,
+        wait_list_forward: list_head,
+        wait_list_backward: list_head,
+        ..GuestDispatcherHeader::default()
+    })
+}
+
 fn kernel_error_status(error: KernelError) -> NtStatus {
     match error {
         KernelError::InvalidHandle => STATUS_INVALID_HANDLE,
@@ -2129,15 +2147,16 @@ impl KernelRuntime {
             let handle = objects
                 .create_event(manual_reset, initial_state, None)
                 .map_err(kernel_error_status)?;
-            let header = GuestDispatcherHeader {
-                object_type: if manual_reset {
+            let header = initialized_dispatcher_header(
+                address,
+                if manual_reset {
                     GuestObjectType::EventNotification as u8
                 } else {
                     GuestObjectType::EventSynchronization as u8
                 },
-                signal_state: i32::from(initial_state),
-                ..GuestDispatcherHeader::default()
-            };
+                i32::from(initial_state),
+            )
+            .map_err(kernel_error_status)?;
             if processes
                 .write_dispatcher_header(context.process_id, address, header)
                 .is_err()
@@ -2181,11 +2200,12 @@ impl KernelRuntime {
             let handle = objects
                 .create_semaphore(initial_count, maximum_count, None)
                 .map_err(kernel_error_status)?;
-            let header = GuestDispatcherHeader {
-                object_type: GuestObjectType::Semaphore as u8,
-                signal_state: initial_count as i32,
-                ..GuestDispatcherHeader::default()
-            };
+            let header = initialized_dispatcher_header(
+                address,
+                GuestObjectType::Semaphore as u8,
+                initial_count as i32,
+            )
+            .map_err(kernel_error_status)?;
             if processes
                 .write_dispatcher_header(context.process_id, address, header)
                 .is_err()
@@ -2261,11 +2281,12 @@ impl KernelRuntime {
             let handle = objects
                 .create_mutant(initial_owner, None)
                 .map_err(kernel_error_status)?;
-            let header = GuestDispatcherHeader {
-                object_type: GuestObjectType::Mutant as u8,
-                signal_state: i32::from(initial_owner.is_none()),
-                ..GuestDispatcherHeader::default()
-            };
+            let header = initialized_dispatcher_header(
+                address,
+                GuestObjectType::Mutant as u8,
+                i32::from(initial_owner.is_none()),
+            )
+            .map_err(kernel_error_status)?;
             if processes
                 .write_dispatcher_header(context.process_id, address, header)
                 .is_err()
@@ -2536,14 +2557,16 @@ impl KernelRuntime {
             let handle = objects
                 .create_timer(manual_reset, None)
                 .map_err(kernel_error_status)?;
-            let header = GuestDispatcherHeader {
-                object_type: if manual_reset {
+            let header = initialized_dispatcher_header(
+                address,
+                if manual_reset {
                     GuestObjectType::TimerNotification as u8
                 } else {
                     GuestObjectType::TimerSynchronization as u8
                 },
-                ..GuestDispatcherHeader::default()
-            };
+                0,
+            )
+            .map_err(kernel_error_status)?;
             if processes
                 .write_dispatcher_header(context.process_id, address, header)
                 .is_err()
@@ -2805,15 +2828,15 @@ impl KernelRuntime {
         let handle = self
             .objects
             .create_event(manual_reset, initial_state, None)?;
-        let header = GuestDispatcherHeader {
-            object_type: if manual_reset {
+        let header = initialized_dispatcher_header(
+            address,
+            if manual_reset {
                 GuestObjectType::EventNotification as u8
             } else {
                 GuestObjectType::EventSynchronization as u8
             },
-            signal_state: i32::from(initial_state),
-            ..GuestDispatcherHeader::default()
-        };
+            i32::from(initial_state),
+        )?;
         if let Err(error) = self
             .processes
             .write_dispatcher_header(process_id, address, header)
@@ -2854,11 +2877,11 @@ impl KernelRuntime {
         let handle = self
             .objects
             .create_semaphore(initial_count, maximum_count, None)?;
-        let header = GuestDispatcherHeader {
-            object_type: GuestObjectType::Semaphore as u8,
-            signal_state: initial_count as i32,
-            ..GuestDispatcherHeader::default()
-        };
+        let header = initialized_dispatcher_header(
+            address,
+            GuestObjectType::Semaphore as u8,
+            initial_count as i32,
+        )?;
         if let Err(error) = self
             .processes
             .write_dispatcher_header(process_id, address, header)
@@ -2905,11 +2928,11 @@ impl KernelRuntime {
         initial_owner: Option<ThreadId>,
     ) -> Result<Handle, KernelError> {
         let handle = self.objects.create_mutant(initial_owner, None)?;
-        let header = GuestDispatcherHeader {
-            object_type: GuestObjectType::Mutant as u8,
-            signal_state: i32::from(initial_owner.is_none()),
-            ..GuestDispatcherHeader::default()
-        };
+        let header = initialized_dispatcher_header(
+            address,
+            GuestObjectType::Mutant as u8,
+            i32::from(initial_owner.is_none()),
+        )?;
         if let Err(error) = self
             .processes
             .write_dispatcher_header(process_id, address, header)
@@ -2958,14 +2981,15 @@ impl KernelRuntime {
         manual_reset: bool,
     ) -> Result<Handle, KernelError> {
         let handle = self.objects.create_timer(manual_reset, None)?;
-        let header = GuestDispatcherHeader {
-            object_type: if manual_reset {
+        let header = initialized_dispatcher_header(
+            address,
+            if manual_reset {
                 GuestObjectType::TimerNotification as u8
             } else {
                 GuestObjectType::TimerSynchronization as u8
             },
-            ..GuestDispatcherHeader::default()
-        };
+            0,
+        )?;
         if let Err(error) = self
             .processes
             .write_dispatcher_header(process_id, address, header)
@@ -3156,11 +3180,11 @@ impl KernelRuntime {
     ) -> Result<Handle, KernelError> {
         let thread_id = thread.id;
         let mut guest_thread = GuestKThread::default();
-        guest_thread.set_dispatcher_header(GuestDispatcherHeader {
-            object_type: GuestObjectType::Thread as u8,
-            signal_state: 0,
-            ..GuestDispatcherHeader::default()
-        });
+        guest_thread.set_dispatcher_header(initialized_dispatcher_header(
+            address,
+            GuestObjectType::Thread as u8,
+            0,
+        )?);
         guest_thread.set_stack_base(
             thread
                 .stack_base
