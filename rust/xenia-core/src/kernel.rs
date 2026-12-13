@@ -1949,9 +1949,7 @@ fn prepare_guest_wait_blocks(
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
         .values()
-        .find(|binding| {
-            binding.process_id == process_id && binding.thread_id == Some(thread_id)
-        })
+        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
         .map(|binding| binding.address)
         .ok_or(STATUS_INVALID_HANDLE)?;
     let byte_len = addresses
@@ -5246,11 +5244,7 @@ mod tests {
         for _ in 0..1000 {
             let bytes = kernel
                 .processes
-                .read_guest_bytes(
-                    process,
-                    GuestAddress(0xA400),
-                    GUEST_KWAIT_BLOCK_SIZE * 2,
-                )
+                .read_guest_bytes(process, GuestAddress(0xA400), GUEST_KWAIT_BLOCK_SIZE * 2)
                 .unwrap();
             if bytes != original_blocks {
                 live_blocks = Some(bytes);
@@ -5259,10 +5253,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let live_blocks = live_blocks.expect("guest wait blocks should be visible while waiting");
-        let first_block =
-            GuestKWaitBlock::decode(&live_blocks[..GUEST_KWAIT_BLOCK_SIZE]).unwrap();
-        let second_block =
-            GuestKWaitBlock::decode(&live_blocks[GUEST_KWAIT_BLOCK_SIZE..]).unwrap();
+        let first_block = GuestKWaitBlock::decode(&live_blocks[..GUEST_KWAIT_BLOCK_SIZE]).unwrap();
+        let second_block = GuestKWaitBlock::decode(&live_blocks[GUEST_KWAIT_BLOCK_SIZE..]).unwrap();
         assert_eq!(first_block.thread, 0x9000);
         assert_eq!(first_block.object, 0xA000);
         assert_eq!(first_block.next_wait_block, 0xA418);
@@ -5275,11 +5267,7 @@ mod tests {
         assert_eq!(
             kernel
                 .processes
-                .read_guest_bytes(
-                    process,
-                    GuestAddress(0xA400),
-                    GUEST_KWAIT_BLOCK_SIZE * 2,
-                )
+                .read_guest_bytes(process, GuestAddress(0xA400), GUEST_KWAIT_BLOCK_SIZE * 2)
                 .unwrap(),
             original_blocks
         );
