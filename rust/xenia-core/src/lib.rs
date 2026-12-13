@@ -6,6 +6,7 @@ pub mod cpu;
 pub mod kernel;
 pub mod kernel_abi;
 pub mod kernel_exports;
+pub mod imports;
 pub mod layout;
 pub mod loader;
 pub mod memory;
@@ -57,6 +58,7 @@ pub use kernel_abi::{
     KernelAbiError,
 };
 pub use kernel_exports::{KernelExportInfo, XAM_EXPORTS, XBOXKRNL_EXPORTS};
+pub use imports::{XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable, parse_xex_import_table};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
     XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
