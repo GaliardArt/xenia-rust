@@ -1,0 +1,64 @@
+# Rust Kernel Runtime Coverage
+
+This document tracks the Rust kernel/runtime milestone against the guest-facing
+responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
+
+## Implemented foundations
+
+- Generation-tagged 32-bit handles with stale-handle rejection and close semantics.
+- Named object lookup and name removal when the owning handle is closed.
+- Dispatcher events: notification/manual-reset and synchronization/auto-reset.
+- Counting semaphores with initial/maximum validation and release-count reporting.
+- Recursive mutant ownership and owner-checked release.
+- One-shot and periodic timer state, integrated into timed waits.
+- Wait-one, wait-any, and wait-all behavior; wait-all does not consume a partial
+  set of signals when the complete set is not ready.
+- Guest-thread metadata and validated lifecycle transitions.
+- Named kernel-export registry with argument forwarding and explicit unsupported
+  export status.
+- Thread-safe object/export tables that are independent of the host OS.
+
+## Current automated tests
+
+The kernel module contains focused tests for:
+- manual and auto-reset event semantics;
+- semaphore count and maximum handling;
+- recursive mutant ownership;
+- handle generation and stale handles;
+- named object lookup/close;
+- wait-all atomic consumption;
+- waking a blocked waiter from another host thread;
+- timer expiration and auto-reset;
+- guest-thread lifecycle validation;
+- kernel export registration and dispatch.
+
+## Not yet implemented
+
+This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
+Remaining work includes:
+- actual guest PPC thread creation, context switching, scheduling, suspend/resume,
+  APC delivery, TLS and per-thread KPCR/KPRCB state;
+- full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
+  abandoned-object status, IRQL and spin-lock behavior;
+- guest-memory-backed object headers and ABI layouts;
+- kernel module lifecycle, import resolution, xboxkrnl/xam export inventories,
+  syscall stubs and guest-to-host call marshalling;
+- process/address-space objects, pool allocators, virtual memory APIs, MMIO and
+  page-granular protection;
+- file/device objects, VFS integration, notifications, symbolic links and
+  title-specific services;
+- differential tests against Xenia Canary and real-title boot validation.
+
+## Compatibility boundary
+
+The current wait dispatcher is a deterministic host-side model. It does not yet
+schedule or execute guest PowerPC threads. Timer precision is bounded by the
+host condition-variable scheduler. No claim of Xbox 360 game compatibility is
+made by these primitives alone.
+
+## Acceptance gate for the full kernel stage
+
+The stage is not complete until guest ABI layouts and call marshalling are
+validated, required xboxkrnl/xam exports are inventoried and implemented or
+explicitly classified, guest thread execution is connected to the PPC runtime,
+and Linux plus Windows CI and integration tests pass.
