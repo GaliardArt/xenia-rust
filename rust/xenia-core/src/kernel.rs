@@ -3019,10 +3019,7 @@ mod tests {
         let kernel = KernelRuntime::new().unwrap();
         kernel
             .exports
-            .register_syscall(
-                0x1_2346,
-                Arc::new(|_| Err(STATUS_INVALID_PARAMETER)),
-            )
+            .register_syscall(0x1_2346, Arc::new(|_| Err(STATUS_INVALID_PARAMETER)))
             .unwrap();
 
         let mut context = PpcState::default();
