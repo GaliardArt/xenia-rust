@@ -1863,11 +1863,8 @@ impl KernelRuntime {
         for (handle, binding, mut header) in guest_headers {
             self.objects.terminate_thread_object(handle)?;
             header.signal_state = 1;
-            self.processes.write_dispatcher_header(
-                binding.process_id,
-                binding.address,
-                header,
-            )?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)?;
         }
         self.processes.terminate_process(process_id, status)
     }
