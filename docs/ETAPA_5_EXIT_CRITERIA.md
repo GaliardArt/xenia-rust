@@ -62,32 +62,35 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
 
 ## Estado após a auditoria e alterações desta execução
 
-- Loop/quanta: o runtime despacha quanta nos seis processadores e agora faz
-  rotação determinística entre threads de mesma prioridade, com teste de
-  regressão. Ainda falta integrar esse caminho ao loop principal do emulador e
-  validar preempção/tempo real com carga de título.
+- Loop/quanta: além da rotação determinística e do despacho de traps já
+  existente, há agora um coordenador XenonExecutionLoop que mantém seis
+  interpretadores e executa uma rodada limitada nos seis processadores. Teste
+  de integração verifica seleção por afinidade, execução PPC e persistência de
+  contexto nos seis. Ainda falta conectá-lo a um loop de aplicação/front-end
+  persistente e validar preempção temporal sob carga real.
 - Exceções: o caminho FP pendente é encaminhado aos vetores FP correspondentes,
   com teste no quantum. Exceções de armazenamento, alinhamento, programa,
   interrupção externa e demais causas Xenon continuam incompletas.
 - XEX: o parser do optional header ImportLibraries valida limites, nomes,
-  versões e endereços de descritores. O loader consegue mapear transacionalmente
-  e patchar function thunks para o bridge LEV=2, retornando o vínculo
-  thunk/syscall. Imports de variáveis ainda recebem sentinelas, e o vínculo não
-  está persistido automaticamente no processo; inicialização de processo/thread
-  a partir do entry point também não está integrada. Criptografia, LZX e delta
-  continuam explicitamente fora do perfil suportado.
+  versões e endereços de descritores. O loader mapeia transacionalmente e
+  patcha function thunks para o bridge LEV=2. A nova API
+  load_xex_process_from_bytes conecta parsing, processo, imagem, stack,
+  KTHREAD, KPCR e thread inicial Ready; teste confirma o processo Running e
+  entry point executável. Imports de variáveis ainda recebem sentinelas e a
+  associação thunk/syscall ainda não é persistida como tabela do processo.
+  Também falta validar layout/relocação em XEXs reais. Criptografia, LZX e
+  delta continuam explicitamente fora do perfil suportado.
 - APC: a terminação via trap PPC ExTerminateThread agora é adiada enquanto
   existirem APCs pendentes. Cada APC é removido da fila e desmarcado antes da
   execução da rundown routine como callback PPC; a thread só é finalizada após
-  o retorno dos callbacks. Há teste de integração para um callback e limpeza
+  o retorno dos callbacks. Há teste de integração para trap, callback e limpeza
   guest/host. Ainda falta cobertura de múltiplos APCs, callbacks que falham ou
   terminam abruptamente e todas as demais rotas de terminação.
-- Tempo: prioridade-base e dinâmica agora são separadas; boosts respeitam o
-  limite dinâmico e a prioridade decai ao fim do quantum sem cruzar a base.
-  Timers periódicos avançam a partir do deadline anterior, evitando drift
-  acumulado quando a expiração é observada tarde. Os testes unitários cobrem
-  decaimento e cadence. Ainda faltam fidelidade do quantum em tempo real,
-  regras completas de boosts/decay por wait reason, transições IRQL e
-  comparação do relógio com referência.
+- Tempo: prioridade-base e dinâmica são separadas; boosts respeitam a base
+  e a prioridade decai ao fim do quantum sem cruzá-la. Timers periódicos
+  avançam a partir do deadline anterior, evitando drift acumulado quando a
+  expiração é observada tarde. Testes cobrem decaimento e cadence. Ainda faltam
+  fidelidade do quantum em tempo real, regras completas de boosts/decay por
+  wait reason, transições IRQL e comparação do relógio com referência.
 - Diferencial/boot: não há ainda uma suíte diferencial executada contra Xenia
   Canary nem evidência reproduzível de inicialização de títulos reais.
