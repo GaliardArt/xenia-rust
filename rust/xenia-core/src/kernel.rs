@@ -4597,12 +4597,8 @@ impl KernelRuntime {
         if self.processes.thread_owner(thread_id) != Some(process_id) {
             return Err(KernelError::InvalidParameter);
         }
-        let (_, binding) = guest_object_binding_at(
-            &self.guest_objects,
-            process_id,
-            thread_address,
-        )
-        .map_err(|_| KernelError::InvalidParameter)?;
+        let (_, binding) = guest_object_binding_at(&self.guest_objects, process_id, thread_address)
+            .map_err(|_| KernelError::InvalidParameter)?;
         if binding.thread_id != Some(thread_id) {
             return Err(KernelError::InvalidParameter);
         }
