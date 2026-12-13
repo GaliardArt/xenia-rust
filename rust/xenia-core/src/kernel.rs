@@ -2557,9 +2557,7 @@ fn guest_kernel_apcs_enabled(
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
         .values()
-        .find(|binding| {
-            binding.process_id == process_id && binding.thread_id == Some(thread_id)
-        })
+        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
         .map(|binding| binding.address);
     let Some(address) = address else {
         return Ok(true);
@@ -2633,7 +2631,8 @@ fn wait_guest_objects_at(
             if !alertable {
                 return None;
             }
-            if kernel_apc_enabled && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0 {
+            if kernel_apc_enabled && scheduler.pending_kernel_apc_count(thread_id).unwrap_or(0) != 0
+            {
                 Some(WaitResult::KernelApc)
             } else if user_mode && scheduler.pending_user_apc_count(thread_id).unwrap_or(0) != 0 {
                 Some(WaitResult::UserApc)
@@ -9776,13 +9775,7 @@ mod guest_apc_dpc_export_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "KeEnterCriticalRegion",
-                &[],
-            ),
+            call_export(&kernel, process_id, thread_id, "KeEnterCriticalRegion", &[]),
             0
         );
         assert_eq!(
@@ -9995,13 +9988,7 @@ mod guest_apc_dpc_export_tests {
         .unwrap();
         assert_eq!(guest_thread.apc_disable_count(), -1);
         assert_eq!(
-            call_export(
-                &kernel,
-                process_id,
-                thread_id,
-                "KeLeaveCriticalRegion",
-                &[],
-            ),
+            call_export(&kernel, process_id, thread_id, "KeLeaveCriticalRegion", &[]),
             0
         );
         let guest_thread = GuestKThread::decode(
