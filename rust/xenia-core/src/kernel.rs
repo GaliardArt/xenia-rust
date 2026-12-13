@@ -4707,7 +4707,8 @@ impl KernelRuntime {
         interpreter.state.gpr[3] = apc.normal_context as u64;
         interpreter.state.gpr[4] = apc.argument1 as u64;
         interpreter.state.gpr[5] = apc.argument2 as u64;
-        self.scheduler.save_interpreter_state(thread_id, interpreter)?;
+        self.scheduler
+            .save_interpreter_state(thread_id, interpreter)?;
         Ok(true)
     }
 
