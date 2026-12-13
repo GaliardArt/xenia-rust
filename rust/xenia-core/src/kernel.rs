@@ -3617,7 +3617,7 @@ mod tests {
         kernel
             .create_thread(process, scheduler_thread(907, 8, 0x3F))
             .unwrap();
-        kernel
+        let event = kernel
             .create_event(other_process, GuestAddress(0xA000), false, false)
             .unwrap();
         let set_event = kernel
@@ -3631,7 +3631,7 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 907, set_event.syscall_id);
         assert_eq!(context.gpr[3], STATUS_INVALID_HANDLE as u32 as u64);
-        assert_eq!(kernel.objects.signal_state(1), Ok(0));
+        assert_eq!(kernel.objects.signal_state(event), Ok(0));
     }
 
     #[test]
