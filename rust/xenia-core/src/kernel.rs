@@ -2193,11 +2193,8 @@ impl KernelRuntime {
             if arguments[4] > 1 || arguments[5] != 0 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
-            let timeout = nt_timeout_from_guest(
-                &processes,
-                context.process_id,
-                arguments[6] as u32,
-            )?;
+            let timeout =
+                nt_timeout_from_guest(&processes, context.process_id, arguments[6] as u32)?;
             let bytes = processes
                 .read_guest_bytes(context.process_id, array_address, count * 4)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -4300,7 +4297,9 @@ mod tests {
             .unwrap();
         assert!(wait_multiple.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
