@@ -4,6 +4,7 @@
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+use crate::kernel_abi::{GuestDispatcherHeader, GuestObjectHeader, KernelAbiError};
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ pub enum KernelError {
     ModuleNotFound,
     ExportNotFound,
     AddressSpace(AddressSpaceError),
+    Abi(KernelAbiError),
 }
 
 impl fmt::Display for KernelError {
@@ -933,6 +935,74 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    pub fn read_dispatcher_header(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+    ) -> Result<GuestDispatcherHeader, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let bytes = process
+            .address_space
+            .read_bytes(address, crate::kernel_abi::GUEST_DISPATCH_HEADER_SIZE)
+            .map_err(KernelError::AddressSpace)?;
+        GuestDispatcherHeader::decode(bytes).map_err(KernelError::Abi)
+    }
+
+    pub fn write_dispatcher_header(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        header: GuestDispatcherHeader,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .write_bytes(address, &header.encode())
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn read_object_header(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+    ) -> Result<GuestObjectHeader, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let bytes = process
+            .address_space
+            .read_bytes(address, crate::kernel_abi::GUEST_OBJECT_HEADER_SIZE)
+            .map_err(KernelError::AddressSpace)?;
+        GuestObjectHeader::decode(bytes).map_err(KernelError::Abi)
+    }
+
+    pub fn write_object_header(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        header: GuestObjectHeader,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .write_bytes(address, &header.encode())
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn process(&self, id: u32) -> Option<GuestProcess> {
         self.inner.lock().ok()?.processes.get(&id).cloned()
     }
@@ -1556,6 +1626,55 @@ mod tests {
         );
         assert_eq!(processes.read_memory(second, GuestAddress(0x1000)), Ok(0));
         assert_eq!(processes.process_count(), 2);
+    }
+
+    #[test]
+    fn process_table_reads_and_writes_guest_dispatcher_headers() {
+        let processes = ProcessTable::new();
+        let process = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        processes
+            .map_memory(process, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let header = GuestDispatcherHeader {
+            object_type: 0,
+            flags: 0,
+            size_or_hand: 4,
+            inserted_or_debug_active: 0,
+            signal_state: 1,
+            wait_list_forward: 0x1000,
+            wait_list_backward: 0x1000,
+        };
+        processes
+            .write_dispatcher_header(process, GuestAddress(0x1000), header)
+            .unwrap();
+        assert_eq!(
+            processes.read_dispatcher_header(process, GuestAddress(0x1000)),
+            Ok(header)
+        );
+    }
+
+    #[test]
+    fn process_table_reads_and_writes_guest_object_headers() {
+        let processes = ProcessTable::new();
+        let process = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        processes
+            .map_memory(process, GuestAddress(0x2000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let header = GuestObjectHeader {
+            pointer_count: 1,
+            handle_count: 2,
+            object_type_pointer: 0x8200_0100,
+            flags: 0,
+            hash_index: -1,
+            padding: 0,
+        };
+        processes
+            .write_object_header(process, GuestAddress(0x2000), header)
+            .unwrap();
+        assert_eq!(
+            processes.read_object_header(process, GuestAddress(0x2000)),
+            Ok(header)
+        );
     }
 
     #[test]
