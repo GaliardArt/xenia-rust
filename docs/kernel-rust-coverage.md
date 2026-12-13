@@ -22,7 +22,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest-backed wait-any/wait-all over up to 64 dispatcher objects, including
   per-object signal-state writeback and wait-all's all-or-nothing signal consumption.
 - Per-title process table with independent guest address spaces, process
-  lifecycle, and exclusive thread-to-process ownership.
+  lifecycle, and exclusive thread-to-process ownership. Process-owned virtual
+  regions can now be allocated at a requested base or through an aligned first-fit
+  allocator, protected and unmapped by exact region base; execute permission is
+  enforced on instruction fetch. This is a region allocator foundation, not yet
+  the Xbox NT reserve/commit/decommit or page-granular virtual-memory API.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
 - Exact 0x18-byte X_KWAIT_BLOCK and 0x08-byte LIST_ENTRY codecs, including
@@ -181,7 +185,8 @@ The kernel module contains focused tests for:
 - wait-all atomic consumption;
 - waking a blocked waiter from another host thread;
 - timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback and timer-DPC processor affinity;
-- guest-thread lifecycle validation;
+- guest-thread lifecycle validation and process-owned virtual-region allocate/
+  protect/unmap behavior;
 - kernel export registration and dispatch;
 
 ## Not yet implemented
@@ -205,8 +210,9 @@ Remaining work includes:
   beyond the currently bound dispatcher, APC and DPC shims; guest import-table
   patching and automatic routing of surfaced PPC traps from the live CPU loop;
   complete call marshalling still needs typed stack arguments;
-- process/address-space objects, pool allocators, virtual memory APIs, MMIO and
-  page-granular protection;
+- NT virtual-memory syscall semantics (reserve/commit/decommit, allocation flags,
+  page-size rounding, arbitrary-range protection/query and output-pointer ABI),
+  kernel pool allocators, MMIO and page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
   title-specific services;
 - differential tests against Xenia Canary and real-title boot validation.
