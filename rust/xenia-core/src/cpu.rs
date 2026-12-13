@@ -5172,15 +5172,19 @@ mod tests {
     #[test]
     fn instruction_fetch_fault_enters_instruction_storage_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
-        memory.write_u32_be(GuestAddress(0x1000), 0x6000_0000).unwrap();
+        memory
+            .write_u32_be(GuestAddress(0x1000), 0x6000_0000)
+            .unwrap();
         let mut interpreter = PpcInterpreter::default();
         interpreter.state.pc = 0x2000;
 
         assert!(matches!(
             interpreter.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::InstructionStorage {
-                instruction_pc: 0x2000
-            }))
+            Err(PpcError::PendingException(
+                PpcException::InstructionStorage {
+                    instruction_pc: 0x2000
+                }
+            ))
         ));
         assert!(matches!(
             interpreter.enter_pending_exception(),
