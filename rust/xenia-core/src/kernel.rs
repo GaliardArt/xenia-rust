@@ -4,6 +4,7 @@
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
 use std::collections::HashMap;
 use std::fmt;
@@ -575,6 +576,7 @@ impl GuestThread {
 pub struct KernelExportDescriptor {
     pub name: String,
     pub ordinal: u16,
+    pub kind: KernelExportKind,
     pub syscall_id: u32,
     pub implemented: bool,
 }
@@ -602,6 +604,38 @@ pub struct KernelModuleRegistry {
 impl KernelModuleRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Loads the canonical Xenia Canary name/ordinal catalog. These entries
+    /// are metadata only and remain unimplemented until a Rust shim is bound.
+    pub fn register_reference_catalog(&self) -> Result<(), KernelError> {
+        self.register_module("xboxkrnl.exe")?;
+        self.register_module("xam.xex")?;
+        for export in XBOXKRNL_EXPORTS {
+            self.register_export(
+                "xboxkrnl.exe",
+                KernelExportDescriptor {
+                    name: export.name.to_owned(),
+                    ordinal: export.ordinal,
+                    kind: export.kind,
+                    syscall_id: (1 << 16) | export.ordinal as u32,
+                    implemented: false,
+                },
+            )?;
+        }
+        for export in XAM_EXPORTS {
+            self.register_export(
+                "xam.xex",
+                KernelExportDescriptor {
+                    name: export.name.to_owned(),
+                    ordinal: export.ordinal,
+                    kind: export.kind,
+                    syscall_id: (2 << 16) | export.ordinal as u32,
+                    implemented: false,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub fn register_module(&self, name: &str) -> Result<(), KernelError> {
@@ -1359,6 +1393,7 @@ mod tests {
         let export = KernelExportDescriptor {
             name: "KeSetEvent".to_owned(),
             ordinal: 0x123,
+            kind: KernelExportKind::Function,
             syscall_id: 7,
             implemented: true,
         };
@@ -1380,6 +1415,33 @@ mod tests {
         assert_eq!(
             modules.register_module("XboxKrnl.Exe"),
             Err(KernelError::DuplicateModule)
+        );
+    }
+
+    #[test]
+    fn reference_catalog_registers_all_xboxkrnl_and_xam_exports() {
+        let modules = KernelModuleRegistry::new();
+        modules.register_reference_catalog().unwrap();
+        assert_eq!(modules.module_count(), 2);
+        assert_eq!(XBOXKRNL_EXPORTS.len(), 922);
+        assert_eq!(XAM_EXPORTS.len(), 1741);
+
+        let known = XBOXKRNL_EXPORTS
+            .iter()
+            .find(|export| export.name == "KeSetEvent")
+            .unwrap();
+        let resolved = modules
+            .resolve(
+                "XBOXKRNL.EXE",
+                &KernelImportSymbol::Ordinal(known.ordinal),
+            )
+            .unwrap();
+        assert_eq!(resolved.name, "KeSetEvent");
+        assert_eq!(resolved.kind, KernelExportKind::Function);
+        assert!(!resolved.implemented);
+        assert_eq!(
+            resolved.syscall_id,
+            (1 << 16) | known.ordinal as u32
         );
     }
 
