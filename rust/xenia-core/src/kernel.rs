@@ -1404,11 +1404,20 @@ impl GuestScheduler {
 }
 
 pub type KernelCall = Arc<dyn Fn(&[u64]) -> Result<u64, NtStatus> + Send + Sync>;
+pub type ContextualKernelCall =
+    Arc<dyn Fn(KernelCallContext, &[u64]) -> Result<u64, NtStatus> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelCallContext {
+    pub process_id: u32,
+    pub thread_id: ThreadId,
+}
 
 #[derive(Default, Clone)]
 pub struct KernelExportTable {
     exports: Arc<Mutex<HashMap<String, KernelCall>>>,
     syscalls: Arc<Mutex<HashMap<u32, KernelCall>>>,
+    contextual_syscalls: Arc<Mutex<HashMap<u32, ContextualKernelCall>>>,
 }
 
 impl KernelExportTable {
@@ -1448,6 +1457,40 @@ impl KernelExportTable {
         Ok(())
     }
 
+    /// Registers a shim that requires the currently executing guest process/thread.
+    pub fn register_contextual_syscall(
+        &self,
+        syscall_id: u32,
+        call: ContextualKernelCall,
+    ) -> Result<(), KernelError> {
+        let syscalls = self.syscalls.lock().expect("kernel syscall table poisoned");
+        let mut contextual = self
+            .contextual_syscalls
+            .lock()
+            .expect("contextual kernel syscall table poisoned");
+        if syscalls.contains_key(&syscall_id) || contextual.contains_key(&syscall_id) {
+            return Err(KernelError::DuplicateSyscall);
+        }
+        contextual.insert(syscall_id, call);
+        Ok(())
+    }
+
+    /// Binds a process/thread-aware function export and marks it implemented.
+    pub fn bind_contextual_export(
+        &self,
+        registry: &KernelModuleRegistry,
+        module_name: &str,
+        symbol: &KernelImportSymbol,
+        call: ContextualKernelCall,
+    ) -> Result<KernelExportDescriptor, KernelError> {
+        let descriptor = registry.resolve(module_name, symbol)?;
+        if descriptor.kind != KernelExportKind::Function {
+            return Err(KernelError::ObjectTypeMismatch);
+        }
+        self.register_contextual_syscall(descriptor.syscall_id, call)?;
+        registry.set_implemented(module_name, symbol, true)
+    }
+
     /// Binds a function export from the canonical module registry to a Rust
     /// shim and marks that symbol as implemented.
     pub fn bind_export(
@@ -1474,6 +1517,24 @@ impl KernelExportTable {
             .cloned()
             .ok_or(STATUS_NOT_SUPPORTED)?;
         call(arguments)
+    }
+
+    pub fn dispatch_syscall_with_context(
+        &self,
+        context: KernelCallContext,
+        syscall_id: u32,
+        arguments: &[u64],
+    ) -> Result<u64, NtStatus> {
+        let call = self
+            .contextual_syscalls
+            .lock()
+            .map_err(|_| STATUS_NOT_SUPPORTED)?
+            .get(&syscall_id)
+            .cloned();
+        match call {
+            Some(call) => call(context, arguments),
+            None => self.dispatch_syscall(syscall_id, arguments),
+        }
     }
 }
 
