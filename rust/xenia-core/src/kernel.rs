@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub type Handle = u32;
@@ -27,6 +27,9 @@ pub enum KernelError {
     ObjectTypeMismatch,
     HandleSpaceExhausted,
     DuplicateExport,
+    DuplicateModule,
+    ModuleNotFound,
+    ExportNotFound,
 }
 
 impl fmt::Display for KernelError {
@@ -563,6 +566,109 @@ impl GuestThread {
     }
 }
 
+
+/// A symbol exported by an Xbox kernel module. The syscall identifier is an
+/// emulator-internal dispatch key, not a guest virtual address.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelExportDescriptor {
+    pub name: String,
+    pub ordinal: u16,
+    pub syscall_id: u32,
+    pub implemented: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KernelImportSymbol {
+    Name(String),
+    Ordinal(u16),
+}
+
+#[derive(Clone, Debug, Default)]
+struct KernelModule {
+    exports_by_name: HashMap<String, KernelExportDescriptor>,
+    names_by_ordinal: HashMap<u16, String>,
+}
+
+/// Registry for xboxkrnl.exe, xam.xex, and title-specific kernel modules.
+/// Module and export names are resolved case-insensitively, as expected by
+/// Windows-style loader naming.
+#[derive(Clone, Default)]
+pub struct KernelModuleRegistry {
+    modules: Arc<RwLock<HashMap<String, KernelModule>>>,
+}
+
+impl KernelModuleRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_module(&self, name: &str) -> Result<(), KernelError> {
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut modules = self.modules.write().expect("kernel module registry poisoned");
+        if modules.contains_key(&key) {
+            return Err(KernelError::DuplicateModule);
+        }
+        modules.insert(key, KernelModule::default());
+        Ok(())
+    }
+
+    pub fn register_export(
+        &self,
+        module_name: &str,
+        export: KernelExportDescriptor,
+    ) -> Result<(), KernelError> {
+        if export.name.trim().is_empty() {
+            return Err(KernelError::InvalidParameter);
+        }
+        let module_key = module_name.trim().to_ascii_lowercase();
+        let export_key = export.name.to_ascii_lowercase();
+        let mut modules = self.modules.write().expect("kernel module registry poisoned");
+        let module = modules.get_mut(&module_key).ok_or(KernelError::ModuleNotFound)?;
+        if module.exports_by_name.contains_key(&export_key)
+            || module.names_by_ordinal.contains_key(&export.ordinal)
+        {
+            return Err(KernelError::DuplicateExport);
+        }
+        module.names_by_ordinal.insert(export.ordinal, export_key.clone());
+        module.exports_by_name.insert(export_key, export);
+        Ok(())
+    }
+
+    pub fn resolve(
+        &self,
+        module_name: &str,
+        symbol: &KernelImportSymbol,
+    ) -> Result<KernelExportDescriptor, KernelError> {
+        let modules = self.modules.read().expect("kernel module registry poisoned");
+        let module = modules
+            .get(&module_name.trim().to_ascii_lowercase())
+            .ok_or(KernelError::ModuleNotFound)?;
+        let name = match symbol {
+            KernelImportSymbol::Name(name) => name.to_ascii_lowercase(),
+            KernelImportSymbol::Ordinal(ordinal) => module
+                .names_by_ordinal
+                .get(ordinal)
+                .cloned()
+                .ok_or(KernelError::ExportNotFound)?,
+        };
+        module
+            .exports_by_name
+            .get(&name)
+            .cloned()
+            .ok_or(KernelError::ExportNotFound)
+    }
+
+    pub fn module_count(&self) -> usize {
+        self.modules
+            .read()
+            .map(|modules| modules.len())
+            .unwrap_or_default()
+    }
+}
+
 pub type KernelCall = Arc<dyn Fn(&[u64]) -> Result<u64, NtStatus> + Send + Sync>;
 
 #[derive(Default, Clone)]
@@ -777,6 +883,44 @@ mod tests {
         thread.terminate(STATUS_SUCCESS);
         assert_eq!(thread.exit_status, Some(STATUS_SUCCESS));
         assert_eq!(thread.make_ready(), Err(KernelError::InvalidParameter));
+    }
+
+
+    #[test]
+    fn module_registry_resolves_names_and_ordinals_case_insensitively() {
+        let modules = KernelModuleRegistry::new();
+        modules.register_module("xboxkrnl.exe").unwrap();
+        let export = KernelExportDescriptor {
+            name: "KeSetEvent".to_owned(),
+            ordinal: 0x123,
+            syscall_id: 7,
+            implemented: true,
+        };
+        modules.register_export("XBOXKRNL.EXE", export.clone()).unwrap();
+        assert_eq!(
+            modules.resolve("xboxkrnl.exe", &KernelImportSymbol::Name("kesetevent".to_owned())),
+            Ok(export.clone())
+        );
+        assert_eq!(
+            modules.resolve("XBOXKRNL.EXE", &KernelImportSymbol::Ordinal(0x123)),
+            Ok(export)
+        );
+        assert_eq!(modules.module_count(), 1);
+        assert_eq!(modules.register_module("XboxKrnl.Exe"), Err(KernelError::DuplicateModule));
+    }
+
+    #[test]
+    fn module_registry_reports_missing_modules_and_exports() {
+        let modules = KernelModuleRegistry::new();
+        assert_eq!(
+            modules.resolve("xam.xex", &KernelImportSymbol::Ordinal(1)),
+            Err(KernelError::ModuleNotFound)
+        );
+        modules.register_module("xam.xex").unwrap();
+        assert_eq!(
+            modules.resolve("xam.xex", &KernelImportSymbol::Name("Missing".to_owned())),
+            Err(KernelError::ExportNotFound)
+        );
     }
 
     #[test]
