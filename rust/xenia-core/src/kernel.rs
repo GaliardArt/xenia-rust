@@ -3509,7 +3509,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let existing = processes
-                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    address,
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let list = address.0.checked_add(4).ok_or(STATUS_INVALID_PARAMETER)?;
             let dpc = GuestDpc {
@@ -3608,7 +3612,10 @@ impl KernelRuntime {
             if dpc.object_type != GuestObjectType::Dpc as u16 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if !scheduler.remove_dpc(address.0).map_err(kernel_error_status)? {
+            if !scheduler
+                .remove_dpc(address.0)
+                .map_err(kernel_error_status)?
+            {
                 return Ok(0);
             }
             dpc.selected_cpu_number = 0;
