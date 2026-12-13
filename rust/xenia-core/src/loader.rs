@@ -814,7 +814,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn xex_bootstrap_executes_guest_entrypoint_through_kernel_quantum() {
         use crate::cpu::PpcInterpreter;
@@ -836,16 +835,19 @@ mod tests {
 
         assert_eq!(
             runtime
-                .run_guest_quantum(0, &mut interpreter, 2, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 2, |_, _| { Err(STATUS_NOT_SUPPORTED) })
                 .unwrap(),
             Some((boot.main_thread_id, 2))
         );
         assert_eq!(interpreter.state.gpr[3], 42);
         assert_eq!(interpreter.state.pc, entry_point + 8);
         assert_eq!(
-            runtime.scheduler.thread(boot.main_thread_id).unwrap().context.pc,
+            runtime
+                .scheduler
+                .thread(boot.main_thread_id)
+                .unwrap()
+                .context
+                .pc,
             entry_point + 8
         );
     }
