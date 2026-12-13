@@ -4737,6 +4737,9 @@ impl KernelRuntime {
         guest_thread.set_stack_limit(thread.stack_base);
         guest_thread.set_thread_state(GuestKThreadState::Initialized);
         guest_thread.set_priority(thread.priority as u8);
+        guest_thread.set_base_priority(thread.priority as u8);
+        guest_thread.set_base_priority_copy(thread.priority as u8);
+        guest_thread.set_max_dynamic_priority(17);
         guest_thread.set_thread_id(thread.id);
         guest_thread.set_start_address(thread.start_address);
         let handle = self.objects.create_thread_object(false, None)?;
