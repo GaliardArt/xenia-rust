@@ -1281,7 +1281,10 @@ impl GuestScheduler {
             return Err(KernelError::InvalidParameter);
         }
         let queue = inner.apc_queues.entry(apc.thread_id).or_default();
-        if queue.iter().any(|queued| queued.apc_address == apc.apc_address) {
+        if queue
+            .iter()
+            .any(|queued| queued.apc_address == apc.apc_address)
+        {
             return Ok(false);
         }
         queue.push_back(apc);
@@ -1314,12 +1317,22 @@ impl GuestScheduler {
     /// guest IRQL/mode and executing the guest routines at a safe point.
     pub fn dequeue_apc(&self, thread_id: ThreadId) -> Result<Option<KernelApc>, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner.threads.get(&thread_id).ok_or(KernelError::InvalidParameter)?;
+        let thread = inner
+            .threads
+            .get(&thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
         if thread.state == GuestThreadState::Terminated {
             return Ok(None);
         }
-        let apc = inner.apc_queues.get_mut(&thread_id).and_then(VecDeque::pop_front);
-        if inner.apc_queues.get(&thread_id).is_some_and(VecDeque::is_empty) {
+        let apc = inner
+            .apc_queues
+            .get_mut(&thread_id)
+            .and_then(VecDeque::pop_front);
+        if inner
+            .apc_queues
+            .get(&thread_id)
+            .is_some_and(VecDeque::is_empty)
+        {
             inner.apc_queues.remove(&thread_id);
         }
         Ok(apc)
@@ -1336,10 +1349,7 @@ impl GuestScheduler {
     /// Inserts a DPC into the target Xenon CPU queue. Higher importance values
     /// are dequeued first; equal priorities retain FIFO order.
     pub fn insert_dpc(&self, mut dpc: KernelDpc) -> Result<bool, KernelError> {
-        if dpc.dpc_address == 0
-            || dpc.routine == 0
-            || dpc.target_cpu >= XENON_HARDWARE_THREADS
-        {
+        if dpc.dpc_address == 0 || dpc.routine == 0 || dpc.target_cpu >= XENON_HARDWARE_THREADS {
             return Err(KernelError::InvalidParameter);
         }
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
