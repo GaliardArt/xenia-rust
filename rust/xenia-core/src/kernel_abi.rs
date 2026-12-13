@@ -1523,6 +1523,22 @@ mod tests {
         thread.set_last_error(5);
         thread.set_creation_flags(1);
         thread.set_current_cpu(5);
+        assert!(thread.set_alerted(0, true));
+        assert!(thread.set_alerted(1, false));
+        thread.set_alertable(true);
+        thread.set_executing_kernel_apc(true);
+        thread.set_deferred_apc_software_interrupt_state(1);
+        thread.set_user_apc_pending(true);
+        thread.set_may_queue_apcs(true);
+        thread.set_wait_result(0xC000_0001u32 as i32);
+        thread.set_wait_irql(2);
+        thread.set_processor_mode(1);
+        thread.set_wait_next(true);
+        thread.set_wait_reason(5);
+        thread.set_wait_blocks(0x8123_9000);
+        thread.set_quantum(-6);
+        thread.set_was_preempted(true);
+        thread.set_terminated(false);
         thread.set_prcb_pointer(0x8123_4000);
         thread.set_prcb_pointer_copy(0x8123_8000);
 
@@ -1531,6 +1547,26 @@ mod tests {
         assert_eq!(&bytes[0x5C..0x60], &0x8123_4000u32.to_be_bytes());
         assert_eq!(&bytes[0x14C..0x150], &0x1234_5678u32.to_be_bytes());
         assert_eq!(bytes[GUEST_KTHREAD_CURRENT_CPU_OFFSET], 5);
+        assert_eq!(bytes[GUEST_KTHREAD_ALERTED_OFFSET], 1);
+        assert_eq!(bytes[GUEST_KTHREAD_ALERTABLE_OFFSET], 1);
+        assert_eq!(
+            &bytes[GUEST_KTHREAD_WAIT_RESULT_OFFSET..GUEST_KTHREAD_WAIT_RESULT_OFFSET + 4],
+            &0xC000_0001u32.to_be_bytes()
+        );
+        assert_eq!(bytes[GUEST_KTHREAD_WAIT_IRQL_OFFSET], 2);
+        assert_eq!(bytes[GUEST_KTHREAD_PROCESSOR_MODE_OFFSET], 1);
+        assert_eq!(bytes[GUEST_KTHREAD_WAIT_NEXT_OFFSET], 1);
+        assert_eq!(bytes[GUEST_KTHREAD_WAIT_REASON_OFFSET], 5);
+        assert_eq!(
+            &bytes[GUEST_KTHREAD_WAIT_BLOCKS_OFFSET..GUEST_KTHREAD_WAIT_BLOCKS_OFFSET + 4],
+            &0x8123_9000u32.to_be_bytes()
+        );
+        assert_eq!(
+            &bytes[GUEST_KTHREAD_QUANTUM_OFFSET..GUEST_KTHREAD_QUANTUM_OFFSET + 4],
+            &(-6i32).to_be_bytes()
+        );
+        assert_eq!(bytes[GUEST_KTHREAD_WAS_PREEMPTED_OFFSET], 1);
+        assert_eq!(bytes[GUEST_KTHREAD_TERMINATED_OFFSET], 0);
         assert_eq!(
             &bytes[GUEST_KTHREAD_PRCB_POINTER_OFFSET..GUEST_KTHREAD_PRCB_POINTER_OFFSET + 4],
             &0x8123_4000u32.to_be_bytes()
@@ -1542,6 +1578,22 @@ mod tests {
         );
         let decoded_thread = GuestKThread::decode(&bytes).unwrap();
         assert_eq!(decoded_thread.current_cpu(), 5);
+        assert_eq!(decoded_thread.alerted(0), Some(true));
+        assert_eq!(decoded_thread.alerted(1), Some(false));
+        assert!(decoded_thread.alertable());
+        assert!(decoded_thread.executing_kernel_apc());
+        assert_eq!(decoded_thread.deferred_apc_software_interrupt_state(), 1);
+        assert!(decoded_thread.user_apc_pending());
+        assert!(decoded_thread.may_queue_apcs());
+        assert_eq!(decoded_thread.wait_result(), 0xC000_0001u32 as i32);
+        assert_eq!(decoded_thread.wait_irql(), 2);
+        assert_eq!(decoded_thread.processor_mode(), 1);
+        assert!(decoded_thread.wait_next());
+        assert_eq!(decoded_thread.wait_reason(), 5);
+        assert_eq!(decoded_thread.wait_blocks(), 0x8123_9000);
+        assert_eq!(decoded_thread.quantum(), -6);
+        assert!(decoded_thread.was_preempted());
+        assert!(!decoded_thread.terminated());
         assert_eq!(decoded_thread.prcb_pointer(), 0x8123_4000);
         assert_eq!(decoded_thread.prcb_pointer_copy(), 0x8123_8000);
         assert_eq!(GuestKThread::decode(&bytes).unwrap(), thread);
