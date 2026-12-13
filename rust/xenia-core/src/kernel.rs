@@ -1469,6 +1469,33 @@ fn update_guest_irql(
     Ok(current)
 }
 
+fn update_guest_dpc_active(
+    processes: &ProcessTable,
+    kpcr_by_thread: &Mutex<HashMap<ThreadId, GuestAddress>>,
+    thread_id: ThreadId,
+    active: bool,
+) -> Result<(), NtStatus> {
+    let address = kpcr_by_thread
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .get(&thread_id)
+        .copied();
+    let Some(address) = address else {
+        return Ok(());
+    };
+    let process_id = processes
+        .thread_owner(thread_id)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let bytes = processes
+        .read_guest_bytes(process_id, address, crate::kernel_abi::GUEST_KPCR_SIZE)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let mut kpcr = GuestKpcr::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    kpcr.set_dpc_active(u32::from(active));
+    processes
+        .write_guest_bytes(process_id, address, &kpcr.encode())
+        .map_err(|_| STATUS_INVALID_PARAMETER)
+}
+
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
 /// addresses/values; this record never stores host function pointers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1499,6 +1526,7 @@ pub struct KernelDpc {
 #[derive(Clone, Debug)]
 enum GuestCallbackKind {
     Restore,
+    Dpc,
     KernelApc { process_id: u32, stack_address: u32 },
 }
 
@@ -5108,7 +5136,7 @@ impl KernelRuntime {
                 return_address: DPC_RETURN_TRAMPOLINE,
                 saved_context: interpreter.state.clone(),
                 previous_irql,
-                kind: GuestCallbackKind::Restore,
+                kind: GuestCallbackKind::Dpc,
             });
         update_guest_irql(
             &self.processes,
@@ -5119,6 +5147,20 @@ impl KernelRuntime {
             0,
         )
         .map_err(|_| KernelError::InvalidParameter)?;
+        if update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, true)
+            .is_err()
+        {
+            update_guest_irql(
+                &self.processes,
+                &self.irql_by_thread,
+                &self.kpcr_by_thread,
+                thread_id,
+                previous_irql,
+                0,
+            )
+            .map_err(|_| KernelError::InvalidParameter)?;
+            return Err(KernelError::InvalidParameter);
+        }
         interpreter.state.pc = dpc.routine;
         interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
         interpreter.state.gpr[3] = dpc.context as u64;
@@ -5129,10 +5171,9 @@ impl KernelRuntime {
         Ok(true)
     }
 
-    /// Dispatches the next queued user-mode APC as a guest PPC call.
-    /// Kernel-mode APCs remain queued until their kernel-routine stack ABI is
-    /// implemented; user normal routines run at PASSIVE_LEVEL and return via
-    /// the same context-restoring callback mechanism as DPCs.
+    /// Dispatches the next queued APC as a guest PPC call. Kernel APC kernel
+    /// routines run at APC_LEVEL and may modify normal-routine locals on the
+    /// guest stack; user normal routines then run at PASSIVE_LEVEL.
     pub fn dispatch_next_apc(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -5406,6 +5447,10 @@ impl KernelRuntime {
             0,
         )
         .map_err(KernelExecutionError::Status)?;
+        if matches!(&frame.kind, GuestCallbackKind::Dpc) {
+            update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, false)
+                .map_err(KernelExecutionError::Status)?;
+        }
         self.scheduler
             .save_interpreter_state(thread_id, interpreter)
             .map_err(KernelExecutionError::Kernel)?;
