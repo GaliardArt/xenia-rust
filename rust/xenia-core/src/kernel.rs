@@ -8649,8 +8649,16 @@ mod tests {
                 &KernelImportSymbol::Name("KeReleaseMutant".to_owned()),
             )
             .unwrap();
+        let wait = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
         assert!(initialize.implemented);
         assert!(release.implemented);
+        assert!(wait.implemented);
 
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
@@ -8758,9 +8766,47 @@ mod tests {
         .unwrap();
         assert_eq!(released_mutant.owner(), 0);
 
+        kernel.scheduler.make_ready(912).unwrap();
+        kernel.schedule_next(0).unwrap();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 912, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let acquired_mutant = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acquired_mutant.owner(), 0x9000);
+        assert!(!acquired_mutant.abandoned());
+
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 911, release.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_MUTANT_NOT_OWNED as u32 as u64);
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 912, release.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_MUTANT_NOT_OWNED as u32 as u64);
+        assert_eq!(context.gpr[3], 0);
+        let released_by_waiter = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(released_by_waiter.owner(), 0);
         assert_eq!(
             kernel.objects.signal_state(
                 guest_object_binding_at(&kernel.guest_objects, process, GuestAddress(0xA000))
