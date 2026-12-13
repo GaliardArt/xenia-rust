@@ -11356,6 +11356,28 @@ mod tests {
         assert_eq!(half_speed_clock.scale_guest_millis(5), 2);
     }
 
+
+    #[test]
+    fn timestamp_bundle_refreshes_without_guest_quanta() {
+        let kernel = KernelRuntime::new().unwrap();
+        let before = kernel
+            .processes
+            .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let after = kernel
+            .processes
+            .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
+            .unwrap();
+
+        let before_interrupt = u64::from_be_bytes(before[0..8].try_into().unwrap());
+        let after_interrupt = u64::from_be_bytes(after[0..8].try_into().unwrap());
+        let before_system = u64::from_be_bytes(before[8..16].try_into().unwrap());
+        let after_system = u64::from_be_bytes(after[8..16].try_into().unwrap());
+        assert!(after_interrupt > before_interrupt);
+        assert!(after_system > before_system);
+    }
+
     #[test]
     fn kernel_clock_uses_configured_guest_tick_frequency_for_all_tick_queries() {
         assert_eq!(
