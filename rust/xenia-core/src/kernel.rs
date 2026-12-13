@@ -2607,6 +2607,81 @@ fn guest_kernel_apcs_enabled(
     Ok(guest_thread.apc_disable_count() >= 0)
 }
 
+fn apply_guest_wait_priority_boost(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    scheduler: &GuestScheduler,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+    handles: &[Handle],
+    wait_all: bool,
+    result: WaitResult,
+) -> Result<(), NtStatus> {
+    if !matches!(
+        result,
+        WaitResult::Signaled(_) | WaitResult::UserApc | WaitResult::KernelApc
+    ) {
+        return Ok(());
+    }
+    let increment = if wait_all || !matches!(result, WaitResult::Signaled(_)) {
+        handles
+            .iter()
+            .filter_map(|handle| objects.event_priority_increment(*handle).ok())
+            .max()
+            .unwrap_or(0)
+    } else if let WaitResult::Signaled(index) = result {
+        handles
+            .get(index)
+            .and_then(|handle| objects.event_priority_increment(*handle).ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if increment == 0 {
+        return Ok(());
+    }
+    let address = bindings
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .values()
+        .find(|binding| {
+            binding.process_id == process_id && binding.thread_id == Some(thread_id)
+        })
+        .map(|binding| binding.address);
+    let Some(address) = address else {
+        return Ok(());
+    };
+    let bytes = processes
+        .read_guest_bytes(process_id, address, GUEST_KTHREAD_SIZE)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let guest_thread = GuestKThread::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    if guest_thread.priority_decrement() != 0 || guest_thread.boost_disabled() != 0 {
+        return Ok(());
+    }
+    let current = guest_thread.priority();
+    let base = if guest_thread.base_priority() == 0 {
+        current
+    } else {
+        guest_thread.base_priority()
+    };
+    let cap = if guest_thread.max_dynamic_priority() == 0 {
+        17
+    } else {
+        guest_thread.max_dynamic_priority()
+    };
+    let boosted = base.saturating_add(increment).min(cap);
+    if boosted <= current {
+        return Ok(());
+    }
+    scheduler
+        .set_priority(thread_id, boosted as i8)
+        .map_err(kernel_error_status)?;
+    sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
+        .map_err(kernel_error_status)?;
+    Ok(())
+}
+
 fn wait_guest_objects_at(
     context: GuestWaitContext<'_>,
     addresses: &[GuestAddress],
@@ -2678,6 +2753,18 @@ fn wait_guest_objects_at(
                 None
             }
         });
+    let result = wait_result.map_err(kernel_error_status)?;
+    apply_guest_wait_priority_boost(
+        objects,
+        processes,
+        scheduler,
+        bindings,
+        process_id,
+        thread_id,
+        &handles,
+        wait_all,
+        result,
+    )?;
     if scheduled_thread {
         scheduler
             .wake_thread(thread_id)
@@ -2685,7 +2772,6 @@ fn wait_guest_objects_at(
         sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
             .map_err(kernel_error_status)?;
     }
-    let result = wait_result.map_err(kernel_error_status)?;
     if matches!(result, WaitResult::Signaled(_) | WaitResult::Abandoned(_)) {
         for (handle, binding) in guest_objects {
             let mut header = processes
