@@ -3708,6 +3708,9 @@ impl KernelClock {
     }
 
     fn scale_guest_millis(&self, milliseconds: u32) -> u32 {
+        if milliseconds == 0 || milliseconds == u32::MAX {
+            return milliseconds;
+        }
         ((milliseconds as u128).saturating_mul(self.time_scale_numerator as u128)
             / self.time_scale_denominator as u128)
             .min(u32::MAX as u128) as u32
@@ -3724,9 +3727,15 @@ impl KernelClock {
     }
 
     fn system_time_100ns(&self) -> u64 {
-        self.system_time_base_100ns.saturating_add(
-            (self.boot_instant.elapsed().as_nanos() / 100).min(u64::MAX as u128) as u64,
-        )
+        let elapsed_100ns = self
+            .boot_instant
+            .elapsed()
+            .as_nanos()
+            .saturating_mul(self.time_scale_numerator as u128)
+            / self.time_scale_denominator as u128
+            / 100;
+        self.system_time_base_100ns
+            .saturating_add(elapsed_100ns.min(u64::MAX as u128) as u64)
     }
 }
 
@@ -11193,6 +11202,9 @@ mod tests {
         }));
         assert_eq!(clock.scale_guest_millis(5), 10);
         assert_eq!(clock.scale_guest_millis(u32::MAX), u32::MAX);
+        let half_speed_clock = KernelClock::new(1_000_000_000, 1, 2).unwrap();
+        assert_eq!(half_speed_clock.scale_guest_millis(u32::MAX), u32::MAX);
+        assert_eq!(half_speed_clock.scale_guest_millis(5), 2);
     }
 
     #[test]
