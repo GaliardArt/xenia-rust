@@ -139,7 +139,12 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc, plus basic
   NtAllocateVirtualMemory/NtFreeVirtualMemory support for zero-filled, process-
   private reserve+commit regions and whole-region release, plus whole-region
-  NtProtectVirtualMemory and NtQueryVirtualMemory. These memory shims marshal
+  NtProtectVirtualMemory and NtQueryVirtualMemory, and shared kernel-pool
+  ExAllocatePool/ExAllocatePoolWithTag/ExAllocatePoolTypeWithTag/ExFreePool/
+  ExQueryPoolBlockSize. Pool allocations are 16-byte aligned, zero-filled,
+  visible in every process address space and released by exact base address;
+  classic pool types 0-6 are accepted while session/special pool variants remain
+  unsupported. These memory shims marshal
   guest pointers, page-round requests, preserve original allocation protection
   separately from current protection, and roll back failed allocation/protection
   writeback. Reserve-only, commit-only, decommit, partial-range protection and pool
@@ -231,7 +236,8 @@ Remaining work includes:
   integration of typed stack arguments;
 - complete NT virtual-memory syscall semantics (reserve-only/commit-only/decommit,
   the full allocation-flag set, arbitrary-range protection/query and pool behavior),
-  kernel pool allocators, MMIO and page-granular protection;
+  kernel pool allocators beyond the current shared classic-pool subset, MMIO and
+  page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
   title-specific services;
 - differential tests against Xenia Canary and real-title boot validation.
