@@ -5815,6 +5815,40 @@ impl KernelRuntime {
         Ok(())
     }
 
+    fn clear_thread_from_kpcr(
+        &self,
+        process_id: u32,
+        thread_address: GuestAddress,
+        kpcr_address: GuestAddress,
+    ) -> Result<(), KernelError> {
+        let bytes = self.processes.read_guest_bytes(
+            process_id,
+            kpcr_address,
+            crate::kernel_abi::GUEST_KPCR_SIZE,
+        )?;
+        let mut kpcr = GuestKpcr::decode(&bytes)?;
+        if kpcr.current_thread() != thread_address.0 {
+            return Ok(());
+        }
+        kpcr.set_current_thread(0);
+        kpcr.set_current_irql(0);
+        kpcr.set_dpc_active(0);
+        let prcb_address = kpcr.prcb_pointer();
+        let prcb_bytes = self.processes.read_guest_bytes(
+            process_id,
+            GuestAddress(prcb_address),
+            crate::kernel_abi::GUEST_KPRCB_SIZE,
+        )?;
+        let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)?;
+        prcb.set_current_thread(0);
+        prcb.set_dpc_active(0);
+        self.processes
+            .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
+        self.processes
+            .write_guest_bytes(process_id, GuestAddress(prcb_address), &prcb.encode())?;
+        Ok(())
+    }
+
     fn sync_guest_kpcr_state(
         &self,
         thread_id: ThreadId,
@@ -5839,15 +5873,23 @@ impl KernelRuntime {
         let Some(thread_address) = thread_address else {
             return Ok(());
         };
+        let previous_kpcr = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied();
         let processor_kpcr = self
             .kpcr_by_processor
             .lock()
             .expect("guest processor KPCR table poisoned")
             .get(&(process_id, hardware_thread))
             .copied();
+        if let Some(previous_kpcr) = previous_kpcr.filter(|address| Some(*address) != processor_kpcr) {
+            self.clear_thread_from_kpcr(process_id, thread_address, previous_kpcr)?;
+        }
         if let Some(kpcr_address) = processor_kpcr {
-            self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)
-                .map_err(|error| error)?;
+            self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)?;
         } else {
             self.allocate_and_attach_thread_kpcr(process_id, thread_id, thread_address)?;
         }
