@@ -32,6 +32,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
   now initializes this image; ready/running/waiting/suspended transitions and thread
   termination update its guest-visible state, priority, suspend count, and exit status.
+- Full PPC register snapshots are now stored per guest thread. Thread creation seeds
+  PC from the entry point, r1 from the 16-byte-aligned stack top, and r3 from the start
+  context; scheduler APIs save/restore GPR, FPR, VMX, LR/CTR/XER/CR and machine state
+  across schedule, yield and preemption handoffs. Wiring these snapshots into the live
+  CPU execution loop and exception-return path remains outstanding.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
