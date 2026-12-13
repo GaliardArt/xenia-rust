@@ -35,7 +35,13 @@ Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
   does not imply that an API has a working shim.
 - Function exports can now be bound to Rust shims by catalog symbol and resolved
   syscall ID; successful binding updates the descriptor's implementation state.
-- The guest import-table patcher and PPC exception/syscall bridge are still pending.
+- The PPC interpreter surfaces LEV=0 system calls and LEV=2 import traps, and the
+  Rust runtime provides a register-window dispatch bridge plus thread-aware syscall
+  dispatch. Automatic live CPU-loop trap routing and guest import-table patching
+  remain pending.
+- Native Rust shims are bound for dispatcher objects, timing, TLS, thread priority/
+  affinity, APC initialization/queue/removal, and DPC initialization/queue/removal.
+  Catalog entries outside the bound set remain explicitly unimplemented.
 
 ## Compatibility boundary
 
