@@ -22,6 +22,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   exact 0x10-byte layouts and unknown object-type preservation.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
+- A composed KernelRuntime that coordinates module exports, syscall dispatch,
+  processes, thread ownership and the Xenon scheduler; thread/process termination
+  is propagated across those subsystems.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
@@ -49,7 +52,7 @@ The kernel module contains focused tests for:
 
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
-- actual guest PPC thread creation and context switching, preemptive scheduling,
+- guest PPC context allocation and switching, hardware exception entry, and preemptive scheduling,
   APC delivery, TLS and per-thread KPCR/KPRCB state; process creation still
   needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
