@@ -696,19 +696,23 @@ impl ObjectTable {
             if interrupted() {
                 return Ok(WaitResult::UserApc);
             }
-            let remaining = match deadline {
-                Some(end) => match end.checked_duration_since(Instant::now()) {
-                    Some(value) if !value.is_zero() => value,
-                    _ => return Ok(WaitResult::Timeout),
-                },
-                None => return Ok(WaitResult::Timeout),
-            };
-            let (guard, result) = changed
-                .wait_timeout(table_guard, remaining)
-                .expect("kernel wait poisoned");
-            table_guard = guard;
-            if result.timed_out() {
+            let remaining = deadline.and_then(|end| end.checked_duration_since(Instant::now()));
+            if deadline.is_some() && remaining.is_none_or(Duration::is_zero) {
                 return Ok(WaitResult::Timeout);
+            }
+            match remaining {
+                Some(duration) => {
+                    let (guard, result) = changed
+                        .wait_timeout(table_guard, duration)
+                        .expect("kernel wait poisoned");
+                    table_guard = guard;
+                    if result.timed_out() {
+                        return Ok(WaitResult::Timeout);
+                    }
+                }
+                None => {
+                    table_guard = changed.wait(table_guard).expect("kernel wait poisoned");
+                }
             }
         }
     }
@@ -2935,7 +2939,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let wait_multiple: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 7 || arguments[0] == 0 || arguments[0] > 64 {
+            if arguments.len() < 8 || arguments[0] == 0 || arguments[0] > 64 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let count = arguments[0] as usize;
