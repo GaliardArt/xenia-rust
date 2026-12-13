@@ -8437,6 +8437,109 @@ mod tests {
     }
 
     #[test]
+    fn terminating_guest_mutant_owner_marks_abi_abandoned_and_transfers_on_wait() {
+        let kernel = KernelRuntime::new().unwrap();
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeMutant".to_owned()),
+            )
+            .unwrap();
+        let wait = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(process, GuestAddress(0x8000), scheduler_thread(915, 8, 0x1))
+            .unwrap();
+        kernel
+            .create_thread_at(process, GuestAddress(0x9000), scheduler_thread(916, 8, 0x2))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        kernel.terminate_thread(915, STATUS_SUCCESS).unwrap();
+
+        let abandoned = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(abandoned.owner(), 0);
+        assert!(abandoned.abandoned());
+        assert_eq!(abandoned.dispatcher_header().unwrap().signal_state, 1);
+
+        assert_eq!(kernel.schedule_next(1).unwrap(), Some(916));
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, wait.syscall_id);
+        assert_eq!(
+            context.gpr[3],
+            STATUS_ABANDONED_WAIT_0 as u32 as u64
+        );
+        let acquired = GuestKMutant::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_KMUTANT_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acquired.owner(), 0x9000);
+        assert!(!acquired.abandoned());
+        assert_eq!(acquired.dispatcher_header().unwrap().signal_state, 0);
+    }
+
+    #[test]
     fn kernel_runtime_initializes_sets_and_cancels_guest_timers() {
         let kernel = KernelRuntime::new().unwrap();
         let initialize = kernel
