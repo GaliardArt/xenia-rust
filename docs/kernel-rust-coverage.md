@@ -18,6 +18,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   selection, affinity, preemption/yield, suspend/resume and termination.
 - Per-title process table with independent guest address spaces, process
   lifecycle, and exclusive thread-to-process ownership.
+- Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
+  exact 0x10-byte layouts and unknown object-type preservation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Kernel module registry with case-insensitive module/export lookup and both
@@ -50,7 +52,7 @@ Remaining work includes:
   needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, alertable waits, wait reasons/modes,
   abandoned-object status, IRQL and spin-lock behavior;
-- guest-memory-backed object headers and ABI layouts;
+- remaining guest-memory-backed object bodies, wait-list manipulation and ABI layouts;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
   stubs, guest import-table patching and guest-to-host call marshalling;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
