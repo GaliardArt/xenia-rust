@@ -9127,13 +9127,7 @@ mod tests {
             .create_thread_at(process, GuestAddress(0x8000), scheduler_thread(917, 8, 1))
             .unwrap();
         assert_eq!(
-            call_export(
-                &kernel,
-                process,
-                917,
-                "KeInitializeEvent",
-                &[0xA000, 0, 1],
-            ),
+            call_export(&kernel, process, 917, "KeInitializeEvent", &[0xA000, 0, 1]),
             STATUS_SUCCESS as u32 as u64
         );
         assert_eq!(kernel.schedule_next(0).unwrap(), Some(917));
