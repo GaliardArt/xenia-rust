@@ -8873,6 +8873,36 @@ mod tests {
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, wait.syscall_id);
         assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
         assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
+
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(906));
+        context.gpr[3] = 0x8000;
+        context.gpr[4] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, disable_boost.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        let mut guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        guest_thread.set_priority_decrement(1);
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0x8000), &guest_thread.encode())
+            .unwrap();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 6;
+        context.gpr[5] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, boost_event.syscall_id);
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
     }
 
     #[test]
