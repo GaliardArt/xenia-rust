@@ -3703,7 +3703,7 @@ impl KernelRuntime {
             } else {
                 8
             };
-            let thread = match GuestThread::new(
+            let mut thread = match GuestThread::new(
                 thread_id,
                 stack_base.0,
                 stack_size,
@@ -3719,6 +3719,10 @@ impl KernelRuntime {
                     return Err(kernel_error_status(error));
                 }
             };
+            if flags & CREATE_SUSPENDED != 0 {
+                thread.state = GuestThreadState::Suspended;
+                thread.suspend_count = 1;
+            }
             let mut guest_thread = GuestKThread::default();
             guest_thread.set_dispatcher_header(
                 initialized_dispatcher_header(
@@ -3730,7 +3734,12 @@ impl KernelRuntime {
             );
             guest_thread.set_stack_base(stack_base.0 + stack_size);
             guest_thread.set_stack_limit(stack_base.0);
-            guest_thread.set_thread_state(GuestKThreadState::Initialized);
+            guest_thread.set_thread_state(if flags & CREATE_SUSPENDED != 0 {
+                GuestKThreadState::Waiting
+            } else {
+                GuestKThreadState::Initialized
+            });
+            guest_thread.set_suspend_count(u8::from(flags & CREATE_SUSPENDED != 0));
             guest_thread.set_priority(priority as u8);
             guest_thread.set_base_priority(priority as u8);
             guest_thread.set_base_priority_copy(priority as u8);
@@ -3781,9 +3790,9 @@ impl KernelRuntime {
                 scheduler
                     .make_ready(thread_id)
                     .map_err(kernel_error_status)?;
-                sync_guest_thread_state_for(&processes, &scheduler, &guest_objects, thread_id)
-                    .map_err(kernel_error_status)?;
             }
+            sync_guest_thread_state_for(&processes, &scheduler, &guest_objects, thread_id)
+                .map_err(kernel_error_status)?;
             let returned_handle = if flags & RETURN_KTHREAD_PTR != 0 {
                 kthread_address.0
             } else {
