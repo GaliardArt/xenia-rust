@@ -1570,9 +1570,7 @@ fn update_guest_event_at(
     set: bool,
 ) -> Result<bool, NtStatus> {
     let (handle, binding) = {
-        let bindings = bindings
-            .lock()
-            .map_err(|_| STATUS_NOT_SUPPORTED)?;
+        let bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
         let mut matches = bindings
             .iter()
             .filter(|(_, binding)| binding.process_id == process_id && binding.address == address);
@@ -1639,10 +1637,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let set_event: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = arguments
-                .first()
-                .copied()
-                .ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            let address = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             update_guest_event_at(
                 &objects,
                 &processes,
@@ -1664,10 +1659,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let reset_event: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = arguments
-                .first()
-                .copied()
-                .ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            let address = arguments.first().copied().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             update_guest_event_at(
                 &objects,
                 &processes,
@@ -3559,7 +3551,9 @@ mod tests {
         assert!(set_event.implemented);
         assert!(reset_event.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -3605,7 +3599,9 @@ mod tests {
     #[test]
     fn kernel_runtime_rejects_contextual_event_shims_from_another_process() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         let other_process = kernel
             .create_process(0xBEEF, 0x8300_0000, 0x8300_1000)
             .unwrap();
