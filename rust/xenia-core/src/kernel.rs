@@ -1784,6 +1784,7 @@ impl KernelRuntime {
             .write_dispatcher_header(binding.process_id, binding.address, header)?;
         let scheduled_thread = self.scheduler.thread(thread_id).is_some();
         if scheduled_thread {
+            self.preflight_guest_thread_state(thread_id)?;
             self.scheduler.wait_thread(thread_id)?;
             self.sync_guest_thread_state(thread_id)?;
         }
