@@ -7382,3 +7382,215 @@ mod apc_dpc_queue_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod guest_apc_dpc_export_tests {
+    use super::*;
+
+    fn runtime_with_thread() -> (KernelRuntime, u32, ThreadId) {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x9000),
+                crate::kernel_abi::GUEST_APC_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA000),
+                crate::kernel_abi::GUEST_DPC_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread_id = 91;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x8000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
+                    .unwrap(),
+            )
+            .unwrap();
+        (kernel, process_id, thread_id)
+    }
+
+    fn call_export(
+        kernel: &KernelRuntime,
+        process_id: u32,
+        thread_id: ThreadId,
+        name: &str,
+        arguments: &[u64],
+    ) -> u64 {
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+            )
+            .unwrap();
+        kernel
+            .exports
+            .dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                descriptor.syscall_id,
+                arguments,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn guest_apc_exports_initialize_insert_and_remove_guest_memory_state() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0x8100, 0, 0x8200, 1, 0x8300],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let initialized = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initialized.object_type, GuestObjectType::Apc as u16);
+        assert_eq!(initialized.thread, 0x8000);
+        assert_eq!(initialized.kernel_routine, 0x8100);
+        assert_eq!(initialized.normal_routine, 0x8200);
+        assert_eq!(initialized.normal_context, 0x8300);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x1122, 0x3344, 0],
+            ),
+            1
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+        let queued = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(queued.enqueued, 1);
+        assert_eq!(queued.argument1, 0x1122);
+        assert_eq!(queued.argument2, 0x3344);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeRemoveQueueApc",
+                &[0x9000],
+            ),
+            1
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(0));
+        let removed = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x9000), crate::kernel_abi::GUEST_APC_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed.enqueued, 0);
+    }
+
+    #[test]
+    fn guest_dpc_exports_initialize_insert_and_remove_guest_memory_state() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeDpc",
+                &[0xA000, 0x8400, 0x8500],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        let initialized = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0xA000), crate::kernel_abi::GUEST_DPC_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initialized.object_type, GuestObjectType::Dpc as u16);
+        assert_eq!(initialized.routine, 0x8400);
+        assert_eq!(initialized.context, 0x8500);
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueDpc",
+                &[0xA000, 0x1122, 0x3344],
+            ),
+            1
+        );
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(1));
+        let queued = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0xA000), crate::kernel_abi::GUEST_DPC_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(queued.selected_cpu_number, 0);
+        assert_eq!(queued.argument1, 0x1122);
+        assert_eq!(queued.argument2, 0x3344);
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueDpc",
+                &[0xA000, 0x5566, 0x7788],
+            ),
+            0
+        );
+
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeRemoveQueueDpc",
+                &[0xA000],
+            ),
+            1
+        );
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+    }
+}
