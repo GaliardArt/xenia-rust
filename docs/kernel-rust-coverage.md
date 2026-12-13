@@ -115,8 +115,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   not aborted by user APCs. KeSetEventBoostPriority signals without a priority
   boost. Abandoned mutants are acquired with STATUS_ABANDONED_WAIT_0 plus the
   selected object index, and guest dispatcher state is synchronized after acquisition.
-  STATUS_ALERTED/thread-termination interruption, kernel-APC continuation inside
-  waits and timer DPC callbacks remain unsupported.
+  STATUS_ALERTED/thread-termination interruption and kernel-APC continuation inside
+  waits remain unsupported. Guest timer expirations now enqueue their associated
+  DPCs at PPC instruction boundaries, preserving the timer address as argument 1
+  and dispatching the callback through the guest DPC trampoline.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
