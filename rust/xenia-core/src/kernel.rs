@@ -9573,11 +9573,7 @@ mod guest_apc_dpc_export_tests {
         guest_dpc.desired_cpu_number = 2;
         kernel
             .processes
-            .write_guest_bytes(
-                process_id,
-                GuestAddress(0xA000),
-                &guest_dpc.encode(),
-            )
+            .write_guest_bytes(process_id, GuestAddress(0xA000), &guest_dpc.encode())
             .unwrap();
         assert_eq!(
             call_export(
