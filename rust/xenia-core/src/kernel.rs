@@ -3810,10 +3810,7 @@ struct KernelClockWorker {
 }
 
 impl KernelClockWorker {
-    fn spawn(
-        processes: ProcessTable,
-        clock: Arc<KernelClock>,
-    ) -> Result<Arc<Self>, KernelError> {
+    fn spawn(processes: ProcessTable, clock: Arc<KernelClock>) -> Result<Arc<Self>, KernelError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
@@ -3835,11 +3832,7 @@ impl KernelClockWorker {
 impl Drop for KernelClockWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let thread = self
-            .thread
-            .lock()
-            .ok()
-            .and_then(|mut handle| handle.take());
+        let thread = self.thread.lock().ok().and_then(|mut handle| handle.take());
         if let Some(thread) = thread {
             let _ = thread.join();
         }
