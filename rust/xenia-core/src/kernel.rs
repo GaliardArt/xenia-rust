@@ -653,7 +653,7 @@ pub struct GuestThread {
     pub priority: i8,
     pub affinity_mask: u32,
     pub active_cpu: u8,
-    pub suspend_count: u32,
+    pub suspend_count: u8,
     pub stack_base: u32,
     pub stack_size: u32,
     pub start_address: u32,
@@ -1371,7 +1371,7 @@ impl GuestScheduler {
         Ok(())
     }
 
-    pub fn suspend_thread(&self, id: ThreadId) -> Result<u32, KernelError> {
+    pub fn suspend_thread(&self, id: ThreadId) -> Result<u8, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
@@ -1394,7 +1394,7 @@ impl GuestScheduler {
         Ok(previous)
     }
 
-    pub fn resume_thread(&self, id: ThreadId) -> Result<u32, KernelError> {
+    pub fn resume_thread(&self, id: ThreadId) -> Result<u8, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
@@ -3746,13 +3746,13 @@ impl KernelRuntime {
         self.sync_guest_thread_state(thread_id)
     }
 
-    pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<u32, KernelError> {
+    pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<u8, KernelError> {
         let previous = self.scheduler.suspend_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)?;
         Ok(previous)
     }
 
-    pub fn resume_thread(&self, thread_id: ThreadId) -> Result<u32, KernelError> {
+    pub fn resume_thread(&self, thread_id: ThreadId) -> Result<u8, KernelError> {
         let previous = self.scheduler.resume_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)?;
         Ok(previous)
