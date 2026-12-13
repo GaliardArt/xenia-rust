@@ -9692,7 +9692,11 @@ mod guest_apc_dpc_export_tests {
         );
         kernel
             .processes
-            .write_guest_bytes(process_id, GuestAddress(0xC100), &(-10_000i64).to_be_bytes())
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xC100),
+                &(-10_000i64).to_be_bytes(),
+            )
             .unwrap();
         assert_eq!(
             call_export(
