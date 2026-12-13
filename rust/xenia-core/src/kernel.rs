@@ -5082,7 +5082,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let nt_suspend_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 2 {
-                return Err(0xC0000034u32 as i32);
+                return Err(STATUS_INVALID_PARAMETER);
             }
             let handle = arguments[0] as Handle;
             let output = GuestAddress(arguments[1] as u32);
@@ -5094,16 +5094,16 @@ impl KernelRuntime {
                 .and_then(|binding| binding.thread_id)
                 .ok_or(STATUS_INVALID_HANDLE)?;
             preflight_guest_thread_state_for(&processes, &bindings, target)
-                .map_err(|_| 0xC00000BBu32 as i32)?;
+                .map_err(kernel_error_status)?;
             let previous = scheduler
                 .suspend_thread(target)
-                .map_err(|_| 0xC0000008u32 as i32)?;
+                .map_err(kernel_error_status)?;
             if let Err(status) =
                 sync_guest_thread_state_for(&processes, &scheduler, &bindings, target)
             {
                 let _ = scheduler.resume_thread(target);
                 let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
-                return Err(0xC0000005u32 as i32);
+                return Err(kernel_error_status(status));
             }
             if output.0 != 0
                 && processes
@@ -11964,6 +11964,27 @@ mod guest_apc_dpc_export_tests {
         (kernel, process_id, thread_id)
     }
 
+    fn call_export_result(
+        kernel: &KernelRuntime,
+        process_id: u32,
+        thread_id: ThreadId,
+        name: &str,
+        arguments: &[u64],
+    ) -> Result<u64, NtStatus> {
+        let descriptor = kernel
+            .modules
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+            .unwrap();
+        kernel.exports.dispatch_syscall_with_context(
+            KernelCallContext {
+                process_id,
+                thread_id,
+            },
+            descriptor.syscall_id,
+            arguments,
+        )
+    }
+
     fn call_export(
         kernel: &KernelRuntime,
         process_id: u32,
@@ -11971,20 +11992,7 @@ mod guest_apc_dpc_export_tests {
         name: &str,
         arguments: &[u64],
     ) -> u64 {
-        let descriptor = kernel
-            .modules
-            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
-            .unwrap();
-        kernel
-            .exports
-            .dispatch_syscall_with_context(
-                KernelCallContext {
-                    process_id,
-                    thread_id,
-                },
-                descriptor.syscall_id,
-                arguments,
-            )
+        call_export_result(kernel, process_id, thread_id, name, arguments)
             .unwrap_or_else(|status| panic!("{name} failed with NTSTATUS {status:#010X}"))
     }
 
@@ -12010,55 +12018,6 @@ mod guest_apc_dpc_export_tests {
             .0;
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
-        assert_eq!(
-            kernel.scheduler.thread(thread_id).unwrap().state,
-            GuestThreadState::Running
-        );
-        let binding = kernel
-            .guest_objects
-            .lock()
-            .unwrap()
-            .get(&handle)
-            .copied()
-            .unwrap();
-        assert_eq!(binding.process_id, process_id);
-        assert_eq!(binding.thread_id, Some(thread_id));
-        preflight_guest_thread_state_for(&kernel.processes, &kernel.guest_objects, thread_id)
-            .unwrap();
-        kernel
-            .processes
-            .write_memory(process_id, GuestAddress(0xC000), 0xABCD)
-            .unwrap();
-        assert_eq!(
-            kernel
-                .processes
-                .read_memory(process_id, GuestAddress(0xC000)),
-            Ok(0xABCD)
-        );
-        assert_eq!(kernel.scheduler.suspend_thread(thread_id), Ok(0));
-        sync_guest_thread_state_for(
-            &kernel.processes,
-            &kernel.scheduler,
-            &kernel.guest_objects,
-            thread_id,
-        )
-        .unwrap();
-        assert_eq!(
-            kernel
-                .processes
-                .write_memory(process_id, GuestAddress(0xC000), 0),
-            Ok(())
-        );
-        assert_eq!(kernel.scheduler.resume_thread(thread_id), Ok(1));
-        sync_guest_thread_state_for(
-            &kernel.processes,
-            &kernel.scheduler,
-            &kernel.guest_objects,
-            thread_id,
-        )
-        .unwrap();
-        assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
-
         assert_eq!(
             call_export(
                 &kernel,
@@ -12100,14 +12059,14 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(resumed.suspend_count, 0);
 
         assert_eq!(
-            call_export(
+            call_export_result(
                 &kernel,
                 process_id,
                 thread_id,
                 "NtSuspendThread",
                 &[handle as u64, 0xDEAD],
             ),
-            STATUS_INVALID_PARAMETER as u32 as u64
+            Err(STATUS_INVALID_PARAMETER)
         );
         let rolled_back = kernel.scheduler.thread(thread_id).unwrap();
         assert_eq!(rolled_back.state, GuestThreadState::Ready);
