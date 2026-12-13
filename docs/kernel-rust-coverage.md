@@ -84,8 +84,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   LR/CTR/XER/CR, machine state and pending exceptions across handoffs.
 - KernelRuntime::run_next_guest_quantum selects a ready thread for a Xenon
   hardware thread, restores its complete PPC context, executes a bounded instruction
-  budget through step_guest_thread, saves the context and yields the thread. The
-  caller supplies the per-thread guest-memory view and syscall resolver; the outer
+  budget through step_guest_thread, saves the context and yields the thread.
+  KernelRuntime::run_guest_quantum now supplies a permission-checked memory view
+  from the owning process address space, including execute-permission enforcement
+  for instruction fetch; callers supply only the syscall/import resolver. The outer
   CPU loop still owns invoking quanta and handling hardware exception entry/return.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
@@ -155,6 +157,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Thread-safe object/export tables that are independent of the host OS.
 - PPC call-argument reader tests verify the Xenon stack offset, 32/64-bit
   big-endian argument widths, register truncation and unmapped-stack rejection;
+- integrated process-owned quantum tests verify execute-permission-aware fetch,
+  PPC state restore/save, instruction-budget accounting and scheduler yield;
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
   rejection, dequeue/removal and guest-memory field writeback. Additional tests
   cover automatic callback delivery, IRQL/nesting behavior, callback cleanup on
