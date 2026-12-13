@@ -15903,6 +15903,70 @@ mod guest_apc_dpc_export_tests {
         }
     }
 
+
+    #[test]
+    fn guest_data_load_and_store_faults_route_to_data_storage_vector() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0x1000),
+                &0x8064_0000_u32.to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0x1100),
+                &0x9064_0000_u32.to_be_bytes(),
+            )
+            .unwrap();
+
+        let mut load_thread =
+            GuestThread::new(0xA20, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
+        load_thread.context.gpr[4] = 0xDEAD_BEEF;
+        kernel.create_thread(process, load_thread).unwrap();
+        kernel.scheduler.make_ready(0xA20).unwrap();
+
+        let mut store_thread =
+            GuestThread::new(0xA21, 0x35000, 0x4000, 0x1100, 0, 8, 2).unwrap();
+        store_thread.context.gpr[4] = 0xCAFE_BABE;
+        kernel.create_thread(process, store_thread).unwrap();
+        kernel.scheduler.make_ready(0xA21).unwrap();
+
+        let mut load_cpu = PpcInterpreter::default();
+        kernel
+            .run_guest_quantum(0, &mut load_cpu, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+        assert_eq!(load_cpu.state.pc, crate::cpu::PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(load_cpu.state.srr0, 0x1000);
+        assert_eq!(load_cpu.state.dar, 0xDEAD_BEEF);
+        assert_eq!(load_cpu.state.dsisr, 0);
+
+        let mut store_cpu = PpcInterpreter::default();
+        kernel
+            .run_guest_quantum(1, &mut store_cpu, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+        assert_eq!(store_cpu.state.pc, crate::cpu::PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(store_cpu.state.srr0, 0x1100);
+        assert_eq!(store_cpu.state.dar, 0xCAFE_BABE);
+        assert_eq!(store_cpu.state.dsisr, crate::cpu::PPC_DSISR_STORE);
+    }
+
     #[test]
     fn integrated_quantum_routes_fp_unavailable_exception_to_guest_vector() {
         let kernel = KernelRuntime::new().unwrap();
