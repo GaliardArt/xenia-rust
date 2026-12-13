@@ -1870,6 +1870,37 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeResetEvent".to_owned()),
             reset_event,
         )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let bindings = self.guest_objects.clone();
+        let wait_single: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 5 || arguments[2] > 1 || arguments[3] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let address = arguments[0] as u32;
+            let timeout = nt_timeout_from_guest(&processes, context.process_id, arguments[4] as u32)?;
+            match wait_guest_object_at(
+                &objects,
+                &processes,
+                &scheduler,
+                &bindings,
+                context.process_id,
+                context.thread_id,
+                GuestAddress(address),
+                timeout,
+            )? {
+                WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
+                WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            wait_single,
+        )?;
         Ok(())
     }
 
@@ -3723,6 +3754,85 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_binds_ke_wait_for_single_object_with_guest_timeout_and_state_sync() {
+        let kernel = KernelRuntime::new().unwrap();
+        let wait_single = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
+        assert!(wait_single.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA100),
+                &0_i64.to_be_bytes(),
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(908, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+        let event = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0xA100;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 908, wait_single.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_TIMEOUT as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(908).unwrap().state,
+            GuestThreadState::Ready
+        );
+
+        kernel.set_guest_event(event).unwrap();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 908, wait_single.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(kernel.objects.signal_state(event), Ok(0));
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            0
+        );
     }
 
     #[test]
