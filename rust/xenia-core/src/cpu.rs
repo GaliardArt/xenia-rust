@@ -1382,7 +1382,8 @@ impl PpcInterpreter {
             return Err(PpcError::PendingException(exception));
         }
         if let Some(
-            exception @ (PpcException::FloatingPointUnavailable { .. }
+            exception @ (PpcException::InstructionStorage { .. }
+            | PpcException::FloatingPointUnavailable { .. }
             | PpcException::FloatingPointEnableTransition { .. }),
         ) = self.pending_exception
         {
