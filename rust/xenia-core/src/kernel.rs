@@ -7,7 +7,8 @@ use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissio
 use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
-    GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestKpcr, GuestListEntry, GuestObjectHeader,
+    GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
+    GuestKpcr, GuestListEntry, GuestObjectHeader,
     GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
@@ -3083,8 +3084,11 @@ impl KernelRuntime {
                 initial_count as i32,
             )
             .map_err(kernel_error_status)?;
+            let mut guest_semaphore = GuestKSemaphore::default();
+            guest_semaphore.set_dispatcher_header(header);
+            guest_semaphore.set_limit(maximum_count);
             if processes
-                .write_dispatcher_header(context.process_id, address, header)
+                .write_guest_bytes(context.process_id, address, &guest_semaphore.encode())
                 .is_err()
             {
                 let _ = objects.close(handle);
@@ -3164,8 +3168,29 @@ impl KernelRuntime {
                 i32::from(initial_owner.is_none()),
             )
             .map_err(kernel_error_status)?;
+            let owner_address = if initial_owner.is_some() {
+                bindings
+                    .values()
+                    .find(|binding| {
+                        binding.process_id == context.process_id
+                            && binding.thread_id == Some(context.thread_id)
+                    })
+                    .map(|binding| binding.address.0)
+                    .ok_or(STATUS_INVALID_HANDLE)?
+            } else {
+                0
+            };
+            let mut guest_mutant = GuestKMutant::default();
+            guest_mutant.set_dispatcher_header(header);
+            let list_head = address.0.checked_add(0x10).ok_or(STATUS_INVALID_PARAMETER)?;
+            guest_mutant.set_list_entry(GuestListEntry {
+                forward: list_head,
+                backward: list_head,
+            });
+            guest_mutant.set_owner(owner_address);
+            guest_mutant.set_abandoned(false);
             if processes
-                .write_dispatcher_header(context.process_id, address, header)
+                .write_guest_bytes(context.process_id, address, &guest_mutant.encode())
                 .is_err()
             {
                 let _ = objects.close(handle);
@@ -3469,8 +3494,15 @@ impl KernelRuntime {
                 0,
             )
             .map_err(kernel_error_status)?;
+            let mut guest_timer = GuestKTimer::default();
+            guest_timer.set_dispatcher_header(header);
+            let list_head = address.0.checked_add(0x18).ok_or(STATUS_INVALID_PARAMETER)?;
+            guest_timer.set_table_bucket_entry(GuestListEntry {
+                forward: list_head,
+                backward: list_head,
+            });
             if processes
-                .write_dispatcher_header(context.process_id, address, header)
+                .write_guest_bytes(context.process_id, address, &guest_timer.encode())
                 .is_err()
             {
                 let _ = objects.close(handle);
