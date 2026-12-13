@@ -3229,14 +3229,31 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
         let set_timer: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 4 || arguments[3] != 0 {
-                return Err(STATUS_NOT_SUPPORTED);
+            if arguments.len() < 4 {
+                return Err(STATUS_INVALID_PARAMETER);
             }
             let address = GuestAddress(arguments[0] as u32);
             let due_after =
                 nt_timeout_from_guest(&processes, context.process_id, arguments[1] as u32)?
                     .ok_or(STATUS_INVALID_PARAMETER)?;
             let period = (arguments[2] != 0).then(|| Duration::from_millis(arguments[2]));
+            let dpc_address = if arguments[3] == 0 {
+                None
+            } else {
+                let dpc_address = GuestAddress(arguments[3] as u32);
+                let bytes = processes
+                    .read_guest_bytes(
+                        context.process_id,
+                        dpc_address,
+                        crate::kernel_abi::GUEST_DPC_SIZE,
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let dpc = GuestDpc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if dpc.object_type != GuestObjectType::Dpc as u16 || dpc.routine == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                Some(dpc_address.0)
+            };
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
             let mut header = processes
@@ -3247,7 +3264,13 @@ impl KernelRuntime {
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let was_armed = objects.timer_armed(handle).map_err(kernel_error_status)?;
             objects
-                .arm_timer(handle, due_after, period)
+                .arm_timer_with_dpc(
+                    handle,
+                    due_after,
+                    period,
+                    dpc_address,
+                    dpc_address.map(|_| address.0),
+                )
                 .map_err(kernel_error_status)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
             processes
