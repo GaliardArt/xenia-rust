@@ -60,19 +60,26 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
 - A etapa continua aberta enquanto qualquer objetivo estiver parcial, sem teste
   ou sem evidência.
 
-## Estado inicial desta auditoria
+## Estado após a auditoria e alterações desta execução
 
-- Loop/quanta e traps LEV=0/LEV=2: infraestrutura existente; integração com o
-  dispatcher de exceções ainda precisa de cobertura.
-- Exceções: o interpretador modela eventos FP e entrada nos vetores FP
-  correspondentes; outros vetores/causas Xenon ainda precisam ser inventariados
-  e implementados.
-- XEX: parsing, PE/layout e mapeamento restrito sem criptografia ou compressão
-  normal/LZX existem; resolução/patch de imports e inicialização de processo
-  ainda faltam.
+- Loop/quanta: o runtime despacha quanta nos seis processadores e agora faz
+  rotação determinística entre threads de mesma prioridade, com teste de
+  regressão. Ainda falta integrar esse caminho ao loop principal do emulador e
+  validar preempção/tempo real com carga de título.
+- Exceções: o caminho FP pendente é encaminhado aos vetores FP correspondentes,
+  com teste no quantum. Exceções de armazenamento, alinhamento, programa,
+  interrupção externa e demais causas Xenon continuam incompletas.
+- XEX: o parser do optional header ImportLibraries valida limites, nomes,
+  versões e endereços de descritores. O loader consegue mapear transacionalmente
+  e patchar function thunks para o bridge LEV=2, retornando o vínculo
+  thunk/syscall. Imports de variáveis ainda recebem sentinelas, e o vínculo não
+  está persistido automaticamente no processo; inicialização de processo/thread
+  a partir do entry point também não está integrada. Criptografia, LZX e delta
+  continuam explicitamente fora do perfil suportado.
 - APC: filas, dispatch e limpeza dos registros enfileirados na terminação
   existem; execução de rundown routines ainda falta.
 - Tempo: timers e interrupt time básicos existem; fidelidade de prioridades,
-  decay, quantum e comparação com o relógio de referência ainda faltam.
-- Diferencial/boot: não há ainda uma suíte diferencial completa nem evidência
-  de inicialização de títulos reais.
+  decay, quantum temporal, boosts e comparação com o relógio de referência
+  ainda faltam.
+- Diferencial/boot: não há ainda uma suíte diferencial executada contra Xenia
+  Canary nem evidência reproduzível de inicialização de títulos reais.
