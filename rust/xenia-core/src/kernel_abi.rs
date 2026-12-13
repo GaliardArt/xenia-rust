@@ -149,6 +149,110 @@ impl GuestObjectHeader {
     }
 }
 
+
+pub const GUEST_LIST_ENTRY_SIZE: usize = 0x08;
+pub const GUEST_KWAIT_BLOCK_SIZE: usize = 0x18;
+
+/// Two-pointer LIST_ENTRY stored in guest big-endian byte order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestListEntry {
+    pub forward: u32,
+    pub backward: u32,
+}
+
+impl GuestListEntry {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_LIST_ENTRY_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_LIST_ENTRY_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            forward: u32::from_be_bytes(bytes[0..4].try_into().expect("checked list entry size")),
+            backward: u32::from_be_bytes(bytes[4..8].try_into().expect("checked list entry size")),
+        })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_LIST_ENTRY_SIZE] {
+        let mut bytes = [0; GUEST_LIST_ENTRY_SIZE];
+        bytes[0..4].copy_from_slice(&self.forward.to_be_bytes());
+        bytes[4..8].copy_from_slice(&self.backward.to_be_bytes());
+        bytes
+    }
+}
+
+/// Values used by X_KWAIT_BLOCK::wait_type in the Xenon kernel ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+pub enum GuestWaitType {
+    WaitAll = 0,
+    WaitAny = 1,
+    Unknown3 = 3,
+}
+
+impl GuestWaitType {
+    pub fn from_raw(value: u16) -> Option<Self> {
+        Some(match value {
+            0 => Self::WaitAll,
+            1 => Self::WaitAny,
+            3 => Self::Unknown3,
+            _ => return None,
+        })
+    }
+}
+
+/// Exact 0x18-byte X_KWAIT_BLOCK structure.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GuestKWaitBlock {
+    pub wait_list_entry: GuestListEntry,
+    pub thread: u32,
+    pub object: u32,
+    pub next_wait_block: u32,
+    pub wait_result_xstatus: u16,
+    pub wait_type: u16,
+}
+
+impl GuestKWaitBlock {
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelAbiError> {
+        if bytes.len() < GUEST_KWAIT_BLOCK_SIZE {
+            return Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KWAIT_BLOCK_SIZE,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            wait_list_entry: GuestListEntry::decode(&bytes[0..GUEST_LIST_ENTRY_SIZE])?,
+            thread: u32::from_be_bytes(bytes[8..12].try_into().expect("checked wait block size")),
+            object: u32::from_be_bytes(bytes[12..16].try_into().expect("checked wait block size")),
+            next_wait_block: u32::from_be_bytes(
+                bytes[16..20].try_into().expect("checked wait block size"),
+            ),
+            wait_result_xstatus: u16::from_be_bytes(
+                bytes[20..22].try_into().expect("checked wait block size"),
+            ),
+            wait_type: u16::from_be_bytes(
+                bytes[22..24].try_into().expect("checked wait block size"),
+            ),
+        })
+    }
+
+    pub fn encode(self) -> [u8; GUEST_KWAIT_BLOCK_SIZE] {
+        let mut bytes = [0; GUEST_KWAIT_BLOCK_SIZE];
+        bytes[0..8].copy_from_slice(&self.wait_list_entry.encode());
+        bytes[8..12].copy_from_slice(&self.thread.to_be_bytes());
+        bytes[12..16].copy_from_slice(&self.object.to_be_bytes());
+        bytes[16..20].copy_from_slice(&self.next_wait_block.to_be_bytes());
+        bytes[20..22].copy_from_slice(&self.wait_result_xstatus.to_be_bytes());
+        bytes[22..24].copy_from_slice(&self.wait_type.to_be_bytes());
+        bytes
+    }
+
+    pub fn known_wait_type(&self) -> Option<GuestWaitType> {
+        GuestWaitType::from_raw(self.wait_type)
+    }
+}
+
 /// Guest-visible Xenon KTHREAD layout from Xenia Canary's X_KTHREAD.
 /// Unknown bytes are retained verbatim so fields not yet modeled are not lost.
 pub const GUEST_KTHREAD_SIZE: usize = 0xAB0;
@@ -495,4 +599,55 @@ mod tests {
         );
         assert_eq!(GuestKThreadState::from_raw(7), None);
     }
+    #[test]
+    fn kwait_block_round_trips_all_guest_fields_in_big_endian_order() {
+        let wait_block = GuestKWaitBlock {
+            wait_list_entry: GuestListEntry {
+                forward: 0x8200_1000,
+                backward: 0x8200_2000,
+            },
+            thread: 0x8200_3000,
+            object: 0x8200_4000,
+            next_wait_block: 0x8200_5000,
+            wait_result_xstatus: 0x1234,
+            wait_type: GuestWaitType::WaitAny as u16,
+        };
+        let bytes = wait_block.encode();
+        assert_eq!(bytes.len(), GUEST_KWAIT_BLOCK_SIZE);
+        assert_eq!(&bytes[0..4], &0x8200_1000u32.to_be_bytes());
+        assert_eq!(&bytes[20..22], &0x1234u16.to_be_bytes());
+        assert_eq!(GuestKWaitBlock::decode(&bytes), Ok(wait_block));
+        assert_eq!(wait_block.known_wait_type(), Some(GuestWaitType::WaitAny));
+    }
+
+    #[test]
+    fn kwait_block_preserves_unknown_wait_type_values() {
+        let wait_block = GuestKWaitBlock {
+            wait_type: 0xBEEF,
+            ..GuestKWaitBlock::default()
+        };
+        let decoded = GuestKWaitBlock::decode(&wait_block.encode()).unwrap();
+        assert_eq!(decoded.wait_type, 0xBEEF);
+        assert_eq!(decoded.known_wait_type(), None);
+    }
+
+    #[test]
+    fn kwait_block_and_list_entry_reject_truncated_buffers() {
+        assert_eq!(
+            GuestKWaitBlock::decode(&[0; GUEST_KWAIT_BLOCK_SIZE - 1]),
+            Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_KWAIT_BLOCK_SIZE,
+                actual: GUEST_KWAIT_BLOCK_SIZE - 1,
+            })
+        );
+        assert_eq!(
+            GuestListEntry::decode(&[0; GUEST_LIST_ENTRY_SIZE - 1]),
+            Err(KernelAbiError::BufferTooSmall {
+                expected: GUEST_LIST_ENTRY_SIZE,
+                actual: GUEST_LIST_ENTRY_SIZE - 1,
+            })
+        );
+    }
+
+
 }
