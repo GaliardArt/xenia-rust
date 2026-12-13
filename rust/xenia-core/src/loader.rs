@@ -820,7 +820,7 @@ mod tests {
     #[test]
     fn runtime_process_loader_patches_registered_kernel_variable_import() {
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
-        loaded.image[0x100..0x104].copy_from_slice(&1_u32.to_be_bytes());
+        loaded.image[0x100..0x104].copy_from_slice(&12_u32.to_be_bytes());
         loaded.imports = Some(XexImportTable {
             libraries: vec![XexImportLibrary {
                 name: "xboxkrnl.exe".to_owned(),
