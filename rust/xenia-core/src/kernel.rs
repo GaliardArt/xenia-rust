@@ -3613,7 +3613,11 @@ impl KernelRuntime {
             }
             Ok(address.0 as u64)
         });
-        for name in ["ExAllocatePool", "ExAllocatePoolWithTag", "ExAllocatePoolTypeWithTag"] {
+        for name in [
+            "ExAllocatePool",
+            "ExAllocatePoolWithTag",
+            "ExAllocatePoolTypeWithTag",
+        ] {
             self.exports.bind_contextual_export(
                 &self.modules,
                 "xboxkrnl.exe",
