@@ -288,7 +288,9 @@ impl GuestApc {
             thread: u32::from_be_bytes(bytes[4..8].try_into().expect("checked APC size")),
             list_entry: GuestListEntry::decode(&bytes[8..16])?,
             kernel_routine: u32::from_be_bytes(bytes[16..20].try_into().expect("checked APC size")),
-            rundown_routine: u32::from_be_bytes(bytes[20..24].try_into().expect("checked APC size")),
+            rundown_routine: u32::from_be_bytes(
+                bytes[20..24].try_into().expect("checked APC size"),
+            ),
             normal_routine: u32::from_be_bytes(bytes[24..28].try_into().expect("checked APC size")),
             normal_context: u32::from_be_bytes(bytes[28..32].try_into().expect("checked APC size")),
             argument1: u32::from_be_bytes(bytes[32..36].try_into().expect("checked APC size")),
