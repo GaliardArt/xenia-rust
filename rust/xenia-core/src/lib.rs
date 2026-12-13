@@ -19,12 +19,10 @@ pub use cpu::{
 };
 pub use kernel::{
     GuestScheduler, GuestThread, GuestThreadState, Handle, KernelCall, KernelError,
-    KernelExportDescriptor,
-    KernelExportTable, KernelImportSymbol, KernelModuleRegistry, NtStatus, ObjectTable,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    KernelExportDescriptor, KernelExportTable, KernelImportSymbol, KernelModuleRegistry, NtStatus,
+    ObjectTable, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT, STATUS_TOO_MANY_POSTS, ThreadId,
-    XENON_HARDWARE_THREADS,
-    WaitResult,
+    WaitResult, XENON_HARDWARE_THREADS,
 };
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
