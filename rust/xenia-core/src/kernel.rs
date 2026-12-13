@@ -1854,6 +1854,35 @@ fn wait_guest_object_at(
     wait_guest_objects_at(context, &[address], false, timeout)
 }
 
+fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Result<(), NtStatus> {
+    let GuestWaitContext {
+        processes,
+        scheduler,
+        bindings,
+        thread_id,
+        ..
+    } = context;
+    let scheduled_thread = scheduler.thread(thread_id).is_some();
+    if scheduled_thread {
+        preflight_guest_thread_state_for(processes, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+        scheduler
+            .wait_thread(thread_id)
+            .map_err(kernel_error_status)?;
+        sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+    }
+    std::thread::sleep(timeout);
+    if scheduled_thread {
+        scheduler
+            .wake_thread(thread_id)
+            .map_err(kernel_error_status)?;
+        sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)
+            .map_err(kernel_error_status)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     pub objects: ObjectTable,
@@ -2230,6 +2259,40 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeWaitForMultipleObjects".to_owned()),
             wait_multiple,
+        )?;
+
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let bindings = self.guest_objects.clone();
+        let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 || arguments[0] > 1 || arguments[1] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let timeout = nt_timeout_from_guest(
+                &processes,
+                context.process_id,
+                arguments[2] as u32,
+            )?
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+            delay_guest_thread(
+                GuestWaitContext {
+                    objects: &objects,
+                    processes: &processes,
+                    scheduler: &scheduler,
+                    bindings: &bindings,
+                    process_id: context.process_id,
+                    thread_id: context.thread_id,
+                },
+                timeout,
+            )?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
+            delay_thread,
         )?;
 
         let objects = self.objects.clone();
@@ -4278,6 +4341,72 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_delays_guest_thread_and_restores_kthread_state() {
+        let kernel = KernelRuntime::new().unwrap();
+        let delay = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeDelayExecutionThread".to_owned()),
+            )
+            .unwrap();
+        assert!(delay.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &0_i64.to_be_bytes())
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(915, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0;
+        context.gpr[4] = 0;
+        context.gpr[5] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, delay.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(915).unwrap().state,
+            GuestThreadState::Ready
+        );
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        assert_eq!(
+            GuestKThread::decode(&guest_thread).unwrap().thread_state(),
+            Some(GuestKThreadState::Ready)
+        );
     }
 
     #[test]
