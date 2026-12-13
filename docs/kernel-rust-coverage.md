@@ -201,8 +201,9 @@ The kernel module contains focused tests for:
 - wait-all atomic consumption;
 - waking a blocked waiter from another host thread, including cancellation by guest thread or process termination;
 - timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback, six-CPU DPC queue isolation, and timer-DPC execution on a selected nonzero Xenon processor;
-- guest-thread lifecycle validation and process-owned virtual-region allocate/
-  query/protect/unmap behavior;
+- guest-thread lifecycle validation, handle-based NtSuspendThread/NtResumeThread
+  previous-count writeback and rollback on invalid guest output pointers, and
+  process-owned virtual-region allocate/query/protect/unmap behavior;
 - kernel export registration and dispatch, including handle-based NtSuspendThread/
   NtResumeThread with previous-count writeback and rollback on invalid output pointers;
 
