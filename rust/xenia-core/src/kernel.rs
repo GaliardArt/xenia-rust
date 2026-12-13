@@ -2305,9 +2305,7 @@ impl KernelRuntime {
 
         let processes = self.processes.clone();
         let query_system_time: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = GuestAddress(
-                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
-            );
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
             const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
             let elapsed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
