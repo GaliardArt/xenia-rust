@@ -7814,6 +7814,89 @@ impl KernelRuntime {
                     .remove(&thread_id);
                 return Ok(true);
             };
+
+            let process_id = self
+                .processes
+                .thread_owner(thread_id)
+                .ok_or(KernelExecutionError::Kernel(KernelError::InvalidHandle))?;
+            let thread_address = self
+                .guest_objects
+                .lock()
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                .values()
+                .find(|binding| {
+                    binding.process_id == process_id && binding.thread_id == Some(thread_id)
+                })
+                .map(|binding| binding.address.0)
+                .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+            let bytes = match self.processes.read_guest_bytes(
+                process_id,
+                GuestAddress(apc.apc_address),
+                crate::kernel_abi::GUEST_APC_SIZE,
+            ) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    self.pending_terminations
+                        .lock()
+                        .map_err(|_| {
+                            KernelExecutionError::Kernel(KernelError::InvalidParameter)
+                        })?
+                        .get_mut(&thread_id)
+                        .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                        .rundown_apcs
+                        .push_front(apc);
+                    return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+                }
+            };
+            let mut guest_apc = GuestApc::decode(&bytes)
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+            if guest_apc.object_type != GuestObjectType::Apc as u16
+                || guest_apc.enqueued == 0
+                || guest_apc.thread != thread_address
+            {
+                self.pending_terminations
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .get_mut(&thread_id)
+                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .rundown_apcs
+                    .push_front(apc);
+                return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+            }
+            self.scheduler
+                .remove_apc(thread_id, apc.apc_address)
+                .map_err(KernelExecutionError::Kernel)?;
+            guest_apc.enqueued = 0;
+            let list = apc
+                .apc_address
+                .checked_add(8)
+                .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+            guest_apc.list_entry = GuestListEntry {
+                forward: list,
+                backward: list,
+            };
+            if self
+                .processes
+                .write_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    &guest_apc.encode(),
+                )
+                .is_err()
+            {
+                let _ = self.scheduler.insert_apc(apc);
+                self.pending_terminations
+                    .lock()
+                    .map_err(|_| {
+                        KernelExecutionError::Kernel(KernelError::InvalidParameter)
+                    })?
+                    .get_mut(&thread_id)
+                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .rundown_apcs
+                    .push_front(apc);
+                return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+            }
+
             if apc.rundown_routine == 0 {
                 continue;
             }
