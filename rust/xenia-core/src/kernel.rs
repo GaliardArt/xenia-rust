@@ -8145,7 +8145,7 @@ mod mutant_abandonment_tests {
         assert_eq!(objects.release_mutant(mutant, 41), Ok(false));
         assert_eq!(
             objects.wait_one(mutant, 42, Some(Duration::ZERO)),
-            Ok(WaitResult::Signaled(0))
+            Ok(WaitResult::Abandoned(0))
         );
         assert_eq!(objects.release_mutant(mutant, 42), Ok(true));
         assert_eq!(objects.signal_state(mutant), Ok(1));
