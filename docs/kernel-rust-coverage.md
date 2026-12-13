@@ -154,7 +154,9 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   APC insertion wakes the host wait condition without a lost-notification race.
   Thread termination also wakes blocking guest waits and returns
   STATUS_THREAD_IS_TERMINATING without attempting to re-ready the terminated
-  scheduler thread.
+  scheduler thread. The kernel APC trampoline test also verifies that guest kernel
+  APC routines can rewrite normal-routine/context/argument locals before chaining
+  to the normal routine.
   KeSetEvent/KeSetEventBoostPriority retain the guest increment and apply a bounded
   wake boost when the waiter has no pending priority decay and boost is enabled; the
   boost is capped by KTHREAD max_dynamic_priority. Priority-decay timing and quantum
@@ -208,15 +210,15 @@ The kernel module contains focused tests for:
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic integration of the quantum API into the emulator's main CPU loop,
-  hardware exception entry/return, fully preemptive scheduling and APC rundown
-  callbacks; KPCR/KPRCB codecs, explicit thread attachment and KTHREAD current-CPU/
-  PRCB pointer synchronization exist, but per-CPU KPCR allocation, canonical
-  processor/PRCB ownership and processor-control integration remain outstanding;
-  process creation still needs loader, kernel heap and process ABI structures;
+  hardware exception entry/return, fully preemptive scheduling, APC rundown callbacks
+  and processor-control integration; shared per-CPU KPCR/KPRCB allocation, canonical
+  processor ownership, explicit thread attachment and KTHREAD current-CPU/PRCB
+  pointer synchronization are implemented; process creation still needs loader,
+  kernel heap and process ABI structures;
 - full NT/Xbox dispatcher semantics and live guest wait-list linking; STATUS_ALERTED
-  and thread-termination wait interruption, kernel-APC continuation inside waits,
-  wait-reason fidelity, IRQL semantics beyond basic per-thread raise/lower/DPC-level
-  handling, and spin-lock behavior;
+  interruption, kernel-APC continuation inside waits, wait-reason fidelity, IRQL
+  semantics beyond basic per-thread raise/lower/DPC-level handling, and spin-lock
+  behavior;
 - live guest wait-list manipulation, full wait-block linking/rundown, remaining dispatcher
   object lifecycle edge cases, and ABI layouts beyond the currently modeled
   X_KTHREAD/X_KWAIT_BLOCK/X_KPCR/X_KPRCB/X_KSEMAPHORE/X_KMUTANT/X_KTIMER structures;
