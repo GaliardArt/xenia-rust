@@ -1227,6 +1227,7 @@ impl ProcessTable {
 }
 
 pub const XENON_HARDWARE_THREADS: u8 = 6;
+const DPC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFF0;
 
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
 /// addresses/values; this record never stores host function pointers.
@@ -1253,6 +1254,13 @@ pub struct KernelDpc {
     pub context: u32,
     pub argument1: u32,
     pub argument2: u32,
+}
+
+#[derive(Clone, Debug)]
+struct GuestCallbackFrame {
+    return_address: u32,
+    saved_context: PpcState,
+    previous_irql: u8,
 }
 
 #[derive(Default)]
@@ -2402,6 +2410,7 @@ impl KernelTlsAllocator {
 
 #[derive(Clone)]
 pub struct KernelRuntime {
+    callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -2418,6 +2427,7 @@ impl KernelRuntime {
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
         let runtime = Self {
+            callback_frames: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes: ProcessTable::new(),
             scheduler: GuestScheduler::new(),
@@ -4500,6 +4510,151 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Returns the emulated IRQL currently associated with a guest thread.
+    pub fn current_irql(&self, thread_id: ThreadId) -> u8 {
+        self.irql_by_thread
+            .lock()
+            .expect("guest IRQL table poisoned")
+            .get(&thread_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Starts the next queued DPC as a guest PPC call on the selected Xenon
+    /// hardware thread. The callback returns through a private trampoline that
+    /// restores the interrupted guest context and previous IRQL.
+    pub fn dispatch_next_dpc(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+        hardware_thread: u8,
+    ) -> Result<bool, KernelError> {
+        if hardware_thread >= XENON_HARDWARE_THREADS {
+            return Err(KernelError::InvalidParameter);
+        }
+        let thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if thread.state != GuestThreadState::Running
+            || self.scheduler.active_cpu(thread_id) != Some(hardware_thread)
+        {
+            return Err(KernelError::InvalidParameter);
+        }
+        let previous_irql = self.current_irql(thread_id);
+        if previous_irql > 2 {
+            return Ok(false);
+        }
+        let Some(dpc) = self.scheduler.dequeue_dpc(hardware_thread)? else {
+            return Ok(false);
+        };
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(KernelError::InvalidHandle)?;
+        let bytes = match self.processes.read_guest_bytes(
+            process_id,
+            GuestAddress(dpc.dpc_address),
+            crate::kernel_abi::GUEST_DPC_SIZE,
+        ) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                let _ = self.scheduler.insert_dpc(dpc);
+                return Err(KernelError::InvalidParameter);
+            }
+        };
+        let mut guest_dpc = GuestDpc::decode(&bytes)?;
+        if guest_dpc.object_type != GuestObjectType::Dpc as u16
+            || guest_dpc.routine != dpc.routine
+        {
+            let _ = self.scheduler.insert_dpc(dpc);
+            return Err(KernelError::InvalidParameter);
+        }
+        guest_dpc.selected_cpu_number = 0;
+        let list = dpc
+            .dpc_address
+            .checked_add(4)
+            .ok_or(KernelError::InvalidParameter)?;
+        guest_dpc.list_entry = GuestListEntry {
+            forward: list,
+            backward: list,
+        };
+        if self
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(dpc.dpc_address),
+                &guest_dpc.encode(),
+            )
+            .is_err()
+        {
+            let _ = self.scheduler.insert_dpc(dpc);
+            return Err(KernelError::InvalidParameter);
+        }
+
+        self.callback_frames
+            .lock()
+            .expect("guest callback frame table poisoned")
+            .entry(thread_id)
+            .or_default()
+            .push(GuestCallbackFrame {
+                return_address: DPC_RETURN_TRAMPOLINE,
+                saved_context: interpreter.state.clone(),
+                previous_irql,
+            });
+        self.irql_by_thread
+            .lock()
+            .expect("guest IRQL table poisoned")
+            .insert(thread_id, 2);
+        interpreter.state.pc = dpc.routine;
+        interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
+        interpreter.state.gpr[3] = dpc.context as u64;
+        interpreter.state.gpr[4] = dpc.argument1 as u64;
+        interpreter.state.gpr[5] = dpc.argument2 as u64;
+        self.scheduler.save_interpreter_state(thread_id, interpreter)?;
+        Ok(true)
+    }
+
+    fn restore_callback_if_returned(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+    ) -> Result<bool, KernelExecutionError> {
+        let frame = {
+            let mut frames = self
+                .callback_frames
+                .lock()
+                .expect("guest callback frame table poisoned");
+            let Some(stack) = frames.get_mut(&thread_id) else {
+                return Ok(false);
+            };
+            if stack
+                .last()
+                .is_some_and(|frame| frame.return_address == interpreter.state.pc)
+            {
+                let frame = stack.pop();
+                if stack.is_empty() {
+                    frames.remove(&thread_id);
+                }
+                frame
+            } else {
+                None
+            }
+        };
+        let Some(frame) = frame else {
+            return Ok(false);
+        };
+        interpreter.state = frame.saved_context;
+        self.irql_by_thread
+            .lock()
+            .expect("guest IRQL table poisoned")
+            .insert(thread_id, frame.previous_irql);
+        self.scheduler
+            .save_interpreter_state(thread_id, interpreter)
+            .map_err(KernelExecutionError::Kernel)?;
+        Ok(true)
+    }
+
     /// Restores a guest thread's saved PPC registers and pending exception state.
     pub fn restore_thread_context(
         &self,
@@ -4531,6 +4686,9 @@ impl KernelRuntime {
             .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
         if thread.state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+        }
+        if self.restore_callback_if_returned(interpreter, thread_id)? {
+            return Ok(());
         }
 
         match interpreter.step(memory) {
