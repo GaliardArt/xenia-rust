@@ -19,6 +19,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Guest wait/wake transitions integrated with dispatcher waits: blocked
   scheduler threads leave their hardware-thread slot, update X_KTHREAD to
   Waiting, and return to Ready on signal or timeout after guest-memory preflight.
+- Guest-backed wait-any/wait-all over up to 64 dispatcher objects, including
+  per-object signal-state writeback and wait-all's all-or-nothing signal consumption.
 - Per-title process table with independent guest address spaces, process
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
