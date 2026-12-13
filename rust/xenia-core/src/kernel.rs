@@ -4903,7 +4903,10 @@ mod tests {
         let kernel = KernelRuntime::new().unwrap();
         kernel
             .exports
-            .register_syscall(0x1_234A, Arc::new(|arguments| Ok(arguments[0] + arguments[1])))
+            .register_syscall(
+                0x1_234A,
+                Arc::new(|arguments| Ok(arguments[0] + arguments[1])),
+            )
             .unwrap();
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
