@@ -5480,12 +5480,7 @@ impl KernelRuntime {
             {
                 break;
             }
-            self.step_guest_thread(
-                interpreter,
-                &mut memory,
-                thread_id,
-                &mut resolve_syscall,
-            )?;
+            self.step_guest_thread(interpreter, &mut memory, thread_id, &mut resolve_syscall)?;
             executed += 1;
         }
         if self
@@ -8575,8 +8570,10 @@ mod interpreter_context_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
 
         let mut code = crate::memory::GuestMemory::new(GuestAddress(0x1000), 8);
-        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001).unwrap();
-        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001).unwrap();
+        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001)
+            .unwrap();
+        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001)
+            .unwrap();
         let mut code = Some(code);
         let mut interpreter = PpcInterpreter::default();
 
