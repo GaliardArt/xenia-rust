@@ -653,6 +653,7 @@ pub struct GuestThread {
     pub priority: i8,
     pub affinity_mask: u32,
     pub active_cpu: u8,
+    pub suspend_count: u32,
     pub stack_base: u32,
     pub stack_size: u32,
     pub start_address: u32,
@@ -698,6 +699,7 @@ impl GuestThread {
             priority,
             affinity_mask,
             active_cpu: 0,
+            suspend_count: 0,
             stack_base,
             stack_size,
             start_address,
@@ -1368,7 +1370,7 @@ impl GuestScheduler {
         Ok(())
     }
 
-    pub fn suspend_thread(&self, id: ThreadId) -> Result<(), KernelError> {
+    pub fn suspend_thread(&self, id: ThreadId) -> Result<u32, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
@@ -1376,30 +1378,36 @@ impl GuestScheduler {
             .ok_or(KernelError::InvalidParameter)?;
         if !matches!(
             thread.state,
-            GuestThreadState::Ready | GuestThreadState::Running
+            GuestThreadState::Ready | GuestThreadState::Running | GuestThreadState::Suspended
         ) {
             return Err(KernelError::InvalidParameter);
         }
+        let previous = thread.suspend_count;
+        thread.suspend_count = thread.suspend_count.saturating_add(1);
         thread.state = GuestThreadState::Suspended;
         for current in &mut inner.running {
             if *current == Some(id) {
                 *current = None;
             }
         }
-        Ok(())
+        Ok(previous)
     }
 
-    pub fn resume_thread(&self, id: ThreadId) -> Result<(), KernelError> {
+    pub fn resume_thread(&self, id: ThreadId) -> Result<u32, KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
-        if thread.state != GuestThreadState::Suspended {
+        if thread.state != GuestThreadState::Suspended || thread.suspend_count == 0 {
             return Err(KernelError::InvalidParameter);
         }
-        thread.state = GuestThreadState::Ready;
-        Ok(())
+        let previous = thread.suspend_count;
+        thread.suspend_count -= 1;
+        if thread.suspend_count == 0 {
+            thread.state = GuestThreadState::Ready;
+        }
+        Ok(previous)
     }
 
     pub fn terminate_thread(&self, id: ThreadId, status: NtStatus) -> Result<(), KernelError> {
@@ -1835,23 +1843,23 @@ fn sync_guest_thread_state_for(
     match thread.state {
         GuestThreadState::Initialized => {
             guest_thread.set_thread_state(GuestKThreadState::Initialized);
-            guest_thread.set_suspend_count(0);
+            guest_thread.set_suspend_count(thread.suspend_count);
         }
         GuestThreadState::Ready => {
             guest_thread.set_thread_state(GuestKThreadState::Ready);
-            guest_thread.set_suspend_count(0);
+            guest_thread.set_suspend_count(thread.suspend_count);
         }
         GuestThreadState::Running => {
             guest_thread.set_thread_state(GuestKThreadState::Running);
-            guest_thread.set_suspend_count(0);
+            guest_thread.set_suspend_count(thread.suspend_count);
         }
         GuestThreadState::Waiting => {
             guest_thread.set_thread_state(GuestKThreadState::Waiting);
-            guest_thread.set_suspend_count(0);
+            guest_thread.set_suspend_count(thread.suspend_count);
         }
         GuestThreadState::Suspended => {
             guest_thread.set_thread_state(GuestKThreadState::Waiting);
-            guest_thread.set_suspend_count(1);
+            guest_thread.set_suspend_count(thread.suspend_count);
         }
         GuestThreadState::Terminated => {
             guest_thread.set_thread_state(GuestKThreadState::Terminated);
@@ -3078,6 +3086,48 @@ impl KernelRuntime {
             set_affinity,
         )?;
 
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let suspend_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            let (_, binding) = guest_object_binding_at(&bindings, context.process_id, address)?;
+            let thread_id = binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
+            preflight_guest_thread_state_for(&processes, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            let previous = scheduler.suspend_thread(thread_id).map_err(kernel_error_status)?;
+            sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            Ok(previous as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSuspendThread".to_owned()),
+            suspend_thread,
+        )?;
+
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let resume_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            let (_, binding) = guest_object_binding_at(&bindings, context.process_id, address)?;
+            let thread_id = binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
+            preflight_guest_thread_state_for(&processes, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            scheduler.resume_thread(thread_id).map_err(kernel_error_status)?;
+            sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeResumeThread".to_owned()),
+            resume_thread,
+        )?;
+
         let stall_execution: ContextualKernelCall = Arc::new(|_, arguments| {
             let microseconds = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             let duration = Duration::from_micros(microseconds as u64);
@@ -3691,14 +3741,16 @@ impl KernelRuntime {
         self.sync_guest_thread_state(thread_id)
     }
 
-    pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.suspend_thread(thread_id)?;
-        self.sync_guest_thread_state(thread_id)
+    pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<u32, KernelError> {
+        let previous = self.scheduler.suspend_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)?;
+        Ok(previous)
     }
 
-    pub fn resume_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        self.scheduler.resume_thread(thread_id)?;
-        self.sync_guest_thread_state(thread_id)
+    pub fn resume_thread(&self, thread_id: ThreadId) -> Result<u32, KernelError> {
+        let previous = self.scheduler.resume_thread(thread_id)?;
+        self.sync_guest_thread_state(thread_id)?;
+        Ok(previous)
     }
 
     pub fn set_thread_priority(
@@ -5193,6 +5245,93 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_suspends_and_resumes_guest_thread_with_nested_counts() {
+        let kernel = KernelRuntime::new().unwrap();
+        let suspend = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSuspendThread".to_owned()),
+            )
+            .unwrap();
+        let resume = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeResumeThread".to_owned()),
+            )
+            .unwrap();
+        assert!(suspend.implemented);
+        assert!(resume.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(929, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 929, suspend.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(
+            kernel.scheduler.thread(929).unwrap().state,
+            GuestThreadState::Suspended
+        );
+
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 929, suspend.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        assert_eq!(
+            GuestKThread::decode(&guest_thread).unwrap().suspend_count(),
+            2
+        );
+
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 929, resume.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(929).unwrap().state,
+            GuestThreadState::Suspended
+        );
+
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 929, resume.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        assert_eq!(
+            kernel.scheduler.thread(929).unwrap().state,
+            GuestThreadState::Ready
+        );
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        assert_eq!(
+            GuestKThread::decode(&guest_thread).unwrap().suspend_count(),
+            0
+        );
     }
 
     #[test]
