@@ -1631,9 +1631,16 @@ mod tests {
     #[test]
     fn process_table_reads_and_writes_guest_dispatcher_headers() {
         let processes = ProcessTable::new();
-        let process = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = processes
+            .create_process(1, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         processes
-            .map_memory(process, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x1000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let header = GuestDispatcherHeader {
             object_type: 0,
@@ -1656,9 +1663,16 @@ mod tests {
     #[test]
     fn process_table_reads_and_writes_guest_object_headers() {
         let processes = ProcessTable::new();
-        let process = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = processes
+            .create_process(1, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         processes
-            .map_memory(process, GuestAddress(0x2000), 0x100, MemoryPermissions::READ_WRITE)
+            .map_memory(
+                process,
+                GuestAddress(0x2000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let header = GuestObjectHeader {
             pointer_count: 1,
