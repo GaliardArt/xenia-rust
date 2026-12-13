@@ -1072,6 +1072,7 @@ struct KernelModule {
 #[derive(Clone, Default)]
 pub struct KernelModuleRegistry {
     modules: Arc<RwLock<HashMap<String, KernelModule>>>,
+    variable_addresses: Arc<RwLock<HashMap<(String, u16), u32>>>,
 }
 
 impl KernelModuleRegistry {
@@ -1154,6 +1155,46 @@ impl KernelModuleRegistry {
             .insert(export.ordinal, export_key.clone());
         module.exports_by_name.insert(export_key, export);
         Ok(())
+    }
+
+    /// Binds a variable export ordinal to a guest-visible kernel address.
+    /// The address must already be backed by shared kernel memory.
+    pub fn register_variable_address(
+        &self,
+        module_name: &str,
+        ordinal: u16,
+        address: u32,
+    ) -> Result<(), KernelError> {
+        if address == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let export = self.resolve(module_name, &KernelImportSymbol::Ordinal(ordinal))?;
+        if export.kind != KernelExportKind::Variable {
+            return Err(KernelError::InvalidParameter);
+        }
+        let key = (module_name.trim().to_ascii_lowercase(), ordinal);
+        let mut addresses = self
+            .variable_addresses
+            .write()
+            .expect("kernel variable registry poisoned");
+        if addresses.contains_key(&key) {
+            return Err(KernelError::DuplicateExport);
+        }
+        addresses.insert(key, address);
+        Ok(())
+    }
+
+    pub fn resolve_variable_address(
+        &self,
+        module_name: &str,
+        ordinal: u16,
+    ) -> Result<u32, KernelError> {
+        self.variable_addresses
+            .read()
+            .expect("kernel variable registry poisoned")
+            .get(&(module_name.trim().to_ascii_lowercase(), ordinal))
+            .copied()
+            .ok_or(KernelError::ExportNotFound)
     }
 
     pub fn set_implemented(
