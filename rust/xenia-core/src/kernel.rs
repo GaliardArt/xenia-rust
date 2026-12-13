@@ -4661,10 +4661,7 @@ impl KernelRuntime {
             }
         };
         let mut guest_apc = GuestApc::decode(&bytes)?;
-        if guest_apc.object_type != GuestObjectType::Apc as u16
-            || guest_apc.enqueued == 0
-            || guest_apc.processor_mode != 1
-        {
+        if guest_apc.object_type != GuestObjectType::Apc as u16 || guest_apc.enqueued == 0 {
             let _ = self.scheduler.insert_apc(apc);
             return Err(KernelError::InvalidParameter);
         }
