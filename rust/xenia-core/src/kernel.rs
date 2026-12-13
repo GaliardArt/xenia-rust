@@ -5354,6 +5354,29 @@ impl KernelRuntime {
         if thread.state != GuestThreadState::Running || self.current_irql(thread_id) >= 1 {
             return Ok(false);
         }
+        if self
+            .scheduler
+            .queued_apcs(thread_id)?
+            .first()
+            .is_some_and(|apc| apc.processor_mode == 0)
+        {
+            let thread_address = self
+                .guest_objects
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .values()
+                .find(|binding| binding.thread_id == Some(thread_id))
+                .map(|binding| (binding.process_id, binding.address));
+            if let Some((process_id, address)) = thread_address {
+                let bytes = self
+                    .processes
+                    .read_guest_bytes(process_id, address, GUEST_KTHREAD_SIZE)?;
+                let guest_thread = GuestKThread::decode(&bytes)?;
+                if guest_thread.apc_disable_count() < 0 {
+                    return Ok(false);
+                }
+            }
+        }
         let Some(apc) = self.scheduler.dequeue_apc(thread_id)? else {
             return Ok(false);
         };
