@@ -1778,30 +1778,60 @@ impl KernelRuntime {
         thread_id: ThreadId,
         timeout: Option<Duration>,
     ) -> Result<WaitResult, KernelError> {
-        let binding = self.guest_object_binding(handle)?;
-        let header = self
-            .processes
-            .read_dispatcher_header(binding.process_id, binding.address)?;
-        // Preflight write permission before consuming an auto-reset signal.
-        self.processes
-            .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        self.wait_guest_objects(&[handle], thread_id, false, timeout)
+    }
+
+    /// Waits on guest-backed dispatcher objects and mirrors scheduler/KTHREAD state.
+    pub fn wait_guest_objects(
+        &self,
+        handles: &[Handle],
+        thread_id: ThreadId,
+        wait_all: bool,
+        timeout: Option<Duration>,
+    ) -> Result<WaitResult, KernelError> {
+        if handles.is_empty() || handles.len() > 64 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let bindings = handles
+            .iter()
+            .map(|handle| self.guest_object_binding(*handle).map(|binding| (*handle, binding)))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (_, binding) in &bindings {
+            if self
+                .processes
+                .thread_owner(thread_id)
+                .is_some_and(|owner| owner != binding.process_id)
+            {
+                return Err(KernelError::InvalidHandle);
+            }
+            let header = self
+                .processes
+                .read_dispatcher_header(binding.process_id, binding.address)?;
+            self.processes
+                .write_dispatcher_header(binding.process_id, binding.address, header)?;
+        }
+
         let scheduled_thread = self.scheduler.thread(thread_id).is_some();
         if scheduled_thread {
             self.preflight_guest_thread_state(thread_id)?;
             self.scheduler.wait_thread(thread_id)?;
             self.sync_guest_thread_state(thread_id)?;
         }
-        let wait_result = self.objects.wait_one(handle, thread_id, timeout);
+        let wait_result = self.objects.wait_many(handles, thread_id, wait_all, timeout);
         if scheduled_thread {
             self.scheduler.wake_thread(thread_id)?;
             self.sync_guest_thread_state(thread_id)?;
         }
         let result = wait_result?;
         if matches!(result, WaitResult::Signaled(_)) {
-            let mut updated = header;
-            updated.signal_state = self.objects.signal_state(handle)?;
-            self.processes
-                .write_dispatcher_header(binding.process_id, binding.address, updated)?;
+            for (handle, binding) in bindings {
+                let mut header = self
+                    .processes
+                    .read_dispatcher_header(binding.process_id, binding.address)?;
+                header.signal_state = self.objects.signal_state(handle)?;
+                self.processes
+                    .write_dispatcher_header(binding.process_id, binding.address, header)?;
+            }
         }
         Ok(result)
     }
@@ -2506,6 +2536,85 @@ mod tests {
             GuestProcessState::Created
         );
         assert_eq!(kernel.processes.thread_owner(901), Some(process));
+    }
+
+    #[test]
+    fn guest_wait_any_consumes_only_the_selected_auto_reset_signal() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(904, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+        let first = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        let second = kernel
+            .create_event(process, GuestAddress(0xA100), false, false)
+            .unwrap();
+        kernel.set_guest_event(second).unwrap();
+
+        assert_eq!(
+            kernel.wait_guest_objects(&[first, second], 904, false, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(1))
+        );
+        assert_eq!(kernel.objects.signal_state(first), Ok(0));
+        assert_eq!(kernel.objects.signal_state(second), Ok(0));
+        assert_eq!(
+            kernel.scheduler.thread(904).unwrap().state,
+            GuestThreadState::Ready
+        );
+    }
+
+    #[test]
+    fn guest_wait_all_timeout_does_not_consume_partial_signals() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let first = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        let second = kernel
+            .create_event(process, GuestAddress(0xA100), false, false)
+            .unwrap();
+        kernel.set_guest_event(first).unwrap();
+
+        assert_eq!(
+            kernel.wait_guest_objects(&[first, second], 905, true, Some(Duration::ZERO)),
+            Ok(WaitResult::Timeout)
+        );
+        assert_eq!(kernel.objects.signal_state(first), Ok(1));
+        assert_eq!(kernel.objects.signal_state(second), Ok(0));
     }
 
     #[test]
