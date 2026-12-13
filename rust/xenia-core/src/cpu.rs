@@ -10729,13 +10729,10 @@ mod tests {
         joined[16..].copy_from_slice(&right);
         for shift in 0..16 {
             cpu.step(&mut memory).unwrap();
-            assert_eq!(
-                cpu.state.vr[0x7D],
-                joined[shift as usize..shift as usize + 16]
-                    .try_into()
-                    .unwrap(),
-                "vsldoi128 shift {shift}"
-            );
+            let expected: [u8; 16] = joined[shift as usize..shift as usize + 16]
+                .try_into()
+                .unwrap();
+            assert_eq!(cpu.state.vr[0x7D], expected, "vsldoi128 shift {shift}");
         }
     }
 }
