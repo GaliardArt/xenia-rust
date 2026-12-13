@@ -215,6 +215,7 @@ pub const PPC_MSR_FE1: u64 = 1 << 8;
 pub const PPC_MSR_FP: u64 = 1 << 50;
 /// Effective address of the Xenon Program Exception vector.
 pub const PPC_DATA_STORAGE_VECTOR: u32 = 0x300;
+pub const PPC_DSISR_STORE: u32 = 1 << 25;
 pub const PPC_INSTRUCTION_STORAGE_VECTOR: u32 = 0x400;
 pub const PPC_PROGRAM_EXCEPTION_VECTOR: u32 = 0x700;
 /// Effective address of the Xenon Floating-Point Unavailable vector.
@@ -445,7 +446,7 @@ impl PpcInterpreter {
                 self.state.dar = effective_address;
                 self.state.dsisr = match access {
                     PpcMemoryAccess::Read => 0,
-                    PpcMemoryAccess::Write => 1 << 25,
+                    PpcMemoryAccess::Write => PPC_DSISR_STORE,
                 };
                 (
                     instruction_pc as u64,
@@ -8750,6 +8751,48 @@ mod tests {
         assert_eq!(cpu.state.msr & 0x30, 0x30); // IR/DR restored from SRR1.
         assert_eq!(cpu.state.msr & (1 << 20), 0); // SRR1 bit 43 is exception syndrome.
         assert_eq!(cpu.state.msr & (1 << 16), 0); // SRR1 bit 47 is not copied into the MSR.
+    }
+
+
+    #[test]
+    fn data_storage_exception_sets_dar_dsisr_and_enters_vector() {
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        let exception = cpu.raise_data_storage_exception(
+            0x1000,
+            0xDEAD_BEEF,
+            PpcMemoryAccess::Write,
+        );
+        assert_eq!(
+            exception,
+            PpcException::DataStorage {
+                instruction_pc: 0x1000,
+                effective_address: 0xDEAD_BEEF,
+                access: PpcMemoryAccess::Write,
+            }
+        );
+        assert_eq!(cpu.enter_pending_exception(), Some(exception));
+        assert_eq!(cpu.state.pc, PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.dar, 0xDEAD_BEEF);
+        assert_eq!(cpu.state.dsisr, PPC_DSISR_STORE);
+
+        let mut memory = GuestMemory::new(GuestAddress(PPC_DATA_STORAGE_VECTOR), 8);
+        put_instruction(&mut memory, PPC_DATA_STORAGE_VECTOR, encode_spr(3, 19, 339));
+        put_instruction(&mut memory, PPC_DATA_STORAGE_VECTOR + 4, encode_spr(4, 18, 339));
+        for _ in 0..2 {
+            cpu.step(&mut memory).unwrap();
+        }
+        assert_eq!(cpu.state.gpr[3], 0xDEAD_BEEF);
+        assert_eq!(cpu.state.gpr[4], PPC_DSISR_STORE as u64);
+
+        fn encode_spr(rt: u32, spr: u32, xo: u32) -> u32 {
+            (31 << 26)
+                | (rt << 21)
+                | ((spr & 0x1F) << 16)
+                | (((spr >> 5) & 0x1F) << 11)
+                | (xo << 1)
+        }
     }
 
     #[test]
