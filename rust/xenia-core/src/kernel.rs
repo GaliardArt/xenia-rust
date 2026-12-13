@@ -6,7 +6,7 @@
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::cpu::PpcState;
 use crate::kernel_abi::{
-    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestKThread,
+    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDpc, GuestDispatcherHeader, GuestKThread,
     GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader, GuestObjectType,
     KernelAbiError,
 };
@@ -3356,7 +3356,7 @@ impl KernelRuntime {
                 .checked_add(8)
                 .ok_or(STATUS_INVALID_PARAMETER)?;
             let apc = GuestApc {
-                object_type: GuestObjectType::Apc as u8,
+                object_type: GuestObjectType::Apc as u16,
                 processor_mode: arguments[6] as u8,
                 thread: thread_address.0,
                 list_entry: GuestListEntry {
@@ -3404,7 +3404,7 @@ impl KernelRuntime {
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued != 0 {
+            if apc.object_type != GuestObjectType::Apc as u16 || apc.enqueued != 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let (_, thread_binding) =
@@ -3497,6 +3497,136 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeRemoveQueueApc".to_owned()),
             remove_apc,
+        )?;
+
+        let processes = self.processes.clone();
+        let initialize_dpc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 || arguments[1] == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            if address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let existing = processes
+                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let list = address.0.checked_add(4).ok_or(STATUS_INVALID_PARAMETER)?;
+            let dpc = GuestDpc {
+                object_type: GuestObjectType::Dpc as u16,
+                list_entry: GuestListEntry {
+                    forward: list,
+                    backward: list,
+                },
+                routine: arguments[1] as u32,
+                context: arguments[2] as u32,
+                ..GuestDpc::default()
+            };
+            processes
+                .write_guest_bytes(context.process_id, address, &existing)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_guest_bytes(context.process_id, address, &dpc.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(STATUS_SUCCESS as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeDpc".to_owned()),
+            initialize_dpc,
+        )?;
+
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let insert_dpc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            if address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = processes
+                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut dpc = GuestDpc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if dpc.object_type != GuestObjectType::Dpc as u16 || dpc.routine == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let target_cpu = scheduler
+                .active_cpu(context.thread_id)
+                .unwrap_or(dpc.desired_cpu_number);
+            if target_cpu >= XENON_HARDWARE_THREADS {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let queued = KernelDpc {
+                dpc_address: address.0,
+                target_cpu,
+                importance: 0,
+                routine: dpc.routine,
+                context: dpc.context,
+                argument1: arguments[1] as u32,
+                argument2: arguments[2] as u32,
+            };
+            dpc.selected_cpu_number = target_cpu;
+            dpc.argument1 = queued.argument1;
+            dpc.argument2 = queued.argument2;
+            processes
+                .write_guest_bytes(context.process_id, address, &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !scheduler.insert_dpc(queued).map_err(kernel_error_status)? {
+                return Ok(0);
+            }
+            if processes
+                .write_guest_bytes(context.process_id, address, &dpc.encode())
+                .is_err()
+            {
+                let _ = scheduler.remove_dpc(address.0);
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInsertQueueDpc".to_owned()),
+            insert_dpc,
+        )?;
+
+        let processes = self.processes.clone();
+        let scheduler = self.scheduler.clone();
+        let remove_dpc: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            if address.0 == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = processes
+                .read_guest_bytes(context.process_id, address, crate::kernel_abi::GUEST_DPC_SIZE)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut dpc = GuestDpc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if dpc.object_type != GuestObjectType::Dpc as u16 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            if !scheduler.remove_dpc(address.0).map_err(kernel_error_status)? {
+                return Ok(0);
+            }
+            dpc.selected_cpu_number = 0;
+            let list = address.0.checked_add(4).ok_or(STATUS_INVALID_PARAMETER)?;
+            dpc.list_entry = GuestListEntry {
+                forward: list,
+                backward: list,
+            };
+            processes
+                .write_guest_bytes(context.process_id, address, &dpc.encode())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeRemoveQueueDpc".to_owned()),
+            remove_dpc,
         )?;
         Ok(())
     }
