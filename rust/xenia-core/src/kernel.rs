@@ -4715,7 +4715,6 @@ mod tests {
         assert_eq!(context.gpr[3], 0);
         let slot = context.gpr[3];
 
-        context.gpr[3] = slot;
         context.gpr[4] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 920, set.syscall_id);
         assert_eq!(context.gpr[3], 1);
