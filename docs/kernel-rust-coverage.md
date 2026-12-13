@@ -60,8 +60,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
   KeInitializeMutant/KeReleaseMutant, KeInitializeTimerEx/KeSetTimerEx/KeSetTimer/
   KeCancelTimer, KeQuerySystemTime/KeQueryInterruptTime,
-  KeGetCurrentProcessType/KeSetCurrentProcessType and KeTlsAlloc/KeTlsFree/
-  KeTlsGetValue/KeTlsSetValue. They write guest dispatcher state, enforce process
+  KeGetCurrentProcessType/KeSetCurrentProcessType, KeTlsAlloc/KeTlsFree/
+  KeTlsGetValue/KeTlsSetValue, KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel and
+  KeQueryBasePriorityThread/KeSetBasePriorityThread. They write guest dispatcher
+  state, enforce process
   and mutant ownership, support wait-any/wait-all over up to 64 objects, handle NT
   relative/absolute timeouts and report semaphore overflow as STATUS_TOO_MANY_POSTS.
   Multi-object waits materialize guest X_KWAIT_BLOCK arrays for the call duration
@@ -99,11 +101,12 @@ Remaining work includes:
 - guest PPC context allocation and switching, hardware exception entry, and preemptive scheduling,
   APC delivery, full TLS integration and per-thread KPCR/KPRCB state; process creation still
   needs loader, kernel heap, process ABI structures and runtime integration;
-- full NT/Xbox dispatcher semantics, guest wait-list linking, alertable waits,
-  wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
+- full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
+  wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
+  raise/lower/DPC-level handling, and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these twenty-three dispatcher shims, syscall
+  beyond these twenty-eight dispatcher shims, syscall
   stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
