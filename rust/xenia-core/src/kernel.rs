@@ -2472,9 +2472,10 @@ impl KernelRuntime {
         )?;
 
         let process_type = self.process_type.clone();
-        let get_process_type: ContextualKernelCall = Arc::new(move |_, _| {
-            Ok(*process_type.lock().map_err(|_| STATUS_NOT_SUPPORTED)? as u64)
-        });
+        let get_process_type: ContextualKernelCall =
+            Arc::new(
+                move |_, _| Ok(*process_type.lock().map_err(|_| STATUS_NOT_SUPPORTED)? as u64),
+            );
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
