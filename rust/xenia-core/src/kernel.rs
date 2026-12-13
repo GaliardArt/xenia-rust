@@ -28,6 +28,7 @@ static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 pub const STATUS_SUCCESS: NtStatus = 0;
 pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 pub const STATUS_USER_APC: NtStatus = 0x0000_00C0;
+pub const STATUS_ABANDONED_WAIT_0: NtStatus = 0x0000_0080;
 pub const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000Du32 as i32;
 pub const STATUS_TOO_MANY_POSTS: NtStatus = 0xC000_0047u32 as i32;
@@ -81,6 +82,7 @@ impl fmt::Display for KernelExecutionError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitResult {
     Signaled(usize),
+    Abandoned(usize),
     Timeout,
     UserApc,
 }
@@ -112,6 +114,10 @@ enum DispatcherObject {
 }
 
 impl DispatcherObject {
+    fn is_abandoned(&self) -> bool {
+        matches!(self, Self::Mutant { abandoned: true, .. })
+    }
+
     fn is_signaled(&self, thread: ThreadId) -> bool {
         match self {
             Self::Event { signaled, .. } | Self::Timer { signaled, .. } => *signaled,
@@ -623,13 +629,22 @@ impl ObjectTable {
                 } else {
                     vec![ready[0]]
                 };
+                let abandoned = selected.iter().copied().find(|index| {
+                    objects[*index]
+                        .lock()
+                        .expect("dispatcher object poisoned")
+                        .is_abandoned()
+                });
                 for index in &selected {
                     objects[*index]
                         .lock()
                         .expect("dispatcher object poisoned")
                         .consume_signal(thread);
                 }
-                return Ok(WaitResult::Signaled(selected[0]));
+                return Ok(match abandoned {
+                    Some(index) => WaitResult::Abandoned(index),
+                    None => WaitResult::Signaled(selected[0]),
+                });
             }
             if interrupted() {
                 return Ok(WaitResult::UserApc);
@@ -2920,6 +2935,9 @@ impl KernelRuntime {
                 arguments[3] != 0 && arguments[2] == 1,
             )? {
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
+                WaitResult::Abandoned(index) => {
+                    Ok((STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64)
+                }
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
             }
@@ -2990,6 +3008,9 @@ impl KernelRuntime {
             )?;
             match wait_result? {
                 WaitResult::Signaled(index) => Ok(if wait_all { 0 } else { index as u64 }),
+                WaitResult::Abandoned(index) => {
+                    Ok((STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64)
+                }
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
             }
@@ -3026,6 +3047,9 @@ impl KernelRuntime {
             )? {
                 WaitResult::Timeout => Ok(STATUS_SUCCESS as u32 as u64),
                 WaitResult::UserApc => Ok(STATUS_USER_APC as u32 as u64),
+                WaitResult::Abandoned(index) => {
+                    Ok((STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64)
+                }
                 WaitResult::Signaled(_) => Ok(STATUS_SUCCESS as u32 as u64),
             }
         });
