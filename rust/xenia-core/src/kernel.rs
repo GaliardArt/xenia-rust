@@ -75,6 +75,7 @@ enum DispatcherObject {
         due_at: Option<Instant>,
         period: Option<Duration>,
     },
+    Thread { terminated: bool },
 }
 
 impl DispatcherObject {
@@ -83,6 +84,7 @@ impl DispatcherObject {
             Self::Event { signaled, .. } | Self::Timer { signaled, .. } => *signaled,
             Self::Semaphore { count, .. } => *count != 0,
             Self::Mutant { owner, .. } => owner.is_none() || *owner == Some(thread),
+            Self::Thread { terminated } => *terminated,
         }
     }
 
@@ -259,6 +261,31 @@ impl ObjectTable {
         )
     }
 
+    pub fn create_thread_object(
+        &self,
+        initially_terminated: bool,
+        name: Option<&str>,
+    ) -> Result<Handle, KernelError> {
+        self.insert(
+            DispatcherObject::Thread {
+                terminated: initially_terminated,
+            },
+            name,
+        )
+    }
+
+    pub fn terminate_thread_object(&self, handle: Handle) -> Result<(), KernelError> {
+        let object = self.object(handle)?;
+        let mut object = object.lock().expect("dispatcher object poisoned");
+        match &mut *object {
+            DispatcherObject::Thread { terminated } => *terminated = true,
+            _ => return Err(KernelError::ObjectTypeMismatch),
+        }
+        drop(object);
+        self.inner.1.notify_all();
+        Ok(())
+    }
+
     pub fn lookup_name(&self, name: &str) -> Option<Handle> {
         self.inner
             .0
@@ -329,6 +356,7 @@ impl ObjectTable {
             }
             DispatcherObject::Semaphore { count, .. } => Ok(*count as i32),
             DispatcherObject::Mutant { owner, .. } => Ok(i32::from(owner.is_none())),
+            DispatcherObject::Thread { terminated } => Ok(i32::from(*terminated)),
         }
     }
 
@@ -1377,6 +1405,7 @@ impl KernelExportTable {
 struct GuestObjectBinding {
     process_id: u32,
     address: GuestAddress,
+    thread_id: Option<ThreadId>,
 }
 
 #[derive(Clone)]
@@ -1437,6 +1466,7 @@ impl KernelRuntime {
                 GuestObjectBinding {
                     process_id,
                     address,
+                    thread_id: None,
                 },
             );
         Ok(handle)
@@ -1481,6 +1511,7 @@ impl KernelRuntime {
                 GuestObjectBinding {
                     process_id,
                     address,
+                    thread_id: None,
                 },
             );
         Ok(handle)
@@ -1531,6 +1562,7 @@ impl KernelRuntime {
                 GuestObjectBinding {
                     process_id,
                     address,
+                    thread_id: None,
                 },
             );
         Ok(handle)
@@ -1586,6 +1618,7 @@ impl KernelRuntime {
                 GuestObjectBinding {
                     process_id,
                     address,
+                    thread_id: None,
                 },
             );
         Ok(handle)
@@ -1703,6 +1736,64 @@ impl KernelRuntime {
         Ok(())
     }
 
+    pub fn create_thread_at(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        thread: GuestThread,
+    ) -> Result<Handle, KernelError> {
+        let thread_id = thread.id;
+        let header = GuestDispatcherHeader {
+            object_type: GuestObjectType::Thread as u8,
+            signal_state: 0,
+            ..GuestDispatcherHeader::default()
+        };
+        self.processes
+            .write_dispatcher_header(process_id, address, header)?;
+        let handle = self.objects.create_thread_object(false, None)?;
+        if let Err(error) = self.create_thread(process_id, thread) {
+            let _ = self.objects.close(handle);
+            return Err(error);
+        }
+        self.guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .insert(
+                handle,
+                GuestObjectBinding {
+                    process_id,
+                    address,
+                    thread_id: Some(thread_id),
+                },
+            );
+        Ok(handle)
+    }
+
+    pub fn terminate_guest_thread(
+        &self,
+        handle: Handle,
+        status: NtStatus,
+    ) -> Result<(), KernelError> {
+        let binding = self.guest_object_binding(handle)?;
+        let thread_id = binding.thread_id.ok_or(KernelError::ObjectTypeMismatch)?;
+        let mut header = self
+            .processes
+            .read_dispatcher_header(binding.process_id, binding.address)?;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )?;
+        self.terminate_thread(thread_id, status)?;
+        self.objects.terminate_thread_object(handle)?;
+        header.signal_state = 1;
+        self.processes.write_dispatcher_header(
+            binding.process_id,
+            binding.address,
+            header,
+        )
+    }
+
     pub fn make_thread_ready(&self, thread_id: ThreadId) -> Result<(), KernelError> {
         self.scheduler.make_ready(thread_id)
     }
@@ -1769,6 +1860,37 @@ impl KernelRuntime {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn guest_thread_object_becomes_signaled_when_thread_terminates() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x8000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let thread = GuestThread::new(91, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        let handle = kernel
+            .create_thread_at(process, GuestAddress(0x8000), thread)
+            .unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
+            Ok(WaitResult::Timeout)
+        );
+        kernel.terminate_guest_thread(handle, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(handle, 1, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x8000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+    }
 
     #[test]
     fn kernel_runtime_keeps_guest_event_header_in_sync() {
