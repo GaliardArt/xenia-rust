@@ -520,6 +520,9 @@ pub const GUEST_KTHREAD_BOOST_DISABLED_OFFSET: usize = 0xBB;
 pub const GUEST_KTHREAD_SUSPEND_COUNT_OFFSET: usize = 0xBC;
 pub const GUEST_KTHREAD_BASE_PRIORITY_COPY_OFFSET: usize = 0xC9;
 pub const GUEST_KTHREAD_MAX_DYNAMIC_PRIORITY_OFFSET: usize = 0xCA;
+pub const GUEST_KTHREAD_CURRENT_CPU_OFFSET: usize = 0xBF;
+pub const GUEST_KTHREAD_PRCB_POINTER_OFFSET: usize = 0xC0;
+pub const GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET: usize = 0xC4;
 pub const GUEST_KTHREAD_PROCESS_OFFSET: usize = 0x84;
 pub const GUEST_KTHREAD_EXIT_STATUS_OFFSET: usize = 0x140;
 pub const GUEST_KTHREAD_THREAD_ID_OFFSET: usize = 0x14C;
@@ -705,6 +708,30 @@ impl GuestKThread {
 
     pub fn set_max_dynamic_priority(&mut self, value: u8) {
         self.bytes[GUEST_KTHREAD_MAX_DYNAMIC_PRIORITY_OFFSET] = value;
+    }
+
+    pub fn current_cpu(&self) -> u8 {
+        self.bytes[GUEST_KTHREAD_CURRENT_CPU_OFFSET]
+    }
+
+    pub fn set_current_cpu(&mut self, value: u8) {
+        self.bytes[GUEST_KTHREAD_CURRENT_CPU_OFFSET] = value;
+    }
+
+    pub fn prcb_pointer(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_PRCB_POINTER_OFFSET)
+    }
+
+    pub fn set_prcb_pointer(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_PRCB_POINTER_OFFSET, value);
+    }
+
+    pub fn prcb_pointer_copy(&self) -> u32 {
+        self.read_u32(GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET)
+    }
+
+    pub fn set_prcb_pointer_copy(&mut self, value: u32) {
+        self.write_u32(GUEST_KTHREAD_PRCB_POINTER_COPY_OFFSET, value);
     }
 
     pub fn suspend_count(&self) -> u8 {
