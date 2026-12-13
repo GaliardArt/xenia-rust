@@ -2820,10 +2820,11 @@ impl KernelRuntime {
 
         let irql_by_thread = self.irql_by_thread.clone();
         let raise_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u8;
+            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
             if new_irql > 31 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let new_irql = new_irql as u8;
             let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
             let current = *irqls.entry(context.thread_id).or_insert(0);
             if new_irql < current {
@@ -2841,10 +2842,11 @@ impl KernelRuntime {
 
         let irql_by_thread = self.irql_by_thread.clone();
         let lower_irql: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u8;
+            let new_irql = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
             if new_irql > 31 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let new_irql = new_irql as u8;
             let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
             let current = *irqls.entry(context.thread_id).or_insert(0);
             if new_irql > current {
