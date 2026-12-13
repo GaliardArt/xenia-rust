@@ -3727,7 +3727,15 @@ impl KernelRuntime {
             let fields = [
                 region.base.0,
                 region.base.0,
-                protection,
+                if !region.allocation_permissions.read && !region.allocation_permissions.write {
+                    PAGE_NOACCESS
+                } else if region.allocation_permissions.read
+                    && !region.allocation_permissions.write
+                {
+                    PAGE_READONLY
+                } else {
+                    PAGE_READWRITE
+                },
                 region.size as u32,
                 MEM_COMMIT,
                 protection,
@@ -7853,6 +7861,7 @@ mod tests {
             Ok(crate::address_space::GuestMemoryRegionInfo {
                 base,
                 size: 0x3000,
+                allocation_permissions: MemoryPermissions::READ_WRITE,
                 permissions: MemoryPermissions::READ_WRITE,
             })
         );
