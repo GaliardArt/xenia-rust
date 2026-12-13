@@ -151,11 +151,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   linking remains host-managed. Alertable waits/delays return STATUS_KERNEL_APC for
   pending kernel APCs; user APCs return STATUS_USER_APC only for user-mode waits.
   APC insertion wakes the host wait condition without a lost-notification race.
-  Thread termination also wakes blocking guest waits and returns
-  STATUS_THREAD_IS_TERMINATING without attempting to re-ready the terminated
-  scheduler thread. The kernel APC trampoline test also verifies that guest kernel
-  APC routines can rewrite normal-routine/context/argument locals before chaining
-  to the normal routine.
+  Thread and process termination wake blocking guest waits and return
+  STATUS_THREAD_IS_TERMINATING without attempting to re-ready terminated scheduler
+  threads. The kernel APC trampoline test also verifies that guest kernel APC
+  routines can rewrite normal-routine/context/argument locals before chaining to
+  the normal routine.
   KeSetEvent/KeSetEventBoostPriority retain the guest increment and apply a bounded
   wake boost when the waiter has no pending priority decay and boost is enabled; the
   boost is capped by KTHREAD max_dynamic_priority. Priority-decay timing and quantum
@@ -190,7 +190,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 The kernel module contains focused tests for:
 - X_KWAIT_BLOCK/LIST_ENTRY endian and size checks, unknown wait-type preservation, and truncated-buffer rejection;
 - X_KTHREAD size/offset/state validation, current-CPU/PRCB pointer big-endian layout, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
-- X_KPCR/X_KPRCB size, embedded offset, big-endian scheduler/IPI field codecs and opaque-byte preservation;
+- X_KPCR/X_KPRCB size, embedded offset, big-endian scheduler/IPI field codecs and opaque-byte preservation, plus shared per-CPU blocks, cross-process visibility and migration across all six Xenon processors;
 - X_KSEMAPHORE/X_KMUTANT/X_KTIMER size, field offsets, list initialization and guest-memory lifecycle writeback;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling plus guest X_KSEMAPHORE limit writeback;
@@ -198,8 +198,8 @@ The kernel module contains focused tests for:
 - handle generation and stale handles;
 - named object lookup/close;
 - wait-all atomic consumption;
-- waking a blocked waiter from another host thread;
-- timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback and timer-DPC processor affinity;
+- waking a blocked waiter from another host thread, including cancellation by guest thread or process termination;
+- timer expiration and auto-reset plus guest X_KTIMER due-time/DPC/period writeback, six-CPU DPC queue isolation, and timer-DPC execution on a selected nonzero Xenon processor;
 - guest-thread lifecycle validation and process-owned virtual-region allocate/
   query/protect/unmap behavior;
 - kernel export registration and dispatch;
