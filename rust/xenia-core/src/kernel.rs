@@ -26,6 +26,7 @@ const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
 static KERNEL_BOOT_INSTANT: OnceLock<Instant> = OnceLock::new();
 
 pub const STATUS_SUCCESS: NtStatus = 0;
+pub const STATUS_PENDING: NtStatus = 0x0000_0103;
 pub const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
 pub const STATUS_USER_APC: NtStatus = 0x0000_00C0;
 pub const STATUS_KERNEL_APC: NtStatus = 0x0000_0100;
@@ -9126,21 +9127,35 @@ mod tests {
         kernel
             .create_thread_at(process, GuestAddress(0x8000), scheduler_thread(917, 8, 1))
             .unwrap();
-        assert_eq!(
-            call_export(&kernel, process, 917, "KeInitializeEvent", &[0xA000, 0, 1]),
-            STATUS_SUCCESS as u32 as u64
-        );
+        let initialize = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeInitializeEvent".to_owned()),
+            )
+            .unwrap();
+        let wait = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForSingleObject".to_owned()),
+            )
+            .unwrap();
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 0;
+        context.gpr[5] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, initialize.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
         assert_eq!(kernel.schedule_next(0).unwrap(), Some(917));
-        assert_eq!(
-            call_export(
-                &kernel,
-                process,
-                917,
-                "KeWaitForSingleObject",
-                &[0xA000, 5, 1, 1, 0],
-            ),
-            STATUS_SUCCESS as u32 as u64
-        );
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 5;
+        context.gpr[5] = 1;
+        context.gpr[6] = 1;
+        context.gpr[7] = 0;
+        context.gpr[8] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 917, wait.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
 
         let thread = GuestKThread::decode(
             &kernel
