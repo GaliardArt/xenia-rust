@@ -8116,7 +8116,7 @@ mod alertable_wait_tests {
     #[test]
     fn alertable_wait_can_be_interrupted_by_a_user_apc() {
         let objects = ObjectTable::new();
-        let event = objects.create_event(false, false).unwrap();
+        let event = objects.create_event(false, false, None).unwrap();
         assert_eq!(
             objects.wait_one_interruptible(event, 17, Some(Duration::from_secs(1)), || true),
             Ok(WaitResult::UserApc)
@@ -8130,7 +8130,7 @@ mod alertable_wait_tests {
     #[test]
     fn signaled_dispatcher_object_takes_precedence_over_pending_user_apc() {
         let objects = ObjectTable::new();
-        let event = objects.create_event(false, true).unwrap();
+        let event = objects.create_event(false, true, None).unwrap();
         assert_eq!(
             objects.wait_one_interruptible(event, 18, Some(Duration::ZERO), || true),
             Ok(WaitResult::Signaled(0))
