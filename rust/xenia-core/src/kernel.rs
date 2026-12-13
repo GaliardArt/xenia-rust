@@ -6296,11 +6296,8 @@ impl KernelRuntime {
         prcb.set_dpc_active(0);
         self.processes
             .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
-        self.processes.write_guest_bytes(
-            process_id,
-            GuestAddress(prcb_address),
-            &prcb.encode(),
-        )?;
+        self.processes
+            .write_guest_bytes(process_id, GuestAddress(prcb_address), &prcb.encode())?;
         let thread_bytes =
             self.processes
                 .read_guest_bytes(process_id, thread_address, GUEST_KTHREAD_SIZE)?;
@@ -7378,8 +7375,7 @@ mod tests {
             .create_thread_at(
                 process_id,
                 GuestAddress(0x8000),
-                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
-                    .unwrap(),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap(),
             )
             .unwrap();
 
@@ -7389,11 +7385,7 @@ mod tests {
         let kpcr = GuestKpcr::decode(
             &kernel
                 .processes
-                .read_guest_bytes(
-                    process_id,
-                    kpcr_address,
-                    crate::kernel_abi::GUEST_KPCR_SIZE,
-                )
+                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
                 .unwrap(),
         )
         .unwrap();
