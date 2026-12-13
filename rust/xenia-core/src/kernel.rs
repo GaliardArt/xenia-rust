@@ -11239,10 +11239,24 @@ mod tests {
             .unwrap();
         let system_ticks = i64::from_be_bytes(bytes.try_into().unwrap());
         assert!(system_ticks > 116_444_736_000_000_000);
+        let timestamp_bundle = kernel
+            .processes
+            .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
+            .unwrap();
+        assert_eq!(
+            u64::from_be_bytes(timestamp_bundle[8..16].try_into().unwrap()),
+            system_ticks as u64
+        );
+        assert_eq!(&timestamp_bundle[20..24], &[0; 4]);
 
         context.gpr[3] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         let first = context.gpr[3];
+        let interrupt_bundle = kernel
+            .processes
+            .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, 8)
+            .unwrap();
+        assert_eq!(first, u64::from_be_bytes(interrupt_bundle.try_into().unwrap()));
         std::thread::sleep(Duration::from_millis(2));
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         assert!(context.gpr[3] > first);
