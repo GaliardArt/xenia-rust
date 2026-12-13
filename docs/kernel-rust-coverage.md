@@ -103,8 +103,8 @@ The kernel module contains focused tests for:
 
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
-- guest PPC context allocation and switching, hardware exception entry, and preemptive scheduling,
-  APC delivery, full TLS integration and per-thread KPCR/KPRCB state; process creation still
+- live CPU-loop integration of saved guest PPC contexts, hardware exception entry,
+  fully preemptive scheduling and APC delivery; full TLS/KPCR/KPRCB integration and process creation still
   needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, live guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL semantics beyond basic per-thread
