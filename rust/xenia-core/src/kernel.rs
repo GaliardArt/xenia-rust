@@ -8550,13 +8550,31 @@ mod guest_apc_dpc_export_tests {
                 Err(STATUS_NOT_SUPPORTED)
             })
             .unwrap();
-        assert!(kernel.callback_frames.lock().unwrap().contains_key(&thread_id));
+        assert!(
+            kernel
+                .callback_frames
+                .lock()
+                .unwrap()
+                .contains_key(&thread_id)
+        );
         assert_eq!(kernel.current_irql(thread_id), 0);
 
         kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
 
-        assert!(!kernel.callback_frames.lock().unwrap().contains_key(&thread_id));
-        assert!(!kernel.irql_by_thread.lock().unwrap().contains_key(&thread_id));
+        assert!(
+            !kernel
+                .callback_frames
+                .lock()
+                .unwrap()
+                .contains_key(&thread_id)
+        );
+        assert!(
+            !kernel
+                .irql_by_thread
+                .lock()
+                .unwrap()
+                .contains_key(&thread_id)
+        );
         assert_eq!(
             kernel.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Terminated
