@@ -2199,7 +2199,19 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeInitializeTimerEx".to_owned()),
-            initialize_timer,
+            initialize_timer.clone(),
+        )?;
+        let initialize_timer_legacy = initialize_timer;
+        let initialize_timer_legacy: ContextualKernelCall =
+            Arc::new(move |context, arguments| {
+                let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+                initialize_timer_legacy(context, &[address, 0])
+            });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeInitializeTimer".to_owned()),
+            initialize_timer_legacy,
         )?;
 
         let objects = self.objects.clone();
@@ -2236,7 +2248,23 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("KeSetTimerEx".to_owned()),
-            set_timer,
+            set_timer.clone(),
+        )?;
+        let set_timer_legacy = set_timer;
+        let set_timer_legacy: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            set_timer_legacy(
+                context,
+                &[arguments[0], arguments[1], 0, arguments[2]],
+            )
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetTimer".to_owned()),
+            set_timer_legacy,
         )?;
 
         let objects = self.objects.clone();
@@ -4118,6 +4146,20 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_binds_legacy_timer_aliases() {
+        let kernel = KernelRuntime::new().unwrap();
+        for name in ["KeInitializeTimer", "KeSetTimer"] {
+            assert!(
+                kernel
+                    .modules
+                    .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                    .unwrap()
+                    .implemented
+            );
+        }
     }
 
     #[test]
