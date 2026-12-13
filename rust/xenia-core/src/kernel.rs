@@ -7624,6 +7624,16 @@ impl KernelRuntime {
         let Some(frame) = frame else {
             return Ok(false);
         };
+        if matches!(&frame.kind, GuestCallbackKind::ApcRundown) {
+            if let Some(termination) = self
+                .pending_terminations
+                .lock()
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                .get_mut(&thread_id)
+            {
+                termination.active_rundown = false;
+            }
+        }
         if let GuestCallbackKind::KernelApc {
             process_id,
             stack_address,
@@ -7782,6 +7792,9 @@ impl KernelRuntime {
                 let Some(termination) = pending.get_mut(&thread_id) else {
                     return Ok(false);
                 };
+                if termination.active_rundown {
+                    return Ok(false);
+                }
                 termination.rundown_apcs.pop_front()
             };
             let Some(apc) = next else {
@@ -7803,11 +7816,21 @@ impl KernelRuntime {
             if apc.rundown_routine == 0 {
                 continue;
             }
+            {
+                let mut pending = self
+                    .pending_terminations
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                let termination = pending
+                    .get_mut(&thread_id)
+                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                termination.active_rundown = true;
+            }
             let frame = GuestCallbackFrame {
                 return_address: APC_RUNDOWN_RETURN_TRAMPOLINE,
                 saved_context: interpreter.state.clone(),
                 previous_irql: self.current_irql(thread_id),
-                kind: GuestCallbackKind::Restore,
+                kind: GuestCallbackKind::ApcRundown,
             };
             self.callback_frames
                 .lock()
