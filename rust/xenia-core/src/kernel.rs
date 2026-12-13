@@ -9589,6 +9589,55 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn current_thread_irql_and_processor_exports_reflect_guest_execution_context() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeGetCurrentThread", &[]),
+            0x8000
+        );
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeGetCurrentIrql", &[]),
+            0
+        );
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[2]),
+            0
+        );
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KeGetCurrentIrql", &[]),
+            2
+        );
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfLowerIrql", &[0]),
+            0
+        );
+
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(3).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeGetCurrentProcessorNumber",
+                &[],
+            ),
+            3
+        );
+        kernel.scheduler.yield_thread(thread_id).unwrap();
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeGetCurrentProcessorNumber",
+                &[],
+            ),
+            0
+        );
+    }
+
+    #[test]
     fn expired_guest_timer_queues_and_dispatches_its_dpc() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel
