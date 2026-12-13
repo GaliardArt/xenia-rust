@@ -2420,7 +2420,9 @@ mod tests {
     #[test]
     fn process_termination_prevalidates_all_threads_before_mutating_scheduler() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .create_thread(process, scheduler_thread(901, 8, 0x3F))
             .unwrap();
