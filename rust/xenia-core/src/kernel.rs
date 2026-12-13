@@ -5746,6 +5746,7 @@ impl KernelRuntime {
 
     /// Completes a PPC trap using typed register/stack arguments from the
     /// owning process memory. The caller supplies the resolved export signature.
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_ppc_trap_for_thread_with_memory<M: GuestMemoryAccess>(
         &self,
         context: &mut PpcState,
@@ -7865,13 +7866,17 @@ mod tests {
             .unwrap();
         let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
         memory.write_u32_be(GuestAddress(0x10054), 90).unwrap();
-        let mut context = PpcState::default();
-        context.pc = 0x1000;
-        context.lr = 0x2000;
+        let mut gpr = [0; 32];
         for index in 0..8 {
-            context.gpr[index + 3] = (index as u64 + 1) * 10;
+            gpr[index + 3] = (index as u64 + 1) * 10;
         }
-        context.gpr[1] = 0x10000;
+        gpr[1] = 0x10000;
+        let mut context = PpcState {
+            pc: 0x1000,
+            lr: 0x2000,
+            gpr,
+            ..PpcState::default()
+        };
 
         kernel
             .complete_ppc_trap_for_thread_with_memory(
