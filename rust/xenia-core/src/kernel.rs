@@ -11164,7 +11164,9 @@ mod tests {
     #[test]
     fn guest_clock_scalar_scales_relative_absolute_and_periodic_timeouts() {
         let processes = ProcessTable::new();
-        let process_id = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let process_id = processes
+            .create_process(1, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         processes
             .map_memory(
                 process_id,
