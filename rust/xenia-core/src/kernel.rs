@@ -886,19 +886,14 @@ impl GuestScheduler {
             .iter()
             .enumerate()
             .filter_map(|(core, current)| {
-                (*current == Some(id) && affinity_mask & (1u32 << core) == 0)
-                    .then_some(core)
+                (*current == Some(id) && affinity_mask & (1u32 << core) == 0).then_some(core)
             })
             .collect::<Vec<_>>();
         for core in &evicted_cores {
             inner.running[*core] = None;
         }
         if !evicted_cores.is_empty() {
-            inner
-                .threads
-                .get_mut(&id)
-                .expect("thread exists")
-                .state = GuestThreadState::Ready;
+            inner.threads.get_mut(&id).expect("thread exists").state = GuestThreadState::Ready;
         }
         Ok(previous)
     }
