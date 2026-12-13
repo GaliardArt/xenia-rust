@@ -2275,18 +2275,6 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeInitializeTimerEx".to_owned()),
             initialize_timer.clone(),
         )?;
-        let initialize_timer_legacy = initialize_timer;
-        let initialize_timer_legacy: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
-            initialize_timer_legacy(context, &[address, 0])
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("KeInitializeTimer".to_owned()),
-            initialize_timer_legacy,
-        )?;
-
         let objects = self.objects.clone();
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
@@ -4225,7 +4213,7 @@ mod tests {
             .modules
             .resolve(
                 "xboxkrnl.exe",
-                &KernelImportSymbol::Name("KeInitializeTimer".to_owned()),
+                &KernelImportSymbol::Name("KeInitializeTimerEx".to_owned()),
             )
             .unwrap();
         let set = kernel
