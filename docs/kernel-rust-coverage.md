@@ -56,7 +56,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Context-aware syscall dispatch with current process/thread ownership and
   native xboxkrnl shims for event, semaphore, mutant, timer and wait lifecycles:
   KeInitializeEvent/KeSetEvent/KeSetEventBoostPriority/KeResetEvent,
-  KeWaitForSingleObject/KeWaitForMultipleObjects,
+  KeWaitForSingleObject/KeWaitForMultipleObjects/KeDelayExecutionThread,
   KeInitializeSemaphore/KeReleaseSemaphore, KeInitializeMutant/KeReleaseMutant,
   KeInitializeTimerEx/KeSetTimerEx/KeCancelTimer and the KeSetTimer legacy alias.
   They write guest dispatcher state, enforce process and mutant ownership, support
@@ -99,7 +99,7 @@ Remaining work includes:
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle and the remaining xboxkrnl/xam API implementations
-  beyond these fourteen dispatcher shims, syscall
+  beyond these fifteen dispatcher shims, syscall
   stubs, guest import-table patching and
   automatic routing of surfaced PPC traps from the live CPU loop; complete call
   marshalling still needs typed stack arguments;
