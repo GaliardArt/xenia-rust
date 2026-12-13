@@ -12,6 +12,7 @@ use crate::kernel_abi::{
     GuestKpcr, GuestListEntry, GuestObjectHeader, GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
+use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -1238,6 +1239,14 @@ pub struct GuestProcess {
     pub address_space: GuestAddressSpace,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedXexProcess {
+    pub process_id: u32,
+    pub main_thread_id: ThreadId,
+    pub main_thread_handle: Handle,
+    pub imports: Vec<XexResolvedImport>,
+}
+
 #[derive(Default)]
 struct ProcessTableInner {
     next_id: u32,
@@ -1683,6 +1692,22 @@ impl ProcessTable {
 
     pub fn process(&self, id: u32) -> Option<GuestProcess> {
         self.inner.lock().ok()?.processes.get(&id).cloned()
+    }
+
+    pub fn with_address_space_mut<T>(
+        &self,
+        process_id: u32,
+        operation: impl FnOnce(&mut GuestAddressSpace) -> T,
+    ) -> Result<T, KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.state == GuestProcessState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        Ok(operation(&mut process.address_space))
     }
 
     pub fn thread_owner(&self, thread_id: ThreadId) -> Option<u32> {
@@ -6405,6 +6430,110 @@ impl KernelRuntime {
     ) -> Result<u32, KernelError> {
         self.processes
             .create_process(title_id, image_base, entry_point)
+    }
+
+    /// Loads a prepared XEX image into an isolated process and creates its
+    /// initial guest thread, stack, KTHREAD and KPCR before making it runnable.
+    pub fn load_xex_process(
+        &self,
+        title_id: u32,
+        loaded: &XexLoadedImage,
+    ) -> Result<LoadedXexProcess, XexLoadError> {
+        let process_id = self
+            .create_process(title_id, loaded.layout.load_base, loaded.layout.entry_point)
+            .map_err(XexLoadError::Kernel)?;
+        let imports = match self
+            .processes
+            .with_address_space_mut(process_id, |space| {
+                loaded.map_and_resolve_into(space, &self.modules)
+            })
+            .map_err(XexLoadError::Kernel)?
+        {
+            Ok(imports) => imports,
+            Err(error) => {
+                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                return Err(error);
+            }
+        };
+
+        const MAIN_THREAD_STACK_SIZE: usize = 0x1_0000;
+        let stack_base = match self.processes.allocate_memory(
+            process_id,
+            None,
+            MAIN_THREAD_STACK_SIZE,
+            0x1000,
+            MemoryPermissions::READ_WRITE,
+        ) {
+            Ok(address) => address,
+            Err(error) => {
+                let _ = self.processes.terminate_process(process_id, STATUS_NO_MEMORY);
+                return Err(XexLoadError::Kernel(error));
+            }
+        };
+        let thread_object_address = match self.processes.allocate_memory(
+            process_id,
+            None,
+            GUEST_KTHREAD_SIZE,
+            0x100,
+            MemoryPermissions::READ_WRITE,
+        ) {
+            Ok(address) => address,
+            Err(error) => {
+                let _ = self.processes.unmap_memory(process_id, stack_base);
+                let _ = self.processes.terminate_process(process_id, STATUS_NO_MEMORY);
+                return Err(XexLoadError::Kernel(error));
+            }
+        };
+        let thread_id = self.next_thread_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let thread = GuestThread::new(
+            thread_id,
+            stack_base.0,
+            MAIN_THREAD_STACK_SIZE as u32,
+            loaded.layout.entry_point,
+            0,
+            8,
+            (1u32 << XENON_HARDWARE_THREADS) - 1,
+        )
+        .map_err(XexLoadError::Kernel)?;
+        let thread_handle = match self.create_thread_at(process_id, thread_object_address, thread) {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = self.processes.unmap_memory(process_id, thread_object_address);
+                let _ = self.processes.unmap_memory(process_id, stack_base);
+                let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+                return Err(XexLoadError::Kernel(error));
+            }
+        };
+        if let Err(error) =
+            self.allocate_and_attach_thread_kpcr(process_id, thread_id, thread_object_address)
+        {
+            let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
+            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self.processes.unmap_memory(process_id, stack_base);
+            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            return Err(XexLoadError::Kernel(error));
+        }
+        if let Err(error) = self.scheduler.make_ready(thread_id) {
+            let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
+            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self.processes.unmap_memory(process_id, stack_base);
+            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            return Err(XexLoadError::Kernel(error));
+        }
+        if let Err(error) = self.processes.start_process(process_id) {
+            let _ = self.terminate_thread(thread_id, STATUS_INVALID_PARAMETER);
+            let _ = self.processes.unmap_memory(process_id, thread_object_address);
+            let _ = self.processes.unmap_memory(process_id, stack_base);
+            let _ = self.processes.terminate_process(process_id, STATUS_INVALID_PARAMETER);
+            return Err(XexLoadError::Kernel(error));
+        }
+
+        Ok(LoadedXexProcess {
+            process_id,
+            main_thread_id: thread_id,
+            main_thread_handle: thread_handle,
+            imports,
+        })
     }
 
     pub fn create_thread(&self, process_id: u32, thread: GuestThread) -> Result<(), KernelError> {
