@@ -1669,9 +1669,30 @@ fn update_guest_dpc_active(
         .map_err(|_| STATUS_INVALID_PARAMETER)?;
     let mut kpcr = GuestKpcr::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
     kpcr.set_dpc_active(u32::from(active));
+    let prcb_address = kpcr.prcb_pointer();
     processes
         .write_guest_bytes(process_id, address, &kpcr.encode())
-        .map_err(|_| STATUS_INVALID_PARAMETER)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    if prcb_address != 0 {
+        let prcb_bytes = processes
+            .read_guest_bytes(
+                process_id,
+                GuestAddress(prcb_address),
+                crate::kernel_abi::GUEST_KPRCB_SIZE,
+            )
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let mut prcb =
+            crate::kernel_abi::GuestKprcb::decode(&prcb_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        prcb.set_dpc_active(u32::from(active));
+        processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(prcb_address),
+                &prcb.encode(),
+            )
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    Ok(())
 }
 
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
@@ -5966,24 +5987,43 @@ impl KernelRuntime {
         }
         if let Some(thread_id) = next {
             self.sync_guest_thread_state(thread_id)?;
+            self.sync_guest_kpcr_state(thread_id, hardware_thread)?;
         }
         Ok(next)
     }
 
     pub fn yield_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
+        let hardware_thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?
+            .active_cpu;
         self.scheduler.yield_thread(thread_id)?;
-        self.sync_guest_thread_state(thread_id)
+        self.sync_guest_thread_state(thread_id)?;
+        self.sync_guest_kpcr_state(thread_id, hardware_thread)
     }
 
     pub fn suspend_thread(&self, thread_id: ThreadId) -> Result<u8, KernelError> {
+        let hardware_thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?
+            .active_cpu;
         let previous = self.scheduler.suspend_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)?;
+        self.sync_guest_kpcr_state(thread_id, hardware_thread)?;
         Ok(previous)
     }
 
     pub fn resume_thread(&self, thread_id: ThreadId) -> Result<u8, KernelError> {
+        let hardware_thread = self
+            .scheduler
+            .thread(thread_id)
+            .ok_or(KernelError::InvalidParameter)?
+            .active_cpu;
         let previous = self.scheduler.resume_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)?;
+        self.sync_guest_kpcr_state(thread_id, hardware_thread)?;
         Ok(previous)
     }
 
@@ -6012,6 +6052,13 @@ impl KernelRuntime {
         thread_id: ThreadId,
         status: NtStatus,
     ) -> Result<(), KernelError> {
+        let process_id = self.processes.thread_owner(thread_id);
+        let kpcr_address = self
+            .kpcr_by_thread
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .get(&thread_id)
+            .copied();
         terminate_guest_thread_for_runtime(
             &self.objects,
             &self.processes,
@@ -6032,6 +6079,9 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
             .remove(&thread_id);
+        if let (Some(process_id), Some(kpcr_address)) = (process_id, kpcr_address) {
+            self.processes.unmap_memory(process_id, kpcr_address)?;
+        }
         Ok(())
     }
 
@@ -12600,6 +12650,18 @@ mod guest_apc_dpc_export_tests {
         .unwrap();
         assert_eq!(kpcr_dpc.current_irql(), 2);
         assert_eq!(kpcr_dpc.dpc_active(), 1);
+        let prcb_dpc = crate::kernel_abi::GuestKprcb::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(kpcr_dpc.prcb_pointer()),
+                    crate::kernel_abi::GUEST_KPRCB_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prcb_dpc.dpc_active(), 1);
         assert_eq!(
             call_export(
                 &kernel,
@@ -12653,6 +12715,18 @@ mod guest_apc_dpc_export_tests {
         .unwrap();
         assert_eq!(kpcr_restored.current_irql(), 0);
         assert_eq!(kpcr_restored.dpc_active(), 0);
+        let prcb_restored = crate::kernel_abi::GuestKprcb::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(kpcr_restored.prcb_pointer()),
+                    crate::kernel_abi::GUEST_KPRCB_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prcb_restored.dpc_active(), 0);
         assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(1));
 
         // The queued second DPC is not nested inside the first callback.
