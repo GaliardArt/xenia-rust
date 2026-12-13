@@ -8572,6 +8572,20 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn zero_period_timer_is_normalized_to_one_shot_without_division() {
+        let table = ObjectTable::new();
+        let timer = table.create_timer(true, None).unwrap();
+        table
+            .arm_timer(timer, Duration::ZERO, Some(Duration::ZERO))
+            .unwrap();
+
+        assert_eq!(table.timer_armed(timer), Ok(false));
+        assert_eq!(table.signal_state(timer), Ok(1));
+        assert_eq!(table.timer_armed(timer), Ok(false));
+    }
+
     #[test]
     fn periodic_timer_deadline_advances_from_previous_deadline_without_drift() {
         let now = Instant::now();
