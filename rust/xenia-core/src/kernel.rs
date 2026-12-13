@@ -1862,7 +1862,8 @@ impl KernelRuntime {
                 return Err(STATUS_NOT_SUPPORTED);
             }
             let address = arguments[0] as u32;
-            let timeout = nt_timeout_from_guest(&processes, context.process_id, arguments[4] as u32)?;
+            let timeout =
+                nt_timeout_from_guest(&processes, context.process_id, arguments[4] as u32)?;
             match wait_guest_object_at(
                 &objects,
                 &processes,
@@ -3750,7 +3751,9 @@ mod tests {
             .unwrap();
         assert!(wait_single.implemented);
 
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         kernel
             .processes
             .map_memory(
@@ -3771,11 +3774,7 @@ mod tests {
             .unwrap();
         kernel
             .processes
-            .write_guest_bytes(
-                process,
-                GuestAddress(0xA100),
-                &0_i64.to_be_bytes(),
-            )
+            .write_guest_bytes(process, GuestAddress(0xA100), &0_i64.to_be_bytes())
             .unwrap();
         kernel
             .create_thread_at(
