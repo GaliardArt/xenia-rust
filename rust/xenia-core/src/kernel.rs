@@ -6,8 +6,9 @@
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 use crate::cpu::PpcState;
 use crate::kernel_abi::{
-    GUEST_KTHREAD_SIZE, GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestObjectHeader,
-    GuestObjectType, KernelAbiError,
+    GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestDispatcherHeader, GuestKThread,
+    GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader, GuestObjectType,
+    KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::memory::GuestAddress;
@@ -1928,6 +1929,86 @@ fn wait_guest_objects_at(
     Ok(result)
 }
 
+fn prepare_guest_wait_blocks(
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    thread_id: ThreadId,
+    addresses: &[GuestAddress],
+    wait_all: bool,
+    wait_block_array: u32,
+) -> Result<Option<Vec<u8>>, NtStatus> {
+    if wait_block_array == 0 {
+        return if addresses.len() > 3 {
+            Err(STATUS_INVALID_PARAMETER)
+        } else {
+            Ok(None)
+        };
+    }
+    let thread_address = bindings
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .values()
+        .find(|binding| {
+            binding.process_id == process_id && binding.thread_id == Some(thread_id)
+        })
+        .map(|binding| binding.address)
+        .ok_or(STATUS_INVALID_HANDLE)?;
+    let byte_len = addresses
+        .len()
+        .checked_mul(GUEST_KWAIT_BLOCK_SIZE)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let base = GuestAddress(wait_block_array);
+    let original = processes
+        .read_guest_bytes(process_id, base, byte_len)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    processes
+        .write_guest_bytes(process_id, base, &original)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+
+    let mut encoded = Vec::with_capacity(byte_len);
+    for (index, address) in addresses.iter().enumerate() {
+        let block_offset = index * GUEST_KWAIT_BLOCK_SIZE;
+        let next_offset = ((index + 1) % addresses.len()) * GUEST_KWAIT_BLOCK_SIZE;
+        let block_address = wait_block_array
+            .checked_add(block_offset as u32)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let next_address = wait_block_array
+            .checked_add(next_offset as u32)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let block = GuestKWaitBlock {
+            wait_list_entry: GuestListEntry {
+                forward: block_address,
+                backward: block_address,
+            },
+            thread: thread_address.0,
+            object: address.0,
+            next_wait_block: next_address,
+            wait_result_xstatus: index as u16,
+            wait_type: if wait_all { 0 } else { 1 },
+        };
+        encoded.extend_from_slice(&block.encode());
+    }
+    processes
+        .write_guest_bytes(process_id, base, &encoded)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    Ok(Some(original))
+}
+
+fn restore_guest_wait_blocks(
+    processes: &ProcessTable,
+    process_id: u32,
+    wait_block_array: u32,
+    original: Option<&[u8]>,
+) -> Result<(), NtStatus> {
+    if let Some(original) = original {
+        processes
+            .write_guest_bytes(process_id, GuestAddress(wait_block_array), original)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    Ok(())
+}
+
 fn wait_guest_object_at(
     context: GuestWaitContext<'_>,
     address: GuestAddress,
@@ -2358,7 +2439,17 @@ impl KernelRuntime {
                 .chunks_exact(4)
                 .map(|chunk| GuestAddress(u32::from_be_bytes(chunk.try_into().unwrap())))
                 .collect::<Vec<_>>();
-            match wait_guest_objects_at(
+            let wait_block_array = arguments[7] as u32;
+            let original_blocks = prepare_guest_wait_blocks(
+                &processes,
+                &bindings,
+                context.process_id,
+                context.thread_id,
+                &addresses,
+                wait_all,
+                wait_block_array,
+            )?;
+            let wait_result = wait_guest_objects_at(
                 GuestWaitContext {
                     objects: &objects,
                     processes: &processes,
@@ -2370,7 +2461,14 @@ impl KernelRuntime {
                 &addresses,
                 wait_all,
                 timeout,
-            )? {
+            );
+            restore_guest_wait_blocks(
+                &processes,
+                context.process_id,
+                wait_block_array,
+                original_blocks.as_deref(),
+            )?;
+            match wait_result? {
                 WaitResult::Signaled(index) => Ok(if wait_all { 0 } else { index as u64 }),
                 WaitResult::Timeout => Ok(STATUS_TIMEOUT as u32 as u64),
             }
@@ -5066,6 +5164,124 @@ mod tests {
         assert_eq!(
             kernel.scheduler.thread(914).unwrap().state,
             GuestThreadState::Ready
+        );
+    }
+
+    #[test]
+    fn kernel_runtime_materializes_guest_wait_blocks_for_multiple_object_waits() {
+        let kernel = KernelRuntime::new().unwrap();
+        let wait_multiple = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeWaitForMultipleObjects".to_owned()),
+            )
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x500,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process,
+                GuestAddress(0xA200),
+                &[0x00, 0x00, 0xA0, 0x00, 0x00, 0x00, 0xA1, 0x00],
+            )
+            .unwrap();
+        let original_blocks = vec![0xCC; GUEST_KWAIT_BLOCK_SIZE * 2];
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA400), &original_blocks)
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(918, 8, 0x3F),
+            )
+            .unwrap();
+        kernel.schedule_next(0).unwrap();
+        let _first = kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        let second = kernel
+            .create_event(process, GuestAddress(0xA100), false, false)
+            .unwrap();
+
+        let waiting_kernel = kernel.clone();
+        let wait_id = wait_multiple.syscall_id;
+        let waiter = std::thread::spawn(move || {
+            let mut context = PpcState::default();
+            context.gpr[3] = 2;
+            context.gpr[4] = 0xA200;
+            context.gpr[5] = 1;
+            context.gpr[6] = 0;
+            context.gpr[7] = 0;
+            context.gpr[8] = 0;
+            context.gpr[9] = 0;
+            context.gpr[10] = 0xA400;
+            waiting_kernel.dispatch_ppc_syscall_for_thread(&mut context, 918, wait_id);
+            context.gpr[3]
+        });
+
+        let mut live_blocks = None;
+        for _ in 0..1000 {
+            let bytes = kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA400),
+                    GUEST_KWAIT_BLOCK_SIZE * 2,
+                )
+                .unwrap();
+            if bytes != original_blocks {
+                live_blocks = Some(bytes);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let live_blocks = live_blocks.expect("guest wait blocks should be visible while waiting");
+        let first_block =
+            GuestKWaitBlock::decode(&live_blocks[..GUEST_KWAIT_BLOCK_SIZE]).unwrap();
+        let second_block =
+            GuestKWaitBlock::decode(&live_blocks[GUEST_KWAIT_BLOCK_SIZE..]).unwrap();
+        assert_eq!(first_block.thread, 0x9000);
+        assert_eq!(first_block.object, 0xA000);
+        assert_eq!(first_block.next_wait_block, 0xA418);
+        assert_eq!(first_block.wait_type, 1);
+        assert_eq!(second_block.object, 0xA100);
+        assert_eq!(second_block.next_wait_block, 0xA400);
+
+        kernel.set_guest_event(second).unwrap();
+        assert_eq!(waiter.join().unwrap(), 1);
+        assert_eq!(
+            kernel
+                .processes
+                .read_guest_bytes(
+                    process,
+                    GuestAddress(0xA400),
+                    GUEST_KWAIT_BLOCK_SIZE * 2,
+                )
+                .unwrap(),
+            original_blocks
         );
     }
 
