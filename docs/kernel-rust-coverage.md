@@ -21,13 +21,13 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   Waiting, and return to Ready on signal or timeout after guest-memory preflight.
 - Guest-backed wait-any/wait-all over up to 64 dispatcher objects, including
   per-object signal-state writeback and wait-all's all-or-nothing signal consumption.
-- Per-title process table with independent guest address spaces, process
-  lifecycle, and exclusive thread-to-process ownership. Process-owned virtual
-  regions can now be allocated at a requested base or through an aligned first-fit
-  allocator, queried by guest address, protected and unmapped by exact region base;
-  execute permission is enforced on instruction fetch. This is a region allocator
-  foundation, not yet
-  the Xbox NT reserve/commit/decommit or page-granular virtual-memory API.
+- Per-title process table with private guest address spaces, a shared kernel
+  address space visible to every process, process lifecycle, and exclusive
+  thread-to-process ownership. Process-owned virtual regions can be allocated at
+  a requested base or through an aligned first-fit allocator, queried by guest
+  address, protected and unmapped by exact region base; execute permission is
+  enforced on instruction fetch. The shared kernel range is reserved from process
+  mappings and provides the common backing for processor KPCR/KPRCB structures.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
 - Exact 0x18-byte X_KWAIT_BLOCK and 0x08-byte LIST_ENTRY codecs, including
@@ -56,14 +56,13 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   writes complete guest structures with self-linked list entries; timer set/cancel
   updates due-time, DPC and period data; mutant release and successful waits
   synchronize the guest owner KTHREAD pointer.
-- Process-local per-CPU KPCR/KPRCB mirrors are allocated on demand.
-  Scheduling selects the block for the target Xenon hardware thread, updates its
-  current-thread/processor-mask/DPC fields, clears the previous CPU's current-thread
-  pointer on migration, and rebinds PPC r13 plus guest KTHREAD PRCB pointers.
-  DPC-active transitions are mirrored into the embedded KPRCB. The remaining
-  fidelity gap is a shared kernel virtual mapping: each process currently owns
-  its own backing copy rather than all processors sharing one canonical system
-  address set.
+- One shared KPCR/KPRCB block is allocated per Xenon hardware thread in
+  the shared kernel address space. All process contexts use the same per-CPU
+  virtual address; scheduling updates the current-thread/processor-mask/DPC fields,
+  clears the previous CPU's current-thread pointer on migration, and rebinds PPC
+  r13 plus guest KTHREAD PRCB pointers. DPC-active transitions are mirrored into
+  the embedded KPRCB. Process switches therefore observe the same canonical
+  processor structures rather than process-local copies.
 - APC queues are maintained per guest thread with duplicate rejection, FIFO
   ordering, explicit removal and cleanup on thread termination. DPC queues are
   maintained per Xenon hardware thread, reject duplicate guest DPC addresses,
@@ -211,10 +210,10 @@ This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
 - automatic integration of the quantum API into the emulator's main CPU loop,
   hardware exception entry/return, fully preemptive scheduling, APC rundown callbacks
-  and processor-control integration; shared per-CPU KPCR/KPRCB allocation, canonical
-  processor ownership, explicit thread attachment and KTHREAD current-CPU/PRCB
-  pointer synchronization are implemented; process creation still needs loader,
-  kernel heap and process ABI structures;
+  and processor-control/IPI semantics; shared per-CPU KPCR/KPRCB ownership,
+  cross-process backing, scheduler r13 rebinding and KTHREAD current-CPU/PRCB
+  synchronization are implemented. Process creation still needs loader, kernel
+  heap and process ABI structures;
 - full NT/Xbox dispatcher semantics and live guest wait-list linking; STATUS_ALERTED
   interruption, kernel-APC continuation inside waits, wait-reason fidelity, IRQL
   semantics beyond basic per-thread raise/lower/DPC-level handling, and spin-lock
