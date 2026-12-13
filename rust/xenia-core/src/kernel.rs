@@ -144,6 +144,7 @@ impl DispatcherObject {
             Self::Event {
                 manual_reset: false,
                 signaled,
+                ..
             } => *signaled = false,
             Self::Timer {
                 manual_reset: false,
