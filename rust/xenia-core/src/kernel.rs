@@ -3511,7 +3511,15 @@ impl KernelRuntime {
                 &guest_thread.encode(),
             )?;
         }
-        self.processes.terminate_process(process_id, status)
+        self.processes.terminate_process(process_id, status)?;
+        let mut irqls = self
+            .irql_by_thread
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?;
+        for thread_id in process.threads {
+            irqls.remove(&thread_id);
+        }
+        Ok(())
     }
 
     pub fn bind_export(
