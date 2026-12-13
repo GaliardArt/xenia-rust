@@ -1351,7 +1351,7 @@ impl GuestScheduler {
 
     /// Inserts a DPC into the target Xenon CPU queue. Higher importance values
     /// are dequeued first; equal priorities retain FIFO order.
-    pub fn insert_dpc(&self, mut dpc: KernelDpc) -> Result<bool, KernelError> {
+    pub fn insert_dpc(&self, dpc: KernelDpc) -> Result<bool, KernelError> {
         if dpc.dpc_address == 0 || dpc.routine == 0 || dpc.target_cpu >= XENON_HARDWARE_THREADS {
             return Err(KernelError::InvalidParameter);
         }
@@ -3466,7 +3466,7 @@ impl KernelRuntime {
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let mut apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued == 0 {
+            if apc.object_type != GuestObjectType::Apc as u16 || apc.enqueued == 0 {
                 return Ok(0);
             }
             let (_, thread_binding) =
