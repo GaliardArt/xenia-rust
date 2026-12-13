@@ -8812,7 +8812,7 @@ mod guest_apc_dpc_export_tests {
                 process_id,
                 thread_id,
                 "KeWaitForSingleObject",
-                &[0xC000, 0, 0, 1, 0],
+                &[0xC000, 0, 1, 1, 0],
             ),
             STATUS_USER_APC as u32 as u64
         );
@@ -8880,7 +8880,7 @@ mod guest_apc_dpc_export_tests {
                 process_id,
                 thread_id,
                 "KeDelayExecutionThread",
-                &[0, 1, 0xC000],
+                &[1, 1, 0xC000],
             ),
             STATUS_USER_APC as u32 as u64
         );
