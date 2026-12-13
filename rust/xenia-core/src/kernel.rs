@@ -3518,7 +3518,11 @@ impl KernelRuntime {
                 requested_size
             };
             let alignment = if base.is_none() { 0x10000 } else { page_size };
-            let rounding = if base.is_none() { 0x10000u32 } else { page_size };
+            let rounding = if base.is_none() {
+                0x10000u32
+            } else {
+                page_size
+            };
             let adjusted_size = size
                 .checked_add(rounding - 1)
                 .map(|value| value & !(rounding - 1))
