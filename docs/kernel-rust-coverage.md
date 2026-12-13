@@ -187,6 +187,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   syscall dispatch and unmapped-stack rejection;
 - integrated process-owned quantum tests verify execute-permission-aware fetch,
   PPC state restore/save, instruction-budget accounting and scheduler yield;
+- six-processor quantum-round tests verify bounded execution on each Xenon CPU,
+  independent interpreter contexts and PPC context migration between processors;
+- DPC tests verify deferred delivery above DISPATCH_LEVEL and automatic callback
+  dispatch at the first guest instruction boundary after IRQL is lowered;
 - APC/DPC guest export lifecycle tests cover initialization, enqueue, duplicate
   rejection, dequeue/removal and guest-memory field writeback. Additional tests
   cover automatic callback delivery, IRQL/nesting behavior, callback cleanup on
