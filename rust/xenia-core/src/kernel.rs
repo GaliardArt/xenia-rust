@@ -3404,8 +3404,11 @@ impl KernelRuntime {
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if apc.object_type != GuestObjectType::Apc as u16 || apc.enqueued != 0 {
+            if apc.object_type != GuestObjectType::Apc as u16 {
                 return Err(STATUS_INVALID_PARAMETER);
+            }
+            if apc.enqueued != 0 {
+                return Ok(0);
             }
             let (_, thread_binding) =
                 guest_object_binding_at(&bindings, context.process_id, GuestAddress(apc.thread))?;
@@ -7493,6 +7496,16 @@ mod guest_apc_dpc_export_tests {
             1
         );
         assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(1));
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueApc",
+                &[0x9000, 0x5566, 0x7788, 0],
+            ),
+            0
+        );
         let queued = GuestApc::decode(
             &kernel
                 .processes
