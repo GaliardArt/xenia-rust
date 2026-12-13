@@ -5082,7 +5082,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let nt_suspend_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 2 {
-                return Err(STATUS_INVALID_PARAMETER);
+                return Err(0xC0000034u32 as i32);
             }
             let handle = arguments[0] as Handle;
             let output = GuestAddress(arguments[1] as u32);
@@ -5094,16 +5094,16 @@ impl KernelRuntime {
                 .and_then(|binding| binding.thread_id)
                 .ok_or(STATUS_INVALID_HANDLE)?;
             preflight_guest_thread_state_for(&processes, &bindings, target)
-                .map_err(kernel_error_status)?;
+                .map_err(|_| 0xC00000BBu32 as i32)?;
             let previous = scheduler
                 .suspend_thread(target)
-                .map_err(kernel_error_status)?;
+                .map_err(|_| 0xC0000008u32 as i32)?;
             if let Err(status) =
                 sync_guest_thread_state_for(&processes, &scheduler, &bindings, target)
             {
                 let _ = scheduler.resume_thread(target);
                 let _ = sync_guest_thread_state_for(&processes, &scheduler, &bindings, target);
-                return Err(kernel_error_status(status));
+                return Err(0xC0000005u32 as i32);
             }
             if output.0 != 0
                 && processes
