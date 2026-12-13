@@ -7246,8 +7246,16 @@ mod tests {
                 &KernelImportSymbol::Name("KeSetBasePriorityThread".to_owned()),
             )
             .unwrap();
+        let set_priority = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetPriorityThread".to_owned()),
+            )
+            .unwrap();
         assert!(query.implemented);
         assert!(set.implemented);
+        assert!(set_priority.implemented);
 
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
@@ -7288,6 +7296,15 @@ mod tests {
         context.gpr[3] = 0x9000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
         assert_eq!(context.gpr[3], 12);
+
+        context.gpr[3] = 0x9000;
+        context.gpr[4] = 14;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, set_priority.syscall_id);
+        assert_eq!(context.gpr[3], 12);
+        assert_eq!(kernel.scheduler.thread(923).unwrap().priority, 14);
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
+        assert_eq!(context.gpr[3], 14);
     }
 
     #[test]
