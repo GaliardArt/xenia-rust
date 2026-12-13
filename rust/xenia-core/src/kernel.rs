@@ -8845,7 +8845,7 @@ mod guest_apc_dpc_export_tests {
     fn queued_dpc_executes_guest_callback_and_restores_interrupted_context() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(kernel.scheduler.schedule_next(2).unwrap(), Some(thread_id));
         kernel
             .attach_thread_kpcr(
                 process_id,
@@ -8894,6 +8894,18 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.gpr[4], 0x1122);
         assert_eq!(interpreter.state.gpr[5], 0x3344);
         assert_eq!(kernel.current_irql(thread_id), 2);
+        let guest_dpc = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_dpc.selected_cpu_number, 2);
         let kpcr_dpc = GuestKpcr::decode(
             &kernel
                 .processes
@@ -8979,6 +8991,6 @@ mod guest_apc_dpc_export_tests {
             })
             .unwrap();
         assert_eq!(interpreter.state.pc, 0x1000);
-        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+        assert_eq!(kernel.scheduler.pending_dpc_count(2), Ok(0));
     }
 }
