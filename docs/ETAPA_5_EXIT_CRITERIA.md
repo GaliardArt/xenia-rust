@@ -87,31 +87,34 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
 - APC: a terminação via trap PPC ExTerminateThread agora é adiada enquanto
   existirem APCs pendentes. Cada APC é removido da fila e desmarcado antes da
   execução da rundown routine como callback PPC; a thread só é finalizada após
-  o retorno dos callbacks. Há teste de integração para trap, callback e limpeza
-  guest/host. Ainda falta cobertura de múltiplos APCs, callbacks que falham ou
+  o retorno dos callbacks. O teste de integração percorre dois APCs em FIFO,
+  trap, callbacks e limpeza guest/host. Ainda faltam callbacks que falham ou
   terminam abruptamente e todas as demais rotas de terminação.
-- Tempo: prioridade-base e dinâmica são separadas; boosts respeitam a base
-  e a prioridade decai ao fim do quantum sem cruzá-la. Timers periódicos
-  avançam a partir do deadline anterior, evitando drift acumulado quando a
-  expiração é observada tarde; prazos e multiplicações usam aritmética
-  verificada e período zero é one-shot. O KernelClock agora fornece uma base
-  monotônica por runtime, FILETIME derivado dessa base e frequência de ticks
-  configurável; a frequência padrão acompanha a resolução de relógio POSIX
-  Linux (1 GHz) e o perfil Windows de 10 MHz, podendo o host sobrescrever via
-  with_tick_frequency. O clock também aceita escala temporal racional e a
-  aplica a deadlines NT relativos/absolutos, períodos de timers e progressão
-  do system time, incluindo o tratamento de UINT32_MAX de
-  ScaleGuestDurationMillis. Testes cobrem decaimento, cadence, zero-period,
-  frequência e escala. Ainda faltam timestamp bundle compartilhado com
-  KPCR/PRCB, regras completas de boosts/decay por wait reason, quantum em
-  tempo real, transições IRQL e comparação diferencial das APIs de tempo com
-  Canary.
+- Tempo: prioridade-base e dinâmica são separadas; boosts respeitam a base.
+  Um worker de clock associado ao ciclo de vida do runtime atualiza a cada
+  1 ms o X_TIME_STAMP_BUNDLE compartilhado no endereço de referência
+  0x80240EE0 (interrupt_time, system_time, tick_count e padding). As APIs
+  KeQueryInterruptTime e KeQuerySystemTime leem/atualizam o bloco, e o worker
+  aplica decaimento a cada 20 ms apenas às threads que receberam CPU no
+  intervalo, sem cruzar a prioridade-base. Timers periódicos avançam a partir
+  do deadline anterior; prazos e multiplicações usam aritmética verificada e
+  período zero é one-shot. KernelClock fornece base monotônica por runtime,
+  FILETIME derivado, frequência de ticks configurável e escala temporal
+  racional aplicada a deadlines NT relativos/absolutos, períodos e progressão
+  do system time, incluindo o limite UINT32_MAX de ScaleGuestDurationMillis.
+  Testes cobrem bundle, atualização sem guest quanta, decaimento temporal,
+  cadence, zero-period, frequência e escala. Ainda faltam acumulador de boost,
+  regras completas por wait reason, tratamento especial de prioridades
+  realtime, quantum em tempo real, transições IRQL e comparação diferencial
+  temporal contra Canary.
 - Diferencial/boot: há agora uma verificação ABI explícita contra as
   definições C++ de Xenia Canary em src/xenia/kernel/xthread.h: tamanhos XAPC
   e XDPC e offsets/tamanho de X_KPRCB. A auditoria temporal também consultou
-  src/xenia/base/clock.{cc,h}, clock_posix.cc, clock_win.cc e
-  src/xenia/kernel/xtimer.cc, identificando diferenças ainda abertas em
-  timestamp bundle, frequência/escala temporal e relógio absoluto. A fixture
+  src/xenia/base/clock.{cc,h}, clock_posix.cc, clock_win.cc,
+  src/xenia/kernel/xtimer.cc e kernel_state.cc. A implementação do timestamp
+  bundle, clock configurável e worker periódico já cobre parte dessas
+  diferenças; ainda faltam comparar os resultados de APIs temporais e relógio
+  absoluto com execução real do Canary. A fixture
   XEX sintética percorre parsing, mapeamento, resolução/patch de import,
   criação do processo/thread e execução PPC no entry point através de um
   quantum. Ainda não há suíte diferencial comportamental executada contra
