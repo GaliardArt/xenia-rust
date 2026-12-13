@@ -40,8 +40,9 @@ Media, Msg, Net, Notify, NUI, Party, Profile, Task, UI, User, Video, Voice.
   dispatch. Automatic live CPU-loop trap routing and guest import-table patching
   remain pending.
 - Native Rust shims are bound for dispatcher objects, timing, TLS, thread priority/
-  affinity, APC initialization/queue/removal, and DPC initialization/queue/removal.
-  Catalog entries outside the bound set remain explicitly unimplemented.
+  affinity and boost controls, critical-region APC disable/enable, cooperative
+  scheduler yield, APC initialization/queue/removal, and DPC initialization/queue/
+  removal. Catalog entries outside the bound set remain explicitly unimplemented.
 
 ## Compatibility boundary
 
