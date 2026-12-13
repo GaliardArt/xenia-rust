@@ -1434,17 +1434,6 @@ impl GuestScheduler {
         Ok(true)
     }
 
-    pub fn set_priority(&self, id: ThreadId, priority: i8) -> Result<i8, KernelError> {
-        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
-        let thread = inner
-            .threads
-            .get_mut(&id)
-            .ok_or(KernelError::InvalidParameter)?;
-        let previous = thread.priority;
-        thread.priority = priority;
-        Ok(previous)
-    }
-
     pub fn clear_tls_value(&self, slot: u32) {
         if let Ok(mut inner) = self.inner.lock() {
             for thread in inner.threads.values_mut() {
