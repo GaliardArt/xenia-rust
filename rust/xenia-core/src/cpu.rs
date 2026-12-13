@@ -2671,6 +2671,22 @@ impl PpcInterpreter {
                     return Ok(());
                 }
 
+                // VX128_5 vsldoi128 is selected by instruction bit 27
+                // (PPC numbering), while SH occupies bits 6..9. It must be
+                // decoded separately from the classic VX/VA XO selectors.
+                if instruction & (1 << 4) != 0 {
+                    let registers = decode_vmx128_register_fields(instruction);
+                    let shift = ((instruction >> 6) & 0xF) as usize;
+                    let mut joined = [0_u8; 32];
+                    joined[..16].copy_from_slice(&self.state.vr[registers.va]);
+                    joined[16..].copy_from_slice(&self.state.vr[registers.vb]);
+                    let mut result = [0_u8; 16];
+                    result.copy_from_slice(&joined[shift..shift + 16]);
+                    self.state.vr[registers.vd] = result;
+                    self.state.pc = next_pc;
+                    return Ok(());
+                }
+
                 match xo {
                     0x000 => {
                         for lane in 0..16 {
@@ -10398,4 +10414,45 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[1][12..16], &[0, 0, 0, 0]);
     }
+    #[test]
+    fn vmx128_vsldoi_covers_all_immediates_and_extended_registers() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        let encode = |vd: u32, va: u32, vb: u32, shift: u32| {
+            (4 << 26)
+                | ((vd & 0x1F) << 21)
+                | ((va & 0x1F) << 16)
+                | ((vb & 0x1F) << 11)
+                | ((shift & 0xF) << 6)
+                | (((va >> 5) & 1) << 5)
+                | (1 << 4)
+                | (((vd >> 5) & 0x3) << 2)
+                | ((vb >> 5) & 0x3)
+                | (((va >> 6) & 1) << 10)
+        };
+        for shift in 0..16 {
+            put_instruction(&mut memory, 0x1000 + shift * 4, encode(0x7D, 0x72, 0x43, shift));
+        }
+
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        let left = std::array::from_fn(|index| index as u8);
+        let right = std::array::from_fn(|index| 0x80 + index as u8);
+        cpu.state.vr[0x72] = left;
+        cpu.state.vr[0x43] = right;
+
+        let mut joined = [0_u8; 32];
+        joined[..16].copy_from_slice(&left);
+        joined[16..].copy_from_slice(&right);
+        for shift in 0..16 {
+            cpu.step(&mut memory).unwrap();
+            assert_eq!(
+                cpu.state.vr[0x7D],
+                joined[shift as usize..shift as usize + 16]
+                    .try_into()
+                    .unwrap(),
+                "vsldoi128 shift {shift}"
+            );
+        }
+    }
+
 }
