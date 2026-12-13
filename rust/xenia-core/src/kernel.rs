@@ -11521,15 +11521,6 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
-        kernel
-            .processes
-            .map_memory(
-                process_id,
-                GuestAddress(0xB000),
-                crate::kernel_abi::GUEST_KPCR_SIZE,
-                MemoryPermissions::READ_WRITE,
-            )
-            .unwrap();
         let thread_id = 91;
         kernel
             .create_thread_at(
@@ -11951,27 +11942,22 @@ mod guest_apc_dpc_export_tests {
     #[test]
     fn attached_kpcr_tracks_thread_irql_and_binds_r13() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
-        kernel
-            .attach_thread_kpcr(
-                process_id,
-                thread_id,
-                GuestAddress(0x8000),
-                GuestAddress(0xB000),
-            )
+        let cpu0_kpcr = kernel
+            .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
             .unwrap();
         let kpcr = GuestKpcr::decode(
             &kernel
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    cpu0_kpcr,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(kpcr.pcr_pointer(), 0xB000);
-        assert_eq!(kpcr.prcb_pointer(), 0xB100);
+        assert_eq!(kpcr.pcr_pointer(), cpu0_kpcr.0 as u64);
+        assert_eq!(kpcr.prcb_pointer(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
         assert_eq!(kpcr.current_thread(), 0x8000);
         assert_eq!(kpcr.current_irql(), 0);
         assert_eq!(kpcr.dpc_active(), 0);
@@ -11983,14 +11969,14 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(attached_thread.current_cpu(), 0);
-        assert_eq!(attached_thread.prcb_pointer(), 0xB100);
-        assert_eq!(attached_thread.prcb_pointer_copy(), 0xB100);
+        assert_eq!(attached_thread.prcb_pointer(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
+        assert_eq!(attached_thread.prcb_pointer_copy(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
 
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(3).unwrap(), Some(thread_id));
         let scheduled_kpcr_address =
             GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
-        assert_ne!(scheduled_kpcr_address, GuestAddress(0xB000));
+        assert_ne!(scheduled_kpcr_address, cpu0_kpcr);
         let mut interpreter = PpcInterpreter::default();
         kernel
             .restore_thread_context(&mut interpreter, thread_id)
@@ -12610,13 +12596,8 @@ mod guest_apc_dpc_export_tests {
     #[test]
     fn kernel_apc_runs_kernel_then_normal_routine_with_guest_stack_arguments() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
-        kernel
-            .attach_thread_kpcr(
-                process_id,
-                thread_id,
-                GuestAddress(0x8000),
-                GuestAddress(0xB000),
-            )
+        let cpu0_kpcr = kernel
+            .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
@@ -12702,7 +12683,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    cpu0_kpcr,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
@@ -12759,7 +12740,7 @@ mod guest_apc_dpc_export_tests {
                 .processes
                 .read_guest_bytes(
                     process_id,
-                    GuestAddress(0xB000),
+                    cpu0_kpcr,
                     crate::kernel_abi::GUEST_KPCR_SIZE,
                 )
                 .unwrap(),
