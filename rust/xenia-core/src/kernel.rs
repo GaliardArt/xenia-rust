@@ -1898,6 +1898,7 @@ struct GuestCallbackFrame {
 struct SchedulerInner {
     threads: HashMap<ThreadId, GuestThread>,
     running: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
+    last_scheduled: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
     apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
     dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
 }
@@ -2113,6 +2114,7 @@ impl GuestScheduler {
         if let Some(current) = inner.running[core] {
             return Ok(Some(current));
         }
+        let last = inner.last_scheduled[core];
         let selected = inner
             .threads
             .values()
@@ -2121,10 +2123,12 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right
-                    .priority
-                    .cmp(&left.priority)
-                    .then(left.id.cmp(&right.id))
+                right.priority.cmp(&left.priority).then_with(|| match last {
+                    Some(last_id) => (left.id <= last_id)
+                        .cmp(&(right.id <= last_id))
+                        .then(left.id.cmp(&right.id)),
+                    None => left.id.cmp(&right.id),
+                })
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
@@ -2132,6 +2136,7 @@ impl GuestScheduler {
             thread.state = GuestThreadState::Running;
             thread.active_cpu = hardware_thread;
             inner.running[core] = Some(id);
+            inner.last_scheduled[core] = Some(id);
         }
         Ok(selected)
     }
@@ -2167,6 +2172,7 @@ impl GuestScheduler {
                 }
             }
         }
+        let last = inner.last_scheduled[core];
         let selected = inner
             .threads
             .values()
@@ -2175,10 +2181,12 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right
-                    .priority
-                    .cmp(&left.priority)
-                    .then(left.id.cmp(&right.id))
+                right.priority.cmp(&left.priority).then_with(|| match last {
+                    Some(last_id) => (left.id <= last_id)
+                        .cmp(&(right.id <= last_id))
+                        .then(left.id.cmp(&right.id)),
+                    None => left.id.cmp(&right.id),
+                })
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
@@ -2188,6 +2196,7 @@ impl GuestScheduler {
                 .expect("selected thread exists")
                 .state = GuestThreadState::Running;
             inner.running[core] = Some(id);
+            inner.last_scheduled[core] = Some(id);
         }
         Ok(selected)
     }
@@ -7927,6 +7936,31 @@ impl KernelRuntime {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn equal_priority_threads_rotate_after_each_quantum() {
+        let scheduler = GuestScheduler::new();
+        for id in [10, 20] {
+            let mut thread = GuestThread::new(
+                id,
+                0x10_0000 + id * 0x1000,
+                0x1000,
+                0x8200_1000,
+                0,
+                8,
+                1,
+            )
+            .unwrap();
+            thread.make_ready().unwrap();
+            scheduler.register_thread(thread).unwrap();
+        }
+
+        assert_eq!(scheduler.schedule_next(0).unwrap(), Some(10));
+        scheduler.yield_thread(10).unwrap();
+        assert_eq!(scheduler.schedule_next(0).unwrap(), Some(20));
+        scheduler.yield_thread(20).unwrap();
+        assert_eq!(scheduler.schedule_next(0).unwrap(), Some(10));
+    }
 
     #[test]
     fn guest_thread_object_becomes_signaled_when_thread_terminates() {
