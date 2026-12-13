@@ -20,6 +20,8 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   lifecycle, and exclusive thread-to-process ownership.
 - Big-endian, fixed-size X_DISPATCH_HEADER and X_OBJECT_HEADER codecs with
   exact 0x10-byte layouts and unknown object-type preservation.
+- Exact 0x18-byte X_KWAIT_BLOCK and 0x08-byte LIST_ENTRY codecs, including
+  big-endian pointer fields, wait result/type, and unknown wait-type preservation.
 - Exact 0xAB0-byte X_KTHREAD guest ABI image with Canary field offsets,
   explicit Xenon thread-state values, big-endian lifecycle accessors, suspend count,
   and lossless preservation of opaque APC/VMX/FPU context bytes. Guest thread creation
@@ -45,6 +47,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 ## Current automated tests
 
 The kernel module contains focused tests for:
+- X_KWAIT_BLOCK/LIST_ENTRY endian and size checks, unknown wait-type preservation, and truncated-buffer rejection;
 - X_KTHREAD size/offset/state validation, truncated-buffer rejection, opaque VMX/FPU byte preservation, and scheduler-to-guest state synchronization;
 - manual and auto-reset event semantics;
 - semaphore count and maximum handling;
@@ -66,7 +69,7 @@ Remaining work includes:
   needs loader, kernel heap, process ABI structures and runtime integration;
 - full NT/Xbox dispatcher semantics, guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
-- remaining guest-memory-backed object bodies, wait-list manipulation, and ABI layouts beyond the initial X_KTHREAD image;
+- remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
 - kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
   stubs, guest import-table patching and guest-to-host call marshalling;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
