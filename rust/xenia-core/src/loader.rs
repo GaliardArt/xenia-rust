@@ -814,6 +814,42 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn xex_bootstrap_executes_guest_entrypoint_through_kernel_quantum() {
+        use crate::cpu::PpcInterpreter;
+        use crate::kernel::STATUS_NOT_SUPPORTED;
+
+        let mut bytes = valid_xex();
+        let image_offset = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        put_u32_be(&mut bytes, image_offset + 0x1000, 0x3860_002A);
+        put_u32_be(&mut bytes, image_offset + 0x1004, 0x6000_0000);
+
+        let runtime = KernelRuntime::new().unwrap();
+        let boot = runtime.load_xex_process_from_bytes(0xCAFE, &bytes).unwrap();
+        let entry_point = runtime
+            .processes
+            .process(boot.process_id)
+            .unwrap()
+            .entry_point;
+        let mut interpreter = PpcInterpreter::default();
+
+        assert_eq!(
+            runtime
+                .run_guest_quantum(0, &mut interpreter, 2, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .unwrap(),
+            Some((boot.main_thread_id, 2))
+        );
+        assert_eq!(interpreter.state.gpr[3], 42);
+        assert_eq!(interpreter.state.pc, entry_point + 8);
+        assert_eq!(
+            runtime.scheduler.thread(boot.main_thread_id).unwrap().context.pc,
+            entry_point + 8
+        );
+    }
+
     #[test]
     fn maps_and_patches_kernel_function_import_thunks_transactionally() {
         use crate::imports::{XexImportLibrary, XexImportTable};
