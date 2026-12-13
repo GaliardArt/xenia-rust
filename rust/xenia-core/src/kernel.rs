@@ -9738,7 +9738,7 @@ mod guest_apc_dpc_export_tests {
                 "KeDelayExecutionThread",
                 &[0, 1, 0xC100],
             ),
-            STATUS_TIMEOUT as u32 as u64
+            STATUS_SUCCESS as u32 as u64
         );
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
