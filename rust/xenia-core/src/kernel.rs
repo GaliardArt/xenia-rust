@@ -428,15 +428,25 @@ impl ObjectTable {
     pub fn signal_state(&self, handle: Handle) -> Result<i32, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
-        refresh_timer_state(&mut object, Instant::now());
-        match &*object {
+        let expired_dpc = refresh_timer_state(&mut object, Instant::now());
+        let state = match &*object {
             DispatcherObject::Event { signaled, .. } | DispatcherObject::Timer { signaled, .. } => {
-                Ok(i32::from(*signaled))
+                i32::from(*signaled)
             }
-            DispatcherObject::Semaphore { count, .. } => Ok(*count as i32),
-            DispatcherObject::Mutant { owner, .. } => Ok(i32::from(owner.is_none())),
-            DispatcherObject::Thread { terminated } => Ok(i32::from(*terminated)),
+            DispatcherObject::Semaphore { count, .. } => *count as i32,
+            DispatcherObject::Mutant { owner, .. } => i32::from(owner.is_none()),
+            DispatcherObject::Thread { terminated } => i32::from(*terminated),
+        };
+        drop(object);
+        if let Some(expired_dpc) = expired_dpc {
+            self.inner
+                .0
+                .lock()
+                .expect("kernel object table poisoned")
+                .expired_timer_dpcs
+                .push_back(expired_dpc);
         }
+        Ok(state)
     }
 
     pub fn release_semaphore(&self, handle: Handle, adjustment: u32) -> Result<u32, KernelError> {
@@ -515,26 +525,52 @@ impl ObjectTable {
     pub fn timer_armed(&self, handle: Handle) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
-        refresh_timer_state(&mut object, Instant::now());
-        match &*object {
+        let expired_dpc = refresh_timer_state(&mut object, Instant::now());
+        let armed = match &*object {
             DispatcherObject::Timer { due_at, .. } => Ok(due_at.is_some()),
             _ => Err(KernelError::ObjectTypeMismatch),
+        };
+        drop(object);
+        if let Some(expired_dpc) = expired_dpc {
+            self.inner
+                .0
+                .lock()
+                .expect("kernel object table poisoned")
+                .expired_timer_dpcs
+                .push_back(expired_dpc);
         }
+        armed
     }
 
     pub fn cancel_timer(&self, handle: Handle) -> Result<bool, KernelError> {
         let object = self.object(handle)?;
         let mut object = object.lock().expect("dispatcher object poisoned");
-        refresh_timer_state(&mut object, Instant::now());
+        let expired_dpc = refresh_timer_state(&mut object, Instant::now());
         let armed = match &mut *object {
-            DispatcherObject::Timer { due_at, period, .. } => {
+            DispatcherObject::Timer {
+                due_at,
+                period,
+                dpc_address,
+                guest_timer_address,
+                ..
+            } => {
                 let armed = due_at.take().is_some();
                 *period = None;
+                *dpc_address = None;
+                *guest_timer_address = None;
                 armed
             }
             _ => return Err(KernelError::ObjectTypeMismatch),
         };
         drop(object);
+        if let Some(expired_dpc) = expired_dpc {
+            self.inner
+                .0
+                .lock()
+                .expect("kernel object table poisoned")
+                .expired_timer_dpcs
+                .push_back(expired_dpc);
+        }
         if armed {
             self.inner.1.notify_all();
         }
