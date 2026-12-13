@@ -3542,10 +3542,17 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let address = GuestAddress(arguments[0] as u32);
+            let due_time_pointer = GuestAddress(arguments[1] as u32);
             let due_after =
-                nt_timeout_from_guest(&processes, context.process_id, arguments[1] as u32)?
+                nt_timeout_from_guest(&processes, context.process_id, due_time_pointer.0)?
                     .ok_or(STATUS_INVALID_PARAMETER)?;
-            let period = (arguments[2] != 0).then(|| Duration::from_millis(arguments[2]));
+            let due_time_bytes = processes
+                .read_guest_bytes(context.process_id, due_time_pointer, 8)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let guest_due_time =
+                u64::from_be_bytes(due_time_bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+            let period_ms = arguments[2] as u32;
+            let period = (period_ms != 0).then(|| Duration::from_millis(period_ms as u64));
             let dpc_address = if arguments[3] == 0 {
                 None
             } else {
@@ -3565,26 +3572,44 @@ impl KernelRuntime {
             };
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
-            let mut header = processes
-                .read_dispatcher_header(binding.process_id, binding.address)
+            let original_bytes = processes
+                .read_guest_bytes(
+                    binding.process_id,
+                    binding.address,
+                    crate::kernel_abi::GUEST_KTIMER_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_timer =
+                GuestKTimer::decode(&original_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            guest_timer.set_due_time(guest_due_time);
+            guest_timer.set_dpc(dpc_address.unwrap_or(0));
+            guest_timer.set_period(period_ms);
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_timer.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let was_armed = objects.timer_armed(handle).map_err(kernel_error_status)?;
-            objects
-                .arm_timer_with_dpc(
-                    handle,
-                    due_after,
-                    period,
-                    dpc_address,
-                    dpc_address.map(|_| address.0),
-                    dpc_address.map(|_| context.process_id),
-                )
-                .map_err(kernel_error_status)?;
+            if let Err(error) = objects.arm_timer_with_dpc(
+                handle,
+                due_after,
+                period,
+                dpc_address,
+                dpc_address.map(|_| address.0),
+                dpc_address.map(|_| context.process_id),
+            ) {
+                let _ = processes.write_guest_bytes(
+                    binding.process_id,
+                    binding.address,
+                    &original_bytes,
+                );
+                return Err(kernel_error_status(error));
+            }
+            let mut header = guest_timer
+                .dispatcher_header()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            guest_timer.set_dispatcher_header(header);
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_timer.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(u64::from(was_armed))
         });
@@ -3615,16 +3640,37 @@ impl KernelRuntime {
             let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
             let (handle, binding) =
                 guest_object_binding_at(&bindings, context.process_id, address)?;
-            let mut header = processes
-                .read_dispatcher_header(binding.process_id, binding.address)
+            let original_bytes = processes
+                .read_guest_bytes(
+                    binding.process_id,
+                    binding.address,
+                    crate::kernel_abi::GUEST_KTIMER_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut guest_timer =
+                GuestKTimer::decode(&original_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            guest_timer.set_due_time(0);
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_timer.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let was_armed = objects.cancel_timer(handle).map_err(kernel_error_status)?;
+            let was_armed = match objects.cancel_timer(handle) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = processes.write_guest_bytes(
+                        binding.process_id,
+                        binding.address,
+                        &original_bytes,
+                    );
+                    return Err(kernel_error_status(error));
+                }
+            };
+            let mut header = guest_timer
+                .dispatcher_header()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             header.signal_state = objects.signal_state(handle).map_err(kernel_error_status)?;
+            guest_timer.set_dispatcher_header(header);
             processes
-                .write_dispatcher_header(binding.process_id, binding.address, header)
+                .write_guest_bytes(binding.process_id, binding.address, &guest_timer.encode())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(u64::from(was_armed))
         });
