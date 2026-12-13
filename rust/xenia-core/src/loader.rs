@@ -816,7 +816,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn runtime_process_loader_patches_registered_kernel_variable_import() {
         let mut loaded = load_xex2_image(&valid_xex()).unwrap();
