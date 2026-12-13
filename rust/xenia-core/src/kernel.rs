@@ -2204,8 +2204,8 @@ pub fn collect_ppc_call_arguments<M: GuestMemoryAccess>(
         let value = if index < 8 {
             context.gpr[index + 3]
         } else {
-            let stack_index = u32::try_from(index - 8)
-                .map_err(|_| PpcCallArgumentError::AddressOverflow)?;
+            let stack_index =
+                u32::try_from(index - 8).map_err(|_| PpcCallArgumentError::AddressOverflow)?;
             let offset = stack_index
                 .checked_mul(8)
                 .and_then(|offset| offset.checked_add(0x54))
@@ -7606,10 +7606,7 @@ mod tests {
             PpcArgumentWidth::U64,
         ];
         let arguments = collect_ppc_call_arguments(&context, &memory, &widths).unwrap();
-        assert_eq!(
-            &arguments[..8],
-            &[0, 1, 2, 3, 4, 5, 6, 7]
-        );
+        assert_eq!(&arguments[..8], &[0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(arguments[8], 0xDEAD_BEEF);
         assert_eq!(arguments[9], 0x1122_3344_5566_7788);
     }
@@ -7619,11 +7616,7 @@ mod tests {
         let mut context = PpcState::default();
         context.gpr[1] = 0x20000;
         let memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
-        let result = collect_ppc_call_arguments(
-            &context,
-            &memory,
-            &[PpcArgumentWidth::U32; 9],
-        );
+        let result = collect_ppc_call_arguments(&context, &memory, &[PpcArgumentWidth::U32; 9]);
         assert!(matches!(
             result,
             Err(PpcCallArgumentError::GuestMemory(
