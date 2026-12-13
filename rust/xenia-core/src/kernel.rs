@@ -566,7 +566,6 @@ impl GuestThread {
     }
 }
 
-
 /// A symbol exported by an Xbox kernel module. The syscall identifier is an
 /// emulator-internal dispatch key, not a guest virtual address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -607,7 +606,10 @@ impl KernelModuleRegistry {
         if key.is_empty() {
             return Err(KernelError::InvalidParameter);
         }
-        let mut modules = self.modules.write().expect("kernel module registry poisoned");
+        let mut modules = self
+            .modules
+            .write()
+            .expect("kernel module registry poisoned");
         if modules.contains_key(&key) {
             return Err(KernelError::DuplicateModule);
         }
@@ -625,14 +627,21 @@ impl KernelModuleRegistry {
         }
         let module_key = module_name.trim().to_ascii_lowercase();
         let export_key = export.name.to_ascii_lowercase();
-        let mut modules = self.modules.write().expect("kernel module registry poisoned");
-        let module = modules.get_mut(&module_key).ok_or(KernelError::ModuleNotFound)?;
+        let mut modules = self
+            .modules
+            .write()
+            .expect("kernel module registry poisoned");
+        let module = modules
+            .get_mut(&module_key)
+            .ok_or(KernelError::ModuleNotFound)?;
         if module.exports_by_name.contains_key(&export_key)
             || module.names_by_ordinal.contains_key(&export.ordinal)
         {
             return Err(KernelError::DuplicateExport);
         }
-        module.names_by_ordinal.insert(export.ordinal, export_key.clone());
+        module
+            .names_by_ordinal
+            .insert(export.ordinal, export_key.clone());
         module.exports_by_name.insert(export_key, export);
         Ok(())
     }
@@ -642,7 +651,10 @@ impl KernelModuleRegistry {
         module_name: &str,
         symbol: &KernelImportSymbol,
     ) -> Result<KernelExportDescriptor, KernelError> {
-        let modules = self.modules.read().expect("kernel module registry poisoned");
+        let modules = self
+            .modules
+            .read()
+            .expect("kernel module registry poisoned");
         let module = modules
             .get(&module_name.trim().to_ascii_lowercase())
             .ok_or(KernelError::ModuleNotFound)?;
@@ -885,7 +897,6 @@ mod tests {
         assert_eq!(thread.make_ready(), Err(KernelError::InvalidParameter));
     }
 
-
     #[test]
     fn module_registry_resolves_names_and_ordinals_case_insensitively() {
         let modules = KernelModuleRegistry::new();
@@ -896,9 +907,14 @@ mod tests {
             syscall_id: 7,
             implemented: true,
         };
-        modules.register_export("XBOXKRNL.EXE", export.clone()).unwrap();
+        modules
+            .register_export("XBOXKRNL.EXE", export.clone())
+            .unwrap();
         assert_eq!(
-            modules.resolve("xboxkrnl.exe", &KernelImportSymbol::Name("kesetevent".to_owned())),
+            modules.resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("kesetevent".to_owned())
+            ),
             Ok(export.clone())
         );
         assert_eq!(
@@ -906,7 +922,10 @@ mod tests {
             Ok(export)
         );
         assert_eq!(modules.module_count(), 1);
-        assert_eq!(modules.register_module("XboxKrnl.Exe"), Err(KernelError::DuplicateModule));
+        assert_eq!(
+            modules.register_module("XboxKrnl.Exe"),
+            Err(KernelError::DuplicateModule)
+        );
     }
 
     #[test]
