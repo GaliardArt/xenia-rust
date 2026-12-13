@@ -65,11 +65,11 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   thread. Thread creation seeds PC from the entry point, r1 from the 16-byte-aligned
   stack top, and r3 from the start context; scheduler APIs save/restore GPR, FPR, VMX,
   LR/CTR/XER/CR, machine state and pending exceptions across handoffs.
-- KernelRuntime::restore_thread_context restores a scheduled thread into a
-  PpcInterpreter, and step_guest_thread executes one instruction, routes LEV=0/LEV=2
-  traps through the thread-aware syscall dispatcher, and saves the resulting context.
-  The outer CPU loop still owns schedule/restore cadence and non-syscall exception
-  entry/return.
+- KernelRuntime::run_next_guest_quantum selects a ready thread for a Xenon
+  hardware thread, restores its complete PPC context, executes a bounded instruction
+  budget through step_guest_thread, saves the context and yields the thread. The
+  caller supplies the per-thread guest-memory view and syscall resolver; the outer
+  CPU loop still owns invoking quanta and handling hardware exception entry/return.
 - Process-backed read/write access to those headers, routed through guest
   address-space permission checks rather than host pointers.
 - A composed KernelRuntime that coordinates module exports, syscall dispatch,
@@ -151,9 +151,9 @@ The kernel module contains focused tests for:
 
 This is the dispatcher/object foundation, not a complete Xbox 360 kernel.
 Remaining work includes:
-- automatic CPU-loop scheduling/context-switch ownership, hardware exception
-  entry/return, fully preemptive scheduling and APC rundown callbacks; KPCR/KPRCB
-  codecs and explicit thread attachment exist, but automatic per-thread allocation,
+- automatic integration of the quantum API into the emulator's main CPU loop,
+  hardware exception entry/return, fully preemptive scheduling and APC rundown
+  callbacks; KPCR/KPRCB codecs and explicit thread attachment exist, but automatic per-thread allocation,
   scheduler-driven current-CPU/PRCB updates and processor-control integration remain
   outstanding; process creation still needs loader, kernel heap and process ABI
   structures;
