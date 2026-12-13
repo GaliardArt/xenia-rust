@@ -8109,6 +8109,46 @@ mod mutant_abandonment_tests {
 }
 
 #[cfg(test)]
+mod alertable_wait_tests {
+    use super::{ObjectTable, WaitResult};
+    use std::time::Duration;
+
+    #[test]
+    fn alertable_wait_can_be_interrupted_by_a_user_apc() {
+        let objects = ObjectTable::new();
+        let event = objects.create_event(false, false).unwrap();
+        assert_eq!(
+            objects.wait_one_interruptible(event, 17, Some(Duration::from_secs(1)), || true),
+            Ok(WaitResult::UserApc)
+        );
+        assert_eq!(
+            objects.wait_duration_interruptible(Duration::from_secs(1), || true),
+            Ok(WaitResult::UserApc)
+        );
+    }
+
+    #[test]
+    fn signaled_dispatcher_object_takes_precedence_over_pending_user_apc() {
+        let objects = ObjectTable::new();
+        let event = objects.create_event(false, true).unwrap();
+        assert_eq!(
+            objects.wait_one_interruptible(event, 18, Some(Duration::ZERO), || true),
+            Ok(WaitResult::Signaled(0))
+        );
+    }
+
+    #[test]
+    fn non_alertable_wait_does_not_consume_pending_user_apc() {
+        let objects = ObjectTable::new();
+        let event = objects.create_event(false, false).unwrap();
+        assert_eq!(
+            objects.wait_one_interruptible(event, 19, Some(Duration::ZERO), || false),
+            Ok(WaitResult::Timeout)
+        );
+    }
+}
+
+#[cfg(test)]
 mod wait_many_duplicate_handle_tests {
     use super::{KernelError, ObjectTable, WaitResult};
     use std::time::Duration;
