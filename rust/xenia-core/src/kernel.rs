@@ -5744,6 +5744,50 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Completes a PPC trap using typed register/stack arguments from the
+    /// owning process memory. The caller supplies the resolved export signature.
+    pub fn complete_ppc_trap_for_thread_with_memory<M: GuestMemoryAccess>(
+        &self,
+        context: &mut PpcState,
+        memory: &M,
+        thread_id: ThreadId,
+        instruction_pc: u32,
+        level: u8,
+        syscall_id: u32,
+        argument_widths: &[PpcArgumentWidth],
+    ) -> Result<(), NtStatus> {
+        let return_pc = match level {
+            0 => instruction_pc.wrapping_add(4),
+            2 => context.lr as u32 & !3,
+            _ => return Err(STATUS_NOT_SUPPORTED),
+        };
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        let arguments = collect_ppc_call_arguments(context, memory, argument_widths)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let result = self.exports.dispatch_syscall_with_context(
+            KernelCallContext {
+                process_id,
+                thread_id,
+            },
+            syscall_id,
+            &arguments,
+        );
+        context.gpr[3] = match result {
+            Ok(value) => value,
+            Err(status) => status as u32 as u64,
+        };
+        context.pc = return_pc;
+        if self.scheduler.thread(thread_id).is_some() {
+            self.scheduler
+                .save_context(thread_id, context.clone())
+                .map_err(kernel_error_status)?;
+        }
+        Ok(())
+    }
+
     pub fn complete_ppc_trap_for_thread(
         &self,
         context: &mut PpcState,
@@ -7797,6 +7841,50 @@ mod tests {
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 925, 0x1_234A);
         assert_eq!(context.gpr[3], 42);
         assert_eq!(kernel.scheduler.load_context(925).unwrap(), context);
+    }
+
+    #[test]
+    fn ppc_trap_completion_dispatches_typed_stack_arguments() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .exports
+            .register_contextual_syscall(
+                0x1234,
+                Arc::new(move |call, arguments| {
+                    assert_eq!(call.process_id, process_id);
+                    assert_eq!(call.thread_id, thread_id);
+                    assert_eq!(arguments.len(), 9);
+                    Ok(arguments[0] + arguments[8])
+                }),
+            )
+            .unwrap();
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x10000), 0x100);
+        memory
+            .write_u32_be(GuestAddress(0x10054), 90)
+            .unwrap();
+        let mut context = PpcState::default();
+        context.pc = 0x1000;
+        context.lr = 0x2000;
+        for index in 0..8 {
+            context.gpr[index + 3] = (index as u64 + 1) * 10;
+        }
+        context.gpr[1] = 0x10000;
+
+        kernel
+            .complete_ppc_trap_for_thread_with_memory(
+                &mut context,
+                &memory,
+                thread_id,
+                0x1000,
+                0,
+                0x1234,
+                &[PpcArgumentWidth::U32; 9],
+            )
+            .unwrap();
+
+        assert_eq!(context.gpr[3], 100);
+        assert_eq!(context.pc, 0x1004);
+        assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().gpr[3], 100);
     }
 
     #[test]
