@@ -1450,7 +1450,11 @@ impl KernelExportTable {
     /// Binds an emulator-internal syscall key to a native Rust kernel shim.
     pub fn register_syscall(&self, syscall_id: u32, call: KernelCall) -> Result<(), KernelError> {
         let mut syscalls = self.syscalls.lock().expect("kernel syscall table poisoned");
-        if syscalls.contains_key(&syscall_id) {
+        let contextual = self
+            .contextual_syscalls
+            .lock()
+            .expect("contextual kernel syscall table poisoned");
+        if syscalls.contains_key(&syscall_id) || contextual.contains_key(&syscall_id) {
             return Err(KernelError::DuplicateSyscall);
         }
         syscalls.insert(syscall_id, call);
@@ -2330,6 +2334,33 @@ impl KernelRuntime {
     pub fn dispatch_ppc_syscall(&self, context: &mut PpcState, syscall_id: u32) {
         let arguments = &context.gpr[3..11];
         context.gpr[3] = match self.dispatch_syscall(syscall_id, arguments) {
+            Ok(value) => value,
+            Err(status) => status as u32 as u64,
+        };
+    }
+
+    /// Dispatches a guest syscall using the owning process/thread context.
+    pub fn dispatch_ppc_syscall_for_thread(
+        &self,
+        context: &mut PpcState,
+        thread_id: ThreadId,
+        syscall_id: u32,
+    ) {
+        let result = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(STATUS_INVALID_HANDLE)
+            .and_then(|process_id| {
+                self.exports.dispatch_syscall_with_context(
+                    KernelCallContext {
+                        process_id,
+                        thread_id,
+                    },
+                    syscall_id,
+                    &context.gpr[3..11],
+                )
+            });
+        context.gpr[3] = match result {
             Ok(value) => value,
             Err(status) => status as u32 as u64,
         };
@@ -3506,6 +3537,105 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_binds_contextual_ke_set_and_reset_event_shims() {
+        let kernel = KernelRuntime::new().unwrap();
+        let set_event = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetEvent".to_owned()),
+            )
+            .unwrap();
+        let reset_event = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeResetEvent".to_owned()),
+            )
+            .unwrap();
+        assert!(set_event.implemented);
+        assert!(reset_event.implemented);
+
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(906, 8, 0x3F))
+            .unwrap();
+        kernel
+            .create_event(process, GuestAddress(0xA000), false, false)
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, set_event.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            1
+        );
+
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, reset_event.syscall_id);
+        assert_eq!(context.gpr[3], 1);
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0xA000))
+                .unwrap()
+                .signal_state,
+            0
+        );
+    }
+
+    #[test]
+    fn kernel_runtime_rejects_contextual_event_shims_from_another_process() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        let other_process = kernel
+            .create_process(0xBEEF, 0x8300_0000, 0x8300_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                other_process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(907, 8, 0x3F))
+            .unwrap();
+        kernel
+            .create_event(other_process, GuestAddress(0xA000), false, false)
+            .unwrap();
+        let set_event = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetEvent".to_owned()),
+            )
+            .unwrap();
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 907, set_event.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_HANDLE as u32 as u64);
+        assert_eq!(kernel.objects.signal_state(1), Ok(0));
     }
 
     #[test]
