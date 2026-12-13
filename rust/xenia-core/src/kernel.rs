@@ -7687,6 +7687,102 @@ mod tests {
     }
 
     #[test]
+    fn per_cpu_kpcr_is_shared_across_processes_and_tracks_current_thread() {
+        let kernel = KernelRuntime::new().unwrap();
+        let first_process = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let second_process = kernel.create_process(2, 0x8300_0000, 0x8300_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                first_process,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                second_process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let first_thread = 101;
+        let second_thread = 102;
+        kernel
+            .create_thread_at(
+                first_process,
+                GuestAddress(0x8000),
+                GuestThread::new(first_thread, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
+                    .unwrap(),
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                second_process,
+                GuestAddress(0x9000),
+                GuestThread::new(second_thread, 0x40000, 0x4000, 0x8300_1000, 0, 8, 0x3F)
+                    .unwrap(),
+            )
+            .unwrap();
+
+        kernel.scheduler.make_ready(first_thread).unwrap();
+        assert_eq!(kernel.schedule_next(1).unwrap(), Some(first_thread));
+        let processor_kpcr = GuestAddress(
+            kernel.scheduler.load_context(first_thread).unwrap().gpr[13] as u32
+        );
+        kernel.scheduler.yield_thread(first_thread).unwrap();
+        kernel.scheduler.suspend_thread(first_thread).unwrap();
+
+        kernel.scheduler.make_ready(second_thread).unwrap();
+        assert_eq!(kernel.schedule_next(1).unwrap(), Some(second_thread));
+        assert_eq!(
+            kernel.scheduler.load_context(second_thread).unwrap().gpr[13],
+            processor_kpcr.0 as u64
+        );
+        let first_view = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    first_process,
+                    processor_kpcr,
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let second_view = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    second_process,
+                    processor_kpcr,
+                    crate::kernel_abi::GUEST_KPCR_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_view.current_thread(), 0x9000);
+        assert_eq!(second_view.current_thread(), 0x9000);
+        assert_eq!(second_view.current_cpu(), 1);
+        let prcb = crate::kernel_abi::GuestKprcb::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    second_process,
+                    GuestAddress(second_view.prcb_pointer()),
+                    crate::kernel_abi::GUEST_KPRCB_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prcb.current_thread(), 0x9000);
+        assert_eq!(prcb.processor_mask(), 1 << 1);
+    }
+
+    #[test]
     fn automatic_kpcr_attachment_allocates_prcb_and_binds_guest_r13() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
@@ -8331,6 +8427,45 @@ mod tests {
             processes.read_memory(process, base),
             Err(KernelError::AddressSpace(
                 AddressSpaceError::UnmappedAddress
+            ))
+        );
+    }
+
+    #[test]
+    fn shared_kernel_memory_is_visible_and_coherent_across_processes() {
+        let processes = ProcessTable::new();
+        let first = processes
+            .create_process(1, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let second = processes
+            .create_process(2, 0x8300_0000, 0x8300_1000)
+            .unwrap();
+        let shared = processes
+            .allocate_shared_kernel_memory(0x1000, 0x1000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        processes
+            .write_memory(first, shared, 0x1234_5678)
+            .unwrap();
+        assert_eq!(processes.read_memory(second, shared), Ok(0x1234_5678));
+        assert_eq!(
+            processes.query_memory(second, shared).unwrap().base,
+            shared
+        );
+        assert_eq!(
+            processes.fetch_instruction(second, shared),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::PermissionDenied
+            ))
+        );
+        assert_eq!(
+            processes.map_memory(
+                second,
+                GuestAddress(0xF000_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            ),
+            Err(KernelError::AddressSpace(
+                AddressSpaceError::AddressRangeOverflow
             ))
         );
     }
