@@ -5795,6 +5795,56 @@ impl KernelRuntime {
         Ok(())
     }
 
+    fn sync_guest_kpcr_state(
+        &self,
+        thread_id: ThreadId,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        if hardware_thread >= XENON_HARDWARE_THREADS {
+            return Err(KernelError::InvalidParameter);
+        }
+        let kpcr_address = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied();
+        let Some(kpcr_address) = kpcr_address else {
+            return Ok(());
+        };
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let bytes = self.processes.read_guest_bytes(
+            process_id,
+            kpcr_address,
+            crate::kernel_abi::GUEST_KPCR_SIZE,
+        )?;
+        let mut kpcr = GuestKpcr::decode(&bytes)?;
+        kpcr.set_current_cpu(hardware_thread);
+        kpcr.set_current_irql(self.current_irql(thread_id));
+        let prcb_address = kpcr.prcb_pointer();
+        let prcb_bytes = self.processes.read_guest_bytes(
+            process_id,
+            GuestAddress(prcb_address),
+            crate::kernel_abi::GUEST_KPRCB_SIZE,
+        )?;
+        let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)?;
+        prcb.set_current_thread(kpcr.current_thread());
+        prcb.set_current_cpu(hardware_thread);
+        prcb.set_processor_mask(1u32 << hardware_thread);
+        prcb.set_dpc_active(kpcr.dpc_active());
+        self.processes
+            .write_guest_bytes(process_id, kpcr_address, &kpcr.encode())?;
+        self.processes.write_guest_bytes(
+            process_id,
+            GuestAddress(prcb_address),
+            &prcb.encode(),
+        )?;
+        Ok(())
+    }
+
     fn sync_guest_thread_state(&self, thread_id: ThreadId) -> Result<(), KernelError> {
         let thread = self
             .scheduler
@@ -5862,6 +5912,7 @@ impl KernelRuntime {
         let next = self.scheduler.schedule_next(hardware_thread)?;
         if let Some(thread_id) = next {
             self.sync_guest_thread_state(thread_id)?;
+            self.sync_guest_kpcr_state(thread_id, hardware_thread)?;
         }
         Ok(next)
     }
@@ -5888,6 +5939,7 @@ impl KernelRuntime {
         self.scheduler.save_context(thread_id, context)?;
         self.scheduler.yield_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)?;
+        self.sync_guest_kpcr_state(thread_id, hardware_thread)?;
         self.schedule_next_context(hardware_thread)
     }
 
@@ -6874,6 +6926,19 @@ impl KernelRuntime {
         else {
             return Ok(None);
         };
+        if let Err(error) = self.sync_guest_kpcr_state(thread_id, hardware_thread) {
+            self.scheduler
+                .yield_thread(thread_id)
+                .map_err(KernelExecutionError::Kernel)?;
+            sync_guest_thread_state_for(
+                &self.processes,
+                &self.scheduler,
+                &self.guest_objects,
+                thread_id,
+            )
+            .map_err(KernelExecutionError::Kernel)?;
+            return Err(KernelExecutionError::Kernel(error));
+        }
         if let Err(error) = self.restore_thread_context(interpreter, thread_id) {
             self.scheduler
                 .yield_thread(thread_id)
@@ -7355,6 +7420,68 @@ mod tests {
                 AddressSpaceError::UnmappedAddress
             ))
         );
+    }
+
+    #[test]
+    fn scheduler_migrates_kpcr_and_prcb_processor_state_between_cores() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x8000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let thread_id = 77;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x8000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F)
+                    .unwrap(),
+            )
+            .unwrap();
+        let kpcr_address = kernel
+            .allocate_and_attach_thread_kpcr(process_id, thread_id, GuestAddress(0x8000))
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+        assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+
+        kernel.scheduler.yield_thread(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(4).unwrap(), Some(thread_id));
+        let kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kpcr.current_cpu(), 4);
+        let prcb = crate::kernel_abi::GuestKprcb::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(kpcr.prcb_pointer()),
+                    crate::kernel_abi::GUEST_KPRCB_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prcb.current_cpu(), 4);
+        assert_eq!(prcb.processor_mask(), 1 << 4);
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.current_cpu(), 4);
     }
 
     #[test]
