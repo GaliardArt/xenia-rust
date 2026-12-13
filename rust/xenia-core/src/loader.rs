@@ -6,10 +6,10 @@
 use core::fmt;
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
-use crate::layout::{ImageLayout, LayoutError, plan_image_layout};
-use crate::memory::GuestAddress;
 use crate::imports::{XexImportError, XexImportTable, parse_xex_import_table};
 use crate::kernel::{KernelError, KernelExportKind, KernelImportSymbol, KernelModuleRegistry};
+use crate::layout::{ImageLayout, LayoutError, plan_image_layout};
+use crate::memory::GuestAddress;
 use crate::pe::{PeError, XboxPeImage, parse_xbox_pe32};
 use crate::security::{SecurityInfoError, XexSecurityInfo, parse_xex2_security_info};
 use crate::xex::{XexError, XexHeader, parse_xex2_header};
@@ -70,7 +70,9 @@ impl fmt::Display for XexLoadError {
             Self::AddressSpace(error) => write!(f, "guest memory mapping: {error}"),
             Self::Imports(error) => write!(f, "XEX imports: {error}"),
             Self::Kernel(error) => write!(f, "XEX import resolution: {error}"),
-            Self::InvalidImportRecordType(value) => write!(f, "unsupported XEX import record type {value}"),
+            Self::InvalidImportRecordType(value) => {
+                write!(f, "unsupported XEX import record type {value}")
+            }
             Self::SectionOutsideImage => {
                 f.write_str("PE section extends beyond the loaded XEX image")
             }
@@ -127,11 +129,15 @@ impl From<PeError> for XexLoadError {
 }
 
 impl From<KernelError> for XexLoadError {
-    fn from(value: KernelError) -> Self { Self::Kernel(value) }
+    fn from(value: KernelError) -> Self {
+        Self::Kernel(value)
+    }
 }
 
 impl From<XexImportError> for XexLoadError {
-    fn from(value: XexImportError) -> Self { Self::Imports(value) }
+    fn from(value: XexImportError) -> Self {
+        Self::Imports(value)
+    }
 }
 
 impl From<AddressSpaceError> for XexLoadError {
@@ -180,13 +186,14 @@ impl XexLoadedImage {
                     let record_value = staged.read_u32_be(address)?;
                     let record_type = (record_value >> 24) as u8;
                     let ordinal = (record_value & 0xFFFF) as u16;
-                    let export = registry.resolve(
-                        &library.name,
-                        &KernelImportSymbol::Ordinal(ordinal),
-                    )?;
+                    let export =
+                        registry.resolve(&library.name, &KernelImportSymbol::Ordinal(ordinal))?;
                     let region = staged.query_region(address)?;
                     if !region.permissions.write {
-                        if !original_permissions.iter().any(|(base, _)| *base == region.base) {
+                        if !original_permissions
+                            .iter()
+                            .any(|(base, _)| *base == region.base)
+                        {
                             original_permissions.push((region.base, region.permissions));
                             staged.protect(region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
                         }
@@ -221,10 +228,16 @@ impl XexLoadedImage {
                                 let target_address = GuestAddress(target);
                                 let target_region = staged.query_region(target_address)?;
                                 if !target_region.permissions.write
-                                    && !original_permissions.iter().any(|(base, _)| *base == target_region.base)
+                                    && !original_permissions
+                                        .iter()
+                                        .any(|(base, _)| *base == target_region.base)
                                 {
-                                    original_permissions.push((target_region.base, target_region.permissions));
-                                    staged.protect(target_region.base, MemoryPermissions::READ_WRITE_EXECUTE)?;
+                                    original_permissions
+                                        .push((target_region.base, target_region.permissions));
+                                    staged.protect(
+                                        target_region.base,
+                                        MemoryPermissions::READ_WRITE_EXECUTE,
+                                    )?;
                                 }
                                 staged.write_u32_be(target_address, instruction)?;
                             }
