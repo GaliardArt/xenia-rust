@@ -10626,22 +10626,38 @@ mod tests {
             0x100004c4, // vxor
             0x14000310, // vxor128
         ];
-        const VMX128_MEMORY_OPCODES: [u32; 16] = [
-            0x10000003, // lvsl128
-            0x10000043, // lvsr128
+        const VECTOR_MEMORY_OPCODES: [u32; 32] = [
+            0x7c00000e, // lvebx
+            0x7c00004e, // lvehx
+            0x7c00008e, // lvewx
             0x10000083, // lvewx128
+            0x7c00040e, // lvlx
             0x10000403, // lvlx128
+            0x7c00060e, // lvlxl
             0x10000603, // lvlxl128
+            0x7c00044e, // lvrx
             0x10000443, // lvrx128
+            0x7c00064e, // lvrxl
             0x10000643, // lvrxl128
+            0x7c0000ce, // lvx
             0x100000c3, // lvx128
+            0x7c0002ce, // lvxl
             0x100002c3, // lvxl128
+            0x7c00010e, // stvebx
+            0x7c00014e, // stvehx
+            0x7c00018e, // stvewx
             0x10000183, // stvewx128
+            0x7c00050e, // stvlx
             0x10000503, // stvlx128
+            0x7c00070e, // stvlxl
             0x10000703, // stvlxl128
+            0x7c00054e, // stvrx
             0x10000543, // stvrx128
+            0x7c00074e, // stvrxl
             0x10000743, // stvrxl128
+            0x7c0001ce, // stvx
             0x100001c3, // stvx128
+            0x7c0003ce, // stvxl
             0x100003c3, // stvxl128
         ];
 
@@ -10650,7 +10666,7 @@ mod tests {
             put_instruction(&mut memory, 0x1000 + (index as u32) * 4, *opcode);
         }
         let memory_code_base = 0x1000 + (VMX_OPCODES.len() as u32) * 4;
-        for (index, opcode) in VMX128_MEMORY_OPCODES.iter().enumerate() {
+        for (index, opcode) in VECTOR_MEMORY_OPCODES.iter().enumerate() {
             // Use a valid aligned guest address through RA+RB for every
             // indexed vector memory form.
             let instruction = *opcode | (1 << 16) | (2 << 11);
@@ -10669,7 +10685,7 @@ mod tests {
             cpu.step(&mut memory)
                 .unwrap_or_else(|error| panic!("VMX opcode {opcode:#010x} failed: {error:?}"));
         }
-        for (index, opcode) in VMX128_MEMORY_OPCODES.iter().enumerate() {
+        for (index, opcode) in VECTOR_MEMORY_OPCODES.iter().enumerate() {
             let instruction = *opcode | (1 << 16) | (2 << 11);
             cpu.state.pc = memory_code_base + (index as u32) * 4;
             cpu.step(&mut memory).unwrap_or_else(|error| {
