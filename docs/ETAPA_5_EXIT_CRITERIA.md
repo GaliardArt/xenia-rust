@@ -98,11 +98,14 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   monotônica por runtime, FILETIME derivado dessa base e frequência de ticks
   configurável; a frequência padrão acompanha a resolução de relógio POSIX
   Linux (1 GHz) e o perfil Windows de 10 MHz, podendo o host sobrescrever via
-  with_tick_frequency. Testes cobrem decaimento, cadence, zero-period e
-  frequência configurada. Ainda faltam escala temporal configurável equivalente
-  a Clock::ScaleGuestDuration*, timestamp bundle compartilhado com KPCR/PRCB,
-  regras completas de boosts/decay por wait reason, quantum em tempo real,
-  transições IRQL e comparação diferencial das APIs de tempo com Canary.
+  with_tick_frequency. O clock também aceita escala temporal racional e a
+  aplica a deadlines NT relativos/absolutos, períodos de timers e progressão
+  do system time, incluindo o tratamento de UINT32_MAX de
+  ScaleGuestDurationMillis. Testes cobrem decaimento, cadence, zero-period,
+  frequência e escala. Ainda faltam timestamp bundle compartilhado com
+  KPCR/PRCB, regras completas de boosts/decay por wait reason, quantum em
+  tempo real, transições IRQL e comparação diferencial das APIs de tempo com
+  Canary.
 - Diferencial/boot: há agora uma verificação ABI explícita contra as
   definições C++ de Xenia Canary em src/xenia/kernel/xthread.h: tamanhos XAPC
   e XDPC e offsets/tamanho de X_KPRCB. A auditoria temporal também consultou
