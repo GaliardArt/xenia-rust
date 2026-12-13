@@ -1433,7 +1433,12 @@ impl GuestScheduler {
     }
 
     pub fn active_cpu(&self, id: ThreadId) -> Option<u8> {
-        self.inner.lock().ok()?.threads.get(&id).map(|thread| thread.active_cpu)
+        self.inner
+            .lock()
+            .ok()?
+            .threads
+            .get(&id)
+            .map(|thread| thread.active_cpu)
     }
 
     pub fn save_context(&self, id: ThreadId, context: PpcState) -> Result<(), KernelError> {
@@ -3026,9 +3031,7 @@ impl KernelRuntime {
             sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
                 .map_err(kernel_error_status)?;
             if previous_affinity_pointer != 0 {
-                let previous_affinity = 1u32
-                    .checked_shl(previous_active_cpu as u32)
-                    .unwrap_or(0);
+                let previous_affinity = 1u32.checked_shl(previous_active_cpu as u32).unwrap_or(0);
                 processes
                     .write_guest_bytes(
                         context.process_id,
