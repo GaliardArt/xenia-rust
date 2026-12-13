@@ -13730,6 +13730,89 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn queued_dpc_is_automatically_delivered_after_irql_is_lowered() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfRaiseIrql", &[3]),
+            0
+        );
+        assert_eq!(kernel.current_irql(thread_id), 3);
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInitializeDpc",
+                &[0xA000, 0x8400, 0x1111],
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "KeInsertQueueDpc",
+                &[0xA000, 0x2222, 0x3333, 0],
+            ),
+            1
+        );
+
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x1000), 0x7404);
+        memory
+            .write_u32_be(GuestAddress(0x1000), 0x3863_0001)
+            .unwrap();
+        memory
+            .write_u32_be(GuestAddress(0x8400), 0x4E80_0020)
+            .unwrap();
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        interpreter.state.gpr[3] = 4;
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x1004);
+        assert_eq!(interpreter.state.gpr[3], 5);
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(1));
+
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "KfLowerIrql", &[0]),
+            0
+        );
+        assert_eq!(kernel.current_irql(thread_id), 0);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x8400);
+        assert_eq!(interpreter.state.lr, DPC_RETURN_TRAMPOLINE as u64);
+        assert_eq!(interpreter.state.gpr[3], 0x1111);
+        assert_eq!(interpreter.state.gpr[4], 0x2222);
+        assert_eq!(interpreter.state.gpr[5], 0x3333);
+        assert_eq!(kernel.current_irql(thread_id), 2);
+        assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, 0x1004);
+        assert_eq!(interpreter.state.gpr[3], 5);
+        assert_eq!(kernel.current_irql(thread_id), 0);
+    }
+
+    #[test]
     fn kernel_apc_runs_kernel_then_normal_routine_with_guest_stack_arguments() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         let cpu0_kpcr = kernel
