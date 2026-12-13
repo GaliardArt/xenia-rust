@@ -7673,6 +7673,14 @@ mod tests {
             GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         assert_ne!(cpu2_kpcr, cpu0_kpcr);
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+        let cpu0_state = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, cpu0_kpcr, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cpu0_state.current_thread(), 0);
 
         kernel.scheduler.yield_thread(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(4).unwrap(), Some(thread_id));
@@ -7716,6 +7724,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(guest_thread.current_cpu(), 4);
+
+        let mut previous_kpcr = cpu4_kpcr;
+        let mut seen_kpcrs = vec![cpu0_kpcr, cpu2_kpcr, cpu4_kpcr];
+        for cpu in [1u8, 3, 5] {
+            kernel.scheduler.yield_thread(thread_id).unwrap();
+            assert_eq!(kernel.schedule_next(cpu).unwrap(), Some(thread_id));
+            let kpcr_address =
+                GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
+            assert!(!seen_kpcrs.contains(&kpcr_address));
+            let previous = GuestKpcr::decode(
+                &kernel
+                    .processes
+                    .read_guest_bytes(
+                        process_id,
+                        previous_kpcr,
+                        crate::kernel_abi::GUEST_KPCR_SIZE,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(previous.current_thread(), 0);
+            let kpcr = GuestKpcr::decode(
+                &kernel
+                    .processes
+                    .read_guest_bytes(
+                        process_id,
+                        kpcr_address,
+                        crate::kernel_abi::GUEST_KPCR_SIZE,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(kpcr.current_cpu(), cpu);
+            let prcb = crate::kernel_abi::GuestKprcb::decode(
+                &kernel
+                    .processes
+                    .read_guest_bytes(
+                        process_id,
+                        GuestAddress(kpcr.prcb_pointer()),
+                        crate::kernel_abi::GUEST_KPRCB_SIZE,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(prcb.current_cpu(), cpu);
+            assert_eq!(prcb.processor_mask(), 1 << cpu);
+            seen_kpcrs.push(kpcr_address);
+            previous_kpcr = kpcr_address;
+        }
+        assert_eq!(seen_kpcrs.len(), XENON_HARDWARE_THREADS as usize);
     }
 
     #[test]
@@ -11703,6 +11761,35 @@ mod apc_dpc_queue_tests {
     }
 
     #[test]
+    fn dpc_queues_are_isolated_across_all_six_xenon_processors() {
+        let scheduler = scheduler_with_thread();
+        for cpu in 0..XENON_HARDWARE_THREADS {
+            assert_eq!(
+                scheduler.insert_dpc(KernelDpc {
+                    dpc_address: 0x8000 + cpu as u32 * 0x1000,
+                    target_cpu: cpu,
+                    importance: 0,
+                    routine: 0x7000,
+                    context: cpu as u32,
+                    argument1: 0,
+                    argument2: 0,
+                }),
+                Ok(true)
+            );
+        }
+        for cpu in 0..XENON_HARDWARE_THREADS {
+            assert_eq!(scheduler.pending_dpc_count(cpu), Ok(1));
+        }
+        for cpu in 0..XENON_HARDWARE_THREADS {
+            let dpc = scheduler.dequeue_dpc(cpu).unwrap().unwrap();
+            assert_eq!(dpc.target_cpu, cpu);
+            assert_eq!(dpc.context, cpu as u32);
+            assert_eq!(dpc.dpc_address, 0x8000 + cpu as u32 * 0x1000);
+            assert_eq!(scheduler.pending_dpc_count(cpu), Ok(0));
+        }
+    }
+
+    #[test]
     fn invalid_dpc_cpu_and_missing_apc_thread_are_rejected() {
         let scheduler = scheduler_with_thread();
         assert_eq!(
@@ -12136,6 +12223,22 @@ mod guest_apc_dpc_export_tests {
             ),
             STATUS_SUCCESS as u32 as u64
         );
+        let mut guest_dpc = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        guest_dpc.desired_cpu_number = 4;
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0xA000), &guest_dpc.encode())
+            .unwrap();
         assert_eq!(
             call_export(
                 &kernel,
@@ -12162,7 +12265,7 @@ mod guest_apc_dpc_export_tests {
         );
 
         kernel.scheduler.make_ready(thread_id).unwrap();
-        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        assert_eq!(kernel.scheduler.schedule_next(4).unwrap(), Some(thread_id));
         let mut interpreter = PpcInterpreter::default();
         interpreter.state.pc = 0x1000;
         let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8400), 4);
@@ -12194,6 +12297,19 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.pc, 0x1000);
         assert_eq!(kernel.current_irql(thread_id), 0);
         assert_eq!(kernel.scheduler.pending_dpc_count(0), Ok(0));
+        assert_eq!(kernel.scheduler.pending_dpc_count(4), Ok(0));
+        let selected = GuestDpc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(0xA000),
+                    crate::kernel_abi::GUEST_DPC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selected.selected_cpu_number, 4);
     }
 
     #[test]
