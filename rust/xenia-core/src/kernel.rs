@@ -2137,9 +2137,15 @@ mod tests {
         };
 
         kernel.make_thread_ready(101).unwrap();
-        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Ready));
+        assert_eq!(
+            read_guest_thread().thread_state(),
+            Some(GuestKThreadState::Ready)
+        );
         assert_eq!(kernel.schedule_next(0), Ok(Some(101)));
-        assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Running));
+        assert_eq!(
+            read_guest_thread().thread_state(),
+            Some(GuestKThreadState::Running)
+        );
 
         kernel.suspend_thread(101).unwrap();
         let suspended = read_guest_thread();
@@ -2155,7 +2161,9 @@ mod tests {
         kernel.yield_thread(101).unwrap();
         assert_eq!(read_guest_thread().thread_state(), Some(GuestKThreadState::Ready));
 
-        kernel.terminate_guest_thread(handle, STATUS_SUCCESS).unwrap();
+        kernel
+            .terminate_guest_thread(handle, STATUS_SUCCESS)
+            .unwrap();
         assert_eq!(
             read_guest_thread().thread_state(),
             Some(GuestKThreadState::Terminated)
