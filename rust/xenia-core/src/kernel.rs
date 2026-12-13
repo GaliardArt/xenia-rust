@@ -8519,10 +8519,7 @@ mod tests {
         context.gpr[6] = 0;
         context.gpr[7] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, wait.syscall_id);
-        assert_eq!(
-            context.gpr[3],
-            STATUS_ABANDONED_WAIT_0 as u32 as u64
-        );
+        assert_eq!(context.gpr[3], STATUS_ABANDONED_WAIT_0 as u32 as u64);
         let acquired = GuestKMutant::decode(
             &kernel
                 .processes
