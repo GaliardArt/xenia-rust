@@ -5365,7 +5365,7 @@ impl KernelRuntime {
         Ok(())
     }
 
-    fn queue_expired_timer_dpcs(&self, thread_id: ThreadId) -> Result<(), KernelExecutionError> {
+    fn queue_expired_timer_dpcs(&self, _thread_id: ThreadId) -> Result<(), KernelExecutionError> {
         self.objects.poll_timers();
         let expired = self.objects.take_expired_timer_dpcs();
         for (process_id, dpc_address, timer_address) in expired {
