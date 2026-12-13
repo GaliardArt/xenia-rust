@@ -9709,6 +9709,7 @@ mod guest_apc_dpc_export_tests {
             STATUS_TIMEOUT as u32 as u64
         );
         assert_eq!(kernel.scheduler.pending_kernel_apc_count(thread_id), Ok(1));
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
             call_export(&kernel, process_id, thread_id, "KeLeaveCriticalRegion", &[]),
             0
@@ -9739,6 +9740,7 @@ mod guest_apc_dpc_export_tests {
             ),
             STATUS_TIMEOUT as u32 as u64
         );
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
         assert_eq!(
             call_export(&kernel, process_id, thread_id, "KeLeaveCriticalRegion", &[]),
             0
