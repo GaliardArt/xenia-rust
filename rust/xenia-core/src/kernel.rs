@@ -1681,15 +1681,11 @@ fn update_guest_dpc_active(
                 crate::kernel_abi::GUEST_KPRCB_SIZE,
             )
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
-        let mut prcb =
-            crate::kernel_abi::GuestKprcb::decode(&prcb_bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let mut prcb = crate::kernel_abi::GuestKprcb::decode(&prcb_bytes)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
         prcb.set_dpc_active(u32::from(active));
         processes
-            .write_guest_bytes(
-                process_id,
-                GuestAddress(prcb_address),
-                &prcb.encode(),
-            )
+            .write_guest_bytes(process_id, GuestAddress(prcb_address), &prcb.encode())
             .map_err(|_| STATUS_INVALID_PARAMETER)?;
     }
     Ok(())
