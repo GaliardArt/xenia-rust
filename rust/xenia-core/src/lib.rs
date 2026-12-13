@@ -27,7 +27,8 @@ pub use imports::{
 pub use kernel::{
     GuestProcess, GuestProcessState, GuestScheduler, GuestThread, GuestThreadState, Handle,
     KernelApc, KernelCall, KernelDpc, KernelError, KernelExecutionError, KernelExportDescriptor,
-    KernelExportTable, KernelImportSymbol, KernelModuleRegistry, KernelRuntime, NtStatus,
+    KernelExportTable, KernelImportSymbol, KernelModuleRegistry, KernelRuntime, LoadedXexProcess,
+    NtStatus,
     ObjectTable, STATUS_ABANDONED_WAIT_0, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_KERNEL_APC, STATUS_NOT_SUPPORTED, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
     STATUS_TIMEOUT, STATUS_TOO_MANY_POSTS, STATUS_USER_APC, ThreadId, WaitResult,
