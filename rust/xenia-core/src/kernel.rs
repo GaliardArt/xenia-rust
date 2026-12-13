@@ -2420,6 +2420,37 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeCancelTimer".to_owned()),
             cancel_timer,
         )?;
+
+        let processes = self.processes.clone();
+        let query_system_time: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if address == 0 {
+                return Ok(0);
+            }
+            const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
+            let elapsed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let ticks = (elapsed.as_secs() as u128)
+                .saturating_mul(10_000_000)
+                .saturating_add(elapsed.subsec_nanos() as u128 / 100)
+                .saturating_add(WINDOWS_EPOCH_OFFSET_100NS)
+                .min(u64::MAX as u128) as u64;
+            processes
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(address),
+                    &ticks.to_be_bytes(),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
+            query_system_time,
+        )?;
         Ok(())
     }
 
@@ -4273,6 +4304,50 @@ mod tests {
         context.gpr[3] = 0xDEAD_BEEF;
         kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+    }
+
+    #[test]
+    fn kernel_runtime_queries_system_time_into_guest_big_endian_memory() {
+        let kernel = KernelRuntime::new().unwrap();
+        let query = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQuerySystemTime".to_owned()),
+            )
+            .unwrap();
+        assert!(query.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(915, 8, 0x3F))
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, query.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 8)
+            .unwrap();
+        let ticks = u64::from_be_bytes(bytes.try_into().unwrap());
+        assert!(ticks > 116_444_736_000_000_000);
+
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 915, query.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
     }
 
     #[test]
