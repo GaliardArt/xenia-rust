@@ -1965,10 +1965,18 @@ fn delay_guest_thread(context: GuestWaitContext<'_>, timeout: Duration) -> Resul
     Ok(())
 }
 
-#[derive(Default)]
 struct KernelTlsAllocator {
     allocated: [bool; KERNEL_TLS_SLOT_COUNT as usize],
     next_hint: usize,
+}
+
+impl Default for KernelTlsAllocator {
+    fn default() -> Self {
+        Self {
+            allocated: [false; KERNEL_TLS_SLOT_COUNT as usize],
+            next_hint: 0,
+        }
+    }
 }
 
 impl KernelTlsAllocator {
