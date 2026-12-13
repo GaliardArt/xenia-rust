@@ -2922,8 +2922,8 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let address = GuestAddress(arguments[0] as u32);
-            let priority = i8::try_from(arguments[1] as u32 as i32)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let priority =
+                i8::try_from(arguments[1] as u32 as i32).map_err(|_| STATUS_INVALID_PARAMETER)?;
             let thread_id = bindings
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
