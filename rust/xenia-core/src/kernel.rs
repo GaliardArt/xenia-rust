@@ -248,7 +248,13 @@ impl ObjectTable {
     }
 
     pub fn lookup_name(&self, name: &str) -> Option<Handle> {
-        self.inner.0.lock().ok()?.names.get(&name.to_ascii_lowercase()).copied()
+        self.inner
+            .0
+            .lock()
+            .ok()?
+            .names
+            .get(&name.to_ascii_lowercase())
+            .copied()
     }
 
     pub fn close(&self, handle: Handle) -> Result<(), KernelError> {
