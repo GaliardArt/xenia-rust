@@ -1229,6 +1229,8 @@ impl ProcessTable {
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 const DPC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFF0;
 const APC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFEC;
+const APC_KERNEL_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE8;
+const APC_DUMMY_KERNEL_ROUTINE: u32 = 0xF00D_FF00;
 
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
 /// addresses/values; this record never stores host function pointers.
@@ -1258,10 +1260,20 @@ pub struct KernelDpc {
 }
 
 #[derive(Clone, Debug)]
+enum GuestCallbackKind {
+    Restore,
+    KernelApc {
+        process_id: u32,
+        stack_address: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct GuestCallbackFrame {
     return_address: u32,
     saved_context: PpcState,
     previous_irql: u8,
+    kind: GuestCallbackKind,
 }
 
 #[derive(Default)]
@@ -4601,6 +4613,7 @@ impl KernelRuntime {
                 return_address: DPC_RETURN_TRAMPOLINE,
                 saved_context: interpreter.state.clone(),
                 previous_irql,
+                kind: GuestCallbackKind::Restore,
             });
         self.irql_by_thread
             .lock()
@@ -4635,10 +4648,6 @@ impl KernelRuntime {
         let Some(apc) = self.scheduler.dequeue_apc(thread_id)? else {
             return Ok(false);
         };
-        if apc.processor_mode != 1 {
-            let _ = self.scheduler.insert_apc(apc);
-            return Ok(false);
-        }
         let process_id = self
             .processes
             .thread_owner(thread_id)
@@ -4683,11 +4692,65 @@ impl KernelRuntime {
             let _ = self.scheduler.insert_apc(apc);
             return Err(KernelError::InvalidParameter);
         }
+        let previous_irql = self.current_irql(thread_id);
+        if apc.kernel_routine != 0 && apc.kernel_routine != APC_DUMMY_KERNEL_ROUTINE {
+            let stack_top = interpreter.state.gpr[1] as u32;
+            let stack_address = stack_top
+                .checked_sub(16)
+                .ok_or(KernelError::InvalidParameter)?;
+            let mut locals = [0u8; 16];
+            locals[0..4].copy_from_slice(&apc.normal_routine.to_be_bytes());
+            locals[4..8].copy_from_slice(&apc.normal_context.to_be_bytes());
+            locals[8..12].copy_from_slice(&apc.argument1.to_be_bytes());
+            locals[12..16].copy_from_slice(&apc.argument2.to_be_bytes());
+            if self
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(stack_address), &locals)
+                .is_err()
+            {
+                let mut restored = guest_apc;
+                restored.enqueued = 1;
+                let _ = self.processes.write_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    &restored.encode(),
+                );
+                let _ = self.scheduler.insert_apc(apc);
+                return Err(KernelError::InvalidParameter);
+            }
+            self.callback_frames
+                .lock()
+                .expect("guest callback frame table poisoned")
+                .entry(thread_id)
+                .or_default()
+                .push(GuestCallbackFrame {
+                    return_address: APC_KERNEL_RETURN_TRAMPOLINE,
+                    saved_context: interpreter.state.clone(),
+                    previous_irql,
+                    kind: GuestCallbackKind::KernelApc {
+                        process_id,
+                        stack_address,
+                    },
+                });
+            self.irql_by_thread
+                .lock()
+                .expect("guest IRQL table poisoned")
+                .insert(thread_id, 1);
+            interpreter.state.gpr[1] = stack_address as u64;
+            interpreter.state.pc = apc.kernel_routine;
+            interpreter.state.lr = APC_KERNEL_RETURN_TRAMPOLINE as u64;
+            interpreter.state.gpr[3] = apc.apc_address as u64;
+            interpreter.state.gpr[4] = stack_address as u64;
+            interpreter.state.gpr[5] = stack_address.wrapping_add(4) as u64;
+            interpreter.state.gpr[6] = stack_address.wrapping_add(8) as u64;
+            interpreter.state.gpr[7] = stack_address.wrapping_add(12) as u64;
+            self.scheduler.save_interpreter_state(thread_id, interpreter)?;
+            return Ok(true);
+        }
         if apc.normal_routine == 0 {
             return Ok(true);
         }
 
-        let previous_irql = self.current_irql(thread_id);
         self.callback_frames
             .lock()
             .expect("guest callback frame table poisoned")
@@ -4697,6 +4760,7 @@ impl KernelRuntime {
                 return_address: APC_RETURN_TRAMPOLINE,
                 saved_context: interpreter.state.clone(),
                 previous_irql,
+                kind: GuestCallbackKind::Restore,
             });
         self.irql_by_thread
             .lock()
@@ -4741,6 +4805,60 @@ impl KernelRuntime {
         let Some(frame) = frame else {
             return Ok(false);
         };
+        if let GuestCallbackKind::KernelApc {
+            process_id,
+            stack_address,
+        } = frame.kind
+        {
+            let mut locals = [0u8; 16];
+            if self
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(stack_address), 16)
+                .map(|bytes| locals.copy_from_slice(&bytes))
+                .is_err()
+            {
+                interpreter.state = frame.saved_context;
+                self.irql_by_thread
+                    .lock()
+                    .expect("guest IRQL table poisoned")
+                    .insert(thread_id, frame.previous_irql);
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)?;
+                return Err(KernelExecutionError::Status(STATUS_INVALID_PARAMETER));
+            }
+            let normal_routine = u32::from_be_bytes(locals[0..4].try_into().expect("fixed APC locals"));
+            let normal_context = u32::from_be_bytes(locals[4..8].try_into().expect("fixed APC locals"));
+            let argument1 = u32::from_be_bytes(locals[8..12].try_into().expect("fixed APC locals"));
+            let argument2 = u32::from_be_bytes(locals[12..16].try_into().expect("fixed APC locals"));
+            if normal_routine != 0 {
+                self.callback_frames
+                    .lock()
+                    .expect("guest callback frame table poisoned")
+                    .entry(thread_id)
+                    .or_default()
+                    .push(GuestCallbackFrame {
+                        return_address: APC_RETURN_TRAMPOLINE,
+                        saved_context: frame.saved_context.clone(),
+                        previous_irql: frame.previous_irql,
+                        kind: GuestCallbackKind::Restore,
+                    });
+                interpreter.state = frame.saved_context;
+                interpreter.state.pc = normal_routine;
+                interpreter.state.lr = APC_RETURN_TRAMPOLINE as u64;
+                interpreter.state.gpr[3] = normal_context as u64;
+                interpreter.state.gpr[4] = argument1 as u64;
+                interpreter.state.gpr[5] = argument2 as u64;
+                self.irql_by_thread
+                    .lock()
+                    .expect("guest IRQL table poisoned")
+                    .insert(thread_id, 0);
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)?;
+                return Ok(true);
+            }
+        }
         interpreter.state = frame.saved_context;
         self.irql_by_thread
             .lock()
