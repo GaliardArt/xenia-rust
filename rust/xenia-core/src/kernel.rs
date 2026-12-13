@@ -12083,16 +12083,15 @@ mod guest_apc_dpc_export_tests {
         let kpcr = GuestKpcr::decode(
             &kernel
                 .processes
-                .read_guest_bytes(
-                    process_id,
-                    cpu0_kpcr,
-                    crate::kernel_abi::GUEST_KPCR_SIZE,
-                )
+                .read_guest_bytes(process_id, cpu0_kpcr, crate::kernel_abi::GUEST_KPCR_SIZE)
                 .unwrap(),
         )
         .unwrap();
         assert_eq!(kpcr.pcr_pointer(), cpu0_kpcr.0 as u64);
-        assert_eq!(kpcr.prcb_pointer(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
+        assert_eq!(
+            kpcr.prcb_pointer(),
+            cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32
+        );
         assert_eq!(kpcr.current_thread(), 0x8000);
         assert_eq!(kpcr.current_irql(), 0);
         assert_eq!(kpcr.dpc_active(), 0);
@@ -12104,8 +12103,14 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(attached_thread.current_cpu(), 0);
-        assert_eq!(attached_thread.prcb_pointer(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
-        assert_eq!(attached_thread.prcb_pointer_copy(), cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32);
+        assert_eq!(
+            attached_thread.prcb_pointer(),
+            cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32
+        );
+        assert_eq!(
+            attached_thread.prcb_pointer_copy(),
+            cpu0_kpcr.0 + crate::kernel_abi::GUEST_KPCR_PRCB_DATA_OFFSET as u32
+        );
 
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(3).unwrap(), Some(thread_id));
