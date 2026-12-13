@@ -37,6 +37,16 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   X_KPCR is 0x2D8 bytes with the 64-bit PCR pointer and verified IRQL, PRCB,
   current-thread/current-CPU and DPC-active offsets. Unknown KPCR bytes survive
   decode/encode updates.
+- APC queues are maintained per guest thread with duplicate rejection, FIFO
+  ordering, explicit removal and cleanup on thread termination. DPC queues are
+  maintained per Xenon hardware thread, reject duplicate guest DPC addresses,
+  preserve FIFO order among equal importance values and dequeue higher
+  importance entries first.
+- Guest KeInitializeApc/KeInsertQueueApc/KeRemoveQueueApc and
+  KeInitializeDpc/KeInsertQueueDpc/KeRemoveQueueDpc shims marshal their exact
+  guest structures, update enqueued/argument/CPU fields and roll back host queue
+  insertion if guest-memory writeback fails. Guest routine execution is not yet
+  connected to the live PPC loop.
 - Full PPC register snapshots are now stored per guest thread. Thread creation seeds
   PC from the entry point, r1 from the 16-byte-aligned stack top, and r3 from the start
   context; scheduler APIs save/restore GPR, FPR, VMX, LR/CTR/XER/CR and machine state
@@ -64,7 +74,7 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
 - Context-aware syscall dispatch with current process/thread ownership and
-  31 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
+  39 native xboxkrnl shims covering event, semaphore, mutant, timer, wait, process-
   type, system-time and TLS services. They include KeInitializeEvent/KeSetEvent/
   KeSetEventBoostPriority/KeResetEvent, KeWaitForSingleObject/KeWaitForMultipleObjects/
   KeDelayExecutionThread, KeInitializeSemaphore/KeReleaseSemaphore,
