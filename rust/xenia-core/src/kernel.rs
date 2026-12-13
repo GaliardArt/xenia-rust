@@ -2255,7 +2255,10 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(guest_thread.thread_state(), Some(GuestKThreadState::Terminated));
+        assert_eq!(
+            guest_thread.thread_state(),
+            Some(GuestKThreadState::Terminated)
+        );
         assert_eq!(guest_thread.exit_status(), STATUS_SUCCESS);
         assert_eq!(
             kernel.wait_guest_object(handle, 2, Some(Duration::ZERO)),
