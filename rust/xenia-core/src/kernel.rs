@@ -2215,11 +2215,7 @@ fn terminate_guest_thread_for_runtime(
             forward: list,
             backward: list,
         };
-        processes.write_guest_bytes(
-            process_id,
-            GuestAddress(apc_address),
-            &guest_apc.encode(),
-        )?;
+        processes.write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())?;
     }
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
