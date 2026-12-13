@@ -4,6 +4,7 @@
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+use crate::cpu::PpcState;
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GuestDispatcherHeader, GuestKThread, GuestKThreadState, GuestObjectHeader,
     GuestObjectType, KernelAbiError,
@@ -2036,6 +2037,18 @@ impl KernelRuntime {
     pub fn dispatch_syscall(&self, syscall_id: u32, arguments: &[u64]) -> Result<u64, NtStatus> {
         self.exports.dispatch_syscall(syscall_id, arguments)
     }
+
+    /// Dispatches a guest PPC syscall using the Xenon register argument window.
+    ///
+    /// Arguments are read from r3-r10 and the 32-bit NTSTATUS/result is returned
+    /// in r3. Stack-passed arguments are not yet decoded by this bridge.
+    pub fn dispatch_ppc_syscall(&self, context: &mut PpcState, syscall_id: u32) {
+        let arguments = &context.gpr[3..11];
+        context.gpr[3] = match self.dispatch_syscall(syscall_id, arguments) {
+            Ok(value) => value,
+            Err(status) => status as u32 as u64,
+        };
+    }
 }
 
 #[cfg(test)]
@@ -2977,6 +2990,45 @@ mod tests {
             exports.register_syscall(0x1_0123, Arc::new(|_| Ok(0))),
             Err(KernelError::DuplicateSyscall)
         );
+    }
+
+    #[test]
+    fn ppc_syscall_bridge_marshals_register_arguments_and_return_value() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(
+                0x1_2345,
+                Arc::new(|arguments| {
+                    assert_eq!(arguments, &[1, 2, 3, 4, 5, 6, 7, 8]);
+                    Ok(arguments.iter().sum())
+                }),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        for (index, register) in (3..11).enumerate() {
+            context.gpr[register] = index as u64 + 1;
+        }
+        kernel.dispatch_ppc_syscall(&mut context, 0x1_2345);
+        assert_eq!(context.gpr[3], 36);
+    }
+
+    #[test]
+    fn ppc_syscall_bridge_returns_ntstatus_in_guest_r3() {
+        let kernel = KernelRuntime::new().unwrap();
+        kernel
+            .exports
+            .register_syscall(
+                0x1_2346,
+                Arc::new(|_| Err(STATUS_INVALID_PARAMETER)),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xDEAD_BEEF;
+        kernel.dispatch_ppc_syscall(&mut context, 0x1_2346);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
     }
 
     #[test]
