@@ -7,7 +7,7 @@ use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissio
 use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcState};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
-    GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestListEntry, GuestObjectHeader,
+    GuestKThread, GuestKThreadState, GuestKWaitBlock, GuestKpcr, GuestListEntry, GuestObjectHeader,
     GuestObjectType, KernelAbiError,
 };
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
@@ -1232,6 +1232,41 @@ const APC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFEC;
 const APC_KERNEL_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE8;
 const APC_DUMMY_KERNEL_ROUTINE: u32 = 0xF00D_FF00;
 
+fn update_guest_irql(
+    processes: &ProcessTable,
+    irql_by_thread: &Mutex<HashMap<ThreadId, u8>>,
+    kpcr_by_thread: &Mutex<HashMap<ThreadId, GuestAddress>>,
+    thread_id: ThreadId,
+    new_irql: u8,
+    direction: i8,
+) -> Result<u8, NtStatus> {
+    let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+    let current = irqls.get(&thread_id).copied().unwrap_or(0);
+    if (direction > 0 && new_irql < current) || (direction < 0 && new_irql > current) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let kpcr_address = kpcr_by_thread
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .get(&thread_id)
+        .copied();
+    if let Some(address) = kpcr_address {
+        let process_id = processes
+            .thread_owner(thread_id)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let bytes = processes
+            .read_guest_bytes(process_id, address, crate::kernel_abi::GUEST_KPCR_SIZE)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let mut kpcr = GuestKpcr::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        kpcr.set_current_irql(new_irql);
+        processes
+            .write_guest_bytes(process_id, address, &kpcr.encode())
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    }
+    irqls.insert(thread_id, new_irql);
+    Ok(current)
+}
+
 /// A queued kernel APC. Routine addresses and arguments are guest virtual
 /// addresses/values; this record never stores host function pointers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2430,6 +2465,7 @@ pub struct KernelRuntime {
     process_type: Arc<Mutex<u32>>,
     tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
     irql_by_thread: Arc<Mutex<HashMap<ThreadId, u8>>>,
+    kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
 }
 
 impl KernelRuntime {
@@ -2447,6 +2483,7 @@ impl KernelRuntime {
             process_type: Arc::new(Mutex::new(0)),
             tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
             irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
+            kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
         };
         runtime.register_default_event_shims()?;
         Ok(runtime)
