@@ -3342,9 +3342,16 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let existing = processes
-                .read_guest_bytes(context.process_id, apc_address, crate::kernel_abi::GUEST_APC_SIZE)
+                .read_guest_bytes(
+                    context.process_id,
+                    apc_address,
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let list = apc_address.0.checked_add(8).ok_or(STATUS_INVALID_PARAMETER)?;
+            let list = apc_address
+                .0
+                .checked_add(8)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
             let apc = GuestApc {
                 object_type: GuestObjectType::Apc as u8,
                 processor_mode: arguments[6] as u8,
@@ -3393,11 +3400,8 @@ impl KernelRuntime {
             if apc.object_type != GuestObjectType::Apc as u8 || apc.enqueued != 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let (_, thread_binding) = guest_object_binding_at(
-                &bindings,
-                context.process_id,
-                GuestAddress(apc.thread),
-            )?;
+            let (_, thread_binding) =
+                guest_object_binding_at(&bindings, context.process_id, GuestAddress(apc.thread))?;
             let thread_id = thread_binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
             let queued = KernelApc {
                 apc_address: apc_address.0,
@@ -3442,7 +3446,8 @@ impl KernelRuntime {
         let bindings = self.guest_objects.clone();
         let scheduler = self.scheduler.clone();
         let remove_apc: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let apc_address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            let apc_address =
+                GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
             if apc_address.0 == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -3459,7 +3464,10 @@ impl KernelRuntime {
                 GuestAddress(apc.thread),
             )?;
             let thread_id = thread_binding.thread_id.ok_or(STATUS_INVALID_PARAMETER)?;
-            if !scheduler.remove_apc(thread_id, apc_address.0).map_err(kernel_error_status)? {
+            if !scheduler
+                .remove_apc(thread_id, apc_address.0)
+                .map_err(kernel_error_status)?
+            {
                 return Ok(0);
             }
             apc.enqueued = 0;
