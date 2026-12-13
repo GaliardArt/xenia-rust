@@ -951,4 +951,3 @@ mod dpc_abi_tests {
         assert_eq!(GuestDpc::decode(&bytes), Ok(dpc));
     }
 }
-
