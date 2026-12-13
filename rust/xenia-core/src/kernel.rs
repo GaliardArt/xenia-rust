@@ -13507,13 +13507,21 @@ mod guest_apc_dpc_export_tests {
         );
 
         assert_eq!(
-            call_export(&kernel, process_id, thread_id, "ExFreePool", &[address as u64]),
+            call_export(
+                &kernel,
+                process_id,
+                thread_id,
+                "ExFreePool",
+                &[address as u64]
+            ),
             0
         );
-        assert!(kernel
-            .processes
-            .query_shared_kernel_memory(GuestAddress(address))
-            .is_err());
+        assert!(
+            kernel
+                .processes
+                .query_shared_kernel_memory(GuestAddress(address))
+                .is_err()
+        );
         assert_eq!(
             call_export_result(
                 &kernel,
@@ -13542,13 +13550,7 @@ mod guest_apc_dpc_export_tests {
             );
         }
         assert_eq!(
-            call_export_result(
-                &kernel,
-                process_id,
-                thread_id,
-                "ExFreePool",
-                &[0xF000_1230],
-            ),
+            call_export_result(&kernel, process_id, thread_id, "ExFreePool", &[0xF000_1230],),
             Err(STATUS_INVALID_PARAMETER)
         );
     }
