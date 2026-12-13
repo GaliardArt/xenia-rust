@@ -11137,6 +11137,50 @@ mod tests {
         assert!(context.gpr[3] > first);
     }
 
+
+    #[test]
+    fn guest_clock_scalar_scales_relative_absolute_and_periodic_timeouts() {
+        let processes = ProcessTable::new();
+        let process_id = processes.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA000),
+                8,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let clock = KernelClock::new(1_000_000_000, 2, 1).unwrap();
+
+        processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xA000),
+                &(-100_000_i64).to_be_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            nt_timeout_from_guest(&processes, &clock, process_id, 0xA000).unwrap(),
+            Some(Duration::from_millis(20))
+        );
+
+        let absolute_due = clock.system_time_100ns() + 100_000;
+        processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xA000),
+                &(absolute_due as i64).to_be_bytes(),
+            )
+            .unwrap();
+        let absolute_timeout =
+            nt_timeout_from_guest(&processes, &clock, process_id, 0xA000).unwrap();
+        assert!(absolute_timeout.is_some_and(|duration| {
+            (Duration::from_millis(19)..=Duration::from_millis(21)).contains(&duration)
+        }));
+        assert_eq!(clock.scale_guest_millis(5), 10);
+        assert_eq!(clock.scale_guest_millis(u32::MAX), u32::MAX);
+    }
+
     #[test]
     fn kernel_clock_uses_configured_guest_tick_frequency_for_all_tick_queries() {
         assert_eq!(
