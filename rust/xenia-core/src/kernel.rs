@@ -1434,6 +1434,17 @@ impl GuestScheduler {
         Ok(true)
     }
 
+    pub fn set_priority(&self, id: ThreadId, priority: i8) -> Result<i8, KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let previous = thread.priority;
+        thread.priority = priority;
+        Ok(previous)
+    }
+
     pub fn clear_tls_value(&self, slot: u32) {
         if let Ok(mut inner) = self.inner.lock() {
             for thread in inner.threads.values_mut() {
@@ -2878,6 +2889,67 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("KeRaiseIrqlToDpcLevel".to_owned()),
             raise_to_dpc,
         )?;
+
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let query_base_priority: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = GuestAddress(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32);
+            let thread_id = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id && binding.address == address
+                })
+                .and_then(|binding| binding.thread_id);
+            Ok(thread_id
+                .and_then(|id| scheduler.thread(id))
+                .map(|thread| thread.priority as i32 as u32 as u64)
+                .unwrap_or(0))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeQueryBasePriorityThread".to_owned()),
+            query_base_priority,
+        )?;
+
+        let bindings = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
+        let processes = self.processes.clone();
+        let set_base_priority: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = GuestAddress(arguments[0] as u32);
+            let priority = i8::try_from(arguments[1] as u32 as i32)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let thread_id = bindings
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == context.process_id && binding.address == address
+                })
+                .and_then(|binding| binding.thread_id);
+            let Some(thread_id) = thread_id else {
+                return Ok(0);
+            };
+            preflight_guest_thread_state_for(&processes, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            let previous = scheduler
+                .set_priority(thread_id, priority)
+                .map_err(kernel_error_status)?;
+            sync_guest_thread_state_for(&processes, &scheduler, &bindings, thread_id)
+                .map_err(kernel_error_status)?;
+            Ok(previous as i32 as u32 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("KeSetBasePriorityThread".to_owned()),
+            set_base_priority,
+        )?;
         Ok(())
     }
 
@@ -3435,6 +3507,16 @@ impl KernelRuntime {
     pub fn resume_thread(&self, thread_id: ThreadId) -> Result<(), KernelError> {
         self.scheduler.resume_thread(thread_id)?;
         self.sync_guest_thread_state(thread_id)
+    }
+
+    pub fn set_thread_priority(
+        &self,
+        thread_id: ThreadId,
+        priority: i8,
+    ) -> Result<i8, KernelError> {
+        let previous = self.scheduler.set_priority(thread_id, priority)?;
+        self.sync_guest_thread_state(thread_id)?;
+        Ok(previous)
     }
 
     pub fn terminate_thread(
@@ -4857,6 +4939,70 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 914, cancel.syscall_id);
         assert_eq!(context.gpr[3], 1);
+    }
+
+    #[test]
+    fn kernel_runtime_queries_and_sets_guest_thread_base_priority() {
+        let kernel = KernelRuntime::new().unwrap();
+        let query = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryBasePriorityThread".to_owned()),
+            )
+            .unwrap();
+        let set = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeSetBasePriorityThread".to_owned()),
+            )
+            .unwrap();
+        assert!(query.implemented);
+        assert!(set.implemented);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(923, 8, 0x3F),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
+        assert_eq!(context.gpr[3], 8);
+
+        context.gpr[3] = 0x9000;
+        context.gpr[4] = 12;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, set.syscall_id);
+        assert_eq!(context.gpr[3], 8);
+        assert_eq!(kernel.scheduler.thread(923).unwrap().priority, 12);
+        let guest_thread = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
+            .unwrap();
+        assert_eq!(
+            GuestKThread::decode(&guest_thread).unwrap().priority(),
+            Some(12)
+        );
+
+        context.gpr[3] = 0x9000;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, query.syscall_id);
+        assert_eq!(context.gpr[3], 12);
     }
 
     #[test]
