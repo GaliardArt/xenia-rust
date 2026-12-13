@@ -53,6 +53,10 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   synchronized with dispatcher state.
 - Named kernel-export registry and syscall-ID dispatch table with argument
   forwarding, duplicate-key rejection and explicit unsupported status.
+- Context-aware syscall dispatch with current process/thread ownership and
+  native xboxkrnl shims for KeSetEvent and KeResetEvent. Both resolve guest event
+  addresses within the calling process, preserve previous signal state, and
+  synchronize the guest dispatcher header with rollback on write failure.
 - Kernel module registry with case-insensitive module/export lookup and both
   name- and ordinal-based symbol resolution for xboxkrnl/xam import binding.
 - Generated reference catalog for all 922 xboxkrnl and 1,741 xam exports,
@@ -86,9 +90,10 @@ Remaining work includes:
 - full NT/Xbox dispatcher semantics, guest wait-list linking, alertable waits,
   wait reasons/modes, abandoned-object status, IRQL and spin-lock behavior;
 - remaining guest-memory-backed event/semaphore/mutant/timer bodies, live wait-list manipulation, and ABI layouts beyond X_KTHREAD/X_KWAIT_BLOCK;
-- kernel module lifecycle, actual xboxkrnl/xam API implementations, syscall
-  stubs, guest import-table patching and automatic routing of surfaced PPC traps
-  from the live CPU loop; complete call marshalling still needs typed stack arguments;
+- kernel module lifecycle and the remaining xboxkrnl/xam API implementations
+  beyond KeSetEvent/KeResetEvent, syscall stubs, guest import-table patching and
+  automatic routing of surfaced PPC traps from the live CPU loop; complete call
+  marshalling still needs typed stack arguments;
 - process/address-space objects, pool allocators, virtual memory APIs, MMIO and
   page-granular protection;
 - file/device objects, VFS integration, notifications, symbolic links and
