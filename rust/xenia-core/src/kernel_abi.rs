@@ -852,6 +852,7 @@ mod apc_kpcr_abi_tests {
     #[test]
     fn guest_kpcr_updates_known_fields_and_preserves_unknown_bytes() {
         let mut bytes = [0xA5; GUEST_KPCR_SIZE];
+        bytes[0x40] = 0x3C;
         let mut kpcr = GuestKpcr::decode(&bytes).unwrap();
         kpcr.set_tls_pointer(0x1020_3040);
         kpcr.set_pcr_pointer(0x5060_7080);
@@ -860,10 +861,7 @@ mod apc_kpcr_abi_tests {
         kpcr.set_current_thread(0x1234_5678);
         kpcr.set_current_cpu(5);
         kpcr.set_dpc_active(1);
-        bytes[0x40] = 0x3C;
-        let mut round_trip = kpcr.encode();
-        round_trip[0x40] = bytes[0x40];
-        let decoded = GuestKpcr::decode(&round_trip).unwrap();
+        let decoded = GuestKpcr::decode(&kpcr.encode()).unwrap();
         assert_eq!(decoded.tls_pointer(), 0x1020_3040);
         assert_eq!(decoded.pcr_pointer(), 0x5060_7080);
         assert_eq!(decoded.stack_base(), 0x9000_0000);
