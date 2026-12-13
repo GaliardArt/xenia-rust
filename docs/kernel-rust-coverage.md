@@ -56,12 +56,14 @@ responsibilities in Xenia Canary's `src/xenia/kernel` implementation.
   writes complete guest structures with self-linked list entries; timer set/cancel
   updates due-time, DPC and period data; mutant release and successful waits
   synchronize the guest owner KTHREAD pointer.
-- Threads can attach a guest KPCR explicitly. The runtime initializes the guest
-  thread/PRCB pointers, processor number and current IRQL, binds the KPCR address
-  into PPC r13 on context restore and instruction stepping, and synchronizes
-  KfRaiseIrql/KfLowerIrql/KeRaiseIrqlToDpcLevel plus APC/DPC callback IRQL
-  transitions back into guest KPCR memory. Automatic KPCR allocation is not yet
-  implemented.
+- Process-local per-CPU KPCR/KPRCB mirrors are allocated on demand.
+  Scheduling selects the block for the target Xenon hardware thread, updates its
+  current-thread/processor-mask/DPC fields, clears the previous CPU's current-thread
+  pointer on migration, and rebinds PPC r13 plus guest KTHREAD PRCB pointers.
+  DPC-active transitions are mirrored into the embedded KPRCB. The remaining
+  fidelity gap is a shared kernel virtual mapping: each process currently owns
+  its own backing copy rather than all processors sharing one canonical system
+  address set.
 - APC queues are maintained per guest thread with duplicate rejection, FIFO
   ordering, explicit removal and cleanup on thread termination. DPC queues are
   maintained per Xenon hardware thread, reject duplicate guest DPC addresses,
