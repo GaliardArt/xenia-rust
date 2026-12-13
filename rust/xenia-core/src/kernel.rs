@@ -1755,6 +1755,11 @@ impl KernelRuntime {
         let handle = self.objects.create_thread_object(false, None)?;
         if let Err(error) = self.create_thread(process_id, thread) {
             let _ = self.objects.close(handle);
+            let _ = self.processes.write_dispatcher_header(
+                process_id,
+                address,
+                GuestDispatcherHeader::default(),
+            );
             return Err(error);
         }
         self.guest_objects
@@ -1831,8 +1836,41 @@ impl KernelRuntime {
             .processes
             .process(process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        for thread_id in process.threads {
-            self.scheduler.terminate_thread(thread_id, status)?;
+        let bindings = self
+            .guest_objects
+            .lock()
+            .expect("guest object bindings poisoned")
+            .iter()
+            .filter_map(|(handle, binding)| {
+                binding
+                    .thread_id
+                    .filter(|thread_id| process.threads.contains(thread_id))
+                    .map(|_| (*handle, *binding))
+            })
+            .collect::<Vec<_>>();
+        let mut guest_headers = Vec::with_capacity(bindings.len());
+        for (handle, binding) in bindings {
+            let header = self
+                .processes
+                .read_dispatcher_header(binding.process_id, binding.address)?;
+            self.processes.write_dispatcher_header(
+                binding.process_id,
+                binding.address,
+                header,
+            )?;
+            guest_headers.push((handle, binding, header));
+        }
+        for thread_id in &process.threads {
+            self.scheduler.terminate_thread(*thread_id, status)?;
+        }
+        for (handle, binding, mut header) in guest_headers {
+            self.objects.terminate_thread_object(handle)?;
+            header.signal_state = 1;
+            self.processes.write_dispatcher_header(
+                binding.process_id,
+                binding.address,
+                header,
+            )?;
         }
         self.processes.terminate_process(process_id, status)
     }
@@ -2093,6 +2131,33 @@ mod tests {
                 .unwrap()
                 .threads
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn terminating_process_signals_all_guest_thread_objects() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(process, GuestAddress(0x9000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let thread = GuestThread::new(88, 0x40000, 0x4000, 0x8200_1000, 0, 4, 0x3F).unwrap();
+        let handle = kernel
+            .create_thread_at(process, GuestAddress(0x9000), thread)
+            .unwrap();
+        kernel.terminate_process(process, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            kernel.wait_guest_object(handle, 2, Some(Duration::ZERO)),
+            Ok(WaitResult::Signaled(0))
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_dispatcher_header(process, GuestAddress(0x9000))
+                .unwrap()
+                .signal_state,
+            1
         );
     }
 
