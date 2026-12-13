@@ -95,8 +95,9 @@ See [CPU Interpreter Coverage Audit](CPU_INTERPRETER_COVERAGE.md) for the inspec
 
 Progress: the Rust kernel now has guest-backed dispatcher objects, cooperative scheduling
 across all six Xenon hardware threads, guest PPC quanta, shared KPCR/KPRCB state,
-APC/DPC delivery, process-private virtual memory, shared classic kernel-pool
-allocation, ExCreateThread/ExTerminateThread, and 57 bound xboxkrnl shims. Linux,
+APC/DPC delivery (including deferred DPC execution after IRQL lowering), process-private
+virtual memory, shared classic kernel-pool allocation, ExCreateThread/ExTerminateThread,
+a deterministic six-processor quantum round and 57 bound xboxkrnl shims. Linux,
 Windows and workspace CI are used as acceptance gates. The milestone remains open
 until the CPU loop owns quantum scheduling and trap/exception routing, import
 patching and loader/process ABI integration are connected, and differential
