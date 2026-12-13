@@ -4486,9 +4486,7 @@ mod tests {
                 .processes
                 .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
                 .unwrap();
-            let guest_waiting = GuestKThread::decode(&guest_thread)
-                .unwrap()
-                .thread_state()
+            let guest_waiting = GuestKThread::decode(&guest_thread).unwrap().thread_state()
                 == Some(GuestKThreadState::Waiting);
             if scheduler_waiting && guest_waiting {
                 observed_waiting = true;
