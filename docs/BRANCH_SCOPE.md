@@ -6,8 +6,6 @@ Desenvolver o **Xenia Dashboard**, a interface principal do ecossistema Xenia Ru
 
 A aplicação será independente do emulador e do Content Manager, implementada em Rust e preparada para Windows e Linux. A tecnologia de interface escolhida é **Slint**, com a apresentação declarada em `.slint` e a lógica da aplicação em Rust. A arquitetura e as validações técnicas estão registradas em `docs/TECHNICAL_EVALUATION.md`.
 
-O plano de evolução completo está definido em `docs/DASHBOARD_ROADMAP.md`, dividido em sete etapas com entregáveis e critérios de conclusão.
-
 ## Direção visual e experiência
 
 - Usar como referência principal o dashboard Xbox 360 2011–2012: composição escura/panorâmica, navegação superior por seções, blocos/tiles de conteúdo e painéis contextuais.
@@ -55,4 +53,4 @@ A comunicação com o Core e com o Content Manager deverá ocorrer por contratos
 
 ## Estado inicial
 
-Esta branch estabelece o escopo do Dashboard, sua direção visual baseada no Xbox 360 2011–2012, a escolha de Slint e o roadmap de sete etapas. A implementação funcional será desenvolvida nesta branch, isoladamente das demais.
+Esta branch estabelece o escopo do Dashboard, sua direção visual baseada no Xbox 360 2011–2012 e a escolha de Slint. A implementação funcional será desenvolvida nesta branch, isoladamente das demais.
