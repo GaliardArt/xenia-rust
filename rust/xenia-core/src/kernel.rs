@@ -7487,16 +7487,11 @@ mod interpreter_context_tests {
         interpreter.state.pc = 0x1000;
 
         kernel
-            .step_guest_thread(
-                &mut interpreter,
-                &mut memory,
-                thread_id,
-                |pc, level| {
-                    assert_eq!(pc, 0x1000);
-                    assert_eq!(level, 0);
-                    Ok(descriptor.syscall_id)
-                },
-            )
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |pc, level| {
+                assert_eq!(pc, 0x1000);
+                assert_eq!(level, 0);
+                Ok(descriptor.syscall_id)
+            })
             .unwrap();
 
         assert_eq!(interpreter.state.pc, 0x1004);
