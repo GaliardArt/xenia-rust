@@ -8572,7 +8572,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn zero_period_timer_is_normalized_to_one_shot_without_division() {
         let table = ObjectTable::new();
