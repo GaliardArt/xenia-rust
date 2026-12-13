@@ -4396,6 +4396,10 @@ impl KernelRuntime {
             thread_id,
             status,
         )?;
+        self.callback_frames
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .remove(&thread_id);
         self.irql_by_thread
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
@@ -4467,7 +4471,12 @@ impl KernelRuntime {
             .irql_by_thread
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?;
+        let mut callback_frames = self
+            .callback_frames
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?;
         for thread_id in process.threads {
+            callback_frames.remove(&thread_id);
             irqls.remove(&thread_id);
             self.kpcr_by_thread
                 .lock()
