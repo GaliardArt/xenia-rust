@@ -1677,7 +1677,9 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
             .read_guest_bytes(self.process_id, address, 8)
             .map_err(process_memory_ppc_error)?;
         Ok(u64::from_be_bytes(
-            bytes.try_into().expect("guest read returned requested length"),
+            bytes
+                .try_into()
+                .expect("guest read returned requested length"),
         ))
     }
 
@@ -10199,9 +10201,7 @@ mod interpreter_context_tests {
 
         assert_eq!(
             kernel
-                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| { Err(STATUS_NOT_SUPPORTED) })
                 .unwrap(),
             Some((thread_id, 1))
         );
