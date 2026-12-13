@@ -166,10 +166,7 @@ impl DispatcherObject {
     }
 }
 
-fn refresh_timer_state(
-    object: &mut DispatcherObject,
-    now: Instant,
-) -> Option<(u32, u32, u32)> {
+fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) -> Option<(u32, u32, u32)> {
     if let DispatcherObject::Timer {
         signaled,
         due_at,
@@ -4977,10 +4974,7 @@ impl KernelRuntime {
         Ok(())
     }
 
-    fn queue_expired_timer_dpcs(
-        &self,
-        thread_id: ThreadId,
-    ) -> Result<(), KernelExecutionError> {
+    fn queue_expired_timer_dpcs(&self, thread_id: ThreadId) -> Result<(), KernelExecutionError> {
         self.objects.poll_timers();
         let expired = self.objects.take_expired_timer_dpcs();
         for (process_id, dpc_address, timer_address) in expired {
@@ -4994,9 +4988,7 @@ impl KernelRuntime {
                 Err(_) => continue,
             };
             let mut guest_dpc = match GuestDpc::decode(&bytes) {
-                Ok(dpc)
-                    if dpc.object_type == GuestObjectType::Dpc as u16 && dpc.routine != 0 =>
-                {
+                Ok(dpc) if dpc.object_type == GuestObjectType::Dpc as u16 && dpc.routine != 0 => {
                     dpc
                 }
                 _ => continue,
