@@ -3,6 +3,8 @@
 //! This module models guest-visible dispatcher objects and kernel export dispatch.
 //! Host scheduling and guest PPC thread execution remain owned by the emulator runtime.
 
+use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+use crate::memory::GuestAddress;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -30,6 +32,7 @@ pub enum KernelError {
     DuplicateModule,
     ModuleNotFound,
     ExportNotFound,
+    AddressSpace(AddressSpaceError),
 }
 
 impl fmt::Display for KernelError {
@@ -681,6 +684,195 @@ impl KernelModuleRegistry {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestProcessState {
+    Created,
+    Running,
+    Terminated,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestProcess {
+    pub id: u32,
+    pub title_id: u32,
+    pub state: GuestProcessState,
+    pub image_base: u32,
+    pub entry_point: u32,
+    pub threads: Vec<ThreadId>,
+    pub exit_status: Option<NtStatus>,
+    pub address_space: GuestAddressSpace,
+}
+
+#[derive(Default)]
+struct ProcessTableInner {
+    next_id: u32,
+    processes: HashMap<u32, GuestProcess>,
+    thread_owners: HashMap<ThreadId, u32>,
+}
+
+/// Per-title process table with isolated guest address spaces and explicit
+/// process/thread ownership. It is independent of the host process model.
+#[derive(Clone, Default)]
+pub struct ProcessTable {
+    inner: Arc<Mutex<ProcessTableInner>>,
+}
+
+impl ProcessTable {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ProcessTableInner {
+                next_id: 1,
+                ..ProcessTableInner::default()
+            })),
+        }
+    }
+
+    pub fn create_process(
+        &self,
+        title_id: u32,
+        image_base: u32,
+        entry_point: u32,
+    ) -> Result<u32, KernelError> {
+        if image_base == 0 || entry_point == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let id = inner.next_id;
+        inner.next_id = id.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
+        inner.processes.insert(
+            id,
+            GuestProcess {
+                id,
+                title_id,
+                state: GuestProcessState::Created,
+                image_base,
+                entry_point,
+                threads: Vec::new(),
+                exit_status: None,
+                address_space: GuestAddressSpace::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn start_process(&self, id: u32) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        if process.state != GuestProcessState::Created {
+            return Err(KernelError::InvalidParameter);
+        }
+        process.state = GuestProcessState::Running;
+        Ok(())
+    }
+
+    pub fn attach_thread(&self, process_id: u32, thread_id: ThreadId) -> Result<(), KernelError> {
+        if thread_id == 0 {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        if inner.thread_owners.contains_key(&thread_id) {
+            return Err(KernelError::InvalidParameter);
+        }
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.state == GuestProcessState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        process.threads.push(thread_id);
+        inner.thread_owners.insert(thread_id, process_id);
+        Ok(())
+    }
+
+    pub fn detach_thread(&self, process_id: u32, thread_id: ThreadId) -> Result<bool, KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let Some(index) = process.threads.iter().position(|id| *id == thread_id) else {
+            return Ok(false);
+        };
+        process.threads.remove(index);
+        inner.thread_owners.remove(&thread_id);
+        Ok(true)
+    }
+
+    pub fn terminate_process(&self, id: u32, status: NtStatus) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner.processes.get_mut(&id).ok_or(KernelError::InvalidParameter)?;
+        process.state = GuestProcessState::Terminated;
+        process.exit_status = Some(status);
+        for thread_id in &process.threads {
+            inner.thread_owners.remove(thread_id);
+        }
+        Ok(())
+    }
+
+    pub fn map_memory(
+        &self,
+        process_id: u32,
+        base: GuestAddress,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.state == GuestProcessState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        process
+            .address_space
+            .map(base, size, permissions)
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn write_memory(
+        &self,
+        process_id: u32,
+        address: GuestAddress,
+        value: u32,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .write_u32_be(address, value)
+            .map_err(|error| KernelError::AddressSpace(AddressSpaceError::from(error)))
+    }
+
+    pub fn read_memory(&self, process_id: u32, address: GuestAddress) -> Result<u32, KernelError> {
+        let inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .read_u32_be(address)
+            .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn process(&self, id: u32) -> Option<GuestProcess> {
+        self.inner.lock().ok()?.processes.get(&id).cloned()
+    }
+
+    pub fn process_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.processes.len())
+            .unwrap_or_default()
+    }
+}
+
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 
 #[derive(Default)]
@@ -1194,6 +1386,43 @@ mod tests {
         assert_eq!(
             modules.resolve("xam.xex", &KernelImportSymbol::Name("Missing".to_owned())),
             Err(KernelError::ExportNotFound)
+        );
+    }
+
+
+    #[test]
+    fn processes_have_isolated_guest_address_spaces() {
+        let processes = ProcessTable::new();
+        let first = processes.create_process(0x1234, 0x8200_0000, 0x8200_1000).unwrap();
+        let second = processes.create_process(0x5678, 0x8300_0000, 0x8300_1000).unwrap();
+        processes
+            .map_memory(first, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        processes
+            .map_memory(second, GuestAddress(0x1000), 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        processes.write_memory(first, GuestAddress(0x1000), 0x1234_ABCD).unwrap();
+        assert_eq!(processes.read_memory(first, GuestAddress(0x1000)), Ok(0x1234_ABCD));
+        assert_eq!(processes.read_memory(second, GuestAddress(0x1000)), Ok(0));
+        assert_eq!(processes.process_count(), 2);
+    }
+
+    #[test]
+    fn process_lifecycle_and_thread_ownership_are_validated() {
+        let processes = ProcessTable::new();
+        let process = processes.create_process(0xCAFE, 0x8200_0000, 0x8200_2000).unwrap();
+        processes.attach_thread(process, 10).unwrap();
+        assert_eq!(processes.attach_thread(process, 10), Err(KernelError::InvalidParameter));
+        assert_eq!(processes.start_process(process), Ok(()));
+        assert_eq!(processes.detach_thread(process, 10), Ok(true));
+        assert_eq!(processes.detach_thread(process, 10), Ok(false));
+        processes.attach_thread(process, 11).unwrap();
+        processes.terminate_process(process, STATUS_SUCCESS).unwrap();
+        assert_eq!(processes.process(process).unwrap().state, GuestProcessState::Terminated);
+        assert_eq!(processes.attach_thread(process, 12), Err(KernelError::InvalidParameter));
+        assert_eq!(
+            processes.map_memory(process, GuestAddress(0x2000), 0x100, MemoryPermissions::READ_WRITE),
+            Err(KernelError::InvalidParameter)
         );
     }
 
