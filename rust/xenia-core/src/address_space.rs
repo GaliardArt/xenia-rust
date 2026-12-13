@@ -173,6 +173,19 @@ impl GuestAddressSpace {
         Ok(region.memory.read_bytes(address, size)?)
     }
 
+    pub fn write_bytes(
+        &mut self,
+        address: GuestAddress,
+        bytes: &[u8],
+    ) -> Result<(), AddressSpaceError> {
+        let region = self.find_region_mut(address)?;
+        if !region.permissions.write {
+            return Err(AddressSpaceError::PermissionDenied);
+        }
+        region.memory.write_bytes(address, bytes)?;
+        Ok(())
+    }
+
     /// Changes permissions for the region whose base address matches exactly.
     pub fn protect(
         &mut self,
