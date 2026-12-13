@@ -15191,10 +15191,7 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
 
-        let apc_addresses = [
-            0xA000,
-            0xA000 + crate::kernel_abi::GUEST_APC_SIZE as u32,
-        ];
+        let apc_addresses = [0xA000, 0xA000 + crate::kernel_abi::GUEST_APC_SIZE as u32];
         for (apc_address, rundown_routine) in apc_addresses.into_iter().zip([0x800, 0x804]) {
             let apc_list = apc_address + 8;
             let guest_apc = GuestApc {
@@ -15215,11 +15212,7 @@ mod guest_apc_dpc_export_tests {
             };
             kernel
                 .processes
-                .write_guest_bytes(
-                    process_id,
-                    GuestAddress(apc_address),
-                    &guest_apc.encode(),
-                )
+                .write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())
                 .unwrap();
             assert_eq!(
                 kernel.scheduler.insert_apc(KernelApc {
