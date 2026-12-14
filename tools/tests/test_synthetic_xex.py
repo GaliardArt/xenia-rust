@@ -46,6 +46,17 @@ class SyntheticXexFixtureTest(unittest.TestCase):
         self.assertEqual(instructions,
                          (0x3860002A, 0x60000000, 0x4E800020))
 
+    def test_page_descriptor_matches_canary_x64_layout(self):
+        image = GENERATOR.generate()
+        security = struct.unpack_from(">I", image, 16)[0]
+        descriptor = struct.unpack_from(">I", image, security + 0x184)[0]
+        # Canary swaps the descriptor to a host uint32 and reads bitfields:
+        # low 4 bits = section type, high 28 bits = page count.
+        self.assertEqual(descriptor & 0xF, 1)  # XEX_SECTION_CODE
+        self.assertEqual(descriptor >> 4, 1)  # One 64 KiB page.
+        self.assertEqual((descriptor >> 4) * 0x10000, 0x10000)
+        self.assertNotEqual((descriptor >> 4) * 0x10000 & 0xFFFFFFFF, 0)
+
     def test_expected_image_bounds_and_security_records(self):
         image = GENERATOR.generate()
         start = struct.unpack_from(">I", image, 8)[0]
