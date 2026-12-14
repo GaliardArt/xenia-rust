@@ -103,6 +103,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             let path = args
                 .next()
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing XEX file path"))?;
+            let skip_xsdk_sbrk_log = match args.next().as_deref() {
+                None => false,
+                Some("--diagnostic-skip-xsdk-sbrk-log") => true,
+                _ => {
+                    return Err(
+                        io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
+                    );
+                }
+            };
             if args.next().is_some() {
                 return Err(
                     io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
@@ -116,7 +125,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            let image = load_xex2_image(&bytes)?;
+            let mut image = load_xex2_image(&bytes)?;
+            if skip_xsdk_sbrk_log {
+                // Diagnostic experiment only. The public xsdk sbrk.c logs
+                // after reserve but before initializing heap_base; vsnprintf
+                // then reenters sbrk and recursively reserves more memory.
+                // Preserve normal guest execution unless explicitly requested.
+                const LOG_CALL: u32 = 0x8238_D600;
+                const ORIGINAL: u32 = 0x4BFB_2571;
+                const PPC_NOP: u32 = 0x6000_0000;
+                let offset = LOG_CALL
+                    .checked_sub(image.layout.load_base)
+                    .ok_or_else(|| io::Error::other("xsdk diagnostic: invalid load base"))?
+                    as usize;
+                let opcode = image
+                    .image
+                    .get_mut(offset..offset + 4)
+                    .ok_or_else(|| io::Error::other("xsdk diagnostic: call outside image"))?;
+                if u32::from_be_bytes(opcode.try_into().expect("4-byte opcode")) != ORIGINAL {
+                    return Err(io::Error::other("xsdk diagnostic: expected call not found").into());
+                }
+                opcode.copy_from_slice(&PPC_NOP.to_be_bytes());
+                println!("probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call");
+            }
             println!(
                 "probe-title: XEX image decoded; {} bytes",
                 image.image.len()
