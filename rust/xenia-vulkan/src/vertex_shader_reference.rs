@@ -334,12 +334,9 @@ mod tests {
         // clip-position stream, preserving the order of draw indices.
         let stream = crate::vertex_position_stream::encode_vertex_positions(&result).unwrap();
         assert_eq!(stream.len(), 32);
-        for (vertex, values) in [
-            [20.0_f32, 24.0, 28.0, 32.0],
-            [4.0, 8.0, 12.0, 16.0],
-        ]
-        .into_iter()
-        .enumerate()
+        for (vertex, values) in [[20.0_f32, 24.0, 28.0, 32.0], [4.0, 8.0, 12.0, 16.0]]
+            .into_iter()
+            .enumerate()
         {
             for (component, expected) in values.into_iter().enumerate() {
                 let offset = vertex * 16 + component * 4;

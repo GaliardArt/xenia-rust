@@ -93,10 +93,7 @@ mod tests {
     #[test]
     fn missing_export_is_not_replaced_with_zero_position() {
         assert_eq!(
-            encode_vertex_positions(&[
-                vertex(2, Some([0.0, 1.0, 0.0, 1.0])),
-                vertex(5, None),
-            ]),
+            encode_vertex_positions(&[vertex(2, Some([0.0, 1.0, 0.0, 1.0])), vertex(5, None),]),
             Err(VertexPositionStreamError::MissingPositionExport { vertex_index: 5 })
         );
     }

@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Corrigir rustfmt da ponte VS→stream (mesmo commit)
+- **Pacotes/frentes:** P21/P26 / B10 — sem mudança de aceite.
+- **Alterações:** ordem de módulos e formatação dos testes ajustadas conforme diff do rustfmt em `lib.rs`, `vertex_position_stream.rs` e `vertex_shader_reference.rs`.
+- **Validação:** `daa3437b` falhou somente em `Check formatting` do workflow Rust rewrite checks (run 49423706406); código funcional ainda depende dos testes Windows/Linux do commit corrigido.
+- **Bloqueios:** sem draw real; P24/P26/P28/P29 seguem abertos.
+
 ### 2026-12-14 — Ponte tipada de exports VS para stream de vértices (mesmo commit)
 - **Pacotes/frentes:** P21/P26 / B10 — ainda parciais. P24/SPIR-V continua pendente.
 - **Alterações:** criado `vertex_position_stream.rs` para extrair posição do export 62 e codificar 4 componentes little-endian em ordem de draw (inclusive índices repetidos); validação de exports ausentes/não finitos; regressões diretas e prova integrada no `vertex_shader_reference.rs`; módulo exportado no `lib.rs`; atualizado `GPU.md`.

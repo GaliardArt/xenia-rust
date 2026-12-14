@@ -22,8 +22,8 @@ pub mod shader_addressing;
 pub mod shader_exports;
 pub mod shader_loop;
 pub mod vertex_fetch;
-pub mod vertex_shader_reference;
 pub mod vertex_position_stream;
+pub mod vertex_shader_reference;
 
 use ash::{Device, Entry, Instance, vk};
 use std::fmt;
