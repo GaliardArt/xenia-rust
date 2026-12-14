@@ -423,16 +423,11 @@ impl GuestGpuState {
                     let shader_type = arguments[0];
                     let start = arguments[1] >> 16;
                     let size = (arguments[1] & 0xFFFF) as usize;
-                    if start != 0
-                        || size == 0
-                        || size != arguments.len() - 2
-                        || shader_type > 1
-                    {
-                        engine.progress.stalled =
-                            Some(GpuCommandBlocker::InvalidShaderPayload {
-                                read_index: index,
-                                header,
-                            });
+                    if start != 0 || size == 0 || size != arguments.len() - 2 || shader_type > 1 {
+                        engine.progress.stalled = Some(GpuCommandBlocker::InvalidShaderPayload {
+                            read_index: index,
+                            header,
+                        });
                         break;
                     }
                     let code = arguments[2..].to_vec();
