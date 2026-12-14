@@ -798,7 +798,12 @@ impl PpcInterpreter {
             self.state.srr0 = saved_pc;
             self.state.srr1 = saved_status;
         }
-        let hypervisor_entry = if hypervisor_exception { PPC_MSR_HV } else { 0 };
+        let hypervisor_entry =
+            if hypervisor_exception || saved_msr & PPC_MSR_HV != 0 {
+                PPC_MSR_HV
+            } else {
+                0
+            };
         self.state.msr = PPC_MSR_SF | hypervisor_entry | saved_me;
         self.state.pc = vector;
 
