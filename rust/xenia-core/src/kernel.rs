@@ -11821,6 +11821,29 @@ mod tests {
     }
 
     #[test]
+    fn clock_millisecond_scaling_matches_canary_reference_boundaries() {
+        // Derived from Clock::ScaleGuestDurationMillis in
+        // canary_experimental/src/xenia/base/clock.cc: 0 and UINT32_MAX
+        // are sentinels; other values truncate after scalar multiplication.
+        for (numerator, denominator, input, expected) in [
+            (1, 1, 0, 0),
+            (1, 1, 400, 400),
+            (1, 2, 1, 0),
+            (3, 2, 5, 7),
+            (2, 1, 500, 1000),
+            (2, 1, u32::MAX - 1, u32::MAX),
+            (3, 2, u32::MAX, u32::MAX),
+        ] {
+            let clock = KernelClock::new(1_000_000_000, numerator, denominator).unwrap();
+            assert_eq!(
+                clock.scale_guest_millis(input),
+                expected,
+                "scalar={numerator}/{denominator}, input={input}"
+            );
+        }
+    }
+
+    #[test]
     fn guest_clock_scalar_scales_relative_absolute_and_periodic_timeouts() {
         let processes = ProcessTable::new();
         let process_id = processes
