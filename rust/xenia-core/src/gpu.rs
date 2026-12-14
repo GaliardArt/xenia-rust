@@ -233,8 +233,7 @@ impl GuestGpuState {
             size_bytes,
             size_log2: size_log2 as u8,
         });
-        *self.command_engine.lock().expect("GPU processor poisoned") =
-            GpuCommandEngine::default();
+        *self.command_engine.lock().expect("GPU processor poisoned") = GpuCommandEngine::default();
         Ok(())
     }
 
@@ -286,8 +285,7 @@ impl GuestGpuState {
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         engine.progress.stalled = None;
         if write_index >= total_dwords {
-            engine.progress.stalled =
-                Some(GpuCommandBlocker::InvalidWritePointer(write_index));
+            engine.progress.stalled = Some(GpuCommandBlocker::InvalidWritePointer(write_index));
             return engine.progress.clone();
         }
         // One submission may traverse at most one ring, including wraparound.
@@ -296,13 +294,11 @@ impl GuestGpuState {
             let index = engine.progress.read_index;
             let physical = ring.physical_base.checked_add(index * 4);
             let Some(physical) = physical else {
-                engine.progress.stalled =
-                    Some(GpuCommandBlocker::InvalidPhysicalAddress(index));
+                engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(index));
                 break;
             };
             let Some(header) = read_physical(physical) else {
-                engine.progress.stalled =
-                    Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
                 break;
             };
             let packet = GpuPm4Packet::from_header(header, index as usize);
@@ -337,8 +333,7 @@ impl GuestGpuState {
                 }
             }
             if let Some(at) = read_failed {
-                engine.progress.stalled =
-                    Some(GpuCommandBlocker::InvalidPhysicalAddress(at));
+                engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(at));
                 break;
             }
             match packet.kind {
@@ -403,9 +398,9 @@ impl GuestGpuState {
             budget -= total_packet_dwords;
             if let Some(writeback) = snapshot.writeback {
                 if !write_physical(writeback.physical_address, engine.progress.read_index) {
-                    engine.progress.stalled = Some(
-                        GpuCommandBlocker::InvalidPhysicalAddress(writeback.physical_address),
-                    );
+                    engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(
+                        writeback.physical_address,
+                    ));
                     break;
                 }
             }
