@@ -4108,9 +4108,17 @@ pub struct KernelRuntime {
     next_thread_id: Arc<AtomicU32>,
 }
 
+fn guest_ppc_pointer(pointer: u64) -> Result<u32, NtStatus> {
+    let address = pointer as u32;
+    if pointer != u64::from(address) && pointer != (address as i32 as i64 as u64) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(address)
+}
+
 fn critical_section_address(arguments: &[u64]) -> Result<GuestAddress, NtStatus> {
     let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
-    let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let address = guest_ppc_pointer(pointer)?;
     if address == 0 || address & 3 != 0 {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -4788,7 +4796,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let query_stats: ContextualKernelCall = Arc::new(move |context, arguments| {
             let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
-            let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let address = guest_ppc_pointer(pointer)?;
             if address == 0 || address & 3 != 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -12026,6 +12034,19 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
             assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
         }
+    }
+
+    #[test]
+    fn ppc_guest_pointers_allow_canonical_sign_extension_only() {
+        assert_eq!(guest_ppc_pointer(0x8239_CEB4), Ok(0x8239_CEB4));
+        assert_eq!(
+            guest_ppc_pointer(0xFFFF_FFFF_8239_CEB4),
+            Ok(0x8239_CEB4)
+        );
+        assert_eq!(
+            guest_ppc_pointer(0x0000_0001_8239_CEB4),
+            Err(STATUS_INVALID_PARAMETER)
+        );
     }
 
     #[test]
