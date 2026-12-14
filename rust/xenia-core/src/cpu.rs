@@ -5732,11 +5732,15 @@ impl PpcInterpreter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PPC_ALIGNMENT_VECTOR, PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
-        PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR,
-        PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_MSR_PR, PPC_PROGRAM_EXCEPTION_VECTOR,
-        PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError, PpcException,
-        PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
+        PPC_ALIGNMENT_VECTOR, PPC_ALTIVEC_UNAVAILABLE_VECTOR, PPC_DATA_STORAGE_VECTOR,
+        PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE, PPC_EXTERNAL_INTERRUPT_VECTOR,
+        PPC_FP_ASSIST_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR,
+        PPC_MACHINE_CHECK_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
+        PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_PERFORMANCE_MONITOR_VECTOR,
+        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE,
+        PPC_SYSTEM_RESET_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError,
+        PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
+        PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
@@ -5937,6 +5941,136 @@ mod tests {
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_EXTERNAL_INTERRUPT_VECTOR);
         assert_eq!(cpu.state.msr & PPC_MSR_EE, 0);
+    }
+
+    #[test]
+    fn system_reset_is_delivered_without_external_interrupt_enable() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.request_system_reset();
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::SystemReset {
+                next_pc: 0x1000,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.pc, PPC_SYSTEM_RESET_VECTOR);
+    }
+
+    #[test]
+    fn machine_check_requires_me_and_enters_machine_check_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.request_machine_check();
+
+        assert_eq!(cpu.step(&mut memory), Err(PpcError::MachineCheckCheckstop));
+        assert_eq!(cpu.state.pc, 0x1000);
+        cpu.state.msr |= PPC_MSR_ME;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::MachineCheck {
+                next_pc: 0x1000,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.pc, PPC_MACHINE_CHECK_VECTOR);
+    }
+
+    #[test]
+    fn msr_single_step_generates_trace_after_instruction_completion() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_SE;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Trace {
+                next_pc: 0x1004,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1004);
+        assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
+    }
+
+    #[test]
+    fn branch_trace_only_triggers_for_branch_instruction() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(&mut memory, 0x1000, (18 << 26) | (1 << 2));
+        put_instruction(&mut memory, 0x1004, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_BE;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Trace {
+                next_pc: 0x1004,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1004);
+        assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
+    }
+
+    #[test]
+    fn performance_monitor_interrupt_uses_ee_and_its_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_EE;
+        cpu.request_performance_monitor_interrupt();
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::PerformanceMonitor {
+                next_pc: 0x1000,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_PERFORMANCE_MONITOR_VECTOR);
+    }
+
+    #[test]
+    fn assist_exception_causes_have_distinct_architectural_vectors() {
+        let mut cpu = PpcInterpreter::default();
+        assert_eq!(
+            cpu.raise_floating_point_assist(0x1000),
+            PpcException::FloatingPointAssist {
+                instruction_pc: 0x1000
+            }
+        );
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_FP_ASSIST_VECTOR);
+
+        assert_eq!(
+            cpu.raise_altivec_unavailable(0x1004),
+            PpcException::AltivecUnavailable {
+                instruction_pc: 0x1004
+            }
+        );
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_ALTIVEC_UNAVAILABLE_VECTOR);
+
+        assert_eq!(
+            cpu.raise_vector_assist(0x1008),
+            PpcException::VectorAssist {
+                instruction_pc: 0x1008
+            }
+        );
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_VECTOR_ASSIST_VECTOR);
     }
 
     #[test]
