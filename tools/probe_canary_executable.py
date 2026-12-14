@@ -56,6 +56,8 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Canary executable probe: {report['status']} (guest trace: NO)")
+    if report["status"] != "passed":
+        print("Canary probe details: " + json.dumps(report, ensure_ascii=False)[-6000:])
     return 0 if report["status"] == "passed" else 1
 
 if __name__ == "__main__":
