@@ -208,11 +208,39 @@ impl GuestVfs {
             .offset = end;
         Ok(bytes.len())
     }
+
+    /// Read-only diagnostic copy of the bytes written to a virtual Xbox file.
+    /// Never opens a path on the host. The caller decides how much to display.
+    pub(crate) fn snapshot_file(&self, name: &str) -> Option<Vec<u8>> {
+        let path = Self::normalize(name).ok()?;
+        let state = self.inner.lock().ok()?;
+        state.files.get(&path).cloned()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_file_snapshots_are_read_only_and_cannot_escape_virtual_roots() {
+        let vfs = GuestVfs::default();
+        assert!(vfs.snapshot_file("game:\\store.log").is_none());
+        let file = vfs
+            .open(1, "game:\\store.log", GENERIC_WRITE, FILE_OVERWRITE_IF)
+            .unwrap();
+        vfs.write(1, file.handle, b"start").unwrap();
+        let initial = vfs.snapshot_file("GAME:\\STORE.LOG").unwrap();
+        assert_eq!(initial, b"start");
+        vfs.write(1, file.handle, b" next").unwrap();
+        assert_eq!(initial, b"start");
+        assert_eq!(
+            vfs.snapshot_file("game:\\store.log").unwrap(),
+            b"start next",
+        );
+        assert!(vfs.snapshot_file("game:\\..\\private.log").is_none());
+        assert!(vfs.snapshot_file("/tmp/host.log").is_none());
+    }
 
     #[test]
     fn absent_guest_files_are_not_found_not_unimplemented() {
