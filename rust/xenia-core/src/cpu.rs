@@ -267,6 +267,9 @@ pub struct PpcState {
     pub srr0: u64,
     /// Machine Status Save/Restore Register 1.
     pub srr1: u64,
+    /// Hypervisor Machine Status Save/Restore Registers.
+    pub hsrr0: u64,
+    pub hsrr1: u64,
     /// Data Address Register, populated by Data Storage exceptions.
     pub dar: u32,
     /// Data Storage Interrupt Status Register (DSISR).
@@ -289,6 +292,8 @@ impl Default for PpcState {
             msr: 0,
             srr0: 0,
             srr1: 0,
+            hsrr0: 0,
+            hsrr1: 0,
             dar: 0,
             dsisr: 0,
             lr: 0,
