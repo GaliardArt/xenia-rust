@@ -1196,10 +1196,11 @@ mod tests {
             .unwrap();
         let mut image = load_xex2_image(&valid_xex()).unwrap();
 
-        // The executable branches to an import thunk in the same XEX image.
+        // The executable calls an import thunk using BL so LR carries
+        // the return site required by the Xenon LEV=2 ABI.
         // The image mapper must patch the thunk before any guest execution.
         let delta = 0x8200_0100_i64 - 0x8200_1000_i64;
-        let branch = 0x4800_0000_u32 | ((delta as i32 as u32) & 0x03FF_FFFC);
+        let branch = 0x4800_0001_u32 | ((delta as i32 as u32) & 0x03FF_FFFC);
         image.image[0x1000..0x1004].copy_from_slice(&branch.to_be_bytes());
         let record = 0x0100_0000_u32 | u32::from(export.ordinal);
         image.image[0x100..0x104].copy_from_slice(&record.to_be_bytes());
@@ -1247,7 +1248,7 @@ mod tests {
         #[cfg(not(target_os = "linux"))]
         let expected_frequency = 10_000_000;
         assert_eq!(cpu.state.gpr[3], expected_frequency);
-        assert_eq!(cpu.state.pc, 0x8200_0104);
+        assert_eq!(cpu.state.pc, 0x8200_1004);
 
         runtime
             .terminate_process(boot.process_id, crate::kernel::STATUS_SUCCESS)
