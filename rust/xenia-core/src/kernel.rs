@@ -8,6 +8,7 @@ use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissio
 use crate::cpu::{
     PPC_MSR_FP, PPC_MSR_VP, PpcError, PpcException, PpcInterpreter, PpcMemoryAccess, PpcState,
 };
+use crate::gpu::GuestGpuState;
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
@@ -4196,6 +4197,7 @@ pub struct KernelRuntime {
     physical_allocations: Arc<Mutex<HashMap<(u32, u32), u32>>>,
     next_thread_id: Arc<AtomicU32>,
     vfs: GuestVfs,
+    gpu: GuestGpuState,
 }
 
 fn guest_ppc_pointer(pointer: u64) -> Result<u32, NtStatus> {
@@ -4333,6 +4335,7 @@ impl KernelRuntime {
             physical_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
             vfs: GuestVfs::default(),
+            gpu: GuestGpuState::default(),
         };
         runtime.register_default_guest_variable_backings()?;
         runtime.register_default_event_shims()?;
@@ -5133,6 +5136,12 @@ impl KernelRuntime {
     /// resolved in-memory; no host path or writable directory is implicitly
     /// exposed. The current syscall window supplies eight GPR parameters,
     /// so extended NT file options still require typed stack-argument support.
+    /// Expose the guest-visible GPU state for a future backend-neutral
+    /// command processor. Reading this state does not render any frames.
+    pub fn guest_gpu_state(&self) -> GuestGpuState {
+        self.gpu.clone()
+    }
+
     /// Canary-compatible video identity and engine-query exports. These
     /// intentionally provide no GPU rendering: command processor, shader
     /// translation and ring-buffer execution remain separate dependencies.
@@ -5151,6 +5160,69 @@ impl KernelRuntime {
                 call,
             )?;
         }
+
+        let processes = self.processes.clone();
+        let gpu = self.gpu.clone();
+        let initialize_ring: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let physical = arguments[0] as u32;
+            let log2 = arguments[1] as u32;
+            if !(12..=24).contains(&log2) {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let Some(guest_address) = physical.checked_add(0xA000_0000) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            let region = processes
+                .query_memory(context.process_id, GuestAddress(guest_address))
+                .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+            let ring_end = u64::from(guest_address) + (1_u64 << log2);
+            if ring_end > u64::from(region.base.0) + region.size as u64 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            gpu.initialize_ring(physical, log2)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdInitializeRingBuffer".to_owned()),
+            initialize_ring,
+        )?;
+
+        let gpu = self.gpu.clone();
+        let register_writeback: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            gpu.enable_read_pointer_writeback(arguments[0] as u32, arguments[1] as u32)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdEnableRingBufferRPtrWriteBack".to_owned()),
+            register_writeback,
+        )?;
+
+        let gpu = self.gpu.clone();
+        let register_interrupt: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            gpu.set_interrupt_callback(arguments[0] as u32, arguments[1] as u32);
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdSetGraphicsInterruptCallback".to_owned()),
+            register_interrupt,
+        )?;
         Ok(())
     }
 
@@ -10390,6 +10462,51 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn video_ring_export_records_guest_physical_ring_after_allocation() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(9, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let resolve = |name: &str| {
+            runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap()
+                .syscall_id
+        };
+        let virtual_address = runtime
+            .exports
+            .dispatch_syscall_with_context(
+                context,
+                resolve("MmAllocatePhysicalMemoryEx"),
+                &[0, 0x10000, 0x2000_0404, 0, u32::MAX as u64, 0x10000],
+            )
+            .unwrap();
+        let offset = runtime
+            .exports
+            .dispatch_syscall_with_context(
+                context,
+                resolve("MmGetPhysicalAddress"),
+                &[virtual_address],
+            )
+            .unwrap();
+        assert_eq!(offset, 0);
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                resolve("VdInitializeRingBuffer"),
+                &[offset, 12],
+            ),
+            Ok(0)
+        );
+        let ring = runtime.guest_gpu_state().snapshot().ring.unwrap();
+        assert_eq!(ring.physical_base, 0);
+        assert_eq!(ring.size_bytes, 4096);
     }
 
     #[test]
