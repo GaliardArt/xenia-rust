@@ -46,6 +46,30 @@ pub enum GpuPm4DecodeError {
     },
 }
 
+/// A GPU command must not be silently skipped when its behavior is unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuCommandBlocker {
+    InvalidWritePointer(u32),
+    InvalidPhysicalAddress(u32),
+    IncompletePacket { read_index: u32, header: u32 },
+    InvalidRegister(u32),
+    UnsupportedPacket { read_index: u32, header: u32 },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GpuCommandProgress {
+    pub read_index: u32,
+    pub packets_executed: u64,
+    pub stalled: Option<GpuCommandBlocker>,
+    pub micro_engine_words: usize,
+}
+
+#[derive(Default)]
+struct GpuCommandEngine {
+    progress: GpuCommandProgress,
+    micro_engine_data: Vec<u32>,
+}
+
 /// Parse a fully submitted PM4 packet sequence with bounds checks. Both type
 /// 0 and type 3 encode payload length as count-minus-one; type 1 always has
 /// two payload dwords, while type 2 is a single-dword NOP.
@@ -127,6 +151,7 @@ pub struct GuestGpuState {
     // big-endian byte ordering. This is the register-bank foundation:
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
+    command_engine: Arc<Mutex<GpuCommandEngine>>,
 }
 
 impl GuestGpuState {
@@ -201,6 +226,8 @@ impl GuestGpuState {
             size_bytes,
             size_log2: size_log2 as u8,
         });
+        *self.command_engine.lock().expect("GPU processor poisoned") =
+            GpuCommandEngine::default();
         Ok(())
     }
 
@@ -230,6 +257,163 @@ impl GuestGpuState {
             .interrupt = Some(GpuInterruptCallback { callback, argument });
     }
 
+    /// The first backend-neutral PM4 execution slice. Accept only operations
+    /// with modeled effects. Shader uploads, synchronization, DMA and rendering
+    /// commands remain blocked; this never advances RPTR past an unknown packet
+    /// or signals a fence for work that was not performed.
+    pub fn execute_known_pm4_prefix<R, W>(
+        &self,
+        write_index: u32,
+        mut read_physical: R,
+        mut write_physical: W,
+    ) -> GpuCommandProgress
+    where
+        R: FnMut(u32) -> Option<u32>,
+        W: FnMut(u32, u32) -> bool,
+    {
+        let snapshot = self.snapshot();
+        let Some(ring) = snapshot.ring else {
+            return self.command_progress();
+        };
+        let total_dwords = ring.size_bytes / 4;
+        let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
+        engine.progress.stalled = None;
+        if write_index >= total_dwords {
+            engine.progress.stalled =
+                Some(GpuCommandBlocker::InvalidWritePointer(write_index));
+            return engine.progress.clone();
+        }
+        // One submission may traverse at most one ring, including wraparound.
+        let mut budget = total_dwords;
+        while engine.progress.read_index != write_index && budget > 0 {
+            let index = engine.progress.read_index;
+            let physical = ring.physical_base.checked_add(index * 4);
+            let Some(physical) = physical else {
+                engine.progress.stalled =
+                    Some(GpuCommandBlocker::InvalidPhysicalAddress(index));
+                break;
+            };
+            let Some(header) = read_physical(physical) else {
+                engine.progress.stalled =
+                    Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                break;
+            };
+            let packet = GpuPm4Packet::from_header(header, index as usize);
+            let total_packet_dwords = packet.payload_dwords as u32 + 1;
+            let available = if write_index > index {
+                write_index - index
+            } else {
+                total_dwords - index
+            };
+            if total_packet_dwords > available || total_packet_dwords > budget {
+                engine.progress.stalled = Some(GpuCommandBlocker::IncompletePacket {
+                    read_index: index,
+                    header,
+                });
+                break;
+            }
+            let mut arguments = Vec::with_capacity(packet.payload_dwords);
+            let mut read_failed = None;
+            for offset in 1..total_packet_dwords {
+                let at = ring.physical_base.checked_add((index + offset) * 4);
+                let value = at.and_then(&mut read_physical);
+                match (at, value) {
+                    (Some(_), Some(word)) => arguments.push(word),
+                    (Some(at), None) => {
+                        read_failed = Some(at);
+                        break;
+                    }
+                    (None, _) => {
+                        read_failed = Some(index + offset);
+                        break;
+                    }
+                }
+            }
+            if let Some(at) = read_failed {
+                engine.progress.stalled =
+                    Some(GpuCommandBlocker::InvalidPhysicalAddress(at));
+                break;
+            }
+            match packet.kind {
+                GpuPm4PacketKind::Nop => {}
+                GpuPm4PacketKind::RegisterWrite {
+                    base_index,
+                    repeated,
+                } => {
+                    let base_index = base_index as usize;
+                    let register_count = (XENON_GPU_MMIO_SIZE / 4) as usize;
+                    if base_index >= register_count
+                        || (!repeated && base_index + arguments.len() > register_count)
+                    {
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::InvalidRegister(base_index as u32));
+                        break;
+                    }
+                    let mut registers = self.registers.lock().expect("GPU registers poisoned");
+                    if registers.is_empty() {
+                        registers.resize(register_count, 0);
+                    }
+                    for (i, value) in arguments.iter().copied().enumerate() {
+                        registers[base_index + if repeated { 0 } else { i }] = value;
+                    }
+                }
+                GpuPm4PacketKind::TwoRegisters {
+                    first_index,
+                    second_index,
+                } => {
+                    let mut registers = self.registers.lock().expect("GPU registers poisoned");
+                    if registers.is_empty() {
+                        registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+                    }
+                    registers[first_index as usize] = arguments[0];
+                    registers[second_index as usize] = arguments[1];
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x48,
+                    predicated: false,
+                } => {
+                    // Match Canary's ME_INIT: store its exact micro-engine
+                    // initialization words, without pretending to draw.
+                    engine.micro_engine_data = arguments;
+                    engine.progress.micro_engine_words = engine.micro_engine_data.len();
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x10,
+                    predicated: false,
+                } => {
+                    // Type-3 NOP explicitly has no effects.
+                }
+                _ => {
+                    engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                        read_index: index,
+                        header,
+                    });
+                    break;
+                }
+            }
+            engine.progress.read_index = (index + total_packet_dwords) % total_dwords;
+            engine.progress.packets_executed += 1;
+            budget -= total_packet_dwords;
+            if let Some(writeback) = snapshot.writeback {
+                if !write_physical(writeback.physical_address, engine.progress.read_index) {
+                    engine.progress.stalled = Some(
+                        GpuCommandBlocker::InvalidPhysicalAddress(writeback.physical_address),
+                    );
+                    break;
+                }
+            }
+        }
+        engine.progress.clone()
+    }
+
+    pub fn command_progress(&self) -> GpuCommandProgress {
+        self.command_engine
+            .lock()
+            .expect("GPU processor poisoned")
+            .progress
+            .clone()
+    }
+
     pub fn snapshot(&self) -> GuestGpuSnapshot {
         self.inner.lock().expect("guest GPU state poisoned").clone()
     }
@@ -238,6 +422,50 @@ impl GuestGpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm4_executor_updates_read_pointer_but_never_skips_unknown_shader_packets() {
+        use std::cell::RefCell;
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let mut ring = vec![0xC011_4800];
+        ring.extend([0_u32; 18]);
+        ring.extend([0x0000_0800, 0x1234_5678, 0x8000_0000]);
+        ring.extend([0xC000_3B00, 0]);
+        let physical_writes = RefCell::new(Vec::new());
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |address, value| {
+                physical_writes.borrow_mut().push((address, value));
+                true
+            },
+        );
+        assert_eq!(progress.read_index, 22);
+        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(progress.micro_engine_words, 18);
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::UnsupportedPacket {
+                read_index: 22,
+                header: 0xC000_3B00,
+            })
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x800 * 4, 4),
+            Ok(vec![0x12, 0x34, 0x56, 0x78])
+        );
+        assert_eq!(physical_writes.borrow().last(), Some(&(0x10000, 22)));
+        // Retrying cannot jump over the unsupported command or fake a fence.
+        let again = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(again.read_index, 22);
+        assert_eq!(again.packets_executed, 3);
+    }
 
     #[test]
     fn pm4_decoder_identifies_real_xsdk_packets_without_executing_them() {
