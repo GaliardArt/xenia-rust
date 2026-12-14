@@ -5237,10 +5237,16 @@ impl KernelRuntime {
                     }
                 } else if current_owner == owner && recursion > 0 {
                     next[0x10..0x14].copy_from_slice(
-                        &count.checked_add(1).ok_or(STATUS_NOT_SUPPORTED)?.to_be_bytes(),
+                        &count
+                            .checked_add(1)
+                            .ok_or(STATUS_NOT_SUPPORTED)?
+                            .to_be_bytes(),
                     );
                     next[0x14..0x18].copy_from_slice(
-                        &recursion.checked_add(1).ok_or(STATUS_NOT_SUPPORTED)?.to_be_bytes(),
+                        &recursion
+                            .checked_add(1)
+                            .ok_or(STATUS_NOT_SUPPORTED)?
+                            .to_be_bytes(),
                     );
                 } else if count == -1 && current_owner == 0 && recursion == 0 {
                     next[0x10..0x14].copy_from_slice(&0_i32.to_be_bytes());
@@ -12013,20 +12019,39 @@ mod tests {
     #[test]
     fn rtl_critical_section_recursion_and_memory_statistics_follow_guest_abi() {
         let kernel = KernelRuntime::new().unwrap();
-        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
-        kernel.processes.map_memory(
-            process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE, MemoryPermissions::READ_WRITE,
-        ).unwrap();
-        kernel.processes.map_memory(
-            process, GuestAddress(0xA000), 0x1000, MemoryPermissions::READ_WRITE,
-        ).unwrap();
-        kernel.create_thread_at(
-            process, GuestAddress(0x9000), scheduler_thread(919, 8, 0x3F),
-        ).unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(919, 8, 0x3F),
+            )
+            .unwrap();
         let invoke = |name: &str, argument: u64| -> u64 {
-            let descriptor = kernel.modules.resolve(
-                "xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()),
-            ).unwrap();
+            let descriptor = kernel
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
             assert!(descriptor.implemented);
             let mut state = PpcState::default();
             state.gpr[3] = argument;
@@ -12036,9 +12061,10 @@ mod tests {
         assert_eq!(invoke("RtlInitializeCriticalSection", 0xA000), 0);
         assert_eq!(invoke("RtlTryEnterCriticalSection", 0xA000), 1);
         assert_eq!(invoke("RtlEnterCriticalSection", 0xA000), 0);
-        let bytes = kernel.processes.read_guest_bytes(
-            process, GuestAddress(0xA000), 0x1C,
-        ).unwrap();
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 0x1C)
+            .unwrap();
         assert_eq!(&bytes[0x10..0x14], &1_i32.to_be_bytes());
         assert_eq!(&bytes[0x14..0x18], &2_u32.to_be_bytes());
         assert_eq!(&bytes[0x18..0x1C], &0x9000_u32.to_be_bytes());
@@ -12049,19 +12075,27 @@ mod tests {
         ).unwrap();
         assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
         assert_eq!(&bytes[0x18..0x1C], &[0; 4]);
-        assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000) as u32, STATUS_MUTANT_NOT_OWNED as u32);
+        assert_eq!(
+            invoke("RtlLeaveCriticalSection", 0xA000) as u32,
+            STATUS_MUTANT_NOT_OWNED as u32
+        );
 
-        kernel.processes.write_guest_bytes(
-            process, GuestAddress(0xA100), &(104_u32).to_be_bytes(),
-        ).unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA100), &(104_u32).to_be_bytes())
+            .unwrap();
         assert_eq!(invoke("MmQueryStatistics", 0xA100), 0);
-        let stats = kernel.processes.read_guest_bytes(
-            process, GuestAddress(0xA100), 104,
-        ).unwrap();
+        let stats = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA100), 104)
+            .unwrap();
         assert_eq!(&stats[0..4], &104_u32.to_be_bytes());
         assert_eq!(&stats[4..8], &0x20000_u32.to_be_bytes());
         assert_eq!(&stats[100..104], &0x1FFFF_u32.to_be_bytes());
-        assert_eq!(invoke("MmQueryStatistics", 0), STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(
+            invoke("MmQueryStatistics", 0) as u32,
+            STATUS_INVALID_PARAMETER as u32
+        );
     }
 
     #[test]
