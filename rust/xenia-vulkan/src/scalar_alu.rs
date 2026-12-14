@@ -53,10 +53,10 @@ fn evaluate_scalar_constant_family(
     let swizzle = usize::from(alu.sources[2].swizzle);
     let constant_component = (3 + ((swizzle >> 6) & 3)) & 3;
     let temporary_component = swizzle & 3;
-    let mut a = registers.constant[usize::from(alu.scalar_special_const_register)]
-        [constant_component];
-    let mut b = registers.temporary[usize::from(alu.scalar_special_temp_register)]
-        [temporary_component];
+    let mut a =
+        registers.constant[usize::from(alu.scalar_special_const_register)][constant_component];
+    let mut b =
+        registers.temporary[usize::from(alu.scalar_special_temp_register)][temporary_component];
     if alu.abs_constants {
         a = a.abs();
         b = b.abs();
@@ -475,11 +475,7 @@ mod tests {
         let mut registers = ShaderRegisterFile::default();
         registers.constant[8][3] = 3.0;
         registers.temporary[2][0] = 4.0;
-        let operation = decode_alu_operands([
-            (3 << 8) | (15 << 20) | (42 << 26),
-            0,
-            8 | (1 << 29),
-        ]);
+        let operation = decode_alu_operands([(3 << 8) | (15 << 20) | (42 << 26), 0, 8 | (1 << 29)]);
         assert_eq!(operation.scalar_special_const_register, 8);
         assert_eq!(operation.scalar_special_temp_register, 2);
         assert_eq!(evaluate_scalar_alu(&registers, &operation), Ok(12.0));
