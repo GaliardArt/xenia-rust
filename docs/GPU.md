@@ -16,6 +16,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 - Shader frontend possui interpretador CPU restrito, ALU/export parciais e avanço recente no controle de fluxo booleano/incondicional, calls/returns e fixtures. As correções no commit `6f4f778a` passaram pelos workflows, **sem prova de rasterização ou frame**.
 - Robustez do scheduler de shaders (P19): `RETURN` sem `CALL` correspondente agora retorna erro explícito `UnmatchedReturn` em vez de cair em `EXEC_END`. Regressão adicionada; **P19 permanece parcial**.
 - Validação adicional de P19: chamadas aninhadas preservam a ordem LIFO dos retornos; `EXEC_END` com chamadas pendentes retorna `UnmatchedCall` em vez de aceitar terminação incompleta. Duas regressões adicionadas.
+- Integração P20/P21: nova regressão de ALU vetorial e escalar no mesmo slot do vertex shader, com máscaras independentes e dois vértices; mede isolamento do estado por vértice e origem dos operandos antes das escritas. Não substitui execução de draw.
 - `rust/xenia-vulkan` usa `ash` e já possui bootstrap de dispositivo/fila, command pool, clear e readback offscreen. Runners padrão de CI não comprovam execução em dispositivo Vulkan real.
 - A GPU pode ser implementada isoladamente com fixtures, desde que contratos com memória/kernel/CPU e a validação end-to-end sejam preservados.
 

@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Regressão integrada de coemissão ALU no vertex shader (mesmo commit)
+- **Pacotes/frentes:** P20/P21, B10 — permanecem parciais.
+- **Alterações:** adicionado teste de integração do interpretador de vertex shader cobrindo instrução ALU vetorial+escalar coemitida, máscaras de escrita e isolamento entre vértices; atualizado `GPU.md`.
+- **Validação:** teste submetido; resultados de CI Windows/Linux deste commit pendentes até verificação. Este teste não prova draw, SPIR-V ou Vulkan em hardware.
+- **Bloqueios:** último bloqueio real documentado `PM4_DRAW_INDX_2`, RPTR 769, fence 0, nenhum frame.
+
 ### 2026-12-14 — Corrigir fixtures de CALL/RETURN após CI (mesmo commit)
 - **Pacotes/frentes:** P19/B10; sem mudança de aceite.
 - **Alterações:** corrigidas as duas fixtures de fluxo de controle para colocar `EXEC_END` depois dos destinos CALL e preservar o alcance do decodificador; encadeamento de retorno aninhado agora percorre CF0→CF3→CF5→CF4→CF1→CF6.
