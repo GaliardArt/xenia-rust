@@ -8512,6 +8512,9 @@ impl KernelRuntime {
         thread_id: ThreadId,
     ) -> Result<bool, KernelExecutionError> {
         loop {
+            if self.has_active_callback(thread_id) {
+                return Ok(false);
+            }
             let next = {
                 let mut pending = self
                     .pending_terminations
