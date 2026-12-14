@@ -258,11 +258,6 @@ pub struct PpcState {
     pub dar: u32,
     /// Data Storage Interrupt Status Register (DSISR).
     pub dsisr: u32,
-    /// Decrementer SPR (DEC).
-    pub decrementer: u32,
-    /// Latched asynchronous interrupt requests, persisted with the guest context.
-    pub external_interrupt_pending: bool,
-    pub decrementer_interrupt_pending: bool,
     pub lr: u64,
     pub ctr: u64,
     pub xer: u64,
@@ -283,9 +278,6 @@ impl Default for PpcState {
             srr1: 0,
             dar: 0,
             dsisr: 0,
-            decrementer: 0,
-            external_interrupt_pending: false,
-            decrementer_interrupt_pending: false,
             lr: 0,
             ctr: 0,
             xer: 0,
@@ -422,6 +414,9 @@ pub enum PpcException {
 pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
+    decrementer: u32,
+    external_interrupt_pending: bool,
+    decrementer_interrupt_pending: bool,
 }
 
 impl PpcInterpreter {
@@ -441,12 +436,12 @@ impl PpcInterpreter {
     /// Requests a maskable external interrupt on this Xenon hardware thread.
     /// The request remains latched until MSR[EE] permits architectural delivery.
     pub fn request_external_interrupt(&mut self) {
-        self.state.external_interrupt_pending = true;
+        self.external_interrupt_pending = true;
     }
 
     /// Clears a previously asserted external interrupt request.
     pub fn clear_external_interrupt(&mut self) {
-        self.state.external_interrupt_pending = false;
+        self.external_interrupt_pending = false;
     }
 
     /// Raises a precise alignment exception for a misaligned scalar operand.
@@ -578,11 +573,11 @@ impl PpcInterpreter {
                 )
             }
             PpcException::ExternalInterrupt { next_pc } => {
-                self.state.external_interrupt_pending = false;
+                self.external_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_EXTERNAL_INTERRUPT_VECTOR)
             }
             PpcException::DecrementerInterrupt { next_pc } => {
-                self.state.decrementer_interrupt_pending = false;
+                self.decrementer_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
             }
             PpcException::FloatingPointUnavailable { instruction_pc } => (
@@ -630,9 +625,9 @@ impl PpcInterpreter {
             return None;
         }
         let next_pc = self.state.pc;
-        let exception = if self.state.external_interrupt_pending {
+        let exception = if self.external_interrupt_pending {
             PpcException::ExternalInterrupt { next_pc }
-        } else if self.state.decrementer_interrupt_pending {
+        } else if self.decrementer_interrupt_pending {
             PpcException::DecrementerInterrupt { next_pc }
         } else {
             return None;
@@ -644,17 +639,17 @@ impl PpcInterpreter {
     /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
     /// processor time; instruction count is deliberately not used as a clock.
     pub fn advance_decrementer(&mut self, ticks: u32) {
-        let previous = self.state.decrementer;
-        self.state.decrementer = previous.wrapping_sub(ticks);
-        if previous & 0x8000_0000 == 0 && self.state.decrementer & 0x8000_0000 != 0 {
-            self.state.decrementer_interrupt_pending = true;
+        let previous = self.decrementer;
+        self.decrementer = previous.wrapping_sub(ticks);
+        if previous & 0x8000_0000 == 0 && self.decrementer & 0x8000_0000 != 0 {
+            self.decrementer_interrupt_pending = true;
         }
     }
 
     /// Requests the DEC exception independently of the current MSR[EE] state.
     /// Delivery is deferred until EE is set and an instruction boundary is reached.
     pub fn request_decrementer_interrupt(&mut self) {
-        self.state.decrementer_interrupt_pending = true;
+        self.decrementer_interrupt_pending = true;
     }
 
     /// Checks the alignment required by a scalar load/store and queues the
@@ -1971,7 +1966,7 @@ impl PpcInterpreter {
                         }
                         match (extended_opcode, spr) {
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
-                            (339, 22) => self.state.gpr[rt_rs] = self.state.decrementer as u64,
+                            (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
                             (339, 18) => self.state.gpr[rt_rs] = self.state.dsisr as u64,
@@ -1980,8 +1975,8 @@ impl PpcInterpreter {
                             (339, 27) => self.state.gpr[rt_rs] = self.state.srr1,
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
                             (467, 22) => {
-                                self.state.decrementer = self.state.gpr[rt_rs] as u32;
-                                self.state.decrementer_interrupt_pending = false;
+                                self.decrementer = self.state.gpr[rt_rs] as u32;
+                                self.decrementer_interrupt_pending = false;
                             }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
