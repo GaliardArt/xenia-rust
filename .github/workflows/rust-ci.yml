@@ -36,6 +36,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify Rust branch contains no inherited C++ sources
+        run: python tools/check_branch_purity.py
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
