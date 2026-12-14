@@ -46,8 +46,9 @@ def generate():
     u32_le(image, section + 16, 0x100)
     u32_le(image, section + 20, 0x200)
     u32_le(image, section + 36, 0x60000020)
-    # li r3, 42 ; nop ; b .  (intentional stationary tail).
-    for i, instruction in enumerate([0x3860002A, 0x60000000, 0x48000000]):
+    # li r3, 42 ; nop ; blr. The return lets the Canary guest
+    # entrypoint complete instead of spinning forever on the host CPU.
+    for i, instruction in enumerate([0x3860002A, 0x60000000, 0x4E800020]):
         u32_be(image, 0x1000 + 4 * i, instruction)
     security_offset = 0x40
     security_size = 0x184 + 0x18
