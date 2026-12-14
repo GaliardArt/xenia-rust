@@ -854,8 +854,14 @@ mod tests {
         let imports = loaded.map_and_resolve_into(&mut memory, &registry).unwrap();
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0].record_address, 0x8200_0110);
-        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0100)), Ok(0xDEAD_C0DE));
-        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0110)), Ok(0x4400_0042));
+        assert_eq!(
+            memory.read_u32_be(GuestAddress(0x8200_0100)),
+            Ok(0xDEAD_C0DE)
+        );
+        assert_eq!(
+            memory.read_u32_be(GuestAddress(0x8200_0110)),
+            Ok(0x4400_0042)
+        );
         assert_eq!(
             memory
                 .query_region(GuestAddress(0x8200_0100))
