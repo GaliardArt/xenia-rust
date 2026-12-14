@@ -553,6 +553,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                             if import.ordinal == 0x00CC && allocation_calls <= 2 {
                                 trace_after_reserve = 110;
                             }
+                            if import.library_name.eq_ignore_ascii_case("xam.xex")
+                                && import.ordinal == 0x01A9
+                            {
+                                println!(
+                                    "probe-title: guest requested title termination; pc=0x{pc:08X} lr=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X}",
+                                    interpreter.state.lr as u32,
+                                    call_registers[3] as u32,
+                                    call_registers[4] as u32,
+                                    call_registers[5] as u32,
+                                );
+                                for (trace_pc, trace_sp, trace_lr) in &recent_steps {
+                                    let instruction = runtime
+                                        .processes
+                                        .fetch_instruction(boot.process_id, GuestAddress(*trace_pc))
+                                        .ok();
+                                    println!(
+                                        "probe-title: termination lead-in pc=0x{trace_pc:08X} op={instruction:08X?} sp=0x{trace_sp:08X} lr=0x{trace_lr:08X}",
+                                    );
+                                }
+                            }
                             completed_syscall =
                                 Some((import.library_name.clone(), import.ordinal));
                             if !import.implemented {
@@ -641,6 +661,38 @@ fn run() -> Result<(), Box<dyn Error>> {
                     println!(
                         "probe-title: hottrace pc_page=0x{pc_page:08X} sampled_hits={count} sample_every=32",
                     );
+                }
+            }
+            // XSDK logs to <title>.log inside a virtual Xbox volume.
+            // Inspect only the in-memory VFS; never resolve a guest path
+            // against the host filesystem.
+            let title_name = path.rsplit(['/', '\\']).next().unwrap_or("xsdk.xex");
+            let stem = title_name
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or("xsdk");
+            let log_name = format!("{stem}.log");
+            for root in [
+                "game:\\",
+                "\\Device\\Harddisk0\\Partition1\\",
+                "\\Device\\Mass0\\",
+                "cache:\\",
+            ] {
+                let virtual_path = format!("{root}{log_name}");
+                if let Some(bytes) = runtime.snapshot_guest_virtual_file(&virtual_path) {
+                    println!(
+                        "probe-title: guest log path={virtual_path:?} bytes={}",
+                        bytes.len()
+                    );
+                    // Preserve the last messages, including startup failures.
+                    let start = bytes.len().saturating_sub(16 * 1024);
+                    if start != 0 {
+                        println!("probe-title: guest log prefix truncated at byte {start}");
+                    }
+                    for line in String::from_utf8_lossy(&bytes[start..]).lines() {
+                        println!("probe-title: guest log line {line:?}");
+                    }
                 }
             }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
