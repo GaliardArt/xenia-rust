@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 
 pub const XENON_GPU_MMIO_BASE: u32 = 0x7FC8_0000;
 pub const XENON_GPU_MMIO_SIZE: u32 = 0x1_0000;
+// PM4 register indices are not confined to the MMIO aperture (0x4000
+// dwords). In particular, SHADER_CONSTANT_FETCH starts at index 0x4800.
+// Keep the MMIO mapping unchanged while retaining the full 15-bit PM4 bank.
+pub const XENON_GPU_REGISTER_COUNT: usize = 0x8000;
 const XENON_GPU_MMIO_END: u64 = XENON_GPU_MMIO_BASE as u64 + XENON_GPU_MMIO_SIZE as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -456,7 +460,7 @@ impl GuestGpuState {
         let offset = Self::check_mmio(address, bytes.len())?;
         let mut registers = self.registers.lock().expect("GPU registers poisoned");
         if registers.is_empty() {
-            registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
         }
         for (index, byte) in bytes.iter().enumerate() {
             let relative = offset + index;
@@ -614,7 +618,7 @@ impl GuestGpuState {
                     repeated,
                 } => {
                     let base_index = base_index as usize;
-                    let register_count = (XENON_GPU_MMIO_SIZE / 4) as usize;
+                    let register_count = XENON_GPU_REGISTER_COUNT;
                     if base_index >= register_count
                         || (!repeated && base_index + arguments.len() > register_count)
                     {
@@ -636,7 +640,7 @@ impl GuestGpuState {
                 } => {
                     let mut registers = self.registers.lock().expect("GPU registers poisoned");
                     if registers.is_empty() {
-                        registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+                        registers.resize(XENON_GPU_REGISTER_COUNT, 0);
                     }
                     registers[first_index as usize] = arguments[0];
                     registers[second_index as usize] = arguments[1];
@@ -662,7 +666,7 @@ impl GuestGpuState {
                     let destination = (rmw_info & 0x1FFF) as usize;
                     let mut registers = self.registers.lock().expect("GPU registers poisoned");
                     if registers.is_empty() {
-                        registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+                        registers.resize(XENON_GPU_REGISTER_COUNT, 0);
                     }
                     let lhs = if rmw_info & 0x8000_0000 != 0 {
                         registers[(and_mask & 0x1FFF) as usize]
@@ -752,7 +756,7 @@ impl GuestGpuState {
                         }
                     } else {
                         let register_index = location as usize;
-                        if register_index >= (XENON_GPU_MMIO_SIZE / 4) as usize {
+                        if register_index >= XENON_GPU_REGISTER_COUNT {
                             engine.progress.stalled =
                                 Some(GpuCommandBlocker::InvalidRegister(location));
                             break;
