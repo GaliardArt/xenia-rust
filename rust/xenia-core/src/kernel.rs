@@ -12182,7 +12182,14 @@ mod tests {
 
     #[test]
     fn nt_virtual_memory_commits_small_sbrk_pages_inside_large_reservation() {
-        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let thread_id = 917;
+        kernel
+            .create_thread(process_id, scheduler_thread(thread_id, 8, 0x3F))
+            .unwrap();
         let pointer_base = GuestAddress(0xC000);
         let pointer_size = GuestAddress(0xC004);
         kernel
