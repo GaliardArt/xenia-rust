@@ -107,6 +107,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
             let bytes = fs::read(&path)?;
+            let header = parse_xex2_header(&bytes)?;
+            if header.module_flags & 0x0000_0001 == 0 {
+                return Err(
+                    io::Error::new(ErrorKind::InvalidInput, "diagnostic XEX is not a title")
+                        .into(),
+                );
+            }
+            let revision = env::var("XENIA_RUST_REVISION")
+                .ok()
+                .filter(|sha| sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or_else(|| "unknown".to_owned());
             let runtime =
                 KernelRuntime::new().map_err(|error| io::Error::other(format!("{error:?}")))?;
             let boot = runtime
@@ -131,7 +142,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 concat!(
                     "{{\"schema\":\"xenia.kernel.trace.v1\",",
                     "\"fixture\":\"synthetic-ppc-li42-nop-return-v1\",",
-                    "\"revision\":\"rust-diagnostic-v1\",",
+                    "\"revision\":\"{}\",",
                     "\"events\":[",
                     "{{\"domain\":\"loader\",\"event\":\"load_xex\",",
                     "\"state\":{{\"entry_point\":{},\"imports\":{}}}}},",
@@ -140,6 +151,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "\"pc\":{},\"gpr3\":{}}}}}",
                     "]}}"
                 ),
+                revision,
                 process.entry_point,
                 boot.imports.len(),
                 boot.main_thread_id,
