@@ -328,8 +328,8 @@ mod tests {
         let mut resource_plan = plan();
         resource_plan.vertex_indices = vec![0];
         let mut callback = |_address: u32| None;
-        let output = evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback)
-            .unwrap();
+        let output =
+            evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback).unwrap();
         assert_eq!(output[0].predicate.value, Some(true));
         assert_eq!(output[0].registers.temporary[5], [0.0; 4]);
     }
@@ -346,8 +346,8 @@ mod tests {
         let mut resource_plan = plan();
         resource_plan.vertex_indices = vec![0];
         let mut callback = |_address: u32| None;
-        let output = evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback)
-            .unwrap();
+        let output =
+            evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback).unwrap();
         assert_eq!(output[0].predicate.value, Some(false));
         assert_eq!(output[0].registers.temporary[5], [f32::MAX; 4]);
     }
