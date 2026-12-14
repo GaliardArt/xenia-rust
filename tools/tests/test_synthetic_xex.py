@@ -27,6 +27,18 @@ class SyntheticXexFixtureTest(unittest.TestCase):
         self.assertEqual(image[:4], b"XEX2")
         self.assertEqual(struct.unpack_from(">I", image, 4)[0] & 1, 1)
 
+    def test_canary_entry_point_optional_header(self):
+        image = GENERATOR.generate()
+        count = struct.unpack_from(">I", image, 20)[0]
+        self.assertEqual(count, 2)
+        options = {
+            struct.unpack_from(">I", image, 24 + 8 * i)[0]:
+            struct.unpack_from(">I", image, 28 + 8 * i)[0]
+            for i in range(count)
+        }
+        self.assertEqual(options[0x00010100], 0x82001000)
+        self.assertIn(0x000003FF, options)
+
     def test_ppc_program_has_bounded_return_tail(self):
         image = GENERATOR.generate()
         payload_start = struct.unpack_from(">I", image, 8)[0]
