@@ -2335,6 +2335,30 @@ impl GuestScheduler {
             .make_ready()
     }
 
+    /// Makes a thread eligible to run termination callbacks, overriding waits
+    /// and suspension while preserving an already-running callback context.
+    fn make_runnable_for_termination(&self, id: ThreadId) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let thread = inner
+            .threads
+            .get_mut(&id)
+            .ok_or(KernelError::InvalidParameter)?;
+        match thread.state {
+            GuestThreadState::Terminated => return Err(KernelError::InvalidParameter),
+            GuestThreadState::Running | GuestThreadState::Ready => return Ok(()),
+            _ => {
+                thread.state = GuestThreadState::Ready;
+                thread.suspend_count = 0;
+            }
+        }
+        for current in &mut inner.running {
+            if *current == Some(id) {
+                *current = None;
+            }
+        }
+        Ok(())
+    }
+
     pub fn schedule_next(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
         let core = hardware_thread as usize;
         if core >= XENON_HARDWARE_THREADS as usize {
@@ -7403,6 +7427,36 @@ impl KernelRuntime {
         thread_id: ThreadId,
         status: NtStatus,
     ) -> Result<(), KernelError> {
+        let pending = self
+            .pending_terminations
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .get(&thread_id)
+            .is_some_and(|termination| {
+                termination.active_rundown || !termination.rundown_apcs.is_empty()
+            });
+        let callback_active = self.has_active_callback(thread_id);
+        let queued_rundown = self
+            .scheduler
+            .queued_apcs(thread_id)?
+            .iter()
+            .any(|apc| apc.rundown_routine != 0);
+
+        if pending || callback_active || queued_rundown {
+            if !self
+                .pending_terminations
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .contains_key(&thread_id)
+            {
+                self.begin_guest_thread_termination(thread_id, status)
+                    .map_err(|_| KernelError::InvalidParameter)?;
+            }
+            self.scheduler.make_runnable_for_termination(thread_id)?;
+            self.sync_guest_thread_state(thread_id)?;
+            return Ok(());
+        }
+
         let process_id = self.processes.thread_owner(thread_id);
         let kpcr_address = self
             .kpcr_by_thread
@@ -8412,8 +8466,7 @@ impl KernelRuntime {
             .find(|binding| {
                 binding.process_id == process_id && binding.thread_id == Some(thread_id)
             })
-            .map(|binding| binding.address.0)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+            .map(|binding| binding.address.0);
         let queued = self
             .scheduler
             .queued_apcs(thread_id)
@@ -8430,7 +8483,7 @@ impl KernelRuntime {
             let guest_apc = GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
             if guest_apc.object_type != GuestObjectType::Apc as u16
                 || guest_apc.enqueued == 0
-                || guest_apc.thread != thread_address
+                || thread_address.is_some_and(|address| guest_apc.thread != address)
             {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -8473,6 +8526,12 @@ impl KernelRuntime {
                 termination.rundown_apcs.pop_front()
             };
             let Some(apc) = next else {
+                // A termination request must not discard an APC/DPC callback
+                // whose guest frame is still active. Let its return trampoline
+                // restore the interrupted context before final termination.
+                if self.has_active_callback(thread_id) {
+                    return Ok(false);
+                }
                 let status = self
                     .pending_terminations
                     .lock()
@@ -8501,8 +8560,7 @@ impl KernelRuntime {
                 .find(|binding| {
                     binding.process_id == process_id && binding.thread_id == Some(thread_id)
                 })
-                .map(|binding| binding.address.0)
-                .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                .map(|binding| binding.address.0);
             let bytes = match self.processes.read_guest_bytes(
                 process_id,
                 GuestAddress(apc.apc_address),
@@ -8524,7 +8582,7 @@ impl KernelRuntime {
                 .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
             if guest_apc.object_type != GuestObjectType::Apc as u16
                 || guest_apc.enqueued == 0
-                || guest_apc.thread != thread_address
+                || thread_address.is_some_and(|address| guest_apc.thread != address)
             {
                 self.pending_terminations
                     .lock()
