@@ -74,7 +74,9 @@ pub fn evaluate_vertex_shader_reference(
     for &index in &plan.vertex_indices {
         let mut registers = ShaderRegisterFile {
             constant: std::array::from_fn(|i| {
-                std::array::from_fn(|component| f32::from_bits(plan.vertex_constant_bits[i][component]))
+                std::array::from_fn(|component| {
+                    f32::from_bits(plan.vertex_constant_bits[i][component])
+                })
             }),
             ..Default::default()
         };
