@@ -9,6 +9,7 @@ use crate::alu_pipeline::{AluPipelineError, ShaderAluState, execute_alu_referenc
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
+use crate::vertex_fetch::fetch_format;
 use crate::scalar_alu::{ScalarAluError, ScalarPredicate};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
@@ -35,6 +36,8 @@ pub enum VertexReferenceError {
     UnsupportedControlFlow(CfOpcode),
     UnsupportedClause(ClauseInstructionKind),
     MissingBoundFetch(usize),
+    InvalidFetchIndex,
+    InvalidFetchRegister,
     Fetch(GuestVertexFetchError<PhysicalReadError>),
     Alu(RegisterAluError),
     Scalar(ScalarAluError),
@@ -100,13 +103,64 @@ pub fn evaluate_vertex_shader_reference(
                         .iter()
                         .find(|fetch| fetch.instruction_address == clause.address)
                         .ok_or(VertexReferenceError::MissingBoundFetch(clause.address))?;
+                    let mut header = fetch.header;
+                    if header.predicated {
+                        let p0 = alu_state
+                            .predicate
+                            .value
+                            .ok_or(VertexReferenceError::PredicateUninitialized)?;
+                        if p0 != header.predicate_condition {
+                            continue;
+                        }
+                        header.predicated = false;
+                    }
+                    if header.source_relative {
+                        let offset = alu_state.address.a_l.ok_or(
+                            VertexReferenceError::Pipeline(
+                                AluPipelineError::RelativeAddress(
+                                    crate::shader_addressing::ShaderAddressError::MissingLoopRegister
+                                )
+                            )
+                        )?;
+                        let resolved = i32::from(header.source_register) + offset;
+                        if !(0..64).contains(&resolved) {
+                            return Err(VertexReferenceError::InvalidFetchRegister);
+                        }
+                        header.source_register = resolved as u8;
+                        header.source_relative = false;
+                    }
+                    if header.destination_relative {
+                        let offset = alu_state.address.a_l.ok_or(
+                            VertexReferenceError::Pipeline(
+                                AluPipelineError::RelativeAddress(
+                                    crate::shader_addressing::ShaderAddressError::MissingLoopRegister
+                                )
+                            )
+                        )?;
+                        let resolved = i32::from(header.destination_register) + offset;
+                        if !(0..64).contains(&resolved) {
+                            return Err(VertexReferenceError::InvalidFetchRegister);
+                        }
+                        header.destination_register = resolved as u8;
+                        header.destination_relative = false;
+                    }
+                    let input = registers.temporary[usize::from(header.source_register)]
+                        [usize::from(header.source_component)];
+                    if !input.is_finite() || input < 0.0 {
+                        return Err(VertexReferenceError::InvalidFetchIndex);
+                    }
+                    let (_, _, rounded) = fetch_format(fetch.instruction);
+                    let index_value = (f64::from(input) + if rounded { 0.5 } else { 0.0 }).floor();
+                    if index_value > f64::from(u32::MAX) {
+                        return Err(VertexReferenceError::InvalidFetchIndex);
+                    }
                     fetch_float_vertex_from_guest(
                         &reader,
                         &mut registers,
                         fetch.constant,
-                        &fetch.header,
+                        &header,
                         fetch.instruction,
-                        index,
+                        index_value as u32,
                     )
                     .map_err(VertexReferenceError::Fetch)?;
                 }
@@ -342,6 +396,35 @@ mod tests {
         assert_eq!(
             evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback),
             Err(VertexReferenceError::PredicateUninitialized)
+        );
+    }
+
+    #[test]
+    fn predicated_vertex_fetch_without_defined_p0_is_rejected() {
+        let mut code = vertex_code();
+        // First fetch slot starts at code[3]; mark it predicated.
+        code[4] |= 1 << 31;
+        let mut callback = |_address: u32| None;
+        assert_eq!(
+            evaluate_vertex_shader_reference(&code, &plan(), &mut callback),
+            Err(VertexReferenceError::PredicateUninitialized)
+        );
+    }
+
+    #[test]
+    fn invalid_source_vertex_index_rejected_before_guest_read() {
+        let mut code = vertex_code();
+        // Read the vertex index from r1.x instead of r0.x.
+        code[3] |= 1 << 5;
+        let mut callback = |_address: u32| None;
+        let mut resource_plan = plan();
+        resource_plan.vertex_indices = vec![0];
+        // r1.x defaults to zero, so fetch must attempt guest address 0x1000.
+        assert_eq!(
+            evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback),
+            Err(VertexReferenceError::Fetch(
+                GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1000))
+            ))
         );
     }
 
