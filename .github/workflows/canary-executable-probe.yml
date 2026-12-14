@@ -1,0 +1,80 @@
+name: Canary executable probe
+
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - "tools/probe_canary_executable.py"
+      - ".github/workflows/canary-executable-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  execute-canary-binaries:
+    name: Canary binary / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: xenia_canary_linux.AppImage
+          - os: windows-latest
+            artifact: xenia_canary_windows.7z
+    steps:
+      - name: Checkout Rust rewrite
+        uses: actions/checkout@v4
+
+      - name: Checkout original Canary branch for reference SHA
+        uses: actions/checkout@v4
+        with:
+          ref: canary_experimental
+          path: canary-reference
+          sparse-checkout: |
+            README.md
+
+      - name: Download actual Canary executable from existing successful build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: canary-artifact
+          run-id: 49163816972
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Exercise Canary executable and record evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            mkdir -p canary-unpacked
+            7z x -y canary-artifact/xenia_canary_windows.7z -ocanary-unpacked
+            executable="$(find canary-unpacked -type f -iname 'xenia_canary.exe' -print -quit)"
+          else
+            executable="canary-artifact/xenia_canary_linux.AppImage"
+            chmod +x "$executable"
+          fi
+          test -n "$executable" && test -f "$executable"
+          reference_sha="$(git -C canary-reference rev-parse HEAD)"
+          python tools/probe_canary_executable.py \
+            --executable "$executable" \
+            --artifact-run-id 49163816972 \
+            --artifact-head-sha 44fb1acabccd37d06c1cb865a4288b55966ea71a \
+            --target-source-revision "$reference_sha" \
+            --report canary_binary_probe.json
+
+      - name: Upload binary-process evidence even if probe fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-executable-probe-${{ runner.os }}
+          path: canary_binary_probe.json
+          if-no-files-found: warn
