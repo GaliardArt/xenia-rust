@@ -35,7 +35,9 @@ fn scalar_source(
     };
     let offset = (usize::from(src.swizzle) >> (component * 2)) & 3;
     let mut value = values[(component + offset) & 3];
-    if src.is_temporary && src.temporary_absolute {
+    if (src.is_temporary && src.temporary_absolute)
+        || (!src.is_temporary && alu.abs_constants)
+    {
         value = value.abs();
     }
     if src.negate {
