@@ -453,8 +453,8 @@ mod tests {
 
     #[test]
     fn pm4_boolean_constant_gates_conditional_vertex_alu() {
-        let conditional = (3_u64 << 44) | 2 | (1 << 12) | (37_u64 << 34) | (1_u64 << 42);
-        let terminate = (2_u64 << 44) | 3 | (1 << 12);
+        let conditional = (3_u64 << 44) | 1 | (1 << 12) | (37_u64 << 34) | (1_u64 << 42);
+        let terminate = (2_u64 << 44) | 2 | (1 << 12);
         let mut shader = pack(conditional, terminate).to_vec();
         // Both clauses use ADDv with r0.x as input; only one or both run.
         shader.extend_from_slice(&[4 | (1 << 16), 0, 1 << 31]);
