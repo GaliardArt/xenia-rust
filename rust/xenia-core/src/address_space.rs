@@ -366,7 +366,10 @@ impl GuestAddressSpace {
             })
             .ok_or(AddressSpaceError::RegionNotFound)?;
         let old = &self.regions[index];
-        let backing = old.memory.as_ref().ok_or(AddressSpaceError::RegionNotFound)?;
+        let backing = old
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::RegionNotFound)?;
         let left_size = (base.0 - old.base.0) as usize;
         let right_size = (old.end() - end) as usize;
         // Never discard the backing until all surviving pages have been
@@ -897,34 +900,26 @@ mod tests {
         let mut space = GuestAddressSpace::new();
         space.reserve(GuestAddress(0x20000), 0x4000).unwrap();
         space
-            .commit_reserved(
-                GuestAddress(0x20000),
-                0x4000,
-                MemoryPermissions::READ_WRITE,
-            )
+            .commit_reserved(GuestAddress(0x20000), 0x4000, MemoryPermissions::READ_WRITE)
             .unwrap();
-        space.write_u32_be(GuestAddress(0x20000), 0xAABB_CCDD).unwrap();
-        space.write_u32_be(GuestAddress(0x23000), 0x1122_3344).unwrap();
-        space.decommit_reserved(GuestAddress(0x21000), 0x2000).unwrap();
-        assert_eq!(
-            space.read_u32_be(GuestAddress(0x20000)),
-            Ok(0xAABB_CCDD)
-        );
-        assert_eq!(
-            space.read_u32_be(GuestAddress(0x23000)),
-            Ok(0x1122_3344)
-        );
+        space
+            .write_u32_be(GuestAddress(0x20000), 0xAABB_CCDD)
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0x23000), 0x1122_3344)
+            .unwrap();
+        space
+            .decommit_reserved(GuestAddress(0x21000), 0x2000)
+            .unwrap();
+        assert_eq!(space.read_u32_be(GuestAddress(0x20000)), Ok(0xAABB_CCDD));
+        assert_eq!(space.read_u32_be(GuestAddress(0x23000)), Ok(0x1122_3344));
         assert_eq!(
             space.read_u32_be(GuestAddress(0x21000)),
             Err(AddressSpaceError::PermissionDenied)
         );
         assert_eq!(space.reservation_size(GuestAddress(0x20000)), Ok(0x4000));
         space
-            .commit_reserved(
-                GuestAddress(0x21000),
-                0x2000,
-                MemoryPermissions::READ_WRITE,
-            )
+            .commit_reserved(GuestAddress(0x21000), 0x2000, MemoryPermissions::READ_WRITE)
             .unwrap();
         assert_eq!(space.read_u32_be(GuestAddress(0x21000)), Ok(0));
         space.release_reservation(GuestAddress(0x20000)).unwrap();
