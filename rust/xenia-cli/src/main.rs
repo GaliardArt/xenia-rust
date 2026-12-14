@@ -525,6 +525,32 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     Err(error) => {
                         println!("probe-title: continuation error: {error:?}");
+                        let pc = interpreter.state.pc;
+                        let instruction = runtime
+                            .processes
+                            .fetch_instruction(boot.process_id, GuestAddress(pc))
+                            .ok();
+                        println!(
+                            "probe-title: error context pc=0x{pc:08X} instruction={instruction:08X?} msr=0x{:016X} lr=0x{:016X} ctr=0x{:016X} sp=0x{:016X} r3=0x{:016X} r4=0x{:016X}",
+                            interpreter.state.msr,
+                            interpreter.state.lr,
+                            interpreter.state.ctr,
+                            interpreter.state.gpr[1],
+                            interpreter.state.gpr[3],
+                            interpreter.state.gpr[4],
+                        );
+                        for (trace_pc, trace_sp, trace_lr) in &recent_steps {
+                            let instruction = runtime
+                                .processes
+                                .fetch_instruction(
+                                    boot.process_id,
+                                    GuestAddress(*trace_pc),
+                                )
+                                .ok();
+                            println!(
+                                "probe-title: error preceding pc=0x{trace_pc:08X} instruction={instruction:08X?} sp=0x{trace_sp:016X} lr=0x{trace_lr:016X}"
+                            );
+                        }
                         stop_reason = "guest_execution_error";
                         break;
                     }
