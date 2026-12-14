@@ -9117,6 +9117,17 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
+    pub fn set_instruction_address_breakpoint(
+        &mut self,
+        hardware_thread: u8,
+        address: Option<u32>,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .set_instruction_address_breakpoint(address);
+        Ok(())
+    }
+
     /// Advances a hardware thread's DEC register by elapsed time-base ticks.
     pub fn advance_decrementer(
         &mut self,
