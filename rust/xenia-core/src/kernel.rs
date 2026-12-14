@@ -11928,8 +11928,7 @@ mod tests {
         let clock = KernelClock::new(1_000_000_000, 1, 1).unwrap();
         let scheduler = GuestScheduler::new();
         let bindings = Arc::new(Mutex::new(HashMap::new()));
-        let mut thread =
-            GuestThread::new(0xA13, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
+        let mut thread = GuestThread::new(0xA13, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
         thread.make_ready().unwrap();
         scheduler.register_thread(thread).unwrap();
         scheduler.set_dynamic_priority(0xA13, 12).unwrap();
@@ -11947,14 +11946,7 @@ mod tests {
         assert_eq!(scheduler.thread(0xA13).unwrap().priority, 12);
         assert_eq!(remainder, 19);
 
-        run_kernel_clock_ticks(
-            &processes,
-            &clock,
-            &scheduler,
-            &bindings,
-            &mut remainder,
-            1,
-        );
+        run_kernel_clock_ticks(&processes, &clock, &scheduler, &bindings, &mut remainder, 1);
         assert_eq!(scheduler.thread(0xA13).unwrap().priority, 11);
         assert_eq!(remainder, 0);
 
