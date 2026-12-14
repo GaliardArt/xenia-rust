@@ -1155,7 +1155,7 @@ mod tests {
             .unwrap();
         assert_eq!(fault_quantum, Some((boot.main_thread_id, 1)));
         assert_eq!(interpreter.state.pc, PPC_DATA_STORAGE_VECTOR);
-        assert_eq!(interpreter.state.srr0, entry + 8);
+        assert_eq!(interpreter.state.srr0, u64::from(entry + 8));
         assert_eq!(
             runtime
                 .scheduler
