@@ -4871,12 +4871,8 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let allocation_type = arguments[2] as u32;
-            if allocation_type & (MEM_COMMIT | MEM_RESERVE) != (MEM_COMMIT | MEM_RESERVE) {
-                return Err(if allocation_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
-                    STATUS_INVALID_PARAMETER
-                } else {
-                    STATUS_NOT_SUPPORTED
-                });
+            if allocation_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
             }
             let supported_flags = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES;
             if allocation_type & !supported_flags != 0 {
@@ -4915,20 +4911,47 @@ impl KernelRuntime {
                 .checked_add(rounding - 1)
                 .map(|value| value & !(rounding - 1))
                 .ok_or(STATUS_INVALID_PARAMETER)?;
-            let address = processes
-                .allocate_memory(
-                    context.process_id,
-                    base,
-                    adjusted_size as usize,
-                    alignment,
-                    permissions,
-                )
-                .map_err(|error| match error {
-                    KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
-                        STATUS_ACCESS_DENIED
+            let reserved_only = allocation_type & MEM_COMMIT == 0;
+            let (address, prior_permissions) = if allocation_type & MEM_RESERVE != 0 {
+                let new_permissions = if reserved_only {
+                    MemoryPermissions {
+                        read: false,
+                        write: false,
+                        execute: false,
                     }
-                    _ => STATUS_NO_MEMORY,
-                })?;
+                } else {
+                    permissions
+                };
+                let address = processes
+                    .allocate_memory(
+                        context.process_id,
+                        base,
+                        adjusted_size as usize,
+                        alignment,
+                        new_permissions,
+                    )
+                    .map_err(|error| match error {
+                        KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
+                            STATUS_ACCESS_DENIED
+                        }
+                        _ => STATUS_NO_MEMORY,
+                    })?;
+                (address, None)
+            } else {
+                // MEM_COMMIT without MEM_RESERVE commits a previously reserved
+                // complete region. Subregion commits are not modeled yet.
+                let address = base.ok_or(STATUS_INVALID_PARAMETER)?;
+                let region = processes
+                    .query_memory(context.process_id, address)
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+                if region.base != address || region.size != adjusted_size as usize {
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                processes
+                    .protect_memory(context.process_id, address, permissions)
+                    .map_err(|_| STATUS_ACCESS_DENIED)?;
+                (address, Some(region.permissions))
+            };
             if processes
                 .write_memory(context.process_id, base_pointer, address.0)
                 .is_err()
@@ -4938,7 +4961,11 @@ impl KernelRuntime {
             {
                 let _ = processes.write_memory(context.process_id, base_pointer, requested_base);
                 let _ = processes.write_memory(context.process_id, size_pointer, requested_size);
-                let _ = processes.unmap_memory(context.process_id, address);
+                if let Some(original) = prior_permissions {
+                    let _ = processes.protect_memory(context.process_id, address, original);
+                } else {
+                    let _ = processes.unmap_memory(context.process_id, address);
+                }
                 return Err(STATUS_INVALID_PARAMETER);
             }
             Ok(STATUS_SUCCESS as u32 as u64)
@@ -12034,6 +12061,78 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
             assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
         }
+    }
+
+    #[test]
+    fn nt_allocate_virtual_memory_reserves_then_commits_guest_region() {
+        let kernel = KernelRuntime::new().unwrap();
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
+            )
+            .unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(918, 8, 0x3F))
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process, GuestAddress(0xA000), 0)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process, GuestAddress(0xA004), 0x2000)
+            .unwrap();
+
+        let mut state = PpcState::default();
+        state.gpr[3] = 0xA000;
+        state.gpr[4] = 0xA004;
+        state.gpr[5] = 0x2000;
+        state.gpr[6] = 0x04;
+        kernel.dispatch_ppc_syscall_for_thread(&mut state, 918, descriptor.syscall_id);
+        assert_eq!(state.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let base = kernel
+            .processes
+            .read_memory(process, GuestAddress(0xA000))
+            .unwrap();
+        let size = kernel
+            .processes
+            .read_memory(process, GuestAddress(0xA004))
+            .unwrap();
+        assert_eq!(size, 0x10000);
+        let reserved = kernel
+            .processes
+            .query_memory(process, GuestAddress(base))
+            .unwrap();
+        assert_eq!(reserved.size, size as usize);
+        assert!(!reserved.permissions.read);
+        assert!(!reserved.permissions.write);
+
+        state.gpr[3] = 0xA000;
+        state.gpr[4] = 0xA004;
+        state.gpr[5] = 0x1000;
+        state.gpr[6] = 0x04;
+        kernel.dispatch_ppc_syscall_for_thread(&mut state, 918, descriptor.syscall_id);
+        assert_eq!(state.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let committed = kernel
+            .processes
+            .query_memory(process, GuestAddress(base))
+            .unwrap();
+        assert!(committed.permissions.read);
+        assert!(committed.permissions.write);
     }
 
     #[test]
