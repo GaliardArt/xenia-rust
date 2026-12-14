@@ -8,6 +8,7 @@
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
+use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
@@ -18,8 +19,9 @@ use crate::shader::{
 pub struct VertexReferenceResult {
     pub vertex_index: u32,
     /// Temporary register snapshot after executing all supported clauses.
-    /// No output exports are evaluated in this reference executor.
+    /// Only the vector-only export subset is evaluated.
     pub registers: ShaderRegisterFile,
+    pub exports: VertexExportFile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub enum VertexReferenceError {
     MissingBoundFetch(usize),
     Fetch(GuestVertexFetchError<PhysicalReadError>),
     Alu(RegisterAluError),
+    Export(VertexExportError),
 }
 
 /// Execute straight-line vertex fetch and vector ALU instructions in CF order.
@@ -58,13 +61,19 @@ pub fn evaluate_vertex_shader_reference(
     let mut output = Vec::with_capacity(plan.vertex_indices.len());
     for &index in &plan.vertex_indices {
         let mut registers = ShaderRegisterFile::default();
+        let mut exports = VertexExportFile::default();
         registers.temporary[0][0] = index as f32;
         for clause in &ir.clauses {
             match clause.kind {
                 ClauseInstructionKind::Alu => {
                     let alu = decode_alu_operands(clause.words);
-                    evaluate_vector_alu_in_registers(&mut registers, &alu)
-                        .map_err(VertexReferenceError::Alu)?;
+                    if alu.export {
+                        evaluate_vector_export(&registers, &mut exports, &alu)
+                            .map_err(VertexReferenceError::Export)?;
+                    } else {
+                        evaluate_vector_alu_in_registers(&mut registers, &alu)
+                            .map_err(VertexReferenceError::Alu)?;
+                    }
                 }
                 ClauseInstructionKind::VertexFetch => {
                     let fetch: &BoundVertexFetch = plan
@@ -88,6 +97,7 @@ pub fn evaluate_vertex_shader_reference(
         output.push(VertexReferenceResult {
             vertex_index: index,
             registers,
+            exports,
         });
     }
     Ok(output)
