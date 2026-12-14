@@ -480,6 +480,7 @@ pub struct PpcInterpreter {
     thermal_pending: bool,
     last_step_was_branch: bool,
     last_step_was_rfid: bool,
+    last_step_was_isync: bool,
 }
 
 impl PpcInterpreter {
@@ -1881,8 +1882,11 @@ impl PpcInterpreter {
         }
         self.last_step_was_branch = false;
         self.last_step_was_rfid = false;
+        self.last_step_was_isync = false;
         self.step_inner(memory)?;
-        if (self.state.msr & PPC_MSR_SE != 0 && !self.last_step_was_rfid)
+        if (self.state.msr & PPC_MSR_SE != 0
+            && !self.last_step_was_rfid
+            && !self.last_step_was_isync)
             || (self.state.msr & PPC_MSR_BE != 0 && self.last_step_was_branch)
         {
             self.trace_pending = true;
@@ -2158,6 +2162,7 @@ impl PpcInterpreter {
                     return Ok(());
                 }
                 if extended_opcode == 150 {
+                    self.last_step_was_isync = true;
                     // isync is context-synchronizing. All prior guest
                     // instructions have completed before an imprecise FP
                     // event is made visible to the outer CPU loop.
