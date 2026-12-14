@@ -787,15 +787,15 @@ impl PpcInterpreter {
         let opcode = instruction >> 26;
         let addressing_syndrome = if opcode == 31 {
             (((instruction >> 1) & 0x3) << 15)
-                | (((instruction >> 6) & 0x1) << 17)
-                | (((instruction >> 7) & 0xF) << 18)
+                | (((instruction >> 6) & 0x1) << 14)
+                | (((instruction >> 7) & 0xF) << 10)
         } else {
-            (((instruction >> 26) & 0x1) << 17)
-                | (((instruction >> 27) & 0xF) << 18)
+            (((instruction >> 26) & 0x1) << 14)
+                | (((instruction >> 27) & 0xF) << 10)
         };
         addressing_syndrome
-            | (((instruction >> 21) & 0x1F) << 22)
-            | (((instruction >> 16) & 0x1F) << 27)
+            | (((instruction >> 21) & 0x1F) << 5)
+            | ((instruction >> 16) & 0x1F)
     }
 
     fn check_data_alignment(
@@ -5853,7 +5853,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2002);
-        assert_eq!(cpu.state.dsisr, 0x20C8_0000);
+        assert_eq!(cpu.state.dsisr, 0x0000_0864);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
