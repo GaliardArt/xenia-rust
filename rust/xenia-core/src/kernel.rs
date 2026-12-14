@@ -4193,6 +4193,7 @@ pub struct KernelRuntime {
     kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
     kpcr_by_processor: Arc<Mutex<HashMap<u8, GuestAddress>>>,
     pool_allocations: Arc<Mutex<HashMap<u32, KernelPoolAllocation>>>,
+    physical_allocations: Arc<Mutex<HashMap<(u32, u32), u32>>>,
     next_thread_id: Arc<AtomicU32>,
     vfs: GuestVfs,
 }
@@ -4329,6 +4330,7 @@ impl KernelRuntime {
             kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
             kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
             pool_allocations: Arc::new(Mutex::new(HashMap::new())),
+            physical_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
             vfs: GuestVfs::default(),
         };
@@ -4336,6 +4338,7 @@ impl KernelRuntime {
         runtime.register_default_event_shims()?;
         runtime.register_default_critical_section_shims()?;
         runtime.register_default_memory_shims()?;
+        runtime.register_default_physical_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
         runtime.register_default_file_shims()?;
@@ -4934,6 +4937,157 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("ExQueryPoolBlockSize".to_owned()),
             query_pool,
+        )?;
+        Ok(())
+    }
+
+    /// Provides CPU-visible allocations in an isolated guest physical
+    /// address window. GPU/MMIO aliases and cache-coherency are not modeled.
+    fn register_default_physical_memory_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let allocations = self.physical_allocations.clone();
+        let allocate: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 6 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let size = arguments[1] as u32;
+            let protect = arguments[2] as u32;
+            let min_range = arguments[3] as u32;
+            let max_range = arguments[4] as u32;
+            let requested_alignment = arguments[5] as u32;
+            // The initial heap accepts only unrestricted physical ranges.
+            // Unsupported requests fail without exposing host memory.
+            if size == 0
+                || size > 128 * 1024 * 1024
+                || protect & 0x6 == 0
+                || min_range != 0
+                || max_range != u32::MAX
+            {
+                return Ok(0);
+            }
+            // X_MEM_LARGE_PAGES is 64 KiB; X_MEM_16MB_PAGES is 16 MiB.
+            let page_size: u32 = if protect & 0x1000_0000 != 0 {
+                0x0100_0000
+            } else if protect & 0x2000_0000 != 0 {
+                0x10000
+            } else {
+                0x1000
+            };
+            let Some(adjusted_size) = size
+                .checked_add(page_size - 1)
+                .map(|value| value & !(page_size - 1))
+            else {
+                return Ok(0);
+            };
+            let alignment = requested_alignment.max(page_size);
+            if !alignment.is_power_of_two() || alignment > 0x0100_0000 {
+                return Ok(0);
+            }
+            let permissions = if protect & 4 != 0 {
+                MemoryPermissions::READ_WRITE
+            } else {
+                MemoryPermissions::READ_ONLY
+            };
+            let result = processes.with_address_space_mut(context.process_id, |space| {
+                space.map_first_fit(
+                    adjusted_size as usize,
+                    alignment,
+                    GuestAddress(0xA000_0000),
+                    0xB000_0000,
+                    permissions,
+                )
+            });
+            let Ok(Ok(address)) = result else {
+                return Ok(0);
+            };
+            allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .insert((context.process_id, address.0), protect);
+            Ok(address.0 as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmAllocatePhysicalMemoryEx".to_owned()),
+            allocate.clone(),
+        )?;
+        let simple_allocate: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 3 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            allocate(
+                context,
+                &[arguments[0], arguments[1], arguments[2], 0, u32::MAX as u64, 0],
+            )
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmAllocatePhysicalMemory".to_owned()),
+            simple_allocate,
+        )?;
+
+        let processes = self.processes.clone();
+        let allocations = self.physical_allocations.clone();
+        let free: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = arguments[1] as u32;
+            let mut guard = allocations.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            if guard.remove(&(context.process_id, address)).is_some() {
+                processes
+                    .unmap_memory(context.process_id, GuestAddress(address))
+                    .map_err(kernel_error_status)?;
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmFreePhysicalMemory".to_owned()),
+            free,
+        )?;
+
+        let processes = self.processes.clone();
+        let allocations = self.physical_allocations.clone();
+        let query_size: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if !allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .contains_key(&(context.process_id, address))
+            {
+                return Ok(0);
+            }
+            Ok(processes
+                .query_memory(context.process_id, GuestAddress(address))
+                .map(|region| region.size as u64)
+                .unwrap_or(0))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmQueryAllocationSize".to_owned()),
+            query_size,
+        )?;
+
+        let allocations = self.physical_allocations.clone();
+        let query_protect: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            Ok(allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&(context.process_id, address))
+                .copied()
+                .unwrap_or(0) as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmQueryAddressProtect".to_owned()),
+            query_protect,
         )?;
         Ok(())
     }
@@ -10016,6 +10170,65 @@ impl XenonExecutionLoop {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn physical_memory_allocates_64k_guest_region_and_can_release() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(5, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let resolve = |name: &str| {
+            runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap()
+                .syscall_id
+        };
+        let address = runtime
+            .exports
+            .dispatch_syscall_with_context(
+                context,
+                resolve("MmAllocatePhysicalMemoryEx"),
+                &[0, 0x10000, 0x2000_0404, 0, u32::MAX as u64, 0x10000],
+            )
+            .unwrap() as u32;
+        assert!((0xA000_0000..0xB000_0000).contains(&address));
+        assert_eq!(address & 0xFFFF, 0);
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(address), 0x1234_5678)
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                resolve("MmQueryAllocationSize"),
+                &[address as u64],
+            ),
+            Ok(0x10000)
+        );
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                resolve("MmQueryAddressProtect"),
+                &[address as u64],
+            ),
+            Ok(0x2000_0404)
+        );
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                resolve("MmFreePhysicalMemory"),
+                &[0, address as u64],
+            ),
+            Ok(0)
+        );
+        assert!(runtime
+            .processes
+            .read_memory(process_id, GuestAddress(address))
+            .is_err());
+    }
 
     #[test]
     fn xam_timezone_information_has_xbox_172_byte_layout() {
