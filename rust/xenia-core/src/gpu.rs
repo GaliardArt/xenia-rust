@@ -77,6 +77,10 @@ pub enum GpuCommandBlocker {
         header: u32,
         error: GpuDrawBackendError,
     },
+    WaitConditionNotMet {
+        read_index: u32,
+        header: u32,
+    },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -180,15 +184,33 @@ pub fn decode_gpu_draw_packet(
 /// physical store. The Rust guest memory interface stores big-endian words,
 /// so the final byte swap converts the Canary host-side store into the
 /// equivalent CPU-visible guest word.
-fn event_word_for_guest_memory(value: u32, endian: u32) -> u32 {
-    let gpu_word = match endian {
+fn xenos_gpu_swap32(value: u32, endian: u32) -> u32 {
+    match endian {
         0 => value,
         1 => ((value & 0x00FF_00FF) << 8) | ((value & 0xFF00_FF00) >> 8),
         2 => value.swap_bytes(),
         3 => value.rotate_left(16),
         _ => unreachable!("two-bit Xenos endian mode"),
-    };
-    gpu_word.swap_bytes()
+    }
+}
+
+fn event_word_for_guest_memory(value: u32, endian: u32) -> u32 {
+    xenos_gpu_swap32(value, endian).swap_bytes()
+}
+
+/// MatchValueAndRef from Canary: the comparison selector occupies the
+/// bottom three wait_info bits, with 7 meaning an unconditional match.
+fn gpu_wait_condition(value: u32, reference: u32, wait_info: u32) -> bool {
+    match wait_info & 7 {
+        1 => value < reference,
+        2 => value <= reference,
+        3 => value == reference,
+        4 => value != reference,
+        5 => value >= reference,
+        6 => value > reference,
+        7 => true,
+        _ => false,
+    }
 }
 
 /// A successful submission must represent a fully completed draw, including
@@ -614,6 +636,69 @@ impl GuestGpuState {
                     // Type-3 NOP explicitly has no effects.
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x3C,
+                    predicated: false,
+                } if arguments.len() == 5 => {
+                    // WAIT_REG_MEM is asynchronous in hardware. Never spin
+                    // the CPU or skip a failed condition: leave RPTR at the
+                    // wait packet until the next GPU scheduling opportunity.
+                    let wait_info = arguments[0];
+                    let location = arguments[1];
+                    let reference = arguments[2];
+                    let mask = arguments[3];
+                    let value = if wait_info & 0x10 != 0 {
+                        let physical = location & !3;
+                        if physical > 0x1FFF_FFFF {
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                            break;
+                        }
+                        match read_physical(physical) {
+                            Some(guest_word) => {
+                                // CPU memory accesses are big-endian,
+                                // while Canary's GPU reads host words and
+                                // then applies the Xenos endian mode.
+                                xenos_gpu_swap32(guest_word.swap_bytes(), location & 3)
+                            }
+                            None => {
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                                break;
+                            }
+                        }
+                    } else {
+                        let register_index = location as usize;
+                        if register_index >= (XENON_GPU_MMIO_SIZE / 4) as usize {
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::InvalidRegister(location));
+                            break;
+                        }
+                        // Canary calls MakeCoherent when reading this
+                        // register; do not pretend the cache is coherent.
+                        if register_index == 0x0A31 {
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::UnsupportedPacket {
+                                    read_index: index,
+                                    header,
+                                });
+                            break;
+                        }
+                        self.registers
+                            .lock()
+                            .expect("GPU registers poisoned")
+                            .get(register_index)
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    if !gpu_wait_condition(value & mask, reference, wait_info) {
+                        engine.progress.stalled = Some(GpuCommandBlocker::WaitConditionNotMet {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    }
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x58,
                     predicated: false,
                 } if arguments.len() == 3 && arguments[0] & 0x8000_0000 == 0 => {
@@ -790,6 +875,76 @@ mod tests {
         // Endian=kNone stores little-endian host bytes, represented as a
         // big-endian guest word by the memory callback.
         assert_eq!(*writes.borrow(), vec![(0x1000, 0x0100_0000)]);
+    }
+
+    #[test]
+    fn pm4_wait_reg_mem_stalls_until_register_condition_is_met() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let register = XENON_GPU_MMIO_BASE + 0x800 * 4;
+        gpu.write_mmio_bytes(register, &5_u32.to_be_bytes()).unwrap();
+        let ring = [0xC004_3C00, 3, 0x800, 6, u32::MAX, 0];
+        let blocked = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::WaitConditionNotMet {
+                read_index: 0,
+                header: ring[0],
+            })
+        );
+        gpu.write_mmio_bytes(register, &6_u32.to_be_bytes()).unwrap();
+        let completed = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(completed.read_index, 6);
+        assert_eq!(completed.packets_executed, 1);
+        assert_eq!(completed.stalled, None);
+    }
+
+    #[test]
+    fn pm4_wait_reg_mem_matches_guest_memory_endianness_without_fake_coherence() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        // Memory wait, equality comparison, 8-in-32 endian mode.
+        let ring = [0xC004_3C00, 0x13, 0x0001_0022, 0x1234_5678, u32::MAX, 0];
+        let completed = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| {
+                if physical == 0x0001_0020 {
+                    Some(0x1234_5678)
+                } else {
+                    ring.get((physical / 4) as usize).copied()
+                }
+            },
+            |_, _| true,
+        );
+        assert_eq!(completed.read_index, 6);
+        assert_eq!(completed.stalled, None);
+        assert_eq!(completed.packets_executed, 1);
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let coherence_wait = [0xC004_3C00, 3, 0x0A31, 0, u32::MAX, 0];
+        let blocked = gpu.execute_known_pm4_prefix(
+            coherence_wait.len() as u32,
+            |physical| coherence_wait.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::UnsupportedPacket {
+                read_index: 0,
+                header: coherence_wait[0],
+            })
+        );
     }
 
     #[test]
