@@ -6461,6 +6461,16 @@ mod tests {
         assert_eq!(cpu.state.gpr[3], 0x1234_5678);
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.hsrr1, 0x8765_4321);
+
+        let mut denied_cpu = PpcInterpreter::default();
+        denied_cpu.state.pc = 0x1000;
+        assert!(matches!(
+            denied_cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::PrivilegedInstruction
+            }))
+        ));
     }
 
     #[test]
@@ -6533,6 +6543,25 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.pc, 0x1004);
         assert_eq!(cpu.state.msr, PPC_MSR_HV | PPC_MSR_EE);
+    }
+
+    #[test]
+    fn hypervisor_decrementer_interrupt_enters_hypervisor_when_hv_is_clear() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.advance_hypervisor_decrementer(1);
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
+                next_pc: 0x1000,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.hsrr0, 0x1000);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
     }
 
     #[test]
