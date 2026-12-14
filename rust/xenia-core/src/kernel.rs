@@ -9370,9 +9370,7 @@ mod tests {
         assert_ne!(object, command);
         assert_ne!(command, image);
         assert!(u64::from(object) + X_OBJECT_TYPE_SIZE as u64 <= u64::from(command));
-        assert!(
-            u64::from(command) + EX_LOADED_COMMAND_LINE_SIZE as u64 <= u64::from(image)
-        );
+        assert!(u64::from(command) + EX_LOADED_COMMAND_LINE_SIZE as u64 <= u64::from(image));
         let header = runtime
             .processes
             .read_shared_kernel_bytes(GuestAddress(object), X_OBJECT_TYPE_SIZE)
@@ -9387,7 +9385,11 @@ mod tests {
             .unwrap();
         let cmd = runtime
             .processes
-            .read_guest_bytes(process_id, GuestAddress(command), EX_LOADED_COMMAND_LINE_SIZE)
+            .read_guest_bytes(
+                process_id,
+                GuestAddress(command),
+                EX_LOADED_COMMAND_LINE_SIZE,
+            )
             .unwrap();
         assert!(cmd.starts_with(b"\\\"homebrew_app_store.xex\\\"\\0"));
         let name = runtime
