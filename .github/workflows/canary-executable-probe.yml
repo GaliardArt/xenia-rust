@@ -4,13 +4,20 @@ on:
   push:
     branches: [rust-rewrite]
     paths:
+      - "rust/**"
       - "tools/probe_canary_executable.py"
+      - "tools/probe_canary_guest_fixture.py"
+      - "tools/generate_synthetic_xex.py"
       - ".github/workflows/canary-executable-probe.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
+
+concurrency:
+  group: canary-executable-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   execute-canary-binaries:
