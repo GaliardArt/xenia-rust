@@ -5151,6 +5151,7 @@ impl KernelRuntime {
             ("VdShutdownEngines", 0),
             ("VdGetGraphicsAsicID", 0x11),
             ("VdEnableDisableClockGating", 0),
+            ("VdSetSystemCommandBufferGpuIdentifierAddress", 0),
         ] {
             let call: ContextualKernelCall = Arc::new(move |_context, _arguments| Ok(result));
             self.exports.bind_contextual_export(
@@ -5160,6 +5161,42 @@ impl KernelRuntime {
                 call,
             )?;
         }
+
+        // Matches the Canary stub: a 0x94-byte system command header
+        // initialized with the sentinel identifier 0xBEEF0000 and a
+        // secondary identifier at p1. No graphics commands are executed.
+        let processes = self.processes.clone();
+        let system_command_buffer: ContextualKernelCall =
+            Arc::new(move |context, arguments| {
+                if arguments.len() < 2 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let first = arguments[0] as u32;
+                let second = arguments[1] as u32;
+                if first == 0 || second == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(first),
+                        &[0; 0x94],
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .write_memory(context.process_id, GuestAddress(first), 0xBEEF_0000)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .write_memory(context.process_id, GuestAddress(second), 0xBEEF_0001)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdGetSystemCommandBuffer".to_owned()),
+            system_command_buffer,
+        )?;
 
         let processes = self.processes.clone();
         let gpu = self.gpu.clone();
@@ -10462,6 +10499,52 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn video_system_command_buffer_stub_writes_canary_sentinel_layout() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(10, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x10000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdGetSystemCommandBuffer".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                export.syscall_id,
+                &[0x10000, 0x10200],
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x10000)),
+            Ok(0xBEEF_0000)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x10200)),
+            Ok(0xBEEF_0001)
+        );
+        let bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x10004), 0x90)
+            .unwrap();
+        assert!(bytes.iter().all(|value| *value == 0));
     }
 
     #[test]
