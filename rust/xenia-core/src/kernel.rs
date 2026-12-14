@@ -5634,10 +5634,7 @@ impl KernelRuntime {
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
                 processes
                     .with_address_space_mut(context.process_id, |space| {
-                        space.decommit_reserved(
-                            GuestAddress(adjusted_base),
-                            adjusted_size as usize,
-                        )
+                        space.decommit_reserved(GuestAddress(adjusted_base), adjusted_size as usize)
                     })
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
@@ -10310,17 +10307,23 @@ mod tests {
             Ok(0)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x20000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x20000)),
             Ok(0xDEAD_BEEF)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x23000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x23000)),
             Ok(0xAABB_CCDD)
         );
-        assert!(runtime
-            .processes
-            .read_memory(process_id, GuestAddress(0x21000))
-            .is_err());
+        assert!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x21000))
+                .is_err()
+        );
         runtime
             .processes
             .commit_reserved_memory(
@@ -10331,7 +10334,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x21000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x21000)),
             Ok(0)
         );
     }
