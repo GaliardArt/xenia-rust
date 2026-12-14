@@ -274,11 +274,11 @@ mod tests {
         // Two straight-line scalar clauses share a prior-scalar register.
         let cf = (2_u64 << 44) | 1 | (2 << 12);
         let mut scalar_code = pack(cf, 0).to_vec();
-        scalar_code.extend_from_slice(&[(4 << 8) | (15 << 20), 0, (1 << 16) | (1 << 31)]);
+        scalar_code.extend_from_slice(&[(4 << 8) | (15 << 20), 0, 1 | (1 << 29)]);
         scalar_code.extend_from_slice(&[
             (5 << 8) | (15 << 20) | (1 << 26),
             0,
-            (1 << 16) | (1 << 31),
+            1 | (1 << 29),
         ]);
         let mut plan = plan();
         plan.vertex_indices = vec![0];
@@ -295,7 +295,7 @@ mod tests {
         let cf = (2_u64 << 44) | 1 | (2 << 12);
         let mut code = pack(cf, 0).to_vec();
         // Scalar SETP_EQ writes p0=true for r1.w=0 and r4.
-        code.extend_from_slice(&[(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)]);
+        code.extend_from_slice(&[(4 << 8) | (15 << 20) | (27 << 26), 0, 1 | (1 << 29)]);
         // SETP_CLR clears p0 even without a scalar destination mask.
         code.extend_from_slice(&[(33_u32 << 26), 0, 0]);
         let mut p = plan();
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn mismatched_predicate_skips_scalar_without_side_effects() {
         // SETP_EQ on an initialized zero r1.w sets p0=true and ps=0.
-        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
+        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, 1 | (1 << 29)];
         // SETP_CLR would set p0=false, ps=MAX and fill r5 if executed.
         let conditional = [
             (5 << 8) | (15 << 20) | (33_u32 << 26),
@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn matching_predicate_executes_and_updates_p0_and_registers() {
-        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
+        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, 1 | (1 << 29)];
         let conditional = [
             (5 << 8) | (15 << 20) | (33_u32 << 26),
             (1 << 28) | (1 << 27), // require p0=true
@@ -360,7 +360,7 @@ mod tests {
         code.extend_from_slice(&[
             (5 << 8) | (15 << 20),
             (1 << 28) | (1 << 27),
-            (1 << 16) | (1 << 31),
+            1 | (1 << 29),
         ]);
         let mut resource_plan = plan();
         resource_plan.vertex_indices = vec![0];
