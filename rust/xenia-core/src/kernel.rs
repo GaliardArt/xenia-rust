@@ -3193,15 +3193,13 @@ fn terminate_guest_thread_for_runtime(
     }
     // Clear guest APC linkage before the scheduler drops its host queue. If a
     // guest write fails, restore every earlier record and leave the thread live.
-    let mut written = 0;
-    for (address, _, cleared) in &guest_apcs {
+    for (written, (address, _, cleared)) in guest_apcs.iter().enumerate() {
         if let Err(error) = processes.write_guest_bytes(process_id, *address, cleared) {
             for (rollback_address, rollback_bytes, _) in guest_apcs[..written].iter().rev() {
                 let _ = processes.write_guest_bytes(process_id, *rollback_address, rollback_bytes);
             }
-            return Err(error.into());
+            return Err(error);
         }
-        written += 1;
     }
     if let Err(error) =
         abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id)
