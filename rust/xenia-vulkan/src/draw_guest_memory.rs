@@ -6,9 +6,7 @@
 use std::cell::RefCell;
 
 use crate::draw_resources::DrawResourcePlan;
-use crate::guest_vertex_fetch::{
-    GuestVertexFetchError, fetch_float_vertex_from_guest,
-};
+use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
 use crate::shader::ShaderRegisterFile;
 use xenia_core::memory::{GuestAddress, GuestMemoryAccess};
 
@@ -27,7 +25,9 @@ pub struct PhysicalGuestReader<'a> {
 
 impl<'a> PhysicalGuestReader<'a> {
     pub fn new(callback: &'a mut dyn FnMut(u32) -> Option<u32>) -> Self {
-        Self { read_word: RefCell::new(callback) }
+        Self {
+            read_word: RefCell::new(callback),
+        }
     }
 }
 
@@ -39,8 +39,8 @@ impl GuestMemoryAccess for PhysicalGuestReader<'_> {
             return Err(PhysicalReadError::OutOfAperture(address.0));
         }
         let aligned = address.0 & !3;
-        let word = (self.read_word.borrow_mut())(aligned)
-            .ok_or(PhysicalReadError::Unmapped(aligned))?;
+        let word =
+            (self.read_word.borrow_mut())(aligned).ok_or(PhysicalReadError::Unmapped(aligned))?;
         Ok(word.to_be_bytes()[(address.0 & 3) as usize])
     }
 
@@ -183,9 +183,9 @@ mod tests {
         let mut read = |_addr: u32| None;
         assert_eq!(
             sample_draw_vertex_resources(&plan(&[0]), &mut read),
-            Err(DrawResourceReadError::Fetch(GuestVertexFetchError::GuestMemory(
-                PhysicalReadError::Unmapped(0x1000),
-            )))
+            Err(DrawResourceReadError::Fetch(
+                GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1000),)
+            ))
         );
     }
 
