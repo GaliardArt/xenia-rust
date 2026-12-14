@@ -4949,9 +4949,7 @@ impl KernelRuntime {
     fn register_default_xam_shims(&self) -> Result<(), KernelError> {
         let processes = self.processes.clone();
         let timezone: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let pointer = guest_ppc_pointer(
-                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?,
-            )?;
+            let pointer = guest_ppc_pointer(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)?)?;
             if pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -9986,6 +9984,113 @@ impl XenonExecutionLoop {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn xam_timezone_information_has_xbox_172_byte_layout() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x4000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Name("GetTimeZoneInformation".to_owned()),
+            )
+            .unwrap();
+        assert!(export.implemented);
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                export.syscall_id,
+                &[0x4000],
+            ),
+            Ok(0)
+        );
+        let bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x4000), 172)
+            .unwrap();
+        assert_eq!(&bytes[..4], &[0, 0, 0, 0]); // bias UTC
+        assert_eq!(&bytes[4..12], &[0, 85, 0, 84, 0, 67, 0, 0]);
+        assert_eq!(&bytes[88..96], &[0, 85, 0, 84, 0, 67, 0, 0]);
+        assert!(bytes[68..88].iter().all(|value| *value == 0));
+        assert!(bytes[152..172].iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn nt_create_file_dispatches_xsdk_ansi_object_attributes() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let name = b"game:\\xsdk.log";
+        let mut attributes = [0_u8; 12];
+        attributes[0..4].copy_from_slice(&0xFFFF_FFFDu32.to_be_bytes());
+        attributes[4..8].copy_from_slice(&0x2120u32.to_be_bytes());
+        let mut ansi = [0_u8; 8];
+        ansi[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        ansi[2..4].copy_from_slice(&((name.len() + 1) as u16).to_be_bytes());
+        ansi[4..8].copy_from_slice(&0x2200u32.to_be_bytes());
+        for (address, bytes) in [
+            (0x2100, attributes.as_slice()),
+            (0x2120, ansi.as_slice()),
+            (0x2200, name.as_slice()),
+        ] {
+            runtime
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap();
+        }
+        let descriptor = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtCreateFile".to_owned()),
+            )
+            .unwrap();
+        assert!(descriptor.implemented);
+        let invoke = |disposition: u64| {
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                descriptor.syscall_id,
+                &[0x2150, 0x4010_0000, 0x2100, 0x2140, 0, 0x80, 3, disposition],
+            )
+        };
+        assert_eq!(invoke(1), Err(0xC000_0034u32 as i32)); // absent file
+        assert_eq!(invoke(5), Ok(0)); // FILE_OVERWRITE_IF
+        let handle = runtime
+            .processes
+            .read_memory(process_id, GuestAddress(0x2150))
+            .unwrap();
+        assert!(handle & 0xFF00_0000 == 0xF100_0000);
+        let status = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2140), 8)
+            .unwrap();
+        assert_eq!(status, [0, 0, 0, 0, 0, 0, 0, 2]); // FILE_CREATED
+        assert_eq!(runtime.vfs.close(process_id, handle), Ok(()));
+    }
 
     #[test]
     fn xboxkrnl_real_variable_exports_are_backed_and_disjoint() {
