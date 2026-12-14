@@ -231,7 +231,6 @@ pub const PPC_SYSTEM_CALL_VECTOR: u32 = 0xC00;
 pub const PPC_TRACE_VECTOR: u32 = 0xD00;
 pub const PPC_PERFORMANCE_MONITOR_VECTOR: u32 = 0xF00;
 pub const PPC_VPU_UNAVAILABLE_VECTOR: u32 = 0xF20;
-pub const PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR: u32 = 0x1300;
 pub const PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT: u16 = 1010;
 pub const PPC_MAINTENANCE_VECTOR: u32 = 0x1600;
 pub const PPC_VPU_ASSIST_VECTOR: u32 = 0x1700;
@@ -324,6 +323,8 @@ pub enum PpcError {
     PendingException(PpcException),
     /// A machine-check input arrived while MSR[ME] was clear (checkstop).
     MachineCheckCheckstop,
+    /// The debugger's IABR matched the next instruction address.
+    InstructionAddressBreakpoint { instruction_pc: u32 },
 }
 
 impl From<MemoryError> for PpcError {
@@ -397,9 +398,6 @@ pub enum PpcException {
         instruction_pc: u32,
     },
     InstructionSegment {
-        instruction_pc: u32,
-    },
-    InstructionAddressBreakpoint {
         instruction_pc: u32,
     },
     /// A scalar memory operand violated its architectural alignment.
@@ -691,12 +689,6 @@ impl PpcInterpreter {
                 false,
                 false,
                 PPC_INSTRUCTION_SEGMENT_VECTOR,
-            ),
-            PpcException::InstructionAddressBreakpoint { instruction_pc } => (
-                instruction_pc as u64,
-                false,
-                false,
-                PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR,
             ),
             PpcException::Alignment {
                 instruction_pc,
@@ -1932,7 +1924,6 @@ impl PpcInterpreter {
             exception @ (PpcException::InstructionStorage { .. }
             | PpcException::DataSegment { .. }
             | PpcException::InstructionSegment { .. }
-            | PpcException::InstructionAddressBreakpoint { .. }
             | PpcException::Alignment { .. }
             | PpcException::Program { .. }
             | PpcException::FloatingPointUnavailable { .. }
@@ -1954,9 +1945,7 @@ impl PpcInterpreter {
         }
         let pc = self.state.pc;
         if self.instruction_address_breakpoint == Some(pc) {
-            let exception = PpcException::InstructionAddressBreakpoint { instruction_pc: pc };
-            self.pending_exception = Some(exception);
-            return Err(PpcError::PendingException(exception));
+            return Err(PpcError::InstructionAddressBreakpoint { instruction_pc: pc });
         }
         let instruction = match memory.fetch_u32_be(GuestAddress(pc)) {
             Ok(instruction) => instruction,
