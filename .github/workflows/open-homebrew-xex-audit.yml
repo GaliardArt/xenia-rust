@@ -76,6 +76,7 @@ jobs:
           fi
           "$exe" probe-title upstream-homebrew.xex --diagnostic-skip-xsdk-sbrk-log --diagnostic-trace-xsdk-reentry > homebrew-xsdk-bypass.log 2>&1
           grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|architectural exception|blocked by unimplemented guest export|total virtual allocation calls|xsdk reentry|syscall LEV2|distinct syscall result|preceding pc)' homebrew-xsdk-bypass.log | tail -100 || true
+          grep 'probe-title: xsdk TLS key instruction' homebrew-xsdk-bypass.log | head -25 || true
           grep 'probe-title: xsdk TLS' homebrew-xsdk-bypass.log | head -100 || true
           grep -q 'probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call' homebrew-xsdk-bypass.log
           grep -q 'probe-title: bounded continuation;' homebrew-xsdk-bypass.log
