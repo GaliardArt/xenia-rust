@@ -137,7 +137,7 @@ mod tests {
         if zero_fill {
             w0 |= 1 << 14;
         }
-        let w2 = (1 << 31) | (1 << 30) | (1 << 16) | (1 << 8);
+        let w2 = (1 << 31) | (1 << 30) | (1 << 29) | (1 << 16) | (1 << 8) | 1;
         decode_alu_operands([w0, 0, w2])
     }
 
@@ -171,7 +171,7 @@ mod tests {
         let mut exports = VertexExportFile::default();
         let mut alu = export_alu(0b0101, true);
         alu.scalar_mask = 0b1010;
-        alu.scalar_opcode = 0; // ADDs: src1.w + src1.x -> 7
+        alu.scalar_opcode = 0; // ADDs: src3.w + src3.x -> 7
         evaluate_vector_export(&registers, &mut exports, &alu).unwrap();
         assert_eq!(exports.slots[2], Some([4.0, 7.0, 8.0, 7.0]));
 
