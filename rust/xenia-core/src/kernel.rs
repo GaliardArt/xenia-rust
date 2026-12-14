@@ -5,7 +5,9 @@
 //! cadence, import resolution and hardware exception entry/return.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
-use crate::cpu::{PpcError, PpcException, PpcInterpreter, PpcMemoryAccess, PpcState};
+use crate::cpu::{
+    PPC_MSR_FP, PPC_MSR_VP, PpcError, PpcException, PpcInterpreter, PpcMemoryAccess, PpcState,
+};
 use crate::kernel_abi::{
     GUEST_KTHREAD_SIZE, GUEST_KWAIT_BLOCK_SIZE, GuestApc, GuestDispatcherHeader, GuestDpc,
     GuestKMutant, GuestKSemaphore, GuestKThread, GuestKThreadState, GuestKTimer, GuestKWaitBlock,
@@ -1031,9 +1033,14 @@ impl GuestThread {
         let mut gpr = [0; 32];
         gpr[1] = stack_top as u64;
         gpr[3] = start_context as u64;
+        // Xbox 360 title threads enter user code with floating-point and
+        // vector execution available. PpcState::default() represents a reset
+        // architectural state (MSR=0), not a ready-to-run title thread.
+        // Leaving FP disabled faults on newlib's first 'stfd' save.
         let context = PpcState {
             pc: start_address,
             gpr,
+            msr: PPC_MSR_FP | PPC_MSR_VP,
             ..PpcState::default()
         };
         Ok(Self {
@@ -13678,6 +13685,25 @@ mod tests {
         context.gpr[3] = 0xA000;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 913, cancel.syscall_id);
         assert_eq!(context.gpr[3], 0);
+    }
+
+    #[test]
+    fn guest_title_thread_enables_fpu_and_vmx_without_changing_cpu_reset_state() {
+        let thread =
+            GuestThread::new(935, 0x10000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        assert_eq!(
+            thread.context.msr & (PPC_MSR_FP | PPC_MSR_VP),
+            PPC_MSR_FP | PPC_MSR_VP
+        );
+        assert_eq!(PpcState::default().msr, 0);
+        let scheduler = GuestScheduler::new();
+        scheduler.register_thread(thread).unwrap();
+        let mut interpreter = PpcInterpreter::default();
+        scheduler.load_interpreter_state(935, &mut interpreter).unwrap();
+        assert_eq!(
+            interpreter.state.msr & (PPC_MSR_FP | PPC_MSR_VP),
+            PPC_MSR_FP | PPC_MSR_VP
+        );
     }
 
     #[test]
