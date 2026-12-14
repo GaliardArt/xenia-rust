@@ -5799,9 +5799,10 @@ mod tests {
     }
 
     #[test]
-    fn misaligned_word_load_enters_alignment_vector_with_dar() {
+    fn misaligned_lmw_enters_alignment_vector_with_dar_and_dsisr() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
-        put_instruction(&mut memory, 0x1000, (32 << 26) | (3 << 21) | (4 << 16) | 1);
+        // lmw r3,1(r4)
+        put_instruction(&mut memory, 0x1000, (46 << 26) | (3 << 21) | (4 << 16) | 1);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
@@ -5815,25 +5816,18 @@ mod tests {
                 ..
             }))
         ));
-        assert!(matches!(
-            cpu.enter_pending_exception(),
-            Some(PpcException::Alignment {
-                instruction_pc: 0x1000,
-                effective_address: 0x2001,
-                access: PpcMemoryAccess::Read,
-                ..
-            })
-        ));
+        cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
         assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0x0000_0064);
+        assert_eq!(cpu.state.dsisr, 0x0000_1C64);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
     #[test]
-    fn misaligned_word_store_enters_alignment_vector_with_store_syndrome() {
+    fn misaligned_stmw_enters_alignment_vector_with_dsisr() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
-        put_instruction(&mut memory, 0x1000, (36 << 26) | (3 << 21) | (4 << 16) | 2);
+        // stmw r3,2(r4)
+        put_instruction(&mut memory, 0x1000, (47 << 26) | (3 << 21) | (4 << 16) | 2);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
@@ -5848,15 +5842,15 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2002);
-        assert_eq!(cpu.state.dsisr, 0x0000_0864);
+        assert_eq!(cpu.state.dsisr, 0x0000_5C64);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
     #[test]
-    fn indexed_alignment_exception_encodes_dsisr_register_fields() {
+    fn misaligned_lwarx_enters_alignment_vector_with_indexed_dsisr() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
-        // lwzx r3,r4,r5
-        let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (23 << 1);
+        // lwarx r3,r4,r5
+        let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (20 << 1);
         put_instruction(&mut memory, 0x1000, instruction);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
@@ -5873,9 +5867,82 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0x0001_8064);
+        assert_eq!(cpu.state.dsisr, 0x0000_0064);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
+
+    #[test]
+    fn misaligned_stwcx_enters_alignment_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // stwcx. r3,r4,r5
+        let instruction =
+            (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (150 << 1) | 1;
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+        cpu.state.gpr[5] = 1;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x2001,
+                access: PpcMemoryAccess::Write,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.dsisr, 0x0001_0864);
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
+    fn misaligned_ldarx_enters_doubleword_alignment_exception() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // ldarx r3,r4,r5
+        let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (84 << 1);
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+        cpu.state.gpr[5] = 4;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x2004,
+                access: PpcMemoryAccess::Read,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.dsisr, 0x0000_0464);
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
+    fn unaligned_scalar_word_load_and_store_do_not_raise_alignment_exception() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        put_instruction(&mut memory, 0x1000, (32 << 26) | (3 << 21) | (4 << 16) | 1);
+        put_instruction(&mut memory, 0x1004, (36 << 26) | (3 << 21) | (4 << 16) | 1);
+        memory
+            .write_u32_be(GuestAddress(0x2001), 0x1234_5678)
+            .unwrap();
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[3], 0x1234_5678);
+        cpu.state.gpr[3] = 0xCAFE_BABE;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_u32_be(GuestAddress(0x2001)).unwrap(),
+            0xCAFE_BABE
+        );
+        assert_eq!(cpu.state.pc, 0x1008);
+    }
+
 
     #[test]
     fn twi_trap_enters_program_vector_with_trap_syndrome() {
