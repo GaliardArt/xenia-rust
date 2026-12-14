@@ -16,6 +16,7 @@ use xenia_core::gpu::{GpuDrawCommand, XENON_GPU_REGISTER_COUNT};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundVertexFetch {
     pub instruction_address: usize,
+    pub instruction: [u32; 3],
     pub header: VertexFetchHeader,
     pub constant: GuestVertexFetchConstant,
 }
@@ -80,6 +81,7 @@ pub fn prepare_draw_resources(
                 .map_err(DrawPreparationError::FetchConstant)?;
                 vertex_fetches.push(BoundVertexFetch {
                     instruction_address: clause.address,
+                    instruction: clause.words,
                     header,
                     constant,
                 });
