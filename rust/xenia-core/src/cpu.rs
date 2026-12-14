@@ -5858,6 +5858,31 @@ mod tests {
     }
 
     #[test]
+    fn indexed_alignment_exception_encodes_dsisr_register_fields() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // lwzx r3,r4,r5
+        let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (23 << 1);
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+        cpu.state.gpr[5] = 1;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x2001,
+                access: PpcMemoryAccess::Read,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.dar, 0x2001);
+        assert_eq!(cpu.state.dsisr, 0x0001_8064);
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
     fn twi_trap_enters_program_vector_with_trap_syndrome() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         let instruction = (3 << 26) | (0x10 << 21) | (3 << 16) | 4;
