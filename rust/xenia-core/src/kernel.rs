@@ -16365,7 +16365,6 @@ mod guest_apc_dpc_export_tests {
         }
     }
 
-
     #[test]
     fn process_termination_runs_rundown_and_waits_for_active_callbacks() {
         let kernel = KernelRuntime::new().unwrap();
