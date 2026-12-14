@@ -1,0 +1,79 @@
+name: Canary source differential
+
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - "rust/**"
+      - "tools/canary_reference_diff.py"
+      - ".github/workflows/canary-differential.yml"
+  pull_request:
+    branches: [rust-rewrite]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare-source-contracts:
+    name: Canary source contracts / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout Rust rewrite
+        uses: actions/checkout@v4
+
+      - name: Checkout original Canary reference without importing C++ into Rust branch
+        uses: actions/checkout@v4
+        with:
+          ref: canary_experimental
+          path: canary-reference
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            src/xenia/kernel/xthread.h
+            src/xenia/kernel/xthread.cc
+            src/xenia/kernel/xevent.cc
+            src/xenia/kernel/xtimer.cc
+            src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+            src/xenia/base/clock.cc
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Capture Rust kernel observations
+        shell: bash
+        run: cargo run --locked --quiet -p xenia-core --example canary_observations > canary_rust_trace.txt
+
+      - name: Compare source-backed contracts
+        shell: bash
+        run: |
+          python tools/canary_reference_diff.py \
+            --reference canary-reference \
+            --trace canary_rust_trace.txt \
+            --report differential_report.json
+
+      - name: Record reference revision
+        shell: bash
+        run: |
+          git -C canary-reference rev-parse HEAD > canary_reference_revision.txt
+          git rev-parse HEAD > rust_revision.txt
+
+      - name: Publish observations, classified divergence report and revisions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-source-differential-${{ runner.os }}
+          path: |
+            canary_rust_trace.txt
+            differential_report.json
+            canary_reference_revision.txt
+            rust_revision.txt
+          if-no-files-found: warn
