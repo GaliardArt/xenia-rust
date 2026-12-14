@@ -9038,6 +9038,13 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
+    pub fn clear_external_interrupt(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .clear_external_interrupt();
+        Ok(())
+    }
+
     pub fn request_system_reset(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
         self.interpreter_mut(hardware_thread)
             .ok_or(KernelError::InvalidParameter)?
