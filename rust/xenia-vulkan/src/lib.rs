@@ -15,6 +15,7 @@ pub mod alu_pipeline;
 pub mod draw_guest_memory;
 pub mod draw_resources;
 pub mod guest_vertex_fetch;
+pub mod pixel_alu;
 pub mod scalar_alu;
 pub mod shader;
 pub mod shader_addressing;
