@@ -796,6 +796,39 @@ impl PpcInterpreter {
         addressing_syndrome | (((instruction >> 21) & 0x1F) << 5) | ((instruction >> 16) & 0x1F)
     }
 
+    fn check_fp_single_load_alignment(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+    ) -> Result<(), PpcError> {
+        if effective_address & 3 != 0 && (effective_address & 0x1F) + 4 > 32 {
+            self.check_data_alignment(
+                instruction_pc,
+                effective_address,
+                4,
+                PpcMemoryAccess::Read,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_fp_store_alignment(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+        width: u32,
+    ) -> Result<(), PpcError> {
+        if effective_address & 3 != 0 && (effective_address & 0xFFF) + width > 0x1000 {
+            self.check_data_alignment(
+                instruction_pc,
+                effective_address,
+                4,
+                PpcMemoryAccess::Write,
+            )?;
+        }
+        Ok(())
+    }
+
     fn check_data_alignment(
         &mut self,
         instruction_pc: u32,
@@ -2079,6 +2112,22 @@ impl PpcInterpreter {
                 let left = self.state.gpr[ra];
                 let right = self.state.gpr[rb];
                 match extended_opcode {
+                    20 | 84 | 150 | 214 => {
+                        // Xenon inherits the 970 reservation alignment rules:
+                        // lwarx/stwcx. require word alignment; ldarx/stdcx.
+                        // require doubleword alignment.
+                        let effective_address = (if ra == 0 { 0 } else { left as u32 })
+                            .wrapping_add(right as u32);
+                        let (alignment, access) = match extended_opcode {
+                            20 => (4, PpcMemoryAccess::Read),
+                            84 => (8, PpcMemoryAccess::Read),
+                            150 => (4, PpcMemoryAccess::Write),
+                            214 => (8, PpcMemoryAccess::Write),
+                            _ => unreachable!(),
+                        };
+                        self.check_data_alignment(pc, effective_address, alignment, access)?;
+                        return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                    }
                     4 => {
                         let to = ((instruction >> 21) & 0x1F) as u8;
                         if Self::trap_condition(to, left, right, false) {
@@ -2460,6 +2509,9 @@ impl PpcInterpreter {
                             self.state.gpr[ra] as u32
                         };
                         let address = base.wrapping_add(self.state.gpr[rb] as u32);
+                        if matches!(extended_opcode, 535 | 567) {
+                            self.check_fp_single_load_alignment(pc, address)?;
+                        }
                         let value = if extended_opcode == 535 || extended_opcode == 567 {
                             Self::extend_single_preserving_nan(f32::from_bits(
                                 memory
@@ -2493,6 +2545,11 @@ impl PpcInterpreter {
                             self.state.gpr[ra] as u32
                         };
                         let address = base.wrapping_add(self.state.gpr[rb] as u32);
+                        self.check_fp_store_alignment(
+                            pc,
+                            address,
+                            if matches!(extended_opcode, 663 | 695) { 4 } else { 8 },
+                        )?;
                         if extended_opcode == 663 || extended_opcode == 695 {
                             memory
                                 .write_u32_be(
@@ -4859,6 +4916,9 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 })
                 .wrapping_add(immediate as u32);
+                if matches!(opcode, 48 | 49) {
+                    self.check_fp_single_load_alignment(pc, address)?;
+                }
                 let value = match opcode {
                     48 | 49 => Self::extend_single_preserving_nan(f32::from_bits(
                         memory
@@ -4892,6 +4952,11 @@ impl PpcInterpreter {
                 })
                 .wrapping_add(immediate as u32);
                 let bits = self.state.fpr[rt_rs].to_bits();
+                self.check_fp_store_alignment(
+                    pc,
+                    address,
+                    if matches!(opcode, 52 | 53) { 4 } else { 8 },
+                )?;
                 if matches!(opcode, 52 | 53) {
                     memory
                         .write_u32_be(
@@ -4920,6 +4985,7 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(immediate as u32);
+                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Read)?;
                 let mut loaded = [0_u64; 32];
                 for (register, value) in loaded.iter_mut().enumerate().skip(rt_rs) {
                     let offset = ((register - rt_rs) as u32).wrapping_mul(4);
@@ -4937,6 +5003,7 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(immediate as u32);
+                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Write)?;
                 for (register, value) in self.state.gpr.iter().enumerate().skip(rt_rs) {
                     let offset = ((register - rt_rs) as u32).wrapping_mul(4);
                     memory
