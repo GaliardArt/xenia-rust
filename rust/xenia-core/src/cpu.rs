@@ -241,10 +241,8 @@ pub const PPC_VECTOR_ASSIST_VECTOR: u32 = PPC_VPU_ASSIST_VECTOR;
 pub const PPC_MSR_EE: u64 = 1 << 48;
 pub const PPC_MSR_PR: u64 = 1 << 49;
 pub const PPC_MSR_ME: u64 = 1 << 51;
-pub const PPC_MSR_FE0: u64 = 1 << 52;
 pub const PPC_MSR_SE: u64 = 1 << 53;
 pub const PPC_MSR_BE: u64 = 1 << 54;
-pub const PPC_MSR_FE1: u64 = 1 << 55;
 pub const PPC_MSR_HV: u64 = 1 << 60;
 pub const PPC_MSR_SF: u64 = 1 << 63;
 pub const PPC_MSR_VP: u64 = 1 << 25;
@@ -389,8 +387,15 @@ pub enum PpcException {
         effective_address: u32,
         access: PpcMemoryAccess,
     },
+    DataSegment {
+        instruction_pc: u32,
+        effective_address: u32,
+    },
     /// Instruction fetch failed for the current guest PC.
     InstructionStorage {
+        instruction_pc: u32,
+    },
+    InstructionSegment {
         instruction_pc: u32,
     },
     /// A scalar memory operand violated its architectural alignment.
@@ -419,14 +424,20 @@ pub enum PpcException {
     DecrementerInterrupt {
         next_pc: u32,
     },
+    HypervisorDecrementer {
+        next_pc: u32,
+    },
     Trace {
         next_pc: u32,
     },
     PerformanceMonitor {
         next_pc: u32,
     },
-    FloatingPointAssist {
-        instruction_pc: u32,
+    Maintenance {
+        next_pc: u32,
+    },
+    Thermal {
+        next_pc: u32,
     },
     AltivecUnavailable {
         instruction_pc: u32,
@@ -453,12 +464,15 @@ pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
     decrementer: u32,
+    hypervisor_decrementer: u32,
     system_reset_pending: bool,
     machine_check_pending: bool,
     external_interrupt_pending: bool,
     decrementer_interrupt_pending: bool,
     trace_pending: bool,
     performance_monitor_pending: bool,
+    maintenance_pending: bool,
+    thermal_pending: bool,
     last_step_was_branch: bool,
     last_step_was_rfid: bool,
 }
@@ -492,13 +506,38 @@ impl PpcInterpreter {
         self.performance_monitor_pending = true;
     }
 
+    pub fn request_maintenance_interrupt(&mut self) {
+        self.maintenance_pending = true;
+    }
+
+    pub fn request_thermal_interrupt(&mut self) {
+        self.thermal_pending = true;
+    }
+
+    pub fn clear_thermal_interrupt(&mut self) {
+        self.thermal_pending = false;
+    }
+
     /// Requests a trace exception at the next instruction boundary.
     pub fn request_trace_exception(&mut self) {
         self.trace_pending = true;
     }
 
-    pub fn raise_floating_point_assist(&mut self, instruction_pc: u32) -> PpcException {
-        let exception = PpcException::FloatingPointAssist { instruction_pc };
+    pub fn raise_data_segment_exception(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+    ) -> PpcException {
+        let exception = PpcException::DataSegment {
+            instruction_pc,
+            effective_address,
+        };
+        self.pending_exception = Some(exception);
+        exception
+    }
+
+    pub fn raise_instruction_segment_exception(&mut self, instruction_pc: u32) -> PpcException {
+        let exception = PpcException::InstructionSegment { instruction_pc };
         self.pending_exception = Some(exception);
         exception
     }
