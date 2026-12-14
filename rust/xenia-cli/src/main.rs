@@ -4,8 +4,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
-    load_xex2_image, parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
+    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image,
+    parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
 };
 
 fn main() {
@@ -107,8 +107,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
             let bytes = fs::read(&path)?;
-            let runtime = KernelRuntime::new()
-                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            let runtime =
+                KernelRuntime::new().map_err(|error| io::Error::other(format!("{error:?}")))?;
             let boot = runtime
                 .load_xex_process_from_bytes(0xCAFE, &bytes)
                 .map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -118,9 +118,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| io::Error::other("missing guest process after bootstrap"))?;
             let mut interpreter = PpcInterpreter::default();
             let result = runtime
-                .run_guest_quantum(0, &mut interpreter, 2, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 2, |_, _| Err(STATUS_NOT_SUPPORTED))
                 .map_err(|error| io::Error::other(format!("{error:?}")))?
                 .ok_or_else(|| io::Error::other("guest thread was not scheduled"))?;
             if result.0 != boot.main_thread_id || result.1 != 2 {
