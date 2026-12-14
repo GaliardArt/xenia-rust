@@ -70,8 +70,8 @@ jobs:
       - name: Execute PPC guest fixture through Rust kernel
         shell: bash
         run: |
-          cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_guest_trace.json
-          python -c 'import json; x=json.load(open("rust_guest_trace.json")); assert x["schema"] == "xenia.kernel.trace.v1"; assert x["events"][1]["state"]["gpr3"] == 42; assert x["events"][1]["state"]["executed"] == 2'
+          XENIA_RUST_REVISION="$(git rev-parse HEAD)" cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_guest_trace.json
+          python -c 'import json; x=json.load(open("rust_guest_trace.json")); assert x["schema"] == "xenia.kernel.trace.v1"; assert len(x["revision"]) == 40; assert x["events"][1]["state"]["gpr3"] == 42; assert x["events"][1]["state"]["executed"] == 2; assert x["events"][1]["state"]["pc"] == x["events"][0]["state"]["entry_point"] + 8'
 
       - name: Provide a virtual display for Canary on Linux
         if: runner.os == 'Linux'
