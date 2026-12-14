@@ -201,6 +201,46 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "probe-title: first guest instruction completed; pc=0x{:08X}, gpr3=0x{:016X}",
                 interpreter.state.pc, interpreter.state.gpr[3]
             );
+            // This intentionally remains a bounded diagnostic, not an app
+            // event loop or a claim that the title reached its main menu.
+            let mut quanta_completed = 1_usize;
+            let mut stop_reason = "instruction_limit";
+            for _ in 1..128 {
+                if matches!(
+                    interpreter.state.pc,
+                    0x100 | 0x200 | 0x300 | 0x400 | 0x500 | 0x600 | 0x700 | 0x800 | 0x900
+                        | 0xA00 | 0xB00 | 0xC00 | 0xD00 | 0xE00 | 0xF00 | 0x1000 | 0x1100
+                        | 0x1200 | 0x1300 | 0x1400 | 0x1500 | 0x1600
+                ) {
+                    stop_reason = "architectural_exception";
+                    break;
+                }
+                match runtime.run_guest_quantum(
+                    0,
+                    &mut interpreter,
+                    1,
+                    |_, _| Err(STATUS_NOT_SUPPORTED),
+                ) {
+                    Ok(Some((thread_id, executed)))
+                        if thread_id == boot.main_thread_id && executed == 1 =>
+                    {
+                        quanta_completed += 1;
+                    }
+                    Ok(_) => {
+                        stop_reason = "guest_thread_not_runnable";
+                        break;
+                    }
+                    Err(error) => {
+                        println!("probe-title: continuation error: {error:?}");
+                        stop_reason = "guest_execution_error";
+                        break;
+                    }
+                }
+            }
+            println!(
+                "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, reason={}",
+                quanta_completed, interpreter.state.pc, stop_reason
+            );
             println!("probe-title: diagnostic only; title boot was not demonstrated");
             Ok(())
         }
