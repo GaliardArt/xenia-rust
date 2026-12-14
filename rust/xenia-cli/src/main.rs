@@ -733,10 +733,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
                 let progress = gpu.command_progress();
                 println!(
-                    "probe-title: gpu command read_index={} executed_packets={} me_init_words={} stalled={:?}",
+                    "probe-title: gpu command read_index={} executed_packets={} me_init_words={} vertex_shader_dwords={} pixel_shader_dwords={} stalled={:?}",
                     progress.read_index,
                     progress.packets_executed,
                     progress.micro_engine_words,
+                    progress.vertex_shader_dwords,
+                    progress.pixel_shader_dwords,
                     progress.stalled,
                 );
                 if let Some(write_index) = write_pointer {
