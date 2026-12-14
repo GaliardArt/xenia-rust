@@ -715,10 +715,7 @@ mod tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
-        assert_eq!(
-            space.read_u32_be(GuestAddress(0x20000)),
-            Ok(0xCAFE_BABE)
-        );
+        assert_eq!(space.read_u32_be(GuestAddress(0x20000)), Ok(0xCAFE_BABE));
         assert_eq!(space.is_committed(GuestAddress(0x30000)), Ok(true));
         assert_eq!(space.is_committed(GuestAddress(0x40000)), Ok(false));
         space.release_reservation(base).unwrap();
