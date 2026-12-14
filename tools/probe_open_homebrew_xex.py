@@ -51,6 +51,11 @@ def audit(archive, cli, output, title):
         timeout=60,
     )
     guest_log = (guest.stdout + "\n" + guest.stderr)[-10000:]
+    continuation = None
+    for line in guest.stdout.splitlines():
+        if line.startswith("probe-title: bounded continuation; "):
+            continuation = line.partition("; ")[2]
+            break
     report = {
         "schema": "xenia.homebrew_compatibility_probe.v1",
         "release": RELEASE,
@@ -64,6 +69,7 @@ def audit(archive, cli, output, title):
             and guest.returncode == 0
         ),
         "runtime_probe_exit_code": guest.returncode,
+        "bounded_guest_continuation": continuation,
         "runtime_probe_log": guest_log,
         "inspection": profile,
         "boot_executed": False,
