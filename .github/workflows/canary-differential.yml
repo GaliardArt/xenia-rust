@@ -39,6 +39,9 @@ jobs:
             src/xenia/kernel/xtimer.cc
             src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
             src/xenia/base/clock.cc
+            src/xenia/kernel/util/xex2_info.h
+            src/xenia/cpu/xex_module.cc
+            src/xenia/kernel/user_module.cc
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -64,6 +67,24 @@ jobs:
             --trace canary_rust_trace.txt \
             --report differential_report.json
 
+      - name: Generate diagnostic XEX and capture actual Rust loader execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/generate_synthetic_xex.py --output synthetic-ppc.xex --manifest synthetic-ppc-manifest.json
+          XENIA_RUST_REVISION="$(git rev-parse HEAD)" cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_xex_loader_trace.json
+
+      - name: Audit fixture against Canary XEX loader C++ source contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/verify_canary_xex_loader_contract.py \
+            --reference canary-reference \
+            --fixture synthetic-ppc.xex \
+            --manifest synthetic-ppc-manifest.json \
+            --rust-trace rust_xex_loader_trace.json \
+            --report canary_xex_loader_contract.json
+
       - name: Record reference revision
         shell: bash
         run: |
@@ -78,6 +99,9 @@ jobs:
           path: |
             canary_rust_trace.txt
             differential_report.json
+            canary_xex_loader_contract.json
+            synthetic-ppc-manifest.json
+            rust_xex_loader_trace.json
             canary_reference_revision.txt
             rust_revision.txt
           if-no-files-found: warn
