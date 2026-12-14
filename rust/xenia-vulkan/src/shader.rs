@@ -355,7 +355,11 @@ pub fn evaluate_vector_alu(
         }
     }
     let dot = match alu.vector_opcode {
-        15 => Some((0..4).map(|i| legacy_shader_mul(sources[0][i], sources[1][i])).sum::<f32>()),
+        15 => Some(
+            (0..4)
+                .map(|i| legacy_shader_mul(sources[0][i], sources[1][i]))
+                .sum::<f32>(),
+        ),
         16 => Some((0..3).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
         17 => Some(sources[0][0] * sources[1][0] + sources[0][1] * sources[1][1] + sources[2][0]),
         _ => None,
@@ -411,7 +415,7 @@ pub fn evaluate_vector_alu(
         let a = sources[0][component];
         let b = sources[1][component];
         let value = match alu.vector_opcode {
-            0 => a + b, // ADDv
+            0 => a + b,                   // ADDv
             1 => legacy_shader_mul(a, b), // MULv
             2 => {
                 if a >= b {
