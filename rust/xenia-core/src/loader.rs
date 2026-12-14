@@ -1258,4 +1258,194 @@ mod tests {
             crate::kernel::GuestProcessState::Terminated
         );
     }
+
+    #[test]
+    fn synthetic_title_single_process_imports_syscalls_fault_apc_and_shutdown() {
+        use crate::cpu::{PPC_DATA_STORAGE_VECTOR, PpcInterpreter};
+        use crate::kernel::{
+            GuestProcessState, GuestThreadState, KernelApc, KernelImportSymbol,
+            STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
+        };
+        use crate::kernel_abi::{
+            GUEST_APC_SIZE, GUEST_KPCR_SIZE, GuestApc, GuestKpcr, GuestListEntry,
+            GuestObjectType,
+        };
+
+        let runtime = KernelRuntime::new().unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeQueryPerformanceFrequency".to_owned()),
+            )
+            .unwrap();
+        let mut image = load_xex2_image(&valid_xex()).unwrap();
+        let entry = image.layout.entry_point;
+        let thunk = image.layout.load_base + 0x100;
+        let delta = i64::from(thunk) - i64::from(entry);
+        let call = 0x4800_0001_u32 | ((delta as i32 as u32) & 0x03FF_FFFC);
+        for (offset, opcode) in [
+            (0x1000, call),            // bl xboxkrnl thunk
+            (0x1004, 0x3860_002A),     // li r3,42
+            (0x1008, 0x4400_0002),     // sc LEV=0
+            (0x100C, 0x8064_0000),     // lwz r3,0(r4): data storage fault
+            (0x1040, 0x4E80_0020),     // APC rundown: blr
+        ] {
+            image.image[offset..offset + 4].copy_from_slice(&opcode.to_be_bytes());
+        }
+        image.image[0x100..0x104]
+            .copy_from_slice(&(0x0100_0000_u32 | u32::from(export.ordinal)).to_be_bytes());
+        image.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![thunk],
+            }],
+        });
+
+        let boot = runtime.load_xex_process(0xCAFE, &image).unwrap();
+        let thread_id = boot.main_thread_id;
+        let process_id = boot.process_id;
+        assert_eq!(boot.imports.len(), 1);
+        assert_eq!(boot.imports[0].ordinal, export.ordinal);
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(thunk), 8)
+                .unwrap(),
+            [0x44, 0x00, 0x00, 0x42, 0x4E, 0x80, 0x00, 0x20]
+        );
+
+        let mut cpu = PpcInterpreter::default();
+        let step = |cpu: &mut PpcInterpreter,
+                    resolver: &mut dyn FnMut(u32, u8) -> Result<u32, i32>| {
+            runtime
+                .run_guest_quantum(0, cpu, 1, |pc, level| resolver(pc, level))
+                .unwrap()
+        };
+        let mut unsupported = |_: u32, _: u8| Err(STATUS_NOT_SUPPORTED);
+        assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
+        assert_eq!(cpu.state.pc, thunk);
+        assert_eq!(cpu.state.lr as u32, entry + 4);
+        let mut thunk_resolver = |pc, lev| {
+            assert_eq!((pc, lev), (thunk, 2));
+            Ok(export.syscall_id)
+        };
+        assert_eq!(step(&mut cpu, &mut thunk_resolver), Some((thread_id, 1)));
+        assert_eq!(cpu.state.pc, entry + 4);
+        #[cfg(target_os = "linux")]
+        let expected_frequency = 1_000_000_000_u64;
+        #[cfg(not(target_os = "linux"))]
+        let expected_frequency = 10_000_000_u64;
+        assert_eq!(cpu.state.gpr[3], expected_frequency);
+
+        assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
+        assert_eq!(cpu.state.gpr[3], 42);
+        assert_eq!(cpu.state.pc, entry + 8);
+        let mut level_zero = |pc, lev| {
+            assert_eq!((pc, lev), (entry + 8, 0));
+            Ok(export.syscall_id)
+        };
+        assert_eq!(step(&mut cpu, &mut level_zero), Some((thread_id, 1)));
+        assert_eq!(cpu.state.pc, entry + 12);
+        assert_eq!(cpu.state.gpr[3], expected_frequency);
+        assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
+        assert_eq!(cpu.state.pc, PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(cpu.state.srr0, u64::from(entry + 12));
+        assert_eq!(cpu.state.dar, 0);
+
+        // The APC is registered in the SAME process after its guest code
+        // faults. The process must execute the guest rundown callback before
+        // detaching the thread and marking itself terminated.
+        let kpcr_addr = runtime.scheduler.load_context(thread_id).unwrap().gpr[13] as u32;
+        let kpcr_bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(kpcr_addr), GUEST_KPCR_SIZE)
+            .unwrap();
+        let thread_address = GuestKpcr::decode(&kpcr_bytes).unwrap().current_thread();
+        assert_ne!(thread_address, 0);
+        let apc_address = runtime
+            .processes
+            .allocate_memory(
+                process_id,
+                None,
+                GUEST_APC_SIZE,
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap()
+            .0;
+        let list = apc_address + 8;
+        let guest_apc = GuestApc {
+            object_type: GuestObjectType::Apc as u16,
+            processor_mode: 1,
+            enqueued: 1,
+            thread: thread_address,
+            list_entry: GuestListEntry {
+                forward: list,
+                backward: list,
+            },
+            kernel_routine: 0,
+            rundown_routine: entry + 0x40,
+            normal_routine: 0,
+            normal_context: 0,
+            argument1: 0,
+            argument2: 0,
+        };
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())
+            .unwrap();
+        assert_eq!(
+            runtime.scheduler.insert_apc(KernelApc {
+                apc_address,
+                thread_id,
+                kernel_routine: 0,
+                rundown_routine: entry + 0x40,
+                normal_routine: 0,
+                normal_context: 0,
+                argument1: 0,
+                argument2: 0,
+                processor_mode: 1,
+            }),
+            Ok(true)
+        );
+        runtime.terminate_process(process_id, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            runtime.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
+        assert_eq!(cpu.state.pc, entry + 0x40);
+        assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
+        // One quantum restores the caller frame and the following quantum
+        // completes the pending termination.
+        for _ in 0..4 {
+            if runtime.scheduler.thread(thread_id).unwrap().state == GuestThreadState::Terminated {
+                break;
+            }
+            step(&mut cpu, &mut unsupported);
+        }
+        assert_eq!(
+            runtime.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        assert_eq!(runtime.scheduler.pending_apc_count(thread_id), Ok(0));
+        let cleared = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(apc_address), GUEST_APC_SIZE)
+            .unwrap();
+        let cleared = GuestApc::decode(&cleared).unwrap();
+        assert_eq!(cleared.enqueued, 0);
+        assert_eq!(cleared.list_entry.forward, list);
+        assert_eq!(cleared.list_entry.backward, list);
+        let exited = runtime.processes.process(process_id).unwrap();
+        assert_eq!(exited.state, GuestProcessState::Terminated);
+        assert_eq!(exited.exit_status, Some(STATUS_SUCCESS));
+        assert!(exited.threads.is_empty());
+    }
+
 }
