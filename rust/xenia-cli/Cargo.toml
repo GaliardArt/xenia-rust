@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 xenia-core = { path = "../xenia-core" }
+xenia-vulkan = { path = "../xenia-vulkan" }
 
 [lints]
 workspace = true
