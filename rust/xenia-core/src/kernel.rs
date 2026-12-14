@@ -14010,6 +14010,7 @@ mod interpreter_context_tests {
         code.write_u32_be(GuestAddress(0x1000), 0x4400_0002)
             .unwrap();
         let mut interpreter = PpcInterpreter::default();
+        let mut code = Some(code);
 
         assert!(matches!(
             kernel.run_next_guest_quantum_timed(
@@ -14017,7 +14018,7 @@ mod interpreter_context_tests {
                 &mut interpreter,
                 8,
                 Duration::from_millis(10),
-                |_| Ok(code),
+                |_| Ok(code.take().unwrap()),
                 |_, _| Err(STATUS_NOT_SUPPORTED),
             ),
             Err(KernelExecutionError::Status(STATUS_NOT_SUPPORTED))
