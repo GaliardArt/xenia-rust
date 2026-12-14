@@ -2816,8 +2816,7 @@ impl PpcInterpreter {
                             }
                             23 | 55 => memory
                                 .read_u32_be(GuestAddress(address))
-                                .map_err(Into::into)?
-                                as u64,
+                                .map_err(Into::into)? as u64,
                             _ => unreachable!(),
                         };
                         self.state.gpr[rt_rs] = value;
