@@ -28,6 +28,7 @@ def main():
         str(executable),
         "--target=" + str(fixture),
         "--gpu=null",
+        "--discord=false",
         "--apu=nop",
         "--hid=nop",
         "--log_level=2",
@@ -40,7 +41,7 @@ def main():
         "actual_canary_executable_invoked": True,
         "canary_guest_state_trace_captured": False,
         "fixture_was_accepted": None,
-        "command_options": ["--target", "--gpu=null", "--apu=nop", "--hid=nop"],
+        "command_options": ["--target", "--gpu=null", "--discord=false", "--apu=nop", "--hid=nop"],
     }
     try:
         result = subprocess.run(
