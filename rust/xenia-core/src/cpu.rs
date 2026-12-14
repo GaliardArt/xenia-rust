@@ -3122,16 +3122,21 @@ impl PpcInterpreter {
                             self.set_cr_field(0, (value as i64).cmp(&0));
                         }
                     }
+                    // Logical X-form: RA is the *destination*; RS and RB
+                    // are both sources. Using the previous RA value here
+                    // corrupts 'mr RA,RS' (encoded as 'or RA,RS,RS') and
+                    // poisoned XSDK's pthread TLS slot with stale address bits.
                     28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 => {
+                        let source = self.state.gpr[rt_rs];
                         let value = match extended_opcode {
-                            28 => left & right,
-                            60 => left & !right,
-                            124 => !(left | right),
-                            284 => !(left ^ right),
-                            316 => left ^ right,
-                            412 => left | !right,
-                            444 => left | right,
-                            476 => !(left & right),
+                            28 => source & right,
+                            60 => source & !right,
+                            124 => !(source | right),
+                            284 => !(source ^ right),
+                            316 => source ^ right,
+                            412 => source | !right,
+                            444 => source | right,
+                            476 => !(source & right),
                             _ => unreachable!(),
                         };
                         self.state.gpr[ra] = value;
@@ -12562,4 +12567,53 @@ mod tests {
             assert_eq!(cpu.state.vr[0x7D], expected, "vsldoi128 shift {shift}");
         }
     }
+    #[test]
+    fn logical_x_form_reads_rs_not_stale_destination() {
+        // Xenon X-form logical operations encode RA as the destination,
+        // unlike the arithmetic X-form operations which read RA as a source.
+        // Using the stale RA bits made mr r9,r3 turn 1 into 0x8239_0001.
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        let source = 0x0123_4567_89AB_CDEF_u64;
+        let right = 0xF0F0_0FF0_3333_5555_u64;
+        let cases = [
+            (28_u32, source & right),
+            (60, source & !right),
+            (124, !(source | right)),
+            (284, !(source ^ right)),
+            (316, source ^ right),
+            (412, source | !right),
+            (444, source | right),
+            (476, !(source & right)),
+        ];
+        for (index, (xo, expected)) in cases.into_iter().enumerate() {
+            let pc = 0x1000 + (index as u32) * 4;
+            // Logical X-form: RS=r3, RA=r9, RB=r4.
+            let word = (31 << 26) | (3 << 21) | (9 << 16) | (4 << 11) | (xo << 1);
+            put_instruction(&mut memory, pc, word);
+            let mut cpu = fp_enabled_cpu();
+            cpu.state.pc = pc;
+            cpu.state.gpr[3] = source;
+            cpu.state.gpr[4] = right;
+            cpu.state.gpr[9] = 0x8239_0000;
+            cpu.step(&mut memory).unwrap();
+            assert_eq!(cpu.state.gpr[9], expected, "logical XO={xo}");
+            assert_eq!(cpu.state.gpr[3], source, "RS must remain unchanged");
+            assert_eq!(cpu.state.gpr[4], right, "RB must remain unchanged");
+        }
+    }
+
+    #[test]
+    fn mr_does_not_merge_previous_destination_bits() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // or r9,r3,r3 = mr r9,r3 (opcode observed in homebrew XSDK).
+        put_instruction(&mut memory, 0x1000, 0x7C69_1B78);
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 1;
+        cpu.state.gpr[9] = 0x8239_0000;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[9], 1);
+        assert_eq!(cpu.state.gpr[3], 1);
+    }
+
 }
