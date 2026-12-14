@@ -107,8 +107,23 @@ def main():
                            status="rust_characterization" if actual == str(expected) else "divergent",
                            reference="Rust scheduler only; Canary runtime trace missing"))
 
-    require("KeQueryPerformanceFrequency_entry" in shims and "Clock::guest_tick_frequency()" in shims,
+    require("KeQueryPerformanceFrequency_entry" in shims and
+            "Clock::guest_tick_frequency()" in shims,
             "Canary performance counter contract changed")
+    require("uint32_t old_irql = v1->current_irql;" in shims and
+            "v1->current_irql = new_irql;" in shims and
+            "kpcr->current_irql = new_irql;" in shims,
+            "Canary raise/lower IRQL contract changed")
+    for key, expected in [
+        ("syscalls.performance_frequency", 1_000_000_000),
+        ("syscalls.raise.previous", 0),
+        ("syscalls.raise.current", 2),
+        ("syscalls.inverted_raise.previous", 2),
+        ("syscalls.inverted_raise.current", 1),
+        ("syscalls.lower.current", 0),
+    ]:
+        check(key, expected, "src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc", "syscalls")
+
     # Required areas for true execution differential: don't silently count these
     # as matches merely because a Rust unit test passed.
     for domain in ["syscalls", "apc_dpc", "traps", "loader", "timer_expiration", "thread_scheduling"]:
