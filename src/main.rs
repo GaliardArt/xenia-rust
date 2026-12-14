@@ -31,12 +31,10 @@ fn run() -> Result<(), slint::PlatformError> {
         }
     };
     let gilrs = Rc::new(RefCell::new(gilrs));
-    let connected = Rc::new(RefCell::new(
-        gilrs
-            .borrow()
-            .as_ref()
-            .is_some_and(|gamepads| gamepads.gamepads().any(|(_, pad)| pad.is_connected())),
-    ));
+    let connected =
+        Rc::new(RefCell::new(gilrs.borrow().as_ref().is_some_and(
+            |gamepads| gamepads.gamepads().any(|(_, pad)| pad.is_connected()),
+        )));
 
     window.set_input_status(if *connected.borrow() {
         "CONTROLLER CONNECTED".into()
