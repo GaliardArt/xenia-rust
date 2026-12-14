@@ -1,0 +1,20 @@
+[package]
+name = "xenia-vulkan"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Vulkan graphics device backend for the Rust Xenia core"
+
+[dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std"] }
+xenia-core = { path = "../xenia-core" }
+
+# Vulkan uses a native driver API. Keep unsafe FFI isolated to this crate;
+# the CPU, memory, kernel and guest GPU command processor remain safe Rust.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"
