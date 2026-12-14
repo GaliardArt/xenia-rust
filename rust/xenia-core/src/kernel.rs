@@ -7520,9 +7520,14 @@ impl KernelRuntime {
         // guest list state before the scheduler discards the corresponding
         // host queues, rolling back prior writes if one guest write fails.
         for (written, (address, _, cleared)) in queued_guest_apcs.iter().enumerate() {
-            if let Err(error) = self.processes.write_guest_bytes(process_id, *address, cleared) {
+            if let Err(error) = self
+                .processes
+                .write_guest_bytes(process_id, *address, cleared)
+            {
                 for (rollback_address, original, _) in queued_guest_apcs[..written].iter().rev() {
-                    let _ = self.processes.write_guest_bytes(process_id, *rollback_address, original);
+                    let _ =
+                        self.processes
+                            .write_guest_bytes(process_id, *rollback_address, original);
                 }
                 return Err(error);
             }
