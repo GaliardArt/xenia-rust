@@ -10097,7 +10097,9 @@ mod tests {
             Ok(0x490)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x5000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x5000)),
             Ok(0)
         );
     }
