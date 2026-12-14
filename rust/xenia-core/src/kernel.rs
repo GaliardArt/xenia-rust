@@ -1821,10 +1821,42 @@ impl ProcessTable {
             .ok_or(KernelError::InvalidParameter)?;
         if GuestGpuState::intersects_mmio(address.0, bytes.len()) {
             drop(inner);
-            return self
-                .gpu_mmio
+            self.gpu_mmio
                 .write_mmio_bytes(address.0, bytes)
-                .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
+                .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress))?;
+            // CPU kicks the Xenon command processor by writing CP_RB_WPTR.
+            // Only fully modeled PM4 operations may advance the read pointer;
+            // unknown shader, DMA or rendering commands remain blocked.
+            const CP_RB_WPTR_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4;
+            let write_start = u64::from(address.0);
+            let write_end = write_start + bytes.len() as u64;
+            if write_start <= u64::from(CP_RB_WPTR_ADDRESS)
+                && write_end >= u64::from(CP_RB_WPTR_ADDRESS) + 4
+            {
+                let index = self
+                    .gpu_mmio
+                    .read_mmio_bytes(CP_RB_WPTR_ADDRESS, 4)
+                    .map_err(|_| KernelError::InvalidParameter)?;
+                let write_index =
+                    u32::from_be_bytes(index.try_into().expect("four-byte GPU register"));
+                self.gpu_mmio.execute_known_pm4_prefix(
+                    write_index,
+                    |physical| {
+                        physical
+                            .checked_add(0xA000_0000)
+                            .and_then(|address| self.read_memory(process_id, GuestAddress(address)).ok())
+                    },
+                    |physical, value| {
+                        physical
+                            .checked_add(0xA000_0000)
+                            .is_some_and(|address| {
+                                self.write_memory(process_id, GuestAddress(address), value)
+                                    .is_ok()
+                            })
+                    },
+                );
+            }
+            return Ok(());
         }
         if process.address_space.query_region(address).is_ok() {
             return process
@@ -10731,6 +10763,73 @@ mod tests {
         let ring = runtime.guest_gpu_state().snapshot().ring.unwrap();
         assert_eq!(ring.physical_base, 0);
         assert_eq!(ring.size_bytes, 32768);
+    }
+
+    #[test]
+    fn guest_gpu_mmio_kick_executes_known_pm4_prefix_without_fake_fence() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(13, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA000_0000),
+                0x10000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA001_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let gpu = runtime.guest_gpu_state();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let mut words = vec![0xC011_4800];
+        words.extend([0_u32; 18]);
+        words.extend([0x0000_0800, 0x1234_5678, 0x8000_0000]);
+        words.extend([0xC000_3B00, 0]);
+        for (i, value) in words.iter().copied().enumerate() {
+            runtime
+                .processes
+                .write_memory(
+                    process_id,
+                    GuestAddress(0xA000_0000 + (i as u32) * 4),
+                    value,
+                )
+                .unwrap();
+        }
+        runtime
+            .processes
+            .write_memory(
+                process_id,
+                GuestAddress(crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4),
+                words.len() as u32,
+            )
+            .unwrap();
+        let progress = gpu.command_progress();
+        assert_eq!(progress.read_index, 22);
+        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(
+            progress.stalled,
+            Some(crate::gpu::GpuCommandBlocker::UnsupportedPacket {
+                read_index: 22,
+                header: 0xC000_3B00,
+            })
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0000)),
+            Ok(22)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0020)),
+            Ok(0)
+        );
     }
 
     #[test]
