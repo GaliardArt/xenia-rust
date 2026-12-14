@@ -748,9 +748,7 @@ impl PpcInterpreter {
             PpcException::Maintenance { next_pc } => {
                 (next_pc as u64, false, false, PPC_MAINTENANCE_VECTOR)
             }
-            PpcException::Thermal { next_pc } => {
-                (next_pc as u64, false, false, PPC_THERMAL_VECTOR)
-            }
+            PpcException::Thermal { next_pc } => (next_pc as u64, false, false, PPC_THERMAL_VECTOR),
             PpcException::AltivecUnavailable { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -893,7 +891,6 @@ impl PpcInterpreter {
             || (to & 0x02 != 0 && signed_lhs > signed_rhs)
             || (to & 0x01 != 0 && signed_lhs < signed_rhs)
     }
-
 
     fn check_fp_single_load_alignment(
         &mut self,
@@ -1863,8 +1860,25 @@ impl PpcInterpreter {
             4 => true,
             31 => matches!(
                 (instruction >> 1) & 0x3FF,
-                6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 359 | 487 | 519 | 551
-                    | 647 | 679 | 775 | 807 | 903 | 935
+                6 | 7
+                    | 38
+                    | 39
+                    | 71
+                    | 103
+                    | 135
+                    | 167
+                    | 199
+                    | 231
+                    | 359
+                    | 487
+                    | 519
+                    | 551
+                    | 647
+                    | 679
+                    | 775
+                    | 807
+                    | 903
+                    | 935
             ),
             _ => false,
         }
@@ -2289,7 +2303,8 @@ impl PpcInterpreter {
                         }
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
-                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310 | 1010)
+                        if self.state.msr & PPC_MSR_PR != 0
+                            && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310 | 1010)
                         {
                             let exception = self.raise_program_exception(
                                 pc,
@@ -2313,7 +2328,7 @@ impl PpcInterpreter {
                             (339, 1010) => {
                                 self.state.gpr[rt_rs] =
                                     self.instruction_address_breakpoint.unwrap_or(0) as u64
-                            },
+                            }
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
                             (339, 18) => self.state.gpr[rt_rs] = self.state.dsisr as u64,
@@ -2331,7 +2346,9 @@ impl PpcInterpreter {
                             }
                             (467, 1010) => {
                                 let address = self.state.gpr[rt_rs] as u32;
-                                self.set_instruction_address_breakpoint((address != 0).then_some(address));
+                                self.set_instruction_address_breakpoint(
+                                    (address != 0).then_some(address),
+                                );
                             }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
@@ -5876,16 +5893,15 @@ mod tests {
     use super::{
         PPC_ALIGNMENT_VECTOR, PPC_ALTIVEC_UNAVAILABLE_VECTOR, PPC_DATA_SEGMENT_VECTOR,
         PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
-        PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_HYPERVISOR_DECREMENTER_VECTOR,
-        PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR, PPC_INSTRUCTION_SEGMENT_VECTOR,
-        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
+        PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR,
+        PPC_HYPERVISOR_DECREMENTER_VECTOR, PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR,
+        PPC_INSTRUCTION_SEGMENT_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
         PPC_MAINTENANCE_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
-        PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_VP,
+        PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_SF, PPC_MSR_VP,
         PPC_PERFORMANCE_MONITOR_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR,
+        PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT,
         PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
-        PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PPC_MSR_SF,
-        PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT, PpcError,
-        PpcException,
+        PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException,
         PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
@@ -6421,9 +6437,9 @@ mod tests {
         cpu.state.msr |= PPC_MSR_EE;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
-                next_pc: 0x1004,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::HypervisorDecrementer { next_pc: 0x1004 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.pc, PPC_HYPERVISOR_DECREMENTER_VECTOR);
@@ -6514,9 +6530,11 @@ mod tests {
         cpu.state.pc = 0x1000;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::AltivecUnavailable {
-                instruction_pc: 0x1000
-            }))
+            Err(PpcError::PendingException(
+                PpcException::AltivecUnavailable {
+                    instruction_pc: 0x1000
+                }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.pc, PPC_ALTIVEC_UNAVAILABLE_VECTOR);
