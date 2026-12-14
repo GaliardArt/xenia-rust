@@ -16399,7 +16399,9 @@ mod guest_apc_dpc_export_tests {
                     kernel.run_guest_quantum(0, &mut interpreter, 1, |_, _| {
                         Err(STATUS_NOT_SUPPORTED)
                     }),
-                    Err(KernelExecutionError::Cpu(PpcError::UnsupportedInstruction { .. }))
+                    Err(KernelExecutionError::Cpu(
+                        PpcError::UnsupportedInstruction { .. }
+                    ))
                 ));
                 assert!(
                     kernel
@@ -16595,7 +16597,9 @@ mod guest_apc_dpc_export_tests {
                     kernel.run_guest_quantum(0, &mut interpreter, 1, |_, _| {
                         Err(STATUS_NOT_SUPPORTED)
                     }),
-                    Err(KernelExecutionError::Cpu(PpcError::UnsupportedInstruction { .. }))
+                    Err(KernelExecutionError::Cpu(
+                        PpcError::UnsupportedInstruction { .. }
+                    ))
                 ));
                 assert!(
                     kernel
