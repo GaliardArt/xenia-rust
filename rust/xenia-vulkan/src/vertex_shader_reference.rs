@@ -41,6 +41,7 @@ pub enum VertexReferenceError {
     Alu(RegisterAluError),
     Scalar(ScalarAluError),
     Export(VertexExportError),
+    PredicateUninitialized,
 }
 
 /// Execute straight-line vertex fetch and vector ALU instructions in CF order.
@@ -76,7 +77,19 @@ pub fn evaluate_vertex_shader_reference(
         for clause in &ir.clauses {
             match clause.kind {
                 ClauseInstructionKind::Alu => {
-                    let alu = decode_alu_operands(clause.words);
+                    let mut alu = decode_alu_operands(clause.words);
+                    // ALU predication is a gating condition, not a request to
+                    // execute predicated arithmetic in the pure evaluators.
+                    // No destination, export, ps or p0 may change on a skip.
+                    if alu.predicated {
+                        let active = predicate
+                            .value
+                            .ok_or(VertexReferenceError::PredicateUninitialized)?;
+                        if active != alu.predicate_condition {
+                            continue;
+                        }
+                        alu.predicated = false;
+                    }
                     if alu.export {
                         evaluate_vector_export_with_previous(
                             &registers,
@@ -291,6 +304,74 @@ mod tests {
         let results = evaluate_vertex_shader_reference(&code, &p, &mut callback).unwrap();
         assert_eq!(results[0].registers.temporary[4], [0.0; 4]);
         assert_eq!(results[0].predicate.value, Some(false));
+    }
+
+    fn two_scalar_clauses(first: [u32; 3], second: [u32; 3]) -> Vec<u32> {
+        let cf = (2_u64 << 44) | 1 | (2 << 12);
+        let mut code = pack(cf, 0).to_vec();
+        code.extend_from_slice(&first);
+        code.extend_from_slice(&second);
+        code
+    }
+
+    #[test]
+    fn predicated_scalar_is_skipped_without_changing_registers_or_p0() {
+        // SETP_EQ on an initialized zero r1.w sets p0=true.
+        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
+        // An ADD_PREV with p0=false requirement must not run or consume ps.
+        // This is also a regression for the evaluator rejecting instructions
+        // that reach it with the raw predicated flag still set.
+        let conditional = [
+            (5 << 8) | (15 << 20) | (1 << 26),
+            1 << 28,
+            (1 << 16) | (1 << 31),
+        ];
+        let code = two_scalar_clauses(setp_eq, conditional);
+        let mut resource_plan = plan();
+        resource_plan.vertex_indices = vec![0];
+        let mut callback = |_address: u32| None;
+        let output = evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback)
+            .unwrap();
+        assert_eq!(output[0].predicate.value, Some(true));
+        assert_eq!(output[0].registers.temporary[5], [0.0; 4]);
+    }
+
+    #[test]
+    fn matching_predicated_scalar_executes_and_updates_registers() {
+        let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
+        // Since SETP_EQ sets ps=0 and p0=true, ADD_PREV=0 must execute.
+        let conditional = [
+            (5 << 8) | (15 << 20) | (1 << 26),
+            (1 << 28) | (1 << 27),
+            (1 << 16) | (1 << 31),
+        ];
+        let code = two_scalar_clauses(setp_eq, conditional);
+        let mut resource_plan = plan();
+        resource_plan.vertex_indices = vec![0];
+        let mut callback = |_address: u32| None;
+        let output = evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback)
+            .unwrap();
+        assert_eq!(output[0].predicate.value, Some(true));
+        assert_eq!(output[0].registers.temporary[5], [0.0; 4]);
+    }
+
+    #[test]
+    fn predicated_alu_without_initialized_p0_fails_closed() {
+        // A scalar ADDs is predicated but no preceding SETP defined p0.
+        let cf = (2_u64 << 44) | 1 | (1 << 12);
+        let mut code = pack(cf, 0).to_vec();
+        code.extend_from_slice(&[
+            (5 << 8) | (15 << 20),
+            (1 << 28) | (1 << 27),
+            (1 << 16) | (1 << 31),
+        ]);
+        let mut resource_plan = plan();
+        resource_plan.vertex_indices = vec![0];
+        let mut callback = |_address: u32| None;
+        assert_eq!(
+            evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback),
+            Err(VertexReferenceError::PredicateUninitialized)
+        );
     }
 
     #[test]
