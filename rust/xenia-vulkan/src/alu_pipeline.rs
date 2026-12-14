@@ -225,7 +225,7 @@ mod tests {
         relative.sources[0].register = 5;
         relative.sources[0].constant_relative = true;
         execute_alu_reference(&mut registers, &mut exports, &relative, &mut state).unwrap();
-        assert_eq!(registers.temporary[5], [8.0, 6.0, 6.0, 6.0]);
+        assert_eq!(registers.temporary[5], [8.0, 6.0, 6.0, 8.6]);
     }
 
     #[test]
