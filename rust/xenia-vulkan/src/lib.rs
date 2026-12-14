@@ -35,6 +35,12 @@ pub enum VulkanInitError {
     QueueSubmit(vk::Result),
     QueueWait(vk::Result),
     NoOffscreenTarget,
+    ReadbackSizeOverflow,
+    ReadbackBufferCreation(vk::Result),
+    ReadbackMemoryAllocation(vk::Result),
+    ReadbackMemoryBinding(vk::Result),
+    ReadbackMemoryMapping(vk::Result),
+    NoHostVisibleReadbackMemory,
 }
 
 impl fmt::Display for VulkanInitError {
@@ -471,6 +477,208 @@ impl VulkanBackend {
         } else {
             // A failed queue operation may have executed part of the clear.
             // Never reuse an image with uncertain Vulkan layout.
+            target.layout = vk::ImageLayout::UNDEFINED;
+        }
+        recording
+    }
+
+
+    /// Reads the real offscreen Vulkan image into tightly packed RGBA8 bytes.
+    ///
+    /// The caller must have initialized the image (for example by executing
+    /// clear_offscreen_target). No guest frame, fence or PM4 retirement is
+    /// implied by this host diagnostic.
+    pub fn read_offscreen_rgba8(&mut self) -> Result<Vec<u8>, VulkanInitError> {
+        let target = self
+            .offscreen_target
+            .as_mut()
+            .ok_or(VulkanInitError::NoOffscreenTarget)?;
+        if target.layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+            return Err(VulkanInitError::NoOffscreenTarget);
+        }
+        let bytes = u64::from(target.width)
+            .checked_mul(u64::from(target.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(VulkanInitError::ReadbackSizeOverflow)?;
+        let length = usize::try_from(bytes).map_err(|_| VulkanInitError::ReadbackSizeOverflow)?;
+        let device = self.device.as_ref().expect("Vulkan device initialized");
+        let pool = self.command_pool.expect("Vulkan command pool initialized");
+        let create = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: valid live device and a nonzero bounded staging buffer size.
+        let buffer = unsafe { device.create_buffer(&create, None) }
+            .map_err(VulkanInitError::ReadbackBufferCreation)?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
+        let Some(memory_type_index) = select_memory_type(
+            &properties,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) else {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(VulkanInitError::NoHostVisibleReadbackMemory);
+        };
+        let allocation_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index);
+        let memory = match unsafe { device.allocate_memory(&allocation_info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(VulkanInitError::ReadbackMemoryAllocation(error));
+            }
+        };
+        if let Err(error) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(VulkanInitError::ReadbackMemoryBinding(error));
+        }
+
+        let allocation = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let commands = match unsafe { device.allocate_command_buffers(&allocation) } {
+            Ok(commands) => commands,
+            Err(error) => {
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(VulkanInitError::CommandBufferAllocation(error));
+            }
+        };
+        let command = commands[0];
+        let recording = (|| {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe { device.begin_command_buffer(command, &begin) }
+                .map_err(VulkanInitError::CommandBufferBegin)?;
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let to_source = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range);
+            // SAFETY: command and image belong to this device. The barrier
+            // orders previous color writes before transfer reads.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_source],
+                );
+            }
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: target.width,
+                    height: target.height,
+                    depth: 1,
+                });
+            // SAFETY: staging buffer is sized for the tightly packed RGBA8
+            // image, and target was created with TRANSFER_SRC usage.
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    command,
+                    target.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    &[region],
+                );
+            }
+            let to_attachment = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range);
+            let to_host = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer)
+                .size(bytes);
+            // SAFETY: restore the image layout and make transfer output
+            // available for coherent host reads before queue completion.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[to_host],
+                    &[to_attachment],
+                );
+                device.end_command_buffer(command)
+            }
+            .map_err(VulkanInitError::CommandBufferEnd)?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            unsafe { device.queue_submit(self.graphics_queue, &[submit], vk::Fence::null()) }
+                .map_err(VulkanInitError::QueueSubmit)?;
+            unsafe { device.queue_wait_idle(self.graphics_queue) }
+                .map_err(VulkanInitError::QueueWait)?;
+            // SAFETY: the transfer has completed; memory is HOST_VISIBLE
+            // and HOST_COHERENT. The mapped pointer is valid for bytes.
+            let pointer = unsafe {
+                device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
+            }
+            .map_err(VulkanInitError::ReadbackMemoryMapping)?;
+            let mut rgba = vec![0_u8; length];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pointer.cast::<u8>(),
+                    rgba.as_mut_ptr(),
+                    length,
+                );
+                device.unmap_memory(memory);
+            }
+            Ok(rgba)
+        })();
+        // Device idle is a conservative fallback if recording or queue
+        // submission failed. Never free resources while work may be pending.
+        if recording.is_err() && unsafe { device.device_wait_idle() }.is_err() {
+            target.layout = vk::ImageLayout::UNDEFINED;
+            return recording;
+        }
+        unsafe {
+            device.free_command_buffers(pool, &commands);
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        if recording.is_err() {
+            // An error may leave the layout uncertain: prevent subsequent
+            // reads/clears from assuming the previous attachment state.
             target.layout = vk::ImageLayout::UNDEFINED;
         }
         recording
