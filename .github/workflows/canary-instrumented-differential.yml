@@ -7,6 +7,7 @@ on:
       - "rust/**"
       - "tools/instrument_canary_guest.py"
       - "tools/prepare_canary_cpu_fixture.py"
+      - "tools/extract_canary_xex_loader_checkpoint.py"
       - "tools/extract_canary_guest_checkpoint.py"
       - "tools/probe_canary_guest_fixture.py"
       - "tools/compare_runtime_traces.py"
@@ -150,6 +151,36 @@ jobs:
             --rust rust_guest_comparable.json \
             --report differential_guest_cpu_report.json
 
+      - name: Load real synthetic XEX image through Canary XexModule
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            exe="canary-reference/build/bin/Windows/Release/xenia-cpu-ppc-tests.exe"
+          else
+            exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
+          fi
+          test -f "$exe"
+          python tools/probe_canary_guest_fixture.py \
+            --mode xex-loader --executable "$exe" --fixture synthetic-ppc.xex \
+            --timeout 90 --report canary_xex_loader_probe.json
+
+      - name: Compare actual Canary XEX image loading against Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/extract_canary_xex_loader_checkpoint.py \
+            --canary-log canary_xex_loader_probe.canary.log \
+            --probe-report canary_xex_loader_probe.json \
+            --rust-trace rust_guest_trace.json \
+            --canary-revision "$(cat canary_reference_revision.txt)" \
+            --canary-out canary_xex_loader_trace.json \
+            --rust-out rust_xex_loader_comparable.json
+          python tools/compare_runtime_traces.py \
+            --canary canary_xex_loader_trace.json \
+            --rust rust_xex_loader_comparable.json \
+            --report differential_xex_loader_report.json
+
       - name: Publish provenance and trace evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -164,4 +195,9 @@ jobs:
             canary_guest_probe.canary.log
             canary_guest_trace.json
             differential_guest_cpu_report.json
+            canary_xex_loader_probe.json
+            canary_xex_loader_probe.canary.log
+            canary_xex_loader_trace.json
+            rust_xex_loader_comparable.json
+            differential_xex_loader_report.json
           if-no-files-found: warn
