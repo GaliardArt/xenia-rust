@@ -60,9 +60,13 @@ def generate():
     u32_be(result, 4, 0x00000001)
     u32_be(result, 8, header_size)
     u32_be(result, 16, security_offset)
-    u32_be(result, 20, 1)
+    u32_be(result, 20, 2)
     u32_be(result, 24, 0x000003FF)
     u32_be(result, 28, format_offset)
+    # Canary UserModule reads this XEX optional header for the guest thread.
+    # The PE OptionalHeader.AddressOfEntryPoint alone is not sufficient.
+    u32_be(result, 32, 0x00010100)  # XEX_HEADER_ENTRY_POINT
+    u32_be(result, 36, 0x82001000)
     u32_be(result, security_offset, security_size)
     u32_be(result, security_offset + 4, 0x2000)
     u32_be(result, security_offset + 0x108, security_size)
