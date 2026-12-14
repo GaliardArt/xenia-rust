@@ -2672,7 +2672,7 @@ impl PpcInterpreter {
                                         self.state.gpr[rt_rs] as u32,
                                     )
                                     .map_err(Into::into)?
-                            },
+                            }
                             _ => unreachable!(),
                         }
                         if update {
