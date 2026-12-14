@@ -188,7 +188,7 @@ O Dashboard será considerado completo quando as sete etapas tiverem seus crité
 
 - Etapa 1: em andamento — esqueleto Cargo/Slint e CI Windows/Linux adicionados; aguardando validação automatizada e runtime.
 - Etapa 2: em andamento — shell visual Slint, navegação por seções, tiles reutilizáveis, tokens visuais e estados de seleção implementados; validação de compilação e revisão visual pendentes.
-- Etapa 3: não iniciada.
+- Etapa 3: em andamento — camada semântica de entrada, mapeamento inicial de gamepad via `gilrs`, polling por timer e navegação por teclado implementados; hotplug/status básico e testes de mapeamento adicionados. Validação CI Windows/Linux e testes manuais com controles físicos pendentes.
 - Etapa 4: não iniciada.
 - Etapa 5: não iniciada.
 - Etapa 6: não iniciada.
@@ -204,3 +204,13 @@ O Dashboard será considerado completo quando as sete etapas tiverem seus crité
 - Implementada seleção visual de seção e tile por clique; a navegação por controle permanece para a Etapa 3.
 - Dados e estados apresentados são demonstrativos; não representam integração real com Xbox Live, Core ou Content Manager.
 - A compilação Slint e a validação visual em Windows/Linux ainda precisam ser confirmadas pela CI e execução gráfica.
+
+
+## Registro de execução — Etapa 3 (em andamento)
+
+- Criado módulo `src/input.rs` para traduzir eventos físicos em comandos semânticos independentes de dispositivo.
+- Adicionado `gilrs` para eventos de gamepad, com mapeamento inicial de D-pad, analógico esquerdo, A/B/X/Y (mapeamento padrão South/East/West/North) para navegar, confirmar, voltar, detalhes e busca.
+- O polling ocorre por `slint::Timer` repetido no event loop da UI; não foi criada thread de polling bloqueante.
+- Adicionada navegação por teclado via eventos de tecla do Winit/Slint e indicador de estado de entrada na interface.
+- A navegação atual cobre seções e tiles de demonstração; ações de confirmar/detalhes/busca são registradas em log e ainda não abrem fluxos funcionais de biblioteca.
+- Repetição configurável, dead zones configuráveis, painel de configuração do controle e validação física de hotplug em Windows/Linux ainda estão pendentes.

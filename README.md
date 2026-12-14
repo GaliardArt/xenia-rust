@@ -67,8 +67,12 @@ The FemtoVG WGPU renderer is not enabled in this foundation commit; it will be e
 
 ## UI shell preview
 
-The current Slint shell contains the 2011–2012-inspired top navigation, reusable dashboard tabs and content tiles, local-profile placeholder, selection states, and controller-action legend. These are presentation/demo elements only; controller input and real service integration are scheduled for later stages.
+The current Slint shell contains the 2011–2012-inspired top navigation, reusable dashboard tabs and content tiles, local-profile placeholder, selection states, and controller-action legend. These are presentation/demo elements only; semantic keyboard/gamepad navigation is now being implemented in Stage 3; real library and service integration remain scheduled for later stages.
 
 ## Project roadmap
 
 See [docs/DASHBOARD_ROADMAP.md](docs/DASHBOARD_ROADMAP.md) for the seven development stages and their acceptance criteria.
+
+## Input
+
+Stage 3 adds keyboard navigation (arrow keys, Enter/Space, Escape/Backspace, D for details, F for search) and an initial gamepad mapping through `gilrs`. Standard gamepad D-pad/left stick and South/East/West/North buttons are translated into semantic Dashboard commands. A controller status indicator is shown in the shell. Physical-device validation and configurable repeat/dead-zone settings are still pending.
