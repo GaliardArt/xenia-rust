@@ -73,7 +73,13 @@ def generate():
     u32_be(result, security_offset + 0x10C, 0x10000000)
     u32_be(result, security_offset + 0x110, 0x82000000)
     u32_be(result, security_offset + 0x180, 1)
-    u32_be(result, security_offset + 0x184, (1 << 28) | 2)
+    # Canary xex2_page_descriptor on x86/x64 uses the LOW four bits for
+    # info (XEX_SECTION_CODE=1) and upper 28 bits for page_count.
+    # The old encoding (1 << 28) | 2 decoded as page_count=0x01000000
+    # and info=2. 0x01000000 * 0x10000 overflows uint32_t to zero
+    # when XexModule::LoadContinue requests page protection.
+    # One 64 KiB code page safely covers this 8 KiB minimal PE image.
+    u32_be(result, security_offset + 0x184, (1 << 4) | 1)
     u32_be(result, format_offset, 8)
     u16_be(result, format_offset + 4, 0)
     u16_be(result, format_offset + 6, 0)
