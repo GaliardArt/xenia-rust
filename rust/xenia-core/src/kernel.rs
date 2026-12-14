@@ -4343,6 +4343,7 @@ impl KernelRuntime {
         runtime.register_default_thread_shims()?;
         runtime.register_default_file_shims()?;
         runtime.register_default_xam_shims()?;
+        runtime.register_default_video_query_shims()?;
         Ok(runtime)
     }
 
@@ -5132,6 +5133,27 @@ impl KernelRuntime {
     /// resolved in-memory; no host path or writable directory is implicitly
     /// exposed. The current syscall window supplies eight GPR parameters,
     /// so extended NT file options still require typed stack-argument support.
+    /// Canary-compatible video identity and engine-query exports. These
+    /// intentionally provide no GPU rendering: command processor, shader
+    /// translation and ring-buffer execution remain separate dependencies.
+    fn register_default_video_query_shims(&self) -> Result<(), KernelError> {
+        for (name, result) in [
+            ("VdInitializeEngines", 1_u64),
+            ("VdShutdownEngines", 0),
+            ("VdGetGraphicsAsicID", 0x11),
+            ("VdEnableDisableClockGating", 0),
+        ] {
+            let call: ContextualKernelCall = Arc::new(move |_context, _arguments| Ok(result));
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                call,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Guest XAM bootstrap services. The default virtual console runs in UTC
     /// until a title-specific timezone configuration service is connected.
     /// This API writes the full 172-byte Xbox TIME_ZONE_INFORMATION layout
@@ -10339,6 +10361,35 @@ mod tests {
                 .read_memory(process_id, GuestAddress(0x21000)),
             Ok(0)
         );
+    }
+
+    #[test]
+    fn video_engine_queries_match_canary_without_claiming_gpu_initialization() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(8, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        for (name, expected) in [
+            ("VdInitializeEngines", 1_u64),
+            ("VdShutdownEngines", 0),
+            ("VdGetGraphicsAsicID", 0x11),
+            ("VdEnableDisableClockGating", 0),
+        ] {
+            let export = runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            assert!(export.implemented);
+            assert_eq!(
+                runtime
+                    .exports
+                    .dispatch_syscall_with_context(context, export.syscall_id, &[]),
+                Ok(expected),
+                "{name}"
+            );
+        }
     }
 
     #[test]
