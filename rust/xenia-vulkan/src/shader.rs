@@ -308,6 +308,16 @@ pub enum VectorAluError {
     PredicationUnsupported,
 }
 
+/// Shader Model 3 / R5xx legacy multiply: a zero or subnormal operand
+/// yields positive zero even when the other operand is infinite or NaN.
+pub(crate) fn legacy_shader_mul(a: f32, b: f32) -> f32 {
+    if a == 0.0 || b == 0.0 || a.is_subnormal() || b.is_subnormal() {
+        0.0
+    } else {
+        a * b
+    }
+}
+
 pub fn evaluate_vector_alu(
     alu: &AluOperands,
     source_values: [[f32; 4]; 3],
@@ -345,7 +355,7 @@ pub fn evaluate_vector_alu(
         }
     }
     let dot = match alu.vector_opcode {
-        15 => Some((0..4).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
+        15 => Some((0..4).map(|i| legacy_shader_mul(sources[0][i], sources[1][i])).sum::<f32>()),
         16 => Some((0..3).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
         17 => Some(sources[0][0] * sources[1][0] + sources[0][1] * sources[1][1] + sources[2][0]),
         _ => None,
@@ -402,7 +412,7 @@ pub fn evaluate_vector_alu(
         let b = sources[1][component];
         let value = match alu.vector_opcode {
             0 => a + b, // ADDv
-            1 => a * b, // MULv
+            1 => legacy_shader_mul(a, b), // MULv
             2 => {
                 if a >= b {
                     a
@@ -424,7 +434,7 @@ pub fn evaluate_vector_alu(
             8 => a - a.floor(),     // FRACv
             9 => a.trunc(),         // TRUNCv
             10 => a.floor(),        // FLOORv
-            11 => a * b + sources[2][component],
+            11 => legacy_shader_mul(a, b) + sources[2][component],
             12 => {
                 if a == 0.0 {
                     b
@@ -451,7 +461,7 @@ pub fn evaluate_vector_alu(
             19 => max4.expect("maximum computed"),
             28 => match component {
                 0 => 1.0,
-                1 => a * b,
+                1 => legacy_shader_mul(a, b),
                 2 => a,
                 _ => b,
             },
@@ -704,6 +714,13 @@ mod tests {
         assert_eq!(registers.temporary[5], [11.0, 100.0, 33.0, 100.0]);
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(registers.constant[7], [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn legacy_shader_multiply_zero_and_denormal_are_positive_zero() {
+        assert_eq!(legacy_shader_mul(-0.0, f32::INFINITY).to_bits(), 0);
+        assert_eq!(legacy_shader_mul(f32::MIN_POSITIVE / 2.0, 4.0).to_bits(), 0);
+        assert_eq!(legacy_shader_mul(2.0, 3.0), 6.0);
     }
 
     #[test]
