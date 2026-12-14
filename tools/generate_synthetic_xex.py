@@ -72,7 +72,9 @@ def generate():
     u32_be(result, security_offset, security_size)
     u32_be(result, security_offset + 4, 0x10000)
     u32_be(result, security_offset + 0x108, security_size)
-    u32_be(result, security_offset + 0x10C, 0x10000000)
+    # XEX at 0x82000000 uses Canary's 64 KiB heap. The 4 KiB image
+    # flag (0x10000000) is invalid for this diagnostic image.
+    u32_be(result, security_offset + 0x10C, 0x00000400)  # USERMODE_TITLE
     u32_be(result, security_offset + 0x110, 0x82000000)
     u32_be(result, security_offset + 0x180, 1)
     # Canary xex2_page_descriptor on x86/x64 uses the LOW four bits for
