@@ -6248,7 +6248,7 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_EXTERNAL_INTERRUPT_VECTOR);
-        assert_eq!(cpu.state.msr & PPC_MSR_EE, 0);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV | PPC_MSR_ME);
     }
 
     #[test]
@@ -6267,6 +6267,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
         assert_eq!(cpu.state.pc, PPC_SYSTEM_RESET_VECTOR);
     }
 
@@ -6289,6 +6290,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
         assert_eq!(cpu.state.pc, PPC_MACHINE_CHECK_VECTOR);
     }
 
@@ -6372,7 +6374,8 @@ mod tests {
     #[test]
     fn hypervisor_decrementer_spr_is_privileged_and_round_trips() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
-        let spr_fields = (9 << 11) | (22 << 16);
+        let spr = PPC_SPR_HYPERVISOR_DECREMENTER as u32;
+        let spr_fields = ((spr >> 5) << 11) | ((spr & 0x1F) << 16);
         put_instruction(
             &mut memory,
             0x1000,
