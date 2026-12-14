@@ -416,6 +416,30 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     &call_registers[3..11]
                                 );
                             }
+                            if trace_xsdk_reentry
+                                && import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
+                                && matches!(import.ordinal, 0x0154 | 0x0155)
+                                && seen_syscalls.len() <= 5
+                            {
+                                println!(
+                                    "probe-title: xsdk TLS first dispatch ordinal=0x{:04X} slot=0x{:08X} value=0x{:08X}",
+                                    import.ordinal,
+                                    call_registers[3] as u32,
+                                    call_registers[4] as u32,
+                                );
+                                for (trace_pc, trace_sp, _) in &recent_steps {
+                                    let instruction = runtime
+                                        .processes
+                                        .fetch_instruction(
+                                            boot.process_id,
+                                            GuestAddress(*trace_pc),
+                                        )
+                                        .ok();
+                                    println!(
+                                        "probe-title: xsdk TLS lead-in pc=0x{trace_pc:08X} op={instruction:08X?} sp=0x{trace_sp:08X}",
+                                    );
+                                }
+                            }
                             if import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
                                 && import.ordinal == 0x00CC
                             {
