@@ -673,10 +673,7 @@ mod tests {
         let mut xex = basic_fixture();
         let format_offset = 0x40 + 0x184 + 0x18;
         put_u32_be(&mut xex, format_offset + 12, 0xFFFF_FFFF);
-        assert_eq!(
-            load_xex2_image(&xex),
-            Err(XexLoadError::InvalidPageLayout)
-        );
+        assert_eq!(load_xex2_image(&xex), Err(XexLoadError::InvalidPageLayout));
     }
 
     #[test]
