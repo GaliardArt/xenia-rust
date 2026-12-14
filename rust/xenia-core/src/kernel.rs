@@ -4953,19 +4953,15 @@ impl KernelRuntime {
             if handle_pointer == 0 || io_status_pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let result = read_guest_file_name(
-                &processes,
-                context.process_id,
-                arguments[2] as u32,
-            )
-            .and_then(|name| {
-                vfs.open(
-                    context.process_id,
-                    &name,
-                    arguments[1] as u32,
-                    arguments[7] as u32,
-                )
-            });
+            let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
+                .and_then(|name| {
+                    vfs.open(
+                        context.process_id,
+                        &name,
+                        arguments[1] as u32,
+                        arguments[7] as u32,
+                    )
+                });
             match result {
                 Ok(opened) => {
                     if processes
