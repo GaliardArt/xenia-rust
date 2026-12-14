@@ -5871,13 +5871,15 @@ mod tests {
         PPC_ALIGNMENT_VECTOR, PPC_ALTIVEC_UNAVAILABLE_VECTOR, PPC_DATA_SEGMENT_VECTOR,
         PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
         PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_HYPERVISOR_DECREMENTER_VECTOR,
-        PPC_INSTRUCTION_SEGMENT_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
+        PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR, PPC_INSTRUCTION_SEGMENT_VECTOR,
+        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
         PPC_MAINTENANCE_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
         PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_VP,
         PPC_PERFORMANCE_MONITOR_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR,
         PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
         PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PPC_MSR_SF,
-        PPC_SPR_HYPERVISOR_DECREMENTER, PpcError, PpcException,
+        PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT, PpcError,
+        PpcException,
         PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
@@ -6360,6 +6362,27 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
+    }
+
+    #[test]
+    fn instruction_address_breakpoint_uses_iabr_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.set_instruction_address_breakpoint(Some(0x1000));
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(
+                PpcException::InstructionAddressBreakpoint {
+                    instruction_pc: 0x1000
+                }
+            ))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.pc, PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR);
     }
 
     #[test]
