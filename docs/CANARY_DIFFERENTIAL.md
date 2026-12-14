@@ -80,6 +80,36 @@ JSON pode mapear **somente seu caminho exato** à justificativa técnica,
 e a comparação deve usar `--waivers waivers.json`. Waivers obsoletos falham
 explicitamente.
 
+## Experimento executável e limite da evidência (14/12/2026)
+
+O workflow `canary-executable-probe.yml` baixa os executáveis C++
+arquivados da execução 49163816972 e confirma que a árvore Git
+`src` empregada na compilação coincide com a da branch
+`canary_experimental`: `356f4012d89536fea9b1bcb1416dceff52b7ef4e`.
+O checkout C++ é temporário; nenhum código C++ foi copiado para
+`rust-rewrite`.
+
+A fixture `synthetic-ppc-li42-nop-return-v1` é construída por
+`tools/generate_synthetic_xex.py`, sem conteúdo comercial. Ela inclui a
+assinatura DOS de quatro bytes que o Canary exige, o flag de título
+`XEX_MODULE_TITLE`, uma seção PE32 PPC e as instruções
+`li r3,42; nop; blr`. O CLI Rust executa as duas primeiras instruções
+e publica um `xenia.kernel.trace.v1` com PC, GPR3, thread e loader.
+
+A execução do processo Canary foi comprovada em Windows e Linux, mas
+o simples retorno do processo (ou esgotamento de timeout) **não prova**
+que a fixture chegou ao entrypoint PPC. A referência arquivada não
+exporta os mesmos campos guest `PC/GPR` no seu log convencional.
+É necessário instrumentar o runtime Canary, ou disponibilizar outra
+captura verificada desses campos no mesmo ponto da fixture. Os probes
+existentes registram exit code, log, revisão e timeout, sem inventar
+resultados de execução convidada.
+
+As seis categorias de comparação real indicadas pelo relatório continuam
+bloqueadas até existirem pares de traces obtidos dos dois executáveis.
+O status `success` de um *smoke-test* de inicialização não pode alterar
+essa classificação.
+
 ## Critério de conclusão do objetivo 6
 
 O objetivo **não está completo** enquanto faltarem traces de execução real
