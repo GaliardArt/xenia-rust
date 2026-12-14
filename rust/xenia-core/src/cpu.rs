@@ -484,6 +484,10 @@ pub struct PpcInterpreter {
     // GuestMemoryAccess is currently not a multi-core atomic reservation
     // backend, so observable-value validation is still conservative.
     load_reservation: Option<LoadReservation>,
+    // Monotonic virtual time-base clock per Xenon hardware interpreter.
+    // This deterministic instruction-tick baseline must be replaced by
+    // shared emulated-clock ticks for full timing fidelity.
+    time_base: u64,
     decrementer: u32,
     hypervisor_decrementer: u32,
     instruction_address_breakpoint: Option<u32>,
@@ -1959,6 +1963,7 @@ impl PpcInterpreter {
         self.last_step_was_branch = false;
         self.last_step_was_rfid = false;
         self.last_step_was_isync = false;
+        self.time_base = self.time_base.wrapping_add(1);
         self.step_inner(memory)?;
         if (self.state.msr & PPC_MSR_SE != 0
             && !self.last_step_was_rfid
@@ -2515,8 +2520,8 @@ impl PpcInterpreter {
                         }
                         self.state.gpr[rt_rs] = self.state.msr;
                     }
-                    339 | 467 => {
-                        // mfspr / mtspr. The SPR field is split across the
+                    339 | 371 | 467 => {
+                        // mfspr / mftb / mtspr. The SPR field is split across the
                         // instruction and its two five-bit halves are swapped.
                         if record {
                             let exception = self.raise_program_exception(
@@ -2544,6 +2549,13 @@ impl PpcInterpreter {
                             return Err(PpcError::PendingException(exception));
                         }
                         match (extended_opcode, spr) {
+                            // TB is a 64-bit clock; TBU reads bits 63..32.
+                            // mftb (XO=371) and mfspr TB/TBU (XO=339)
+                            // access the same architectural time base.
+                            (339 | 371, 268) => self.state.gpr[rt_rs] = self.time_base,
+                            (339 | 371, 269) => {
+                                self.state.gpr[rt_rs] = self.time_base >> 32
+                            }
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
                             (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
                             (339, 310) => {
@@ -12892,6 +12904,31 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.cr[0], 2);
         assert_eq!(cpu.state.cr[1], 7);
+    }
+
+    #[test]
+    fn xenon_timebase_reads_tb_and_tbu_consistently() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 16);
+        let mfspr = |rt: u32, spr: u32, xo: u32| {
+            (31 << 26)
+                | (rt << 21)
+                | ((spr & 0x1F) << 16)
+                | (((spr >> 5) & 0x1F) << 11)
+                | (xo << 1)
+        };
+        // This is the actual XSDK mfspr r9,TBU at 0x823454F8.
+        put_instruction(&mut memory, 0x1000, 0x7D2D_42A6);
+        put_instruction(&mut memory, 0x1004, mfspr(10, 268, 339));
+        put_instruction(&mut memory, 0x1008, mfspr(11, 269, 371));
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.time_base = 0x1234_5678_0000_1000;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[9], 0x1234_5678);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0x1234_5678_0000_1002);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[11], 0x1234_5678);
     }
 
     #[test]
