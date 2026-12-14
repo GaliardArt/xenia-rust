@@ -330,16 +330,17 @@ pub fn evaluate_vector_alu(
     let dot = match alu.vector_opcode {
         15 => Some((0..4).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
         16 => Some((0..3).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
-        17 => Some(
-            sources[0][0] * sources[1][0]
-                + sources[0][1] * sources[1][1]
-                + sources[2][0],
-        ),
+        17 => Some(sources[0][0] * sources[1][0] + sources[0][1] * sources[1][1] + sources[2][0]),
         _ => None,
     };
     let max4 = if alu.vector_opcode == 19 {
-        Some(sources[0].iter().copied().reduce(|a, b| if a >= b { a } else { b })
-            .expect("four scalar components"))
+        Some(
+            sources[0]
+                .iter()
+                .copied()
+                .reduce(|a, b| if a >= b { a } else { b })
+                .expect("four scalar components"),
+        )
     } else {
         None
     };
@@ -351,10 +352,22 @@ pub fn evaluate_vector_alu(
         let a = sources[0][component];
         let b = sources[1][component];
         let value = match alu.vector_opcode {
-            0 => a + b,             // ADDv
-            1 => a * b,             // MULv
-            2 => if a >= b { a } else { b },
-            3 => if a < b { a } else { b },
+            0 => a + b, // ADDv
+            1 => a * b, // MULv
+            2 => {
+                if a >= b {
+                    a
+                } else {
+                    b
+                }
+            }
+            3 => {
+                if a < b {
+                    a
+                } else {
+                    b
+                }
+            }
             4 => f32::from(a == b), // SETEv
             5 => f32::from(a > b),  // SETGTv
             6 => f32::from(a >= b), // SETGTEv
@@ -363,9 +376,27 @@ pub fn evaluate_vector_alu(
             9 => a.trunc(),         // TRUNCv
             10 => a.floor(),        // FLOORv
             11 => a * b + sources[2][component],
-            12 => if a == 0.0 { b } else { sources[2][component] },
-            13 => if a >= 0.0 { b } else { sources[2][component] },
-            14 => if a > 0.0 { b } else { sources[2][component] },
+            12 => {
+                if a == 0.0 {
+                    b
+                } else {
+                    sources[2][component]
+                }
+            }
+            13 => {
+                if a >= 0.0 {
+                    b
+                } else {
+                    sources[2][component]
+                }
+            }
+            14 => {
+                if a > 0.0 {
+                    b
+                } else {
+                    sources[2][component]
+                }
+            }
             15..=17 => dot.expect("dot product computed"),
             19 => max4.expect("maximum computed"),
             28 => match component {
@@ -632,15 +663,30 @@ mod tests {
         let b = [5.0, 6.0, 7.0, 8.0];
         let c = [2.0; 4];
         alu.vector_opcode = 11;
-        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([7.0, 14.0, 23.0, 34.0]));
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]),
+            Ok([7.0, 14.0, 23.0, 34.0])
+        );
         alu.vector_opcode = 15;
-        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([70.0; 4]));
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]),
+            Ok([70.0; 4])
+        );
         alu.vector_opcode = 16;
-        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([38.0; 4]));
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]),
+            Ok([38.0; 4])
+        );
         alu.vector_opcode = 17;
-        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([19.0; 4]));
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]),
+            Ok([19.0; 4])
+        );
         alu.vector_opcode = 28;
-        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([1.0, 12.0, 3.0, 8.0]));
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]),
+            Ok([1.0, 12.0, 3.0, 8.0])
+        );
     }
 
     #[test]
