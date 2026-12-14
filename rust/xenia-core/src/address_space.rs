@@ -344,6 +344,23 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Total virtual-address span of one reservation, including sparse fragments.
+    pub fn reservation_size(&self, base: GuestAddress) -> Result<usize, AddressSpaceError> {
+        if !self
+            .regions
+            .iter()
+            .any(|region| region.base == base && region.allocation_base == base)
+        {
+            return Err(AddressSpaceError::RegionNotFound);
+        }
+        Ok(self
+            .regions
+            .iter()
+            .filter(|region| region.allocation_base == base)
+            .map(|region| region.size)
+            .sum())
+    }
+
     /// Release all fragments of one reservation (even if only some pages
     /// were committed). Non-reserved mappings also have a unique base.
     pub fn release_reservation(&mut self, base: GuestAddress) -> Result<(), AddressSpaceError> {
