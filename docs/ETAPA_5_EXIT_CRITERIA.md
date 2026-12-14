@@ -118,6 +118,16 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   A implementação Rust fornece um relógio interrupt uniforme nos dois
   sistemas: Canary usa APIs de host distintas entre Windows e POSIX.
 
+- Diferencial (objetivo 6): a CI independente `canary-differential.yml`
+  consulta a branch original C++ por checkout esparso, captura observações
+  determinísticas Rust, compara contratos de ABI, thread/prioridade,
+  dispatcher event e timer diretamente contra os fontes e publica uma
+  matriz de divergências. O comparador `compare_runtime_traces.py` valida
+  eventos de execução reais com correspondência estrita de fixture,
+  classificação de diferenças bloqueadoras e waivers intencionais
+  justificados. Até agora, as verificações baseadas em fontes não substituem
+  a execução do Canary e os traces de runtime continuam ausentes. O
+  objetivo 6 permanece ABERTO: ver `docs/CANARY_DIFFERENTIAL.md`.
 - Diferencial/boot: há agora uma verificação ABI explícita contra as
   definições C++ de Xenia Canary na branch C++ original, em src/xenia/kernel/xthread.h: tamanhos XAPC
   e XDPC e offsets/tamanho de X_KPRCB. A auditoria temporal também consultou
