@@ -1,0 +1,66 @@
+# GPU Xenos — estado, problemas e critérios
+
+> Xenia Rust | `rust-rewrite` | Revisão documental: 2026-12-14
+> Fonte operacional: [TRACKER.md](TRACKER.md). Cobre B10 e a dependência gráfica de B12.
+
+## Objetivo
+
+Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos PM4, registradores e memória compartilhada, vertex/pixel shaders, tradução Xenos -> SPIR-V, recursos, texturas, EDRAM, rasterização, fences e apresentação por **Vulkan em Windows e Linux**. Um backend inicializado ou clear offscreen não equivale a renderizar o guest.
+
+## Estado confirmado
+
+- **B10 — parcial.** MMIO GPU de 64 KiB, ring de 32 KiB, tratamento parcial PM4, leitura/escrita de registradores, ring circular e carregamento de microcódigo já existem.
+- No homebrew real documentado, **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. **Fence=0, nenhum frame real.**
+- DRAW_INDX/DRAW_INDX_2 têm decodificação tipada, resolução inicial de índices/AutoIndex e interface `GpuDrawBackend`. Trabalho não completado não pode adiantar RPTR ou fence.
+- Existem tratamento parcial de EVENT_WRITE_SHD, WAIT_REG_MEM e operações de ordenação; ainda não constituem semântica PM4 integral.
+- Shader frontend possui interpretador CPU restrito, ALU/export parciais e avanço recente no controle de fluxo booleano/incondicional, calls/returns e fixtures. As correções no commit `6f4f778a` passaram pelos workflows, **sem prova de rasterização ou frame**.
+- `rust/xenia-vulkan` usa `ash` e já possui bootstrap de dispositivo/fila, command pool, clear e readback offscreen. Runners padrão de CI não comprovam execução em dispositivo Vulkan real.
+- A GPU pode ser implementada isoladamente com fixtures, desde que contratos com memória/kernel/CPU e a validação end-to-end sejam preservados.
+
+## Problemas e entregas
+
+| Pacote | Escopo faltante | Condição de aceite |
+| --- | --- | --- |
+| P17 | PM4: indiretos, espera, DMA, eventos, escrita em memória, interrupções e ordering | Consumir fluxo real sem descartar comando não suportado ou produzir side effect fictício |
+| P18 | Índices, buffers de vértice, fetch constants, endian, tiling, conversões | Dados guest produzindo entradas corretas e coerência CPU/GPU |
+| P19 | Branch, predicação, loop, call/return e terminação dos shaders | Casos positivos, negativos e de limites, com diferencial |
+| P20 | ALU escalar/vetorial, operandos, máscaras, clamps, constantes e exports | Vetores de conformidade por opcode |
+| P21 | Vertex shader efetivo | VS produz saídas corretas para montagem de primitivas |
+| P22 | Pixel shader efetivo | PS, interpolação, kill, cores e profundidade corretas |
+| P23 | Texture fetch, sampler, mipmap, formatos, tiling | Recursos e amostragem comparados com referência |
+| P24 | Tradução de VS/PS Xenos para SPIR-V, validação, cache | SPIR-V válido e resultados coerentes; invalidação correta |
+| P25 | Bootstrap Vulkan, offscreen clear/readback | **Concluído como infraestrutura; não é draw** |
+| P26 | Buffers/imagens Vulkan, upload, barriers, staging | Recursos reais e sincronização correta |
+| P27 | EDRAM, render target, resolve, depth/stencil | Dados de surface guest preservados |
+| P28 | Pipeline rasterizador, viewport, scissor, blend, cull | Rasterização observável e estados aplicados |
+| P29 | DRAW_INDX/DRAW_INDX_2 real | Execução de draw com shaders, buffers e pixels produzidos |
+| P30 | Fences, RPTR, eventos, interrupções | Sinalizados **somente** depois de trabalho real; casos negativos |
+| P31 | Swapchain/framebuffer/present | Primeiro frame guest efetivamente apresentado |
+| P32 | Runtime Vulkan com GPU física em Windows e Linux | Execução e captura de frame, erros/device loss testados |
+
+## Caminho crítico recomendado
+
+1. **P19/P20/P21/P22**: concluir semântica de shaders usada pelo primeiro draw; evoluir **P24** em paralelo.
+2. **P17/P18/P26**: materializar estados, índices, memória e buffers necessários ao draw.
+3. **P27/P28/P29**: renderizar a primitiva real em Vulkan com efeito observável.
+4. **P30/P31**: concluir fence causal, sincronização e apresentação.
+5. **P23/P32/P34/P35/P36**: cobertura de texturas, teste de hardware em ambos os SOs, diferencial e boot.
+
+Essa é uma ordem por dependências, não permissão para dispensar os demais pacotes.
+
+## Contratos com outros subsistemas
+
+- **CPU/memória:** big-endian, MMIO, DMA, endereçamento físico/virtual, invalidation, aliases e coerência.
+- **Kernel/runtime:** interrupções, timers, espera do guest, callbacks, término e ordenação de conclusão.
+- **Frontend:** superfície de apresentação e ciclo de vida do dispositivo; nunca considerar clear offscreen um frame guest.
+
+## Bloqueio observado e evidência mínima
+
+O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em RPTR 769. Para mudar seu status, exigir trace novo do homebrew **sem bypass**, com SHA, comando, estado do ring, resultado do draw, fence e imagem. Um workflow verde prova testes, não funcionamento gráfico.
+
+## Fontes detalhadas
+
+- [Diagnóstico dos 12 bloqueios](BOOT_GERAL_BLOQUEIOS.md).
+- [Critérios completos da Etapa 5](ETAPA_5_EXIT_CRITERIA.md).
+- [Diferencial Canary](CANARY_DIFFERENTIAL.md).
+- [Auditoria técnica inicial](TECHNICAL_AUDIT_PHASE_1.md).
