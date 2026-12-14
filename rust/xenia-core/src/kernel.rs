@@ -18439,12 +18439,12 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
 
         let thread_id = 0x515;
-        kernel
-            .create_thread(
-                process_id,
-                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap(),
-            )
-            .unwrap();
+        // Production title threads enable MSR[FP] by default. This
+        // architectural fault test explicitly disables it for the guest.
+        let mut thread =
+            GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 0x3F).unwrap();
+        thread.context.msr &= !crate::cpu::PPC_MSR_FP;
+        kernel.create_thread(process_id, thread).unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
 
         let mut interpreter = PpcInterpreter::default();
