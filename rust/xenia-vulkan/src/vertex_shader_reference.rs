@@ -8,13 +8,13 @@
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
-use crate::scalar_alu::{ScalarAluError, evaluate_scalar_alu_in_registers};
+use crate::scalar_alu::{PreviousScalar, ScalarAluError, evaluate_scalar_with_previous_in_registers};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
     evaluate_vector_alu_in_registers,
 };
-use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
+use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export_with_previous};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexReferenceResult {
@@ -64,16 +64,17 @@ pub fn evaluate_vertex_shader_reference(
     for &index in &plan.vertex_indices {
         let mut registers = ShaderRegisterFile::default();
         let mut exports = VertexExportFile::default();
+        let mut previous = PreviousScalar::default();
         registers.temporary[0][0] = index as f32;
         for clause in &ir.clauses {
             match clause.kind {
                 ClauseInstructionKind::Alu => {
                     let alu = decode_alu_operands(clause.words);
                     if alu.export {
-                        evaluate_vector_export(&registers, &mut exports, &alu)
+                        evaluate_vector_export_with_previous(&registers, &mut exports, &alu, &mut previous)
                             .map_err(VertexReferenceError::Export)?;
                     } else if alu.vector_mask == 0 && alu.scalar_mask != 0 {
-                        evaluate_scalar_alu_in_registers(&mut registers, &alu)
+                        evaluate_scalar_with_previous_in_registers(&mut registers, &alu, &mut previous)
                             .map_err(VertexReferenceError::Scalar)?;
                     } else {
                         evaluate_vector_alu_in_registers(&mut registers, &alu)
@@ -233,6 +234,33 @@ mod tests {
         assert_eq!(result[0].exports.slots[62], Some([20.0, 24.0, 28.0, 32.0]));
         assert_eq!(result[1].exports.slots[62], Some([4.0, 8.0, 12.0, 16.0]));
         assert_eq!(result[0].registers.temporary[3], [10.0, 12.0, 14.0, 16.0]);
+    }
+
+    #[test]
+    fn straight_line_previous_scalar_flows_between_two_alu_slots() {
+        // Two straight-line scalar clauses share a prior-scalar register.
+        let cf = (2_u64 << 44) | 1 | (2 << 12);
+        let mut scalar_code = pack(cf, 0).to_vec();
+        scalar_code.extend_from_slice(&[
+            (4 << 8) | (15 << 20),
+            0,
+            (1 << 16) | (1 << 31),
+        ]);
+        scalar_code.extend_from_slice(&[
+            (5 << 8) | (15 << 20) | (1 << 26),
+            0,
+            (1 << 16) | (1 << 31),
+        ]);
+        let mut plan = plan();
+        plan.vertex_indices = vec![0];
+        let mut callback = |_address: u32| None;
+        // r1 is not initialized by this fixture, so ADDs yields 0;
+        // ADD_PREVs consumes the defined 0 and writes r5.
+        let result = evaluate_vertex_shader_reference(
+            &scalar_code, &plan, &mut callback
+        ).unwrap();
+        assert_eq!(result[0].registers.temporary[4], [0.0; 4]);
+        assert_eq!(result[0].registers.temporary[5], [0.0; 4]);
     }
 
     #[test]
