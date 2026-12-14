@@ -29,6 +29,12 @@ pub enum VulkanInitError {
     ImageViewCreation(vk::Result),
     NoCompatibleImageMemory,
     InvalidImageExtent,
+    CommandBufferAllocation(vk::Result),
+    CommandBufferBegin(vk::Result),
+    CommandBufferEnd(vk::Result),
+    QueueSubmit(vk::Result),
+    QueueWait(vk::Result),
+    NoOffscreenTarget,
 }
 
 impl fmt::Display for VulkanInitError {
@@ -83,6 +89,7 @@ struct OffscreenTarget {
     view: vk::ImageView,
     width: u32,
     height: u32,
+    layout: vk::ImageLayout,
 }
 
 /// Selects host-visible or device-local memory strictly from Vulkan's
@@ -246,7 +253,11 @@ impl VulkanBackend {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: Valid image create info, live logical device and no custom allocator.
@@ -328,8 +339,138 @@ impl VulkanBackend {
             view,
             width,
             height,
+            layout: vk::ImageLayout::UNDEFINED,
         });
         Ok(())
+    }
+
+    /// Performs a real Vulkan clear on the offscreen color image and waits for
+    /// GPU completion. This is a host-side renderer diagnostic, NOT an Xenos
+    /// draw or presentation: it never advances the guest PM4 ring or fence.
+    pub fn clear_offscreen_target(&mut self, rgba: [f32; 4]) -> Result<(), VulkanInitError> {
+        let target = self
+            .offscreen_target
+            .as_mut()
+            .ok_or(VulkanInitError::NoOffscreenTarget)?;
+        let device = self.device.as_ref().expect("Vulkan device initialized");
+        let pool = self.command_pool.expect("Vulkan command pool initialized");
+        let allocation = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: pool belongs to this device; allocated buffer stays valid
+        // until the submitted queue has become idle.
+        let commands = unsafe { device.allocate_command_buffers(&allocation) }
+            .map_err(VulkanInitError::CommandBufferAllocation)?;
+        let command = commands[0];
+        let recording = (|| {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: command is newly allocated and not pending.
+            unsafe { device.begin_command_buffer(command, &begin) }
+                .map_err(VulkanInitError::CommandBufferBegin)?;
+            let (source_stage, source_access) = match target.layout {
+                vk::ImageLayout::UNDEFINED => (
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::AccessFlags::empty(),
+                ),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                ),
+                _ => unreachable!("offscreen target layout is owned by this backend"),
+            };
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let to_transfer = vk::ImageMemoryBarrier::default()
+                .old_layout(target.layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range)
+                .src_access_mask(source_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+            // SAFETY: barriers refer to our live image and valid command buffer.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    source_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_transfer],
+                );
+            }
+            let clear = vk::ClearColorValue { float32: rgba };
+            // SAFETY: image has TRANSFER_DST usage and transitioned to
+            // TRANSFER_DST_OPTIMAL before this command executes.
+            unsafe {
+                device.cmd_clear_color_image(
+                    command,
+                    target.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+            let to_attachment = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+            // SAFETY: the barrier orders the transfer write before subsequent
+            // color attachment access on the same graphics queue.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_attachment],
+                );
+                device.end_command_buffer(command)
+            }
+            .map_err(VulkanInitError::CommandBufferEnd)?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            // SAFETY: recording completed successfully; the queue belongs to
+            // the same device and command pool family.
+            unsafe { device.queue_submit(self.graphics_queue, &[submit], vk::Fence::null()) }
+                .map_err(VulkanInitError::QueueSubmit)?;
+            // SAFETY: synchronously wait before recycling this command buffer.
+            unsafe { device.queue_wait_idle(self.graphics_queue) }
+                .map_err(VulkanInitError::QueueWait)?;
+            Ok(())
+        })();
+        if recording.is_err() {
+            // A queue failure can leave submitted commands in flight. Wait
+            // for the whole device before releasing the command buffer.
+            // If device idle also fails, retain the command buffer until the
+            // command pool is destroyed instead of freeing pending work.
+            if unsafe { device.device_wait_idle() }.is_err() {
+                return recording;
+            }
+        }
+        // SAFETY: successful submission was awaited or a failed operation
+        // was followed by device idle; the buffer is no longer pending.
+        unsafe { device.free_command_buffers(pool, &commands) };
+        if recording.is_ok() {
+            target.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+            // A failed queue operation may have executed part of the clear.
+            // Never reuse an image with uncertain Vulkan layout.
+            target.layout = vk::ImageLayout::UNDEFINED;
+        }
+        recording
     }
 
     /// Resource allocation is not guest rasterization or presentation.
