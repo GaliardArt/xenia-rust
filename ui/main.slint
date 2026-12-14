@@ -8,6 +8,7 @@ export component MainWindow inherits Window {
     background: DashboardTheme.background;
     in-out property <int> active-section: 0;
     in-out property <int> selected-tile: 0;
+    in-out property <string> input-status: "KEYBOARD / MOUSE";
 
     VerticalLayout {
         padding: 28px;
@@ -115,6 +116,7 @@ export component MainWindow inherits Window {
             Text { text: "B  BACK"; color: #c3ccd6; font-size: 11px; font-weight: 700; }
             Text { text: "Y  SEARCH"; color: #c3ccd6; font-size: 11px; font-weight: 700; }
             Rectangle { background: transparent; }
+            Text { text: root.input-status; color: #a7d98b; font-size: 10px; letter-spacing: 1px; }
             Text { text: "PREVIEW BUILD  /  SERVICES MAY BE UNAVAILABLE"; color: #718092; font-size: 10px; letter-spacing: 1px; }
         }
     }
