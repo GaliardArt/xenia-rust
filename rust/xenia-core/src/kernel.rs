@@ -3172,11 +3172,8 @@ fn terminate_guest_thread_for_runtime(
     let mut guest_apcs = Vec::with_capacity(queued_apcs.len());
     for apc in queued_apcs {
         let address = GuestAddress(apc.apc_address);
-        let bytes = processes.read_guest_bytes(
-            process_id,
-            address,
-            crate::kernel_abi::GUEST_APC_SIZE,
-        )?;
+        let bytes =
+            processes.read_guest_bytes(process_id, address, crate::kernel_abi::GUEST_APC_SIZE)?;
         let mut guest_apc = GuestApc::decode(&bytes)?;
         if guest_apc.object_type != GuestObjectType::Apc as u16
             || guest_apc.enqueued == 0
@@ -3198,7 +3195,7 @@ fn terminate_guest_thread_for_runtime(
     // Clear guest APC linkage before the scheduler drops its host queue. If a
     // guest write fails, restore every earlier record and leave the thread live.
     let mut written = 0;
-    for (address, original, cleared) in &guest_apcs {
+    for (address, _, cleared) in &guest_apcs {
         if let Err(error) = processes.write_guest_bytes(process_id, *address, cleared) {
             for (rollback_address, rollback_bytes, _) in guest_apcs[..written].iter().rev() {
                 let _ = processes.write_guest_bytes(process_id, *rollback_address, rollback_bytes);
@@ -3206,9 +3203,10 @@ fn terminate_guest_thread_for_runtime(
             return Err(error.into());
         }
         written += 1;
-        let _ = original;
     }
-    if let Err(error) = abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id) {
+    if let Err(error) =
+        abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id)
+    {
         for (address, original, _) in guest_apcs.iter().rev() {
             let _ = processes.write_guest_bytes(process_id, *address, original);
         }
