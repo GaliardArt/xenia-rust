@@ -217,11 +217,7 @@ impl GuestAddressSpace {
     }
 
     /// Records only a virtual range; accesses remain inaccessible.
-    pub fn reserve(
-        &mut self,
-        base: GuestAddress,
-        size: usize,
-    ) -> Result<(), AddressSpaceError> {
+    pub fn reserve(&mut self, base: GuestAddress, size: usize) -> Result<(), AddressSpaceError> {
         self.validate_new_region(base, size)?;
         let no_access = MemoryPermissions {
             read: false,
@@ -323,7 +319,12 @@ impl GuestAddressSpace {
             .iter_mut()
             .find(|region| region.base == base)
             .ok_or(AddressSpaceError::RegionNotFound)?;
-        if let Err(error) = region.memory.as_mut().expect("mapped region").write_bytes(base, initial_bytes) {
+        if let Err(error) = region
+            .memory
+            .as_mut()
+            .expect("mapped region")
+            .write_bytes(base, initial_bytes)
+        {
             self.regions.retain(|region| region.base != base);
             return Err(error.into());
         }
@@ -339,7 +340,11 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_bytes(address, size)?)
+        Ok(region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_bytes(address, size)?)
     }
 
     pub fn write_bytes(
@@ -351,7 +356,11 @@ impl GuestAddressSpace {
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        region.memory.as_mut().ok_or(AddressSpaceError::PermissionDenied)?.write_bytes(address, bytes)?;
+        region
+            .memory
+            .as_mut()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .write_bytes(address, bytes)?;
         Ok(())
     }
 
@@ -405,7 +414,11 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_u8(address)?)
+        Ok(region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_u8(address)?)
     }
 
     pub fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), AddressSpaceError> {
@@ -413,7 +426,11 @@ impl GuestAddressSpace {
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        region.memory.as_mut().ok_or(AddressSpaceError::PermissionDenied)?.write_u8(address, value)?;
+        region
+            .memory
+            .as_mut()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .write_u8(address, value)?;
         Ok(())
     }
 
@@ -422,7 +439,11 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        let bytes = region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_bytes(address, 2)?;
+        let bytes = region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_bytes(address, 2)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
@@ -435,7 +456,11 @@ impl GuestAddressSpace {
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        region.memory.as_mut().ok_or(AddressSpaceError::PermissionDenied)?.write_bytes(address, &value.to_be_bytes())?;
+        region
+            .memory
+            .as_mut()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .write_bytes(address, &value.to_be_bytes())?;
         Ok(())
     }
 
@@ -444,7 +469,11 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_u32_be(address)?)
+        Ok(region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_u32_be(address)?)
     }
 
     pub fn write_u32_be(
@@ -456,7 +485,11 @@ impl GuestAddressSpace {
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        region.memory.as_mut().ok_or(AddressSpaceError::PermissionDenied)?.write_u32_be(address, value)?;
+        region
+            .memory
+            .as_mut()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .write_u32_be(address, value)?;
         Ok(())
     }
 
@@ -465,7 +498,11 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_u64_be(address)?)
+        Ok(region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_u64_be(address)?)
     }
 
     pub fn write_u64_be(
@@ -477,7 +514,11 @@ impl GuestAddressSpace {
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        region.memory.as_mut().ok_or(AddressSpaceError::PermissionDenied)?.write_u64_be(address, value)?;
+        region
+            .memory
+            .as_mut()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .write_u64_be(address, value)?;
         Ok(())
     }
 
@@ -524,7 +565,11 @@ impl crate::memory::GuestMemoryAccess for GuestAddressSpace {
         if !region.permissions.execute {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region.memory.as_ref().ok_or(AddressSpaceError::PermissionDenied)?.read_u32_be(address)?)
+        Ok(region
+            .memory
+            .as_ref()
+            .ok_or(AddressSpaceError::PermissionDenied)?
+            .read_u32_be(address)?)
     }
 
     fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Self::Error> {
@@ -549,29 +594,27 @@ mod tests {
     fn large_virtual_reservation_has_no_backing_until_commit() {
         let mut space = GuestAddressSpace::new();
         let base = space
-            .reserve_first_fit(
-                0x1F00_0000,
-                0x10000,
-                GuestAddress(0x10000),
-                0x4000_0000,
-            )
+            .reserve_first_fit(0x1F00_0000, 0x10000, GuestAddress(0x10000), 0x4000_0000)
             .unwrap();
         assert_eq!(space.query_region(base).unwrap().size, 0x1F00_0000);
         assert_eq!(space.is_committed(base), Ok(false));
-        assert_eq!(space.read_u8(base), Err(AddressSpaceError::PermissionDenied));
+        assert_eq!(
+            space.read_u8(base),
+            Err(AddressSpaceError::PermissionDenied)
+        );
         assert_eq!(
             space.reserve(base, 0x1000),
             Err(AddressSpaceError::OverlappingRegion)
         );
         space.unmap(base).unwrap();
         space.reserve(GuestAddress(0x50000), 0x2000).unwrap();
-        space.commit_reserved(
-            GuestAddress(0x50000),
-            0x2000,
-            MemoryPermissions::READ_WRITE,
-        ).unwrap();
+        space
+            .commit_reserved(GuestAddress(0x50000), 0x2000, MemoryPermissions::READ_WRITE)
+            .unwrap();
         assert_eq!(space.is_committed(GuestAddress(0x50000)), Ok(true));
-        space.write_u32_be(GuestAddress(0x50000), 0x1234_5678).unwrap();
+        space
+            .write_u32_be(GuestAddress(0x50000), 0x1234_5678)
+            .unwrap();
         assert_eq!(space.read_u32_be(GuestAddress(0x50000)), Ok(0x1234_5678));
     }
 
