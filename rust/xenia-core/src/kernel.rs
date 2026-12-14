@@ -5286,7 +5286,9 @@ impl KernelRuntime {
             let region = processes
                 .query_memory(context.process_id, GuestAddress(guest_address))
                 .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
-            let ring_end = u64::from(guest_address) + (1_u64 << log2);
+            // Xenon RB_BUFSZ is log2 of 64-bit ring units, not bytes.
+            // Canary uses 1 << (size_log2 + 3) for the physical span.
+            let ring_end = u64::from(guest_address) + (1_u64 << (log2 + 3));
             if ring_end > u64::from(region.base.0) + region.size as u64 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -10728,7 +10730,41 @@ mod tests {
         );
         let ring = runtime.guest_gpu_state().snapshot().ring.unwrap();
         assert_eq!(ring.physical_base, 0);
-        assert_eq!(ring.size_bytes, 4096);
+        assert_eq!(ring.size_bytes, 32768);
+    }
+
+    #[test]
+    fn video_ring_rejects_region_smaller_than_xenon_eight_byte_unit_span() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(12, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA001_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdInitializeRingBuffer".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                export.syscall_id,
+                &[0x10000, 12],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+        assert!(runtime.guest_gpu_state().snapshot().ring.is_none());
     }
 
     #[test]
