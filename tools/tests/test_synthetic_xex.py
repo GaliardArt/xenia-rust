@@ -1,0 +1,48 @@
+"""Regression tests for the exact synthetic title supplied to both emulators."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import struct
+import unittest
+
+PATH = Path(__file__).resolve().parents[1] / "generate_synthetic_xex.py"
+SPEC = importlib.util.spec_from_file_location("generate_synthetic_xex", PATH)
+GENERATOR = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(GENERATOR)
+
+class SyntheticXexFixtureTest(unittest.TestCase):
+    def test_deterministic_fixture(self):
+        self.assertEqual(GENERATOR.generate(), GENERATOR.generate())
+        self.assertEqual(hashlib.sha256(GENERATOR.generate()).hexdigest(),
+                         hashlib.sha256(GENERATOR.generate()).hexdigest())
+
+    def test_canary_requires_complete_mz_magic(self):
+        image = GENERATOR.generate()
+        payload_start = struct.unpack_from(">I", image, 8)[0]
+        self.assertEqual(image[payload_start:payload_start + 4],
+                         bytes((0x4D, 0x5A, 0x90, 0x00)))
+
+    def test_module_is_executable_title(self):
+        image = GENERATOR.generate()
+        self.assertEqual(image[:4], b"XEX2")
+        self.assertEqual(struct.unpack_from(">I", image, 4)[0] & 1, 1)
+
+    def test_ppc_program_has_bounded_return_tail(self):
+        image = GENERATOR.generate()
+        payload_start = struct.unpack_from(">I", image, 8)[0]
+        instructions = struct.unpack_from(">III", image, payload_start + 0x1000)
+        self.assertEqual(instructions,
+                         (0x3860002A, 0x60000000, 0x4E800020))
+
+    def test_expected_image_bounds_and_security_records(self):
+        image = GENERATOR.generate()
+        start = struct.unpack_from(">I", image, 8)[0]
+        security = struct.unpack_from(">I", image, 16)[0]
+        self.assertEqual(len(image) - start, 0x2000)
+        self.assertEqual(struct.unpack_from(">I", image, security + 4)[0],
+                         0x2000)
+        self.assertEqual(struct.unpack_from(">I", image, security + 0x110)[0],
+                         0x82000000)
+
+if __name__ == "__main__":
+    unittest.main()
