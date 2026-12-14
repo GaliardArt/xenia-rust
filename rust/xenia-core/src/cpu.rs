@@ -5817,6 +5817,7 @@ mod tests {
                 instruction_pc: 0x1000,
                 effective_address: 0x2001,
                 access: PpcMemoryAccess::Read,
+                ..
             }))
         ));
         assert!(matches!(
@@ -5825,6 +5826,7 @@ mod tests {
                 instruction_pc: 0x1000,
                 effective_address: 0x2001,
                 access: PpcMemoryAccess::Read,
+                ..
             })
         ));
         assert_eq!(cpu.state.srr0, 0x1000);
@@ -5851,7 +5853,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2002);
-        assert_eq!(cpu.state.dsisr, PPC_DSISR_STORE);
+        assert_eq!(cpu.state.dsisr, 0x20C8_0000);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
