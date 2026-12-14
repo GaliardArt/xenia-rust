@@ -13814,6 +13814,49 @@ mod interpreter_context_tests {
     }
 
     #[test]
+    fn timed_quantum_yields_at_instruction_boundary_and_saves_context() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread_id = 75;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        let mut code = crate::memory::GuestMemory::new(GuestAddress(0x1000), 8);
+        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001).unwrap();
+        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001).unwrap();
+        let mut code = Some(code);
+        let mut interpreter = PpcInterpreter::default();
+
+        assert_eq!(
+            kernel
+                .run_next_guest_quantum_timed(
+                    0,
+                    &mut interpreter,
+                    2,
+                    Duration::ZERO,
+                    |_| Ok(code.take().unwrap()),
+                    |_, _| Err(STATUS_NOT_SUPPORTED),
+                )
+                .unwrap(),
+            Some((thread_id, 1))
+        );
+        assert_eq!(interpreter.state.pc, 0x1004);
+        assert_eq!(interpreter.state.gpr[3], 1);
+        assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, 0x1004);
+        assert_eq!(saved.gpr[3], 1);
+    }
+
+    #[test]
     fn integrated_guest_quantum_fetches_from_owning_process_address_space() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
