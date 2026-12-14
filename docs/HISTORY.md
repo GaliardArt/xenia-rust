@@ -1,0 +1,40 @@
+# HISTORY — Xenia Rust
+
+> Branch: `rust-rewrite` | Histórico operacional de alterações mantido pelo assistente.
+>
+> **Regra:** toda alteração futura executada pelo assistente deve incluir a atualização deste arquivo **no mesmo commit** (não criar commit separado apenas para anunciar outro). Os commits anteriores à adoção desta regra são apenas um resumo retrospectivo, não uma reconstrução completa da história do repositório.
+
+## Modelo obrigatório de registro
+
+```md
+### AAAA-MM-DD — <escopo e resumo>
+- **Commit:** referenciar o SHA anterior quando aplicável; o SHA deste registro é o do próprio commit Git.
+- **Pacotes/frentes:** Pxx / Bxx (ou "documentação", "CI", "infra").
+- **Alterações:** o que mudou concretamente.
+- **Validação:** workflows, SO, evidências e resultado; "pendente" se não executado/concluído.
+- **Bloqueios e próximos passos:** problema real ainda observado e próximos IDs.
+```
+
+Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de tarefas sem mudança formal do `TRACKER.md`. Não afirmar execução de testes que não ocorreu.
+
+## Registros
+
+### 2026-12-14 — Limpeza dos documentos legados e adoção do histórico (este commit)
+- **Pacotes/frentes:** documentação/organização; **nenhum Pxx/Bxx encerrado**.
+- **Alterações:** removidos 13 arquivos documentais redundantes da árvore ativa; mantidas referências estáveis ao [snapshot histórico anterior](https://github.com/GaliardArt/xenia-rust/tree/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs), preservando o conteúdo integral no Git; simplificados índices e criado `HISTORY.md`.
+- **Validação:** estrutura e referências verificadas por inspeção de arquivos; resultado de CI deste commit a conferir após publicação.
+- **Bloqueios e próximos passos:** status técnico não modificado; seguir `TRACKER.md` (B10, primeiro draw real, e frentes de CPU/kernel em paralelo).
+
+### 2026-12-14 — Criação dos quatro documentos operacionais
+- **Commits:** `1e772323` (CPU), `b344b9e1` (GPU), `4909bae5` (KERNEL), `a521c2cc` (TRACKER), `b9edd416` (README), `9dcbf436` (índice).
+- **Pacotes/frentes:** documentação; nenhum critério de aceite novo.
+- **Alterações:** centralização de CPU, GPU, kernel e tracker de 36 pacotes; atualização da navegação.
+- **Validação:** arquivos confirmados na branch; novas execuções CI disparadas sem conclusão assumida nesta entrada.
+- **Bloqueios:** não houve mudança do boot efetivo.
+
+### 2026-12-14 — Última revisão de código registrada antes da organização
+- **Commit:** `6f4f778a` — `test(xenos): fix shader boolean clause addresses to match packed fixture`.
+- **Pacotes/frentes:** testes de controle de fluxo de shader, P19/P20 (parciais), B10 (parcial).
+- **Alterações:** correções das fixtures relacionadas a cláusulas booleanas e endereçamento dos shaders Xenos.
+- **Validação:** sete workflows do commit foram verificados concluídos com sucesso; incluíram Rust CI, checks, integrações sintéticas e canaries. Compilação e testes em Windows/Linux não comprovam rasterização.
+- **Bloqueios:** último probe real documentado: `PM4_DRAW_INDX_2` em RPTR 769, fence 0, nenhum frame.

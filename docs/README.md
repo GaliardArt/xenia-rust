@@ -1,42 +1,23 @@
-# Documentação do Xenia Rust
+# Documentação ativa — Xenia Rust
 
-> Branch `rust-rewrite`. Este índice separa o **estado operacional vigente** de **auditorias e registros históricos**, que podem descrever pontos de execução já superados.
+Este diretório contém apenas os documentos necessários à operação corrente. O Git mantém o histórico técnico detalhado removido da árvore ativa.
 
-## Documentos canônicos (iniciar por aqui)
-
-| Arquivo | Responsabilidade |
+| Documento | Responsabilidade |
 | --- | --- |
-| [TRACKER.md](TRACKER.md) | Fonte única de prioridades, sequência, critérios de aceite, 12 frentes, 8 objetivos, 36 pacotes e métricas |
-| [CPU.md](CPU.md) | PPC/Xenon, ISA, FP/FPSCR, VMX/VMX128, exceções da CPU e diferenciais |
-| [GPU.md](GPU.md) | Xenos/PM4, shaders, Vulkan, rasterização, sincronização e apresentação |
-| [KERNEL.md](KERNEL.md) | Runtime, scheduler, syscalls, XAM, memória, XEX, VFS/NT I/O, APU e HID |
+| [TRACKER.md](TRACKER.md) | Fonte única de prioridades, ordem, 12 frentes, 36 pacotes, critérios de aceite |
+| [CPU.md](CPU.md) | ISA PowerPC/Xenon, VMX, FP e conformidade |
+| [GPU.md](GPU.md) | Xenos, PM4, shaders, Vulkan e apresentação |
+| [KERNEL.md](KERNEL.md) | Kernel, XEX, runtime, memória, VFS, I/O, APU, HID e XAM |
+| [HISTORY.md](HISTORY.md) | Registro cronológico das alterações, provas e pendências |
 
-**Regras:** não adicionar novos itens ao denominador do tracker; toda correção entra em um Pxx já existente. Uma linha só fica concluída após cumprir integralmente os critérios com evidência Windows/Linux. CI verde não é boot real, e bootstrap Vulkan não é renderização.
+## Histórico técnico preservado
 
-## Documentos de referência e evidências
+Os 13 relatórios anteriores (cobertura, auditoria, loader, diferenciais, problemas de boot e critérios históricos) foram removidos **somente da árvore ativa** para eliminar duplicações. Permanecem no [snapshot documental anterior à limpeza](https://github.com/GaliardArt/xenia-rust/tree/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs). Links para fontes específicas dentro de CPU/GPU/KERNEL/TRACKER apontam para esse commit fixo.
 
-Os arquivos abaixo **não** definem o placar atual nem substituem o tracker. Permanecem consultáveis para manter detalhes técnicos, histórico e rastreabilidade.
+## Regras de manutenção
 
-| Documento | Finalidade |
-| --- | --- |
-| [BOOT_GERAL_BLOQUEIOS.md](BOOT_GERAL_BLOQUEIOS.md) | Histórico da investigação de boot, marcos de execução, sintomas e aceitação |
-| [ETAPA_5_EXIT_CRITERIA.md](ETAPA_5_EXIT_CRITERIA.md) | Especificação detalhada dos oito objetivos e evidências anteriores |
-| [ETAPA_5_TRACKER_MESTRE.md](ETAPA_5_TRACKER_MESTRE.md) | Tracker anterior preservado para comparação; **TRACKER.md é a referência vigente** |
-| [CANARY_DIFFERENTIAL.md](CANARY_DIFFERENTIAL.md) | Metodologia de comparação e limites das evidências diferenciais |
-| [CPU_INTERPRETER_COVERAGE.md](CPU_INTERPRETER_COVERAGE.md) | Inventário de instruções, análise detalhada da CPU e riscos |
-| [vmx-vmx128-coverage.md](vmx-vmx128-coverage.md) | Cobertura e ressalvas VMX/VMX128 |
-| [kernel-rust-coverage.md](kernel-rust-coverage.md) | Detalhes de ABI e implementação do kernel |
-| [kernel-export-inventory.md](kernel-export-inventory.md) | Catálogo de exports xboxkrnl e XAM |
-| [XEX_LOADER_CONTRACT.md](XEX_LOADER_CONTRACT.md) | Contrato de parsing, carregamento e segurança XEX |
-| [HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md](HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md) | Investigação e correção da recursão TLS/XSDK |
-| [RUST_REWRITE_PLAN.md](RUST_REWRITE_PLAN.md) | Roadmap histórico do rewrite; algumas seções são desatualizadas |
-| [SUBSYSTEM_INVENTORY.md](SUBSYSTEM_INVENTORY.md) | Inventário de subsistemas do baseline |
-| [TECHNICAL_AUDIT_PHASE_1.md](TECHNICAL_AUDIT_PHASE_1.md) | Auditoria inicial, riscos e comparação do baseline |
-
-## Política editorial
-
-1. Novos problemas: registrar no documento de subsistema adequado e vincular ao Pxx em `TRACKER.md`.
-2. Mudanças em prioridade ou aceitação: editar primeiro `TRACKER.md`, mantendo contagem fixa.
-3. Evidências: anotar SHA, workflow, Windows/Linux, teste e limitação; distinguir teste sintético de execução real.
-4. Referências antigas: não apagar provas, logs ou diagnósticos sem migração explícita e revisão de vínculos.
-5. Estado divergente entre documentos: prevalece o `TRACKER.md` **somente para planejamento/aceitação**; para afirmar um fato novo, confirmar em teste do SHA correspondente.
+1. **Atualizar HISTORY.md no mesmo commit de cada alteração realizada pelo assistente**, inclusive código, testes, CI e documentação. Registrar data, escopo Pxx/Bxx, efeito, evidências e pendências. Para commits externos, não alegar atualização automática; reconciliar no próximo acompanhamento.
+2. TRACKER.md continua a única fonte de prioridade/aceitação, com denominadores congelados: **12 frentes, 8 objetivos e 36 pacotes**.
+3. Documentar comportamento novo no documento do subsistema correspondente. Detalhes operacionais e critérios ficam no TRACKER.
+4. Sem teste no SHA certo, relatar "não validado"; CI verde não equivale a boot, Vulkan inicializado não equivale a draw.
+5. Revisões históricas devem ser consultadas como evidência de época, não como estado vigente.

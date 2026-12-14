@@ -41,8 +41,8 @@ B02/B05 só podem ser marcadas concluídas quando o conjunto exigido de instruç
 
 ## Evidências e documentação de origem
 
-- [Cobertura do interpretador](CPU_INTERPRETER_COVERAGE.md) — inventário detalhado e riscos arquiteturais.
-- [Cobertura VMX/VMX128](vmx-vmx128-coverage.md) — mapeamento de dispatch versus semântica.
-- [Diagnóstico de recursão TLS](HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md) — causa raiz e regressões.
-- [Validação diferencial](CANARY_DIFFERENTIAL.md) — método e limites das provas.
-- [Bloqueios gerais históricos](BOOT_GERAL_BLOQUEIOS.md) — sequência de marcos observados.
+- [Cobertura do interpretador](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CPU_INTERPRETER_COVERAGE.md) — inventário detalhado e riscos arquiteturais.
+- [Cobertura VMX/VMX128](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/vmx-vmx128-coverage.md) — mapeamento de dispatch versus semântica.
+- [Diagnóstico de recursão TLS](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md) — causa raiz e regressões.
+- [Validação diferencial](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CANARY_DIFFERENTIAL.md) — método e limites das provas.
+- [Bloqueios gerais históricos](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/BOOT_GERAL_BLOQUEIOS.md) — sequência de marcos observados.

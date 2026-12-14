@@ -60,7 +60,7 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 
 ## Fontes detalhadas
 
-- [Diagnóstico dos 12 bloqueios](BOOT_GERAL_BLOQUEIOS.md).
-- [Critérios completos da Etapa 5](ETAPA_5_EXIT_CRITERIA.md).
-- [Diferencial Canary](CANARY_DIFFERENTIAL.md).
-- [Auditoria técnica inicial](TECHNICAL_AUDIT_PHASE_1.md).
+- [Diagnóstico dos 12 bloqueios](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/BOOT_GERAL_BLOQUEIOS.md).
+- [Critérios completos da Etapa 5](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/ETAPA_5_EXIT_CRITERIA.md).
+- [Diferencial Canary](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CANARY_DIFFERENTIAL.md).
+- [Auditoria técnica inicial](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/TECHNICAL_AUDIT_PHASE_1.md).

@@ -51,9 +51,9 @@ Executar frentes independentes em paralelo, mas aceitar B08/B12 apenas com runti
 
 ## Evidência e fontes de aprofundamento
 
-- [Cobertura de kernel Rust](kernel-rust-coverage.md).
-- [Inventário de exports](kernel-export-inventory.md).
-- [Contrato XEX](XEX_LOADER_CONTRACT.md).
-- [Diagnóstico do homebrew XSDK/TLS](HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md).
-- [Protocolo diferencial](CANARY_DIFFERENTIAL.md).
-- [Critérios da Etapa 5](ETAPA_5_EXIT_CRITERIA.md).
+- [Cobertura de kernel Rust](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/kernel-rust-coverage.md).
+- [Inventário de exports](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/kernel-export-inventory.md).
+- [Contrato XEX](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/XEX_LOADER_CONTRACT.md).
+- [Diagnóstico do homebrew XSDK/TLS](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md).
+- [Protocolo diferencial](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CANARY_DIFFERENTIAL.md).
+- [Critérios da Etapa 5](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/ETAPA_5_EXIT_CRITERIA.md).

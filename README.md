@@ -16,8 +16,9 @@ A branch `rust-rewrite` contém exclusivamente o workspace Rust, documentação 
 - `docs/CPU.md` — lacunas e validações da CPU Xenon.
 - `docs/GPU.md` — implementação e bloqueios da GPU Xenos.
 - `docs/KERNEL.md` — kernel, runtime, memória, loader XEX, VFS, APU/HID e XAM.
-- `docs/README.md` — índice de documentação vigente e referências históricas.
-- `docs/` — inventários, auditorias e evidências de suporte, preservados para rastreabilidade.
+- `docs/README.md` — índice da documentação ativa.
+- `docs/HISTORY.md` — histórico de mudanças por commit e evidências de validação.
+- Referências técnicas antigas permanecem recuperáveis no histórico Git (commit `9dcbf4368cca`).
 - `.github/workflows/` — validação Windows/Linux e testes Rust.
 
 ## Compilar e testar
