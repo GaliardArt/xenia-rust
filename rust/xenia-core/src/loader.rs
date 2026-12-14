@@ -591,7 +591,7 @@ mod tests {
         put_u32_be(&mut bytes, security_offset + 0x10C, 0x1000_0000);
         put_u32_be(&mut bytes, security_offset + 0x110, 0x8200_0000);
         put_u32_be(&mut bytes, security_offset + 0x180, 1);
-        put_u32_be(&mut bytes, security_offset + 0x184, (1 << 28) | 2);
+        put_u32_be(&mut bytes, security_offset + 0x184, (2 << 4) | 1);
 
         put_u32_be(&mut bytes, format_offset, format_size as u32);
         put_u16_be(&mut bytes, format_offset + 4, 0);
@@ -635,7 +635,7 @@ mod tests {
         put_u32_be(&mut bytes, security_offset + 0x10C, 0x1000_0000);
         put_u32_be(&mut bytes, security_offset + 0x110, 0x8200_0000);
         put_u32_be(&mut bytes, security_offset + 0x180, 1);
-        put_u32_be(&mut bytes, security_offset + 0x184, (1 << 28) | 2);
+        put_u32_be(&mut bytes, security_offset + 0x184, (2 << 4) | 1);
 
         put_u32_be(&mut bytes, format_offset, format_size as u32);
         put_u16_be(&mut bytes, format_offset + 4, 0);
