@@ -517,6 +517,7 @@ impl PpcInterpreter {
         const PROGRAM_ENTRY_MSR_BITS: u64 = 0x9000_0000_0000_0000;
 
         let exception = self.pending_exception.take()?;
+        let mut program_syndrome = 0_u64;
         let (saved_pc, subsequent_instruction, fp_enabled_exception, vector) = match exception {
             PpcException::DataStorage {
                 instruction_pc,
@@ -557,7 +558,7 @@ impl PpcInterpreter {
                     PpcProgramExceptionCause::PrivilegedInstruction => 1 << 18,
                     PpcProgramExceptionCause::Trap => 1 << 17,
                 };
-                self.state.srr1 = (self.state.msr & SRR1_MSR_MASK) | syndrome;
+                program_syndrome = syndrome;
                 (instruction_pc as u64, false, false, PPC_PROGRAM_EXCEPTION_VECTOR)
             }
             PpcException::ExternalInterrupt { next_pc } => {
@@ -596,7 +597,8 @@ impl PpcInterpreter {
         } else {
             0
         };
-        self.state.srr1 = (self.state.msr & SRR1_MSR_MASK) | fp_enabled_status | exception_status;
+        self.state.srr1 =
+            (self.state.msr & SRR1_MSR_MASK) | fp_enabled_status | exception_status | program_syndrome;
         self.state.msr = (self.state.msr & PROGRAM_ENTRY_MSR_MASK) | PROGRAM_ENTRY_MSR_BITS;
         self.state.msr &= !PPC_MSR_EE;
         self.state.pc = vector;
@@ -631,6 +633,24 @@ impl PpcInterpreter {
 
     /// Checks the alignment required by a scalar load/store and queues the
     /// architected Alignment exception instead of exposing a host memory error.
+    fn trap_condition(to: u8, lhs: u64, rhs: u64, word: bool) -> bool {
+        let (signed_lhs, signed_rhs, unsigned_lhs, unsigned_rhs) = if word {
+            (
+                lhs as u32 as i32 as i64,
+                rhs as u32 as i32 as i64,
+                lhs as u32 as u64,
+                rhs as u32 as u64,
+            )
+        } else {
+            (lhs as i64, rhs as i64, lhs, rhs)
+        };
+        (to & 0x10 != 0 && unsigned_lhs > unsigned_rhs)
+            || (to & 0x08 != 0 && unsigned_lhs < unsigned_rhs)
+            || (to & 0x04 != 0 && lhs == rhs)
+            || (to & 0x02 != 0 && signed_lhs > signed_rhs)
+            || (to & 0x01 != 0 && signed_lhs < signed_rhs)
+    }
+
     fn check_data_alignment(
         &mut self,
         instruction_pc: u32,
@@ -1606,7 +1626,11 @@ impl PpcInterpreter {
         }
         if let Some(
             exception @ (PpcException::InstructionStorage { .. }
+            | PpcException::Alignment { .. }
+            | PpcException::Program { .. }
             | PpcException::FloatingPointUnavailable { .. }
+            | PpcException::ExternalInterrupt { .. }
+            | PpcException::DecrementerInterrupt { .. }
             | PpcException::FloatingPointEnableTransition { .. }),
         ) = self.pending_exception
         {
@@ -1637,6 +1661,21 @@ impl PpcInterpreter {
         let next_pc = pc.wrapping_add(4);
 
         match opcode {
+            // twi TO,RA,SI — raise a Program exception when any selected
+            // signed/unsigned comparison condition is true.
+            3 => {
+                let to = ((instruction >> 21) & 0x1F) as u8;
+                let lhs = self.state.gpr[ra];
+                let rhs = immediate as u64;
+                if Self::trap_condition(to, lhs, rhs, true) {
+                    let exception = self.raise_program_exception(
+                        pc,
+                        PpcProgramExceptionCause::Trap,
+                    );
+                    return Err(PpcError::PendingException(exception));
+                }
+                self.state.pc = next_pc;
+            }
             // addi RT,RA,SI — RA=0 selects the literal zero, not GPR[0].
             14 => {
                 let base = if ra == 0 { 0 } else { self.state.gpr[ra] };
@@ -1873,9 +1912,16 @@ impl PpcInterpreter {
                 let right = self.state.gpr[rb];
                 match extended_opcode {
                     83 => {
-                        // mfmsr reads the complete Xenon 64-bit MSR.
+                        // mfmsr is privileged on Xenon.
                         if record || instruction & 0x001F_0000 != 0 {
                             return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                        }
+                        if self.state.msr & PPC_MSR_PR != 0 {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::PrivilegedInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
                         }
                         self.state.gpr[rt_rs] = self.state.msr;
                     }
@@ -1887,8 +1933,18 @@ impl PpcInterpreter {
                         }
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
+                        if self.state.msr & PPC_MSR_PR != 0
+                            && matches!(spr, 18 | 19 | 22 | 26 | 27)
+                        {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::PrivilegedInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
                         match (extended_opcode, spr) {
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
+                            (339, 22) => self.state.gpr[rt_rs] = self.state.decrementer as u64,
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
                             (339, 18) => self.state.gpr[rt_rs] = self.state.dsisr as u64,
@@ -1896,6 +1952,10 @@ impl PpcInterpreter {
                             (339, 26) => self.state.gpr[rt_rs] = self.state.srr0,
                             (339, 27) => self.state.gpr[rt_rs] = self.state.srr1,
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
+                            (467, 22) => {
+                                self.state.decrementer = self.state.gpr[rt_rs] as u32;
+                                self.decrementer_interrupt_pending = false;
+                            },
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
                             (467, 18) => self.state.dsisr = self.state.gpr[rt_rs] as u32,
@@ -1907,6 +1967,13 @@ impl PpcInterpreter {
                         self.state.pc = next_pc;
                     }
                     146 | 178 => {
+                        if self.state.msr & PPC_MSR_PR != 0 {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::PrivilegedInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
                         // mtmsr and mtmsrd are context-synchronizing: delayed
                         // imprecise FP events must be surfaced before the MSR
                         // can be changed.
