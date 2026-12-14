@@ -729,8 +729,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 });
                 println!(
                     "probe-title: gpu ring physical=0x{:08X} bytes={} write_index={write_pointer:?} read_index={read_pointer:?} fence={fence:?}",
-                    ring.physical_base,
-                    ring.size_bytes,
+                    ring.physical_base, ring.size_bytes,
                 );
                 if let Some(write_index) = write_pointer {
                     let dwords = ring.size_bytes / 4;
