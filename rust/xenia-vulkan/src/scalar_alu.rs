@@ -116,7 +116,9 @@ pub fn evaluate_scalar_with_previous(
     }
     let result = match alu.scalar_opcode {
         1 | 3 | 4 | 26 => {
-            let ps = previous.value.ok_or(ScalarAluError::PreviousScalarUnavailable)?;
+            let ps = previous
+                .value
+                .ok_or(ScalarAluError::PreviousScalarUnavailable)?;
             let w = scalar_source(registers, alu, 3)?;
             match alu.scalar_opcode {
                 1 => w + ps,
@@ -133,7 +135,9 @@ pub fn evaluate_scalar_with_previous(
                 _ => unreachable!("previous-scalar opcode checked"),
             }
         }
-        50 => previous.value.ok_or(ScalarAluError::PreviousScalarUnavailable)?,
+        50 => previous
+            .value
+            .ok_or(ScalarAluError::PreviousScalarUnavailable)?,
         _ => evaluate_scalar_alu(registers, alu)?,
     };
     let result = if alu.scalar_clamp {
@@ -244,12 +248,27 @@ mod tests {
             Err(ScalarAluError::PreviousScalarUnavailable)
         );
         assert_eq!(previous, initial);
-        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(0), &mut previous), Ok(5.0));
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(0), &mut previous),
+            Ok(5.0)
+        );
         assert_eq!(previous.value, Some(5.0));
-        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(1), &mut previous), Ok(8.0));
-        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(3), &mut previous), Ok(24.0));
-        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(26), &mut previous), Ok(-21.0));
-        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(50), &mut previous), Ok(-21.0));
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(1), &mut previous),
+            Ok(8.0)
+        );
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(3), &mut previous),
+            Ok(24.0)
+        );
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(26), &mut previous),
+            Ok(-21.0)
+        );
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(50), &mut previous),
+            Ok(-21.0)
+        );
         assert_eq!(previous.value, Some(-21.0));
     }
 
