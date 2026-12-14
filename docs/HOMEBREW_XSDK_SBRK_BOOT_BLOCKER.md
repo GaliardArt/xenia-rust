@@ -40,3 +40,35 @@ The workflow keeps separate baseline and experiment logs on **Windows and Linux*
 - Investigate the separate post-bypass recursion, especially the guest TLS/newlib logging path and guest ABI.
 - Implement `MEM_DECOMMIT` and generalized per-page protect/commit semantics as actual titles require them.
 - Require functional initialization evidence (guest main loop, renderer or menu), not a successful bounded diagnostic or green CI workflow, before claiming a complete boot.
+
+## Independent post-bypass guest recursion (instrumented 2026-12-14)
+
+The opt-in `--diagnostic-trace-xsdk-reentry` option samples repeated
+guest PCs, hit counts, SP, LR, r3/r4 and r13 (first three and powers of two).
+It does not modify guest instructions. Use alongside the existing
+`--diagnostic-skip-xsdk-sbrk-log` experiment. Both Windows and Linux
+reproduced the same pattern in Actions run 49329859021.
+
+- Guest call-chain checkpoints: `0x82345370` -> `0x8235CB48` ->
+  `0x8235D4A0` -> `0x82345104`, cycling while SP decreases.
+- The first visits are at instructions 212, 219, 232 and 241, before the
+  diagnostic encounters the XSDK `sbrk` log call at instruction 462.
+- Each checkpoint has 1,024 observed hits by instruction ~152,800.
+  Between hits 512 and 1,024 at `0x82345370` the sequence consumes
+  149 instructions per visit and 0x290 (656) bytes of stack per visit.
+- After the `sbrk` log bypass there is only **one** virtual reservation,
+  and the second failure remains `srr0=0x8235D4A4`, `dar=0xFFC0`,
+  `pc=0x300`, after 238,324 instructions. This is a guest recursion and
+  stack exhaustion, **not evidence of a second reservation loop**.
+- The constant at `0x8239CEB4` begins with byte `0x01`; it is **not**
+  a readable diagnostic string. The exact guest function identity at
+  `0x82345100` remains unproven without symbols/disassembly.
+
+XSDK's public source initializes newlib, TLS and logging in
+`src/start.c`, `src/reent.c`, `src/pthread.c` and `src/lock.c`. The
+`__getreent` / allocator / newlib locking path is a focused hypothesis,
+**not yet a proven causal attribution**. Next isolate the guest function
+responsible for the repeated calls using a symbolized XSDK build or a
+second independently built homebrew XEX, and compare it against native
+behavior. Do not patch `0x8235D4A0` in the standard loader, return
+success on an exception, or claim that a green inspection job means boot.
