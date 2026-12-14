@@ -5,8 +5,7 @@
 //! Building the plan is a bounded preparation step for a future renderer.
 
 use crate::guest_vertex_fetch::{
-    GuestVertexFetchConstant, RegisteredVertexFetchError,
-    read_vertex_fetch_constant_from_registers,
+    GuestVertexFetchConstant, RegisteredVertexFetchError, read_vertex_fetch_constant_from_registers,
 };
 use crate::shader::{
     ClauseInstructionKind, ShaderDecodeError, ShaderStage, VertexFetchHeader,
