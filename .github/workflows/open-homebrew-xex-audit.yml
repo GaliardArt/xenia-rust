@@ -1,0 +1,62 @@
+name: Open-source homebrew XEX compatibility audit (not boot)
+
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - "rust/**"
+      - "tools/probe_open_homebrew_xex.py"
+      - ".github/workflows/open-homebrew-xex-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-homebrew-xex-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inspect-homebrew:
+    name: Authentic homebrew XEX inspection / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch upstream openly released homebrew (no ROMs or copyrighted games)
+        shell: bash
+        run: |
+          python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/xenosworks/homebrew-app-store/releases/download/v0.1.0.0/Homebrew-App-Store-Xbox360-0.1.0.0.zip", "upstream-homebrew.zip")'
+      - name: Compile current Rust diagnostic inspector
+        shell: bash
+        run: cargo build --locked --release -p xenia-rust
+      - name: Inspect genuine XEX and record unsupported loader formats
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            exe="target/release/xenia-rust.exe"
+          else
+            exe="target/release/xenia-rust"
+          fi
+          python tools/probe_open_homebrew_xex.py \
+            --archive upstream-homebrew.zip \
+            --executable "$exe" \
+            --xex-out upstream-homebrew.xex \
+            --report homebrew-xex-compatibility.json
+      - name: Publish evidence without redistributing the third-party executable
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-homebrew-inspection-${{ runner.os }}
+          path: homebrew-xex-compatibility.json
+          if-no-files-found: warn
