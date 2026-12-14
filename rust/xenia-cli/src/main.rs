@@ -5,8 +5,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    GuestAddress, KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter,
-    STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32,
+    GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
+    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32,
     parse_xex2_header, parse_xex2_security_info,
 };
 
@@ -106,7 +106,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut skip_xsdk_sbrk_log = false;
             let mut trace_xsdk_reentry = false;
             let mut trace_hot_loop = false;
-            for argument in args {
+            let mut instruction_limit = 1_000_000_usize;
+            let mut custom_instruction_limit = false;
+            while let Some(argument) = args.next() {
                 match argument.as_str() {
                     "--diagnostic-skip-xsdk-sbrk-log" if !skip_xsdk_sbrk_log => {
                         skip_xsdk_sbrk_log = true;
@@ -116,6 +118,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-trace-hot-loop" if !trace_hot_loop => {
                         trace_hot_loop = true;
+                    }
+                    "--diagnostic-instruction-limit" if !custom_instruction_limit => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing instruction limit")
+                        })?;
+                        let limit = value.parse::<usize>().map_err(|_| {
+                            io::Error::new(ErrorKind::InvalidInput, "invalid instruction limit")
+                        })?;
+                        if !(1..=10_000_000).contains(&limit) {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidInput,
+                                "instruction limit must be between 1 and 10000000",
+                            )
+                            .into());
+                        }
+                        instruction_limit = limit;
+                        custom_instruction_limit = true;
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -251,6 +270,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // This intentionally remains a bounded diagnostic, not an app
             // event loop or a claim that the title reached its main menu.
             let mut quanta_completed = 1_usize;
+            println!("probe-title: diagnostic instruction budget={instruction_limit}");
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
@@ -273,7 +293,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 0x8238_D600,
             ];
             let mut reentry_hits = [0_usize; 5];
-            for _ in 1..1_000_000 {
+            for _ in 1..instruction_limit {
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed % 100_000 == 0 {
                     println!(
@@ -290,7 +310,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
                     }
-                    if matches!(quanta_completed, 500_000 | 800_000) {
+                    if matches!(quanta_completed, 500_000 | 800_000 | 2_000_000 | 4_000_000) {
                         hot_trace_remaining = 96;
                         println!(
                             "probe-title: hottrace checkpoint instructions={quanta_completed}; next 96 guest instructions",
@@ -564,7 +584,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                     Ok(_) => {
-                        stop_reason = "guest_thread_not_runnable";
+                        stop_reason = if runtime
+                            .processes
+                            .process(boot.process_id)
+                            .is_some_and(|process| process.state == GuestProcessState::Terminated)
+                        {
+                            "guest_process_terminated"
+                        } else if runtime
+                            .scheduler
+                            .thread(boot.main_thread_id)
+                            .is_some_and(|thread| thread.state == GuestThreadState::Terminated)
+                        {
+                            "guest_thread_terminated"
+                        } else {
+                            "guest_thread_not_runnable"
+                        };
                         break;
                     }
                     Err(error) => {
