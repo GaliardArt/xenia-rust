@@ -10,7 +10,7 @@ const PAGE_DESCRIPTOR_COUNT_OFFSET: usize = 0x180;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct XexPageDescriptor {
-    /// XEX section type encoded in the high four bits (1=code, 2=data, 3=read-only data).
+    /// XEX section type encoded in the low four bits (1=code, 2=data, 3=read-only data).
     pub section_type: u8,
     pub page_count: u32,
     pub digest: [u8; 20],
@@ -115,7 +115,7 @@ pub fn parse_xex2_security_info(
     let mut page_descriptors = Vec::with_capacity(descriptor_count);
     for descriptor in descriptor_table.chunks_exact(PAGE_DESCRIPTOR_SIZE) {
         let encoded = read_u32_be(descriptor, 0);
-        let section_type = (encoded >> 28) as u8;
+        let section_type = (encoded & 0xF) as u8;
         if !(1..=3).contains(&section_type) {
             return Err(SecurityInfoError::InvalidSectionType);
         }
@@ -123,7 +123,7 @@ pub fn parse_xex2_security_info(
         digest.copy_from_slice(&descriptor[4..24]);
         page_descriptors.push(XexPageDescriptor {
             section_type,
-            page_count: encoded & 0x0FFF_FFFF,
+            page_count: encoded >> 4,
             digest,
         });
     }
@@ -186,7 +186,7 @@ mod tests {
         put_u32_be(&mut bytes, base + 0x17C, 0x10);
         put_u32_be(&mut bytes, base + 0x180, page_count);
         if page_count != 0 {
-            put_u32_be(&mut bytes, base + 0x184, (1 << 28) | 2);
+            put_u32_be(&mut bytes, base + 0x184, (2 << 4) | 1);
             bytes[base + 0x188..base + 0x19C].copy_from_slice(&[0x5A; 20]);
         }
         bytes
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn rejects_unknown_page_section_type() {
         let mut bytes = fixture(1);
-        put_u32_be(&mut bytes, 0x40 + 0x184, 0xF000_0001);
+        put_u32_be(&mut bytes, 0x40 + 0x184, (1 << 4) | 0xF);
         assert_eq!(
             parse_xex2_security_info(&bytes, &header()),
             Err(SecurityInfoError::InvalidSectionType)
