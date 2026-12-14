@@ -17,7 +17,7 @@ def main():
     p.add_argument("--fixture", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--timeout", type=int, default=12)
-    p.add_argument("--mode", choices=("app", "cpu-test"), default="app")
+    p.add_argument("--mode", choices=("app", "cpu-test", "xex-loader"), default="app")
     args = p.parse_args()
     fixture = args.fixture.resolve()
     executable = args.executable.resolve()
@@ -27,7 +27,14 @@ def main():
     log_path = args.report.resolve().with_suffix(".canary.log")
     if log_path.exists():
         log_path.unlink()  # No stale evidence from a previous test.
-    if args.mode == "cpu-test":
+    if args.mode == "xex-loader":
+        cmd = [
+            str(executable),
+            "--xex_probe_path=" + str(fixture),
+            "--log_level=2",
+            "--log_file=" + str(log_path),
+        ]
+    elif args.mode == "cpu-test":
         cmd = [
             str(executable),
             "--test_name=instr_synthetic_canary",
@@ -76,8 +83,8 @@ def main():
     except OSError as exc:
         out["status"] = "launch_error"
         out["error"] = str(exc)
-    if args.mode == "cpu-test":
-        # The genuine PPC test prints its checkpoint to stdout. Preserve the
+    if args.mode in ("cpu-test", "xex-loader"):
+        # The genuine Canary harness prints its checkpoint to stdout. Preserve the
         # raw subprocess bytes as evidence; do not synthesize an event.
         # The harness may also write ordinary diagnostics into the log file.
         with log_path.open("a", encoding="utf-8") as raw:
