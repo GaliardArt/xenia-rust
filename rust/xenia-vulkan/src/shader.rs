@@ -200,6 +200,7 @@ pub struct AluOperands {
     pub scalar_opcode: u8,
     pub vector_destination: u8,
     pub scalar_destination: u8,
+    pub vector_destination_relative: bool,
     pub vector_mask: u8,
     pub scalar_mask: u8,
     pub export: bool,
@@ -263,6 +264,7 @@ pub fn decode_alu_operands(words: [u32; 3]) -> AluOperands {
         scalar_opcode: ((w0 >> 26) & 0x3F) as u8,
         vector_destination: (w0 & 0x3F) as u8,
         scalar_destination: ((w0 >> 8) & 0x3F) as u8,
+        vector_destination_relative: ((w0 >> 6) & 1) != 0,
         vector_mask: ((w0 >> 16) & 0xF) as u8,
         scalar_mask: ((w0 >> 20) & 0xF) as u8,
         export: ((w0 >> 15) & 1) != 0,
@@ -347,6 +349,76 @@ pub fn evaluate_vector_alu(
         };
     }
     Ok(result)
+}
+
+/// Minimal register state for evaluating the already-supported vector ALU
+/// operations. This is an isolated diagnostic, not a guest shader executor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderRegisterFile {
+    pub temporary: [[f32; 4]; 64],
+    pub constant: [[f32; 4]; 256],
+}
+
+impl Default for ShaderRegisterFile {
+    fn default() -> Self {
+        Self {
+            temporary: [[0.0; 4]; 64],
+            constant: [[0.0; 4]; 256],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegisterAluError {
+    Vector(VectorAluError),
+    RelativeAddressingUnsupported,
+}
+
+/// Resolve ALU sources against a register snapshot, then atomically commit
+/// a masked vector result. No register is changed on any error. Predication,
+/// relative addressing, export and scalar co-issue remain explicit blockers.
+pub fn evaluate_vector_alu_in_registers(
+    registers: &mut ShaderRegisterFile,
+    alu: &AluOperands,
+) -> Result<(), RegisterAluError> {
+    if alu.vector_destination_relative
+        || alu.sources.iter().any(|source| {
+            (source.is_temporary && source.temporary_relative)
+                || (!source.is_temporary && source.constant_relative)
+        })
+    {
+        return Err(RegisterAluError::RelativeAddressingUnsupported);
+    }
+    // Reject unsupported control before looking up operands or committing.
+    if alu.export {
+        return Err(RegisterAluError::Vector(VectorAluError::ExportUnsupported));
+    }
+    if alu.predicated {
+        return Err(RegisterAluError::Vector(
+            VectorAluError::PredicationUnsupported,
+        ));
+    }
+    if alu.scalar_mask != 0 {
+        return Err(RegisterAluError::Vector(VectorAluError::ScalarCoissue));
+    }
+    if !matches!(alu.vector_opcode, 0 | 1 | 4..=10) {
+        return Err(RegisterAluError::Vector(
+            VectorAluError::UnsupportedOpcode(alu.vector_opcode),
+        ));
+    }
+    let values = std::array::from_fn(|index| {
+        let source = alu.sources[index];
+        if source.is_temporary {
+            registers.temporary[usize::from(source.register)]
+        } else {
+            registers.constant[usize::from(source.register)]
+        }
+    });
+    let destination = usize::from(alu.vector_destination);
+    let result = evaluate_vector_alu(alu, values, registers.temporary[destination])
+        .map_err(RegisterAluError::Vector)?;
+    registers.temporary[destination] = result;
+    Ok(())
 }
 
 /// Xenos vertex-fetch header without resource access or format conversion.
@@ -499,6 +571,64 @@ mod tests {
         alu.vector_mask = mask;
         alu.scalar_mask = 0;
         alu
+    }
+
+    #[test]
+    fn register_alu_reads_constants_and_temps_and_preserves_unwritten_components() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[2] = [1.0, 2.0, 3.0, 4.0];
+        registers.temporary[5] = [100.0, 100.0, 100.0, 100.0];
+        registers.constant[7] = [10.0, 20.0, 30.0, 40.0];
+        let mut alu = sample_alu(0, 0b0101);
+        alu.vector_destination = 5;
+        alu.sources[0].register = 2;
+        alu.sources[0].is_temporary = true;
+        alu.sources[1].register = 7;
+        alu.sources[1].is_temporary = false;
+        evaluate_vector_alu_in_registers(&mut registers, &alu).unwrap();
+        assert_eq!(registers.temporary[5], [11.0, 100.0, 33.0, 100.0]);
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(registers.constant[7], [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn register_alu_failures_are_transactional() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[0] = [5.0, 6.0, 7.0, 8.0];
+        let before = registers.clone();
+        let mut alu = sample_alu(0, 0b1111);
+        alu.vector_destination = 0;
+        alu.sources[0].is_temporary = true;
+        alu.sources[0].temporary_relative = true;
+        assert_eq!(
+            evaluate_vector_alu_in_registers(&mut registers, &alu),
+            Err(RegisterAluError::RelativeAddressingUnsupported)
+        );
+        assert_eq!(registers, before);
+        alu.sources[0].temporary_relative = false;
+        alu.sources[1].is_temporary = false;
+        alu.sources[1].constant_relative = true;
+        assert_eq!(
+            evaluate_vector_alu_in_registers(&mut registers, &alu),
+            Err(RegisterAluError::RelativeAddressingUnsupported)
+        );
+        assert_eq!(registers, before);
+        alu.sources[1].constant_relative = false;
+        alu.vector_destination_relative = true;
+        assert_eq!(
+            evaluate_vector_alu_in_registers(&mut registers, &alu),
+            Err(RegisterAluError::RelativeAddressingUnsupported)
+        );
+        assert_eq!(registers, before);
+        alu.vector_destination_relative = false;
+        alu.vector_opcode = 31;
+        assert_eq!(
+            evaluate_vector_alu_in_registers(&mut registers, &alu),
+            Err(RegisterAluError::Vector(
+                VectorAluError::UnsupportedOpcode(31)
+            ))
+        );
+        assert_eq!(registers, before);
     }
 
     #[test]
