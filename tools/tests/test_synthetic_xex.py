@@ -61,9 +61,9 @@ class SyntheticXexFixtureTest(unittest.TestCase):
         image = GENERATOR.generate()
         start = struct.unpack_from(">I", image, 8)[0]
         security = struct.unpack_from(">I", image, 16)[0]
-        self.assertEqual(len(image) - start, 0x2000)
+        self.assertEqual(len(image) - start, 0x10000)
         self.assertEqual(struct.unpack_from(">I", image, security + 4)[0],
-                         0x2000)
+                         0x10000)
         self.assertEqual(struct.unpack_from(">I", image, security + 0x110)[0],
                          0x82000000)
 
