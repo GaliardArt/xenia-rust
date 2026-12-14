@@ -46,6 +46,13 @@ class SyntheticXexFixtureTest(unittest.TestCase):
         self.assertEqual(instructions,
                          (0x3860002A, 0x60000000, 0x4E800020))
 
+    def test_guest_page_size_flags_match_canary_xex_heap(self):
+        image = GENERATOR.generate()
+        security = struct.unpack_from(">I", image, 16)[0]
+        flags = struct.unpack_from(">I", image, security + 0x10C)[0]
+        self.assertEqual(flags & 0x1000_0000, 0)
+        self.assertEqual(flags & 0x0000_0400, 0x0000_0400)
+
     def test_page_descriptor_matches_canary_x64_layout(self):
         image = GENERATOR.generate()
         security = struct.unpack_from(">I", image, 16)[0]
