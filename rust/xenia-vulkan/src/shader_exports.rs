@@ -9,10 +9,10 @@ use crate::scalar_alu::{
     PreviousScalar, ScalarAluError, ScalarPredicate, evaluate_scalar_alu,
     evaluate_scalar_with_address, evaluate_scalar_with_previous,
 };
-use crate::shader_addressing::ShaderAddressRegisters;
 use crate::shader::{
     AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
+use crate::shader_addressing::ShaderAddressRegisters;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexExportFile {
@@ -140,9 +140,7 @@ fn evaluate_vector_export_impl(
             .map_err(VertexExportError::Alu)?;
         result = scratch.temporary[usize::from(scratch_destination)];
     }
-    if scalar_mask != 0
-        || (predicate.is_some() && matches!(alu.scalar_opcode, 23 | 24 | 27..=34))
-    {
+    if scalar_mask != 0 || (predicate.is_some() && matches!(alu.scalar_opcode, 23 | 24 | 27..=34)) {
         let value = match (previous, predicate, address) {
             (Some(previous), Some(predicate), Some(address)) => {
                 evaluate_scalar_with_address(input, alu, previous, predicate, address)
