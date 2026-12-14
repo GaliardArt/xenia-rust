@@ -26,7 +26,7 @@ def generate():
     image = bytearray(0x2000)
     # Canary checks the complete DOS magic dword (0x00905A4D),
     # rather than only the MZ signature accepted by the Rust parser.
-    image[0:4] = b"MZ\\x90\\x00"
+    image[0:4] = bytes((0x4D, 0x5A, 0x90, 0x00))
     u32_le(image, 0x3C, 0x80)
     image[0x80:0x84] = b"PE\x00\x00"
     file_header = 0x84
