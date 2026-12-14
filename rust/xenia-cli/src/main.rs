@@ -482,6 +482,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 let mut completed_syscall = None;
                 let call_registers = interpreter.state.gpr;
+                let call_lr = interpreter.state.lr;
                 match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
@@ -558,7 +559,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             {
                                 println!(
                                     "probe-title: guest requested title termination; pc=0x{pc:08X} lr=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X}",
-                                    interpreter.state.lr as u32,
+                                    call_lr as u32,
                                     call_registers[3] as u32,
                                     call_registers[4] as u32,
                                     call_registers[5] as u32,
