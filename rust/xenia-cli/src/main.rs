@@ -103,21 +103,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             let path = args
                 .next()
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing XEX file path"))?;
-            let skip_xsdk_sbrk_log = match args.next().as_deref() {
-                None => false,
-                Some("--diagnostic-skip-xsdk-sbrk-log") => true,
-                _ => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "unexpected extra arguments",
-                    )
-                    .into());
+            let mut skip_xsdk_sbrk_log = false;
+            let mut trace_xsdk_reentry = false;
+            for argument in args {
+                match argument.as_str() {
+                    "--diagnostic-skip-xsdk-sbrk-log" if !skip_xsdk_sbrk_log => {
+                        skip_xsdk_sbrk_log = true;
+                    }
+                    "--diagnostic-trace-xsdk-reentry" if !trace_xsdk_reentry => {
+                        trace_xsdk_reentry = true;
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "unexpected or repeated probe-title argument",
+                        )
+                        .into());
+                    }
                 }
-            };
-            if args.next().is_some() {
-                return Err(
-                    io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
-                );
             }
             let bytes = fs::read(&path)?;
             if bytes.len() > 64 * 1024 * 1024 {
@@ -251,6 +254,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut trace_after_reserve = 0_usize;
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
             let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
+            // Trace specific, observed guest control-flow entries. Sampling is
+            // logarithmic so a runaway recursion does not flood CI logs.
+            let reentry_pcs = [
+                0x8234_5104_u32,
+                0x8234_5370,
+                0x8235_CB48,
+                0x8235_D4A0,
+                0x8238_D600,
+            ];
+            let mut reentry_hits = [0_usize; 5];
             for _ in 1..1_000_000 {
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed % 100_000 == 0 {
@@ -329,6 +342,43 @@ fn run() -> Result<(), Box<dyn Error>> {
                             "probe-title: allocator logging format at 0x{format_address:08X}: {:?}",
                             String::from_utf8_lossy(&bytes[..terminator]),
                         );
+                    }
+                }
+                if trace_xsdk_reentry {
+                    let pc = interpreter.state.pc;
+                    if let Some(index) = reentry_pcs.iter().position(|entry| *entry == pc) {
+                        reentry_hits[index] += 1;
+                        let hits = reentry_hits[index];
+                        if hits <= 3 || hits.is_power_of_two() {
+                            println!(
+                                "probe-title: xsdk reentry pc=0x{pc:08X} hits={hits} instructions={quanta_completed} sp=0x{:08X} lr=0x{:08X} r3=0x{:08X} r4=0x{:08X} r13=0x{:08X}",
+                                interpreter.state.gpr[1] as u32,
+                                interpreter.state.lr as u32,
+                                interpreter.state.gpr[3] as u32,
+                                interpreter.state.gpr[4] as u32,
+                                interpreter.state.gpr[13] as u32,
+                            );
+                        }
+                        if hits == 1 && pc == 0x8235_D4A0 {
+                            // The PPC instruction at this entry loads this
+                            // observed constant into r3. Dump the bytes to
+                            // distinguish a format string from TLS state.
+                            let address = 0x8239_CEB4;
+                            if let Ok(bytes) = runtime.processes.read_guest_bytes(
+                                boot.process_id,
+                                GuestAddress(address),
+                                128,
+                            ) {
+                                let end = bytes
+                                    .iter()
+                                    .position(|byte| *byte == 0)
+                                    .unwrap_or(bytes.len());
+                                println!(
+                                    "probe-title: xsdk reentry static string at 0x{address:08X}: {:?}",
+                                    String::from_utf8_lossy(&bytes[..end]),
+                                );
+                            }
+                        }
                     }
                 }
                 if trace_after_reserve > 0 {
