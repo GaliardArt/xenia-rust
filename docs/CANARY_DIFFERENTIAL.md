@@ -110,6 +110,31 @@ bloqueadas até existirem pares de traces obtidos dos dois executáveis.
 O status `success` de um *smoke-test* de inicialização não pode alterar
 essa classificação.
 
+## Novo experimento com checkpoint instrumentado
+
+O workflow `canary-instrumented-differential.yml` compila um checkout C++
+**descartável** de `canary_experimental` em Windows e Linux. Antes da
+compilação, `tools/instrument_canary_guest.py` adiciona um registro de
+`entry_pc`, `gpr3` e `thread` após o retorno de uma chamada de função PPC
+real do Canary. Essa modificação não é commitada nem incorporada à
+`rust-rewrite`.
+
+`tools/extract_canary_guest_checkpoint.py` exige um marcador real de retorno
+da função com o entrypoint da fixture; um processo que apenas inicia ou sai
+sem tal marcador **falha**. Ele deriva dois traces comparáveis limitados ao
+invariante `entry_pc` e `gpr3` da fixture sintética. A comparação usa
+`tools/compare_runtime_traces.py`, e qualquer divergência gera erro.
+
+**Limite explícito:** o trace Rust registra o estado após `li r3,42; nop`,
+enquanto o marcador Canary é capturado depois que a função retorna por
+`blr`. Esses são checkpoints temporais distintos, por isso somente o
+valor GPR3 (que deve permanecer inalterado pelo `blr`) e o entrypoint
+estático são comparados. O marcador Canary não representa o PC pós-retorno
+nem um trace instrução a instrução. O diagnóstico só demonstra paridade
+desses campos, se a fixture for efetivamente executada e os traces forem
+capturados. Não conclui a cobertura de ABI, syscalls, dispatcher, timers,
+APC/DPC, traps, loader ou equivalência completa de CPU.
+
 ## Critério de conclusão do objetivo 6
 
 O objetivo **não está completo** enquanto faltarem traces de execução real
