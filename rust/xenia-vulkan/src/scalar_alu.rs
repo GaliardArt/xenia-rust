@@ -185,11 +185,11 @@ pub fn evaluate_scalar_with_predicate(
         29 => {
             let matched = x > 0.0;
             (f32::from(!matched), matched)
-        },
+        }
         30 => {
             let matched = x >= 0.0;
             (f32::from(!matched), matched)
-        },
+        }
         31 => {
             if x == 1.0 {
                 (0.0, true)
