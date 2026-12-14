@@ -7655,22 +7655,17 @@ impl KernelRuntime {
                 .pending_process_terminations
                 .lock()
                 .map_err(|_| KernelError::InvalidParameter)?;
-            if pending.contains_key(&process_id) {
-                return Err(KernelError::InvalidParameter);
+            if let Some(existing_status) = pending.get(&process_id) {
+                if *existing_status != status {
+                    return Err(KernelError::InvalidParameter);
+                }
+            } else {
+                pending.insert(process_id, status);
             }
-            pending.insert(process_id, status);
         }
 
         for thread_id in process.threads {
-            if let Err(error) = self.terminate_thread(thread_id, status) {
-                // A failure before all threads have entered termination must
-                // not leave a stale process-level completion marker.
-                self.pending_process_terminations
-                    .lock()
-                    .map_err(|_| KernelError::InvalidParameter)?
-                    .remove(&process_id);
-                return Err(error);
-            }
+            self.terminate_thread(thread_id, status)?;
         }
         self.finish_pending_process_termination(process_id)?;
         Ok(())
