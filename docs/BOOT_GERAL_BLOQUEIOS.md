@@ -64,6 +64,17 @@ Atualizado em 2026-12-14. Branch obrigatória: `rust-rewrite`.
 
 **Ordem recomendada:** executar `DRAW_INDX_2` com recursos/shaders efetivos; implementar `INDIRECT_BUFFER`, `WAIT_REG_MEM`, `EVENT_WRITE_SHD` e operações intermediárias com causalidade rigorosa; construir backend Vulkan e apresentar frames; validar boot e fidelidade antes de fechar B10 e B12.
 
+### Progresso da infraestrutura de renderização em 14/12/2026
+
+- Draws `PM4_DRAW_INDX` e `PM4_DRAW_INDX_2` passaram a ter decodificação tipada (primitiva, `index_count`, `AutoIndex`/DMA, formato 16/32 bits e visibilidade). O primeiro draw real do homebrew é **PointList, um índice, AutoIndex** em RPTR=769.
+- A interface `GpuDrawBackend` recebe agora **índices materializados**, além dos shaders e registradores. Leituras DMA aplicam o modo de endianness Xenos e rejeitam buffers insuficientes, acessos físicos inválidos ou fontes não suportadas. Apenas desenhar e completar o trabalho permite avançar o RPTR.
+- `EVENT_WRITE_SHD` e `WAIT_REG_MEM` têm execução parcial com verificação de endianness e sem falsear condições ou permitir fences antes de desenhos concluídos. O ring circular agora permite **payloads de pacotes atravessarem a borda**, mas rejeita pacotes parcialmente escritos.
+- Foi criada a crate `rust/xenia-vulkan` usando `ash`, com carregamento dinâmico do loader Vulkan, seleção de device/fila gráfica, criação e destruição de command pool e diagnóstico `xenia-rust probe-vulkan`. O `unsafe` de Vulkan FFI fica isolado nesse crate; o restante do core conserva a regra de Rust seguro. **Importante: ainda não existe shader translator, pipeline rasterizador ou frames da GPU guest. O backend retorna `UnsupportedState` em draws e não avança o RPTR.**
+- `Rust rewrite checks` e `Rust CI` aprovados em Windows e Linux, com compilação release, testes, Clippy e artefatos: [Rust CI #49370761080](https://github.com/GaliardArt/xenia-rust/actions/runs/49370761080), commit `4795462e`. O diagnóstico host indica que **os dois runners GitHub não possuem loader/dispositivo Vulkan utilizável**; logo o teste em hardware real ainda é pendente e **não** pode ser dado como aprovado.
+- A prova do boot permanece bloqueada no draw: **179 pacotes, RPTR=769, fence 0, nenhum frame**. A crate Vulkan é infraestrutura, não o cumprimento do critério B10/B12.
+
+**Próximas entregas obrigatórias:** recursos GPU/EDRAM, tradutor Xenos para SPIR-V, compilação/pipeline Vulkan, shaders de vértice/pixel e rasterização de draws, framebuffer e apresentação, além de teste de execução em máquina com Vulkan real nos dois SOs.
+
 **Ajuste de cronograma:** o trabalho acima pertence à **Etapa 5**, inclusive tradução de shaders e renderização. Etapa 6 deixa de carregar essas entregas como dependências obrigatórias. Não declarar B10 concluído por CI verde, por RPTR avançado ou por microcódigo carregado.
 
 ## Critério para fechar o pacote
