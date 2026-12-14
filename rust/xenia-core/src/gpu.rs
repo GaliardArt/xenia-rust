@@ -51,12 +51,27 @@ pub enum GpuPm4DecodeError {
 pub enum GpuCommandBlocker {
     InvalidWritePointer(u32),
     InvalidPhysicalAddress(u32),
-    IncompletePacket { read_index: u32, header: u32 },
+    IncompletePacket {
+        read_index: u32,
+        header: u32,
+    },
     InvalidRegister(u32),
-    UnsupportedPacket { read_index: u32, header: u32 },
-    InvalidShaderPayload { read_index: u32, header: u32 },
-    InvalidDrawPacket { read_index: u32, header: u32 },
-    DrawBackendUnavailable { read_index: u32, header: u32 },
+    UnsupportedPacket {
+        read_index: u32,
+        header: u32,
+    },
+    InvalidShaderPayload {
+        read_index: u32,
+        header: u32,
+    },
+    InvalidDrawPacket {
+        read_index: u32,
+        header: u32,
+    },
+    DrawBackendUnavailable {
+        read_index: u32,
+        header: u32,
+    },
     DrawBackendRejected {
         read_index: u32,
         header: u32,
