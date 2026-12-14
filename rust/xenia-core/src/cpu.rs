@@ -6499,10 +6499,12 @@ mod tests {
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
-        let exception =
-            cpu.raise_data_storage_exception(0x1000, 0x2000, PpcMemoryAccess::Write);
+        let exception = cpu.raise_data_storage_exception(0x1000, 0x2000, PpcMemoryAccess::Write);
 
-        assert_eq!(cpu.step(&mut memory), Err(PpcError::PendingException(exception)));
+        assert_eq!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(exception))
+        );
         assert_eq!(cpu.state.pc, 0x1000);
         assert_eq!(cpu.pending_exception(), Some(exception));
         assert_eq!(cpu.enter_pending_exception(), Some(exception));
