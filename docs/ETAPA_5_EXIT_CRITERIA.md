@@ -56,7 +56,8 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
 - CI verde em Linux e Windows: format, check/build, Clippy e todos os testes.
 - Testes novos para cada correção de regressão e para cada contrato de ABI.
 - Nenhuma alegação de boot/compatibilidade sem evidência reproduzível.
-- O código C++ permanece intacto e é a referência comportamental.
+- A branch original em C++ permanece intacta como referência comportamental;
+  a branch rust-rewrite não contém o código herdado C++.
 - A etapa continua aberta enquanto qualquer objetivo estiver parcial, sem teste
   ou sem evidência.
 
@@ -93,26 +94,32 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   o retorno dos callbacks. O teste de integração percorre dois APCs em FIFO,
   trap, callbacks e limpeza guest/host. Ainda faltam callbacks que falham ou
   terminam abruptamente e todas as demais rotas de terminação.
-- Tempo: prioridade-base e dinâmica são separadas; boosts respeitam a base.
-  Um worker de clock associado ao ciclo de vida do runtime atualiza a cada
-  1 ms o X_TIME_STAMP_BUNDLE compartilhado no endereço de referência
-  0x80240EE0 (interrupt_time, system_time, tick_count e padding). As APIs
-  KeQueryInterruptTime e KeQuerySystemTime leem/atualizam o bloco, e o worker
-  aplica decaimento a cada 20 ms apenas às threads que receberam CPU no
-  intervalo, sem cruzar a prioridade-base. Timers periódicos avançam a partir
-  do deadline anterior; prazos e multiplicações usam aritmética verificada e
-  período zero é one-shot. KernelClock fornece base monotônica por runtime,
-  FILETIME derivado, frequência de ticks configurável e escala temporal
-  racional aplicada a deadlines NT relativos/absolutos, períodos e progressão
-  do system time, incluindo o limite UINT32_MAX de ScaleGuestDurationMillis.
-  Testes cobrem bundle, atualização sem guest quanta, decaimento temporal
-  com 20 ticks determinísticos, cadence, zero-period, frequência e escala.
-  Ainda faltam acumulador de boost,
-  regras completas por wait reason, tratamento especial de prioridades
-  realtime, quantum em tempo real, transições IRQL e comparação diferencial
-  temporal contra Canary.
+- Tempo: o relógio do runtime utiliza `Instant` monotônico e converte os
+  ticks/FILETIME com aritmética racional verificada. O worker periódico
+  contabiliza intervalos de 1 ms por tempo monotônico decorrido, sem depender
+  apenas da quantidade de despertares do host. O decaimento por quantum de
+  20 ms agora aplica o acumulador de boost no primeiro vencimento, conforme
+  `XThread::CheckQuantumAndDecay` de Canary. Boosts de prioridade variável
+  respeitam o teto 17 e não são aplicados na faixa de tempo real (18+); a
+  prioridade-base negativa é normalizada para zero. Timers one-shot e
+  periódicos preservam o deadline anterior para evitar deriva, suportam
+  entrega de DPC e não perdem um armamento existente quando um novo deadline
+  transborda. O loop PPC possui limite por contagem de instruções e limite
+  por tempo decorrido, persistindo o contexto nos yields e nas falhas.
+  As transições de IRQL atualizam o KPCR e preservam o comportamento
+  observável dos exports de Canary mesmo quando o verbo raise/lower está
+  invertido (com rejeição explícita de valores fora da faixa emulada).
+  A suite cobre prioridades, decaimento, clock, timer, DPC, IRQL,
+  preempção e fontes de erro em Windows e Linux. A comparação de fontes
+  com `clock.cc`, `xtimer.cc`, `xthread.cc` e
+  `xboxkrnl_threading.cc` foi realizada contra a branch C++ original.
+  Não confundir essa comparação estática e os testes Rust com a futura
+  validação diferencial por execução do Canary, objetivo independente 6.
+  A implementação Rust fornece um relógio interrupt uniforme nos dois
+  sistemas: Canary usa APIs de host distintas entre Windows e POSIX.
+
 - Diferencial/boot: há agora uma verificação ABI explícita contra as
-  definições C++ de Xenia Canary em src/xenia/kernel/xthread.h: tamanhos XAPC
+  definições C++ de Xenia Canary na branch C++ original, em src/xenia/kernel/xthread.h: tamanhos XAPC
   e XDPC e offsets/tamanho de X_KPRCB. A auditoria temporal também consultou
   src/xenia/base/clock.{cc,h}, clock_posix.cc, clock_win.cc,
   src/xenia/kernel/xtimer.cc e kernel_state.cc. A implementação do timestamp
