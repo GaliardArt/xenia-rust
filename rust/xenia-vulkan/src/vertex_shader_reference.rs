@@ -282,17 +282,9 @@ mod tests {
         let cf = (2_u64 << 44) | 1 | (2 << 12);
         let mut code = pack(cf, 0).to_vec();
         // Scalar SETP_EQ writes p0=true for r1.w=0 and r4.
-        code.extend_from_slice(&[
-            (4 << 8) | (15 << 20) | (27 << 26),
-            0,
-            (1 << 16) | (1 << 31),
-        ]);
+        code.extend_from_slice(&[(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)]);
         // SETP_CLR clears p0 even without a scalar destination mask.
-        code.extend_from_slice(&[
-            (33_u32 << 26),
-            0,
-            0,
-        ]);
+        code.extend_from_slice(&[(33_u32 << 26), 0, 0]);
         let mut p = plan();
         p.vertex_indices = vec![0];
         let mut callback = |_address: u32| None;
