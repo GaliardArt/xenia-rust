@@ -4747,10 +4747,8 @@ impl PpcInterpreter {
             48..=51 => {
                 let update = matches!(opcode, 49 | 51);
                 if update && (ra == 0 || ra == rt_rs) {
-                    let exception = self.raise_program_exception(
-                        pc,
-                        PpcProgramExceptionCause::IllegalInstruction,
-                    );
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
@@ -4787,10 +4785,8 @@ impl PpcInterpreter {
             52..=55 => {
                 let update = matches!(opcode, 53 | 55);
                 if update && ra == 0 {
-                    let exception = self.raise_program_exception(
-                        pc,
-                        PpcProgramExceptionCause::IllegalInstruction,
-                    );
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
@@ -5472,10 +5468,8 @@ impl PpcInterpreter {
             // Update-form D loads: effective address is written back to RA.
             33 | 35 | 41 | 43 => {
                 if ra == 0 || ra == rt_rs {
-                    let exception = self.raise_program_exception(
-                        pc,
-                        PpcProgramExceptionCause::IllegalInstruction,
-                    );
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
@@ -5522,10 +5516,8 @@ impl PpcInterpreter {
             // Update-form D stores.
             37 | 39 | 45 => {
                 if ra == 0 {
-                    let exception = self.raise_program_exception(
-                        pc,
-                        PpcProgramExceptionCause::IllegalInstruction,
-                    );
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
