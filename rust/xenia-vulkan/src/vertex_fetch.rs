@@ -1,0 +1,226 @@
+//! Bounded CPU-side reference fetch from a supplied vertex buffer.
+//!
+//! This is not guest memory mapping, PM4 execution, or Vulkan rasterization.
+//! The caller must resolve the fetch constant, source index and byte order.
+//! Non-float formats and advanced Xenos fetch modes are deliberately rejected.
+
+use crate::shader::{ShaderRegisterFile, VertexFetchHeader};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexByteOrder {
+    BigEndian,
+    LittleEndian,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexFetchError {
+    UnsupportedFormat(u8),
+    UnsupportedExponentAdjustment(i8),
+    UnsupportedMiniFetch,
+    UnsupportedPredication,
+    UnsupportedRelativeAddressing,
+    InvalidIndex,
+    AddressOverflow,
+    BufferOutOfBounds,
+    UnsupportedDestinationSwizzle(u8),
+}
+
+/// Decode the format, exponent, and index rounding fields from the second
+/// instruction word, using Canary's VertexFetchInstruction layout.
+pub fn fetch_format(words: [u32; 3]) -> (u8, i8, bool) {
+    let w1 = words[1];
+    let format = ((w1 >> 16) & 0x3F) as u8;
+    let exponent = (((w1 >> 24) as i8) << 2) >> 2;
+    let rounded_index = (w1 & (1 << 15)) != 0;
+    (format, exponent, rounded_index)
+}
+
+/// Read float32 vertex components from a real, bounded buffer snapshot.
+///
+/// Supported Xenos VertexFormat values: 36, 37, 57, and 38 (one to four
+/// float32 components). Endianness and vertex index are explicit arguments.
+/// All register writes are transactional, including swizzle failures.
+pub fn fetch_float_vertex_into_registers(
+    registers: &mut ShaderRegisterFile,
+    header: &VertexFetchHeader,
+    instruction: [u32; 3],
+    vertex_index: u32,
+    buffer: &[u8],
+    order: VertexByteOrder,
+) -> Result<(), VertexFetchError> {
+    if header.mini_fetch {
+        return Err(VertexFetchError::UnsupportedMiniFetch);
+    }
+    if header.predicated {
+        return Err(VertexFetchError::UnsupportedPredication);
+    }
+    if header.source_relative || header.destination_relative {
+        return Err(VertexFetchError::UnsupportedRelativeAddressing);
+    }
+    let (format, exponent, _rounded_index) = fetch_format(instruction);
+    if exponent != 0 {
+        return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
+    }
+    let count = match format {
+        36 => 1_usize,
+        37 => 2,
+        57 => 3,
+        38 => 4,
+        other => return Err(VertexFetchError::UnsupportedFormat(other)),
+    };
+    let dword_offset = u64::from(vertex_index)
+        .checked_mul(u64::from(header.stride_dwords))
+        .and_then(|value| i64::try_from(value).ok())
+        .and_then(|value| value.checked_add(i64::from(header.offset_dwords)))
+        .ok_or(VertexFetchError::AddressOverflow)?;
+    if dword_offset < 0 {
+        return Err(VertexFetchError::BufferOutOfBounds);
+    }
+    let start = u64::try_from(dword_offset)
+        .ok()
+        .and_then(|value| value.checked_mul(4))
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(VertexFetchError::AddressOverflow)?;
+    let end = start
+        .checked_add(count * 4)
+        .ok_or(VertexFetchError::AddressOverflow)?;
+    let bytes = buffer
+        .get(start..end)
+        .ok_or(VertexFetchError::BufferOutOfBounds)?;
+    let mut values = [0.0_f32; 4];
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        let data = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        let bits = match order {
+            VertexByteOrder::BigEndian => u32::from_be_bytes(data),
+            VertexByteOrder::LittleEndian => u32::from_le_bytes(data),
+        };
+        values[i] = f32::from_bits(bits);
+    }
+    let destination_index = usize::from(header.destination_register);
+    let mut destination = registers.temporary[destination_index];
+    for (component, output) in destination.iter_mut().enumerate() {
+        let selector = ((header.destination_swizzle >> (component * 3)) & 7) as u8;
+        match selector {
+            0..=3 => {
+                if usize::from(selector) >= count {
+                    return Err(VertexFetchError::UnsupportedDestinationSwizzle(selector));
+                }
+                *output = values[usize::from(selector)];
+            }
+            4 => *output = 0.0,
+            5 => *output = 1.0,
+            7 => {}
+            _ => return Err(VertexFetchError::UnsupportedDestinationSwizzle(selector)),
+        }
+    }
+    registers.temporary[destination_index] = destination;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header() -> VertexFetchHeader {
+        VertexFetchHeader {
+            source_register: 1,
+            destination_register: 2,
+            source_relative: false,
+            destination_relative: false,
+            fetch_constant_index: 0,
+            destination_swizzle: 0b011_010_001_000,
+            source_component: 0,
+            stride_dwords: 4,
+            offset_dwords: 0,
+            mini_fetch: false,
+            predicated: false,
+            predicate_condition: false,
+        }
+    }
+
+    #[test]
+    fn decodes_format_fields() {
+        assert_eq!(fetch_format([0, 38 << 16, 0]), (38, 0, false));
+        assert_eq!(fetch_format([0, (37 << 16) | (1 << 15), 0]), (37, 0, true));
+    }
+
+    #[test]
+    fn reads_vertex_float_bytes_and_writes_swizzled_registers() {
+        let mut registers = ShaderRegisterFile::default();
+        let mut bytes = vec![0_u8; 16];
+        for value in [11.5_f32, -2.0, 3.25, 9.0] {
+            bytes.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        fetch_float_vertex_into_registers(
+            &mut registers, &header(), [0, 38 << 16, 0], 1,
+            &bytes, VertexByteOrder::BigEndian,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [11.5, -2.0, 3.25, 9.0]);
+        let mut h = header();
+        h.stride_dwords = 2;
+        h.destination_swizzle = 0b101_100_001_000;
+        let small = [2.0_f32.to_bits().to_le_bytes(), 5.0_f32.to_bits().to_le_bytes()].concat();
+        fetch_float_vertex_into_registers(
+            &mut registers, &h, [0, 37 << 16, 0], 0,
+            &small, VertexByteOrder::LittleEndian,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [2.0, 5.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn rejects_bad_address_and_swizzle_without_mutating_registers() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[2] = [7.0; 4];
+        let original = registers.clone();
+        assert_eq!(
+            fetch_float_vertex_into_registers(
+                &mut registers, &header(), [0, 38 << 16, 0], 1,
+                &[0_u8; 16], VertexByteOrder::BigEndian,
+            ),
+            Err(VertexFetchError::BufferOutOfBounds)
+        );
+        assert_eq!(registers, original);
+        let mut h = header();
+        h.destination_swizzle = 0b110_010_001_000;
+        assert_eq!(
+            fetch_float_vertex_into_registers(
+                &mut registers, &h, [0, 38 << 16, 0], 0,
+                &[0_u8; 16], VertexByteOrder::BigEndian,
+            ),
+            Err(VertexFetchError::UnsupportedDestinationSwizzle(6))
+        );
+        assert_eq!(registers, original);
+        h = header();
+        h.offset_dwords = -1;
+        assert_eq!(
+            fetch_float_vertex_into_registers(
+                &mut registers, &h, [0, 38 << 16, 0], 0,
+                &[0_u8; 16], VertexByteOrder::BigEndian,
+            ),
+            Err(VertexFetchError::BufferOutOfBounds)
+        );
+        assert_eq!(registers, original);
+    }
+
+    #[test]
+    fn rejects_unimplemented_formats_and_mini_fetch() {
+        let mut registers = ShaderRegisterFile::default();
+        let mut h = header();
+        h.mini_fetch = true;
+        assert_eq!(
+            fetch_float_vertex_into_registers(
+                &mut registers, &h, [0, 38 << 16, 0], 0,
+                &[0_u8; 16], VertexByteOrder::BigEndian,
+            ),
+            Err(VertexFetchError::UnsupportedMiniFetch)
+        );
+        h.mini_fetch = false;
+        assert_eq!(
+            fetch_float_vertex_into_registers(
+                &mut registers, &h, [0, 6 << 16, 0], 0,
+                &[0_u8; 16], VertexByteOrder::BigEndian,
+            ),
+            Err(VertexFetchError::UnsupportedFormat(6))
+        );
+    }
+}
