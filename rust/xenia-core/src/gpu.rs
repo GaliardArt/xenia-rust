@@ -245,7 +245,8 @@ where
                 } else {
                     let bytes = guest_word.to_be_bytes();
                     let offset = (address & 3) as usize;
-                    let little_endian_index = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                    let little_endian_index =
+                        u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
                     if endian_mode == 1 {
                         u32::from(little_endian_index.swap_bytes())
                     } else {
@@ -815,19 +816,19 @@ impl GuestGpuState {
                                     .lock()
                                     .expect("GPU registers poisoned")
                                     .clone();
-                                let indices = match resolve_gpu_draw_indices(&draw, &mut read_physical) {
-                                    Ok(indices) => indices,
-                                    Err(error) => {
-                                        engine.progress.stalled = Some(
-                                            GpuCommandBlocker::InvalidDrawIndices {
-                                                read_index: index,
-                                                header,
-                                                error,
-                                            },
-                                        );
-                                        break;
-                                    }
-                                };
+                                let indices =
+                                    match resolve_gpu_draw_indices(&draw, &mut read_physical) {
+                                        Ok(indices) => indices,
+                                        Err(error) => {
+                                            engine.progress.stalled =
+                                                Some(GpuCommandBlocker::InvalidDrawIndices {
+                                                    read_index: index,
+                                                    header,
+                                                    error,
+                                                });
+                                            break;
+                                        }
+                                    };
                                 match renderer.execute_draw(
                                     &draw,
                                     &engine.active_vertex_shader,
