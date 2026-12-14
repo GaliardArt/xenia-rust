@@ -130,7 +130,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!(
                 concat!(
                     "{{\"schema\":\"xenia.kernel.trace.v1\",",
-                    "\"fixture\":\"synthetic-ppc-li42-nop-loop-v1\",",
+                    "\"fixture\":\"synthetic-ppc-li42-nop-return-v1\",",
                     "\"revision\":\"rust-diagnostic-v1\",",
                     "\"events\":[",
                     "{{\"domain\":\"loader\",\"event\":\"load_xex\",",
