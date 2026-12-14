@@ -258,7 +258,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     for (pc, sp, lr) in recent_steps.iter() {
                         let opcode = pc
                             .checked_sub(image.layout.load_base)
-                            .and_then(|offset| image.image.get(offset as usize..offset as usize + 4))
+                            .and_then(|offset| {
+                                image.image.get(offset as usize..offset as usize + 4)
+                            })
                             .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
                             .unwrap_or(0);
                         println!(
