@@ -1322,7 +1322,7 @@ mod tests {
         let step = |cpu: &mut PpcInterpreter,
                     resolver: &mut dyn FnMut(u32, u8) -> Result<u32, i32>| {
             runtime
-                .run_guest_quantum(0, cpu, 1, |pc, level| resolver(pc, level))
+                .run_guest_quantum(0, cpu, 1, resolver)
                 .unwrap()
         };
         let mut unsupported = |_: u32, _: u8| Err(STATUS_NOT_SUPPORTED);
