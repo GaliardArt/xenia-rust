@@ -401,7 +401,10 @@ mod tests {
             registers.temporary[1][3] = source;
             assert_eq!(
                 evaluate_scalar_with_predicate(
-                    &registers, &alu(opcode), &mut previous, &mut predicate
+                    &registers,
+                    &alu(opcode),
+                    &mut previous,
+                    &mut predicate
                 ),
                 Ok(expected_value)
             );
@@ -425,7 +428,10 @@ mod tests {
             registers.temporary[1][3] = input;
             assert_eq!(
                 evaluate_scalar_with_predicate(
-                    &registers, &alu(opcode), &mut previous, &mut predicate
+                    &registers,
+                    &alu(opcode),
+                    &mut previous,
+                    &mut predicate
                 ),
                 Ok(result)
             );
@@ -435,9 +441,7 @@ mod tests {
         clear.sources[0].temporary_relative = true;
         // CLEAR does not read an operand and must reset the predicate.
         assert_eq!(
-            evaluate_scalar_with_predicate(
-                &registers, &clear, &mut previous, &mut predicate
-            ),
+            evaluate_scalar_with_predicate(&registers, &clear, &mut previous, &mut predicate),
             Ok(f32::MAX)
         );
         assert_eq!(predicate.value, Some(false));
@@ -454,7 +458,10 @@ mod tests {
         operation.sources[0].temporary_relative = true;
         assert_eq!(
             evaluate_scalar_with_predicate_in_registers(
-                &mut registers, &operation, &mut previous, &mut predicate
+                &mut registers,
+                &operation,
+                &mut previous,
+                &mut predicate
             ),
             Err(ScalarAluError::RelativeAddressing)
         );
