@@ -16234,7 +16234,6 @@ mod guest_apc_dpc_export_tests {
         }
     }
 
-
     #[test]
     fn direct_thread_termination_runs_rundown_and_preserves_active_callback() {
         let kernel = KernelRuntime::new().unwrap();
