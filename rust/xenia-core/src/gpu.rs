@@ -62,6 +62,7 @@ pub struct GpuCommandProgress {
     pub packets_executed: u64,
     pub stalled: Option<GpuCommandBlocker>,
     pub micro_engine_words: usize,
+    pub last_invalidation_mask: Option<u32>,
 }
 
 #[derive(Default)]
@@ -406,6 +407,15 @@ impl GuestGpuState {
                     registers[destination] = (registers[destination] & lhs) | rhs;
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x3B,
+                    predicated: false,
+                } if arguments.len() == 1 => {
+                    // Canary's INVALIDATE_STATE currently consumes a
+                    // selective state-invalidation mask without backend
+                    // side effects. Preserve the mask for the later renderer.
+                    engine.progress.last_invalidation_mask = Some(arguments[0]);
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x10,
                     predicated: false,
                 } => {
@@ -460,7 +470,7 @@ mod tests {
         let mut ring = vec![0xC011_4800];
         ring.extend([0_u32; 18]);
         ring.extend([0x0000_0800, 0x1234_5678, 0x8000_0000]);
-        ring.extend([0xC000_3B00, 0]);
+        ring.extend([0xC000_3B00, 0, 0xC000_2B00, 0]);
         let physical_writes = RefCell::new(Vec::new());
         let progress = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
@@ -470,29 +480,30 @@ mod tests {
                 true
             },
         );
-        assert_eq!(progress.read_index, 22);
-        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(progress.read_index, 24);
+        assert_eq!(progress.packets_executed, 4);
+        assert_eq!(progress.last_invalidation_mask, Some(0));
         assert_eq!(progress.micro_engine_words, 18);
         assert_eq!(
             progress.stalled,
             Some(GpuCommandBlocker::UnsupportedPacket {
-                read_index: 22,
-                header: 0xC000_3B00,
+                read_index: 24,
+                header: 0xC000_2B00,
             })
         );
         assert_eq!(
             gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x800 * 4, 4),
             Ok(vec![0x12, 0x34, 0x56, 0x78])
         );
-        assert_eq!(physical_writes.borrow().last(), Some(&(0x10000, 22)));
+        assert_eq!(physical_writes.borrow().last(), Some(&(0x10000, 24)));
         // Retrying cannot jump over the unsupported command or fake a fence.
         let again = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |address| ring.get((address / 4) as usize).copied(),
             |_, _| true,
         );
-        assert_eq!(again.read_index, 22);
-        assert_eq!(again.packets_executed, 3);
+        assert_eq!(again.read_index, 24);
+        assert_eq!(again.packets_executed, 4);
     }
 
     #[test]
