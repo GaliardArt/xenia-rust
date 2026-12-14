@@ -50,6 +50,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install stable Rust for guest diagnostic runtime
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate reproducible synthetic XEX fixture
+        shell: bash
+        run: |
+          python tools/generate_synthetic_xex.py \
+            --output synthetic-ppc.xex \
+            --manifest synthetic-ppc-manifest.json
+
+      - name: Execute PPC guest fixture through Rust kernel
+        shell: bash
+        run: |
+          cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_guest_trace.json
+          python -c 'import json; x=json.load(open("rust_guest_trace.json")); assert x["schema"] == "xenia.kernel.trace.v1"; assert x["events"][1]["state"]["gpr3"] == 42; assert x["events"][1]["state"]["executed"] == 2'
+
       - name: Provide a virtual display for Canary on Linux
         if: runner.os == 'Linux'
         run: |
@@ -69,6 +85,7 @@ jobs:
             chmod +x "$executable"
           fi
           test -n "$executable" && test -f "$executable"
+          echo "CANARY_EXE=$executable" >> "$GITHUB_ENV"
           reference_sha="$(git -C canary-reference rev-parse HEAD)"
           probe=(python)
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -81,10 +98,27 @@ jobs:
             --target-source-revision "$reference_sha" \
             --report canary_binary_probe.json
 
+      - name: Attempt the same synthetic XEX in Canary
+        if: always() && env.CANARY_EXE != ''
+        shell: bash
+        run: |
+          probe=(python)
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            probe=(xvfb-run -a python)
+          fi
+          "${probe[@]}" tools/probe_canary_guest_fixture.py \
+            --executable "$CANARY_EXE" \
+            --fixture synthetic-ppc.xex \
+            --report canary_guest_probe.json
+
       - name: Upload binary-process evidence even if probe fails
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: canary-executable-probe-${{ runner.os }}
-          path: canary_binary_probe.json
+          path: |
+            canary_binary_probe.json
+            canary_guest_probe.json
+            rust_guest_trace.json
+            synthetic-ppc-manifest.json
           if-no-files-found: warn
