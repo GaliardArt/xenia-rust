@@ -52,7 +52,7 @@ pub fn evaluate_scalar_alu(
         return Err(ScalarAluError::Predication);
     }
     // Only pure arithmetic/comparison instructions: no ps, p0, a0, kill.
-    if !matches!(alu.scalar_opcode, 0 | 2 | 5..=13 | 25) {
+    if !matches!(alu.scalar_opcode, 0 | 2 | 5..=22 | 25 | 40 | 48 | 49) {
         return Err(ScalarAluError::UnsupportedOpcode(alu.scalar_opcode));
     }
     let w = scalar_source(registers, alu, 3)?;
@@ -85,7 +85,40 @@ pub fn evaluate_scalar_alu(
         11 => w - w.floor(),
         12 => w.trunc(),
         13 => w.floor(),
+        14 => w.exp2(),
+        15 => {
+            let result = w.log2();
+            if result == f32::NEG_INFINITY {
+                -f32::MAX
+            } else {
+                result
+            }
+        }
+        16 => w.log2(),
+        17..=19 => {
+            let result = 1.0 / w;
+            match alu.scalar_opcode {
+                17 if result == f32::INFINITY => f32::MAX,
+                17 if result == f32::NEG_INFINITY => -f32::MAX,
+                18 if result == f32::INFINITY => 0.0,
+                18 if result == f32::NEG_INFINITY => -0.0,
+                _ => result,
+            }
+        }
+        20..=22 => {
+            let result = 1.0 / w.sqrt();
+            match alu.scalar_opcode {
+                20 if result == f32::INFINITY => f32::MAX,
+                20 if result == f32::NEG_INFINITY => -f32::MAX,
+                21 if result == f32::INFINITY => 0.0,
+                21 if result == f32::NEG_INFINITY => -0.0,
+                _ => result,
+            }
+        }
         25 => w - x,
+        40 => w.sqrt(),
+        48 => w.sin(),
+        49 => w.cos(),
         _ => unreachable!("opcode subset checked above"),
     };
     Ok(if alu.scalar_clamp {
@@ -330,6 +363,31 @@ mod tests {
         let mut op = alu(11);
         op.scalar_clamp = true;
         assert_eq!(evaluate_scalar_alu(&state, &op), Ok(0.75));
+    }
+
+    #[test]
+    fn scalar_exponential_log_reciprocal_sqrt_and_trigonometry() {
+        let mut state = ShaderRegisterFile::default();
+        state.temporary[1][3] = 4.0;
+        assert_eq!(evaluate_scalar_alu(&state, &alu(14)), Ok(16.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(15)), Ok(2.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(16)), Ok(2.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(17)), Ok(0.25));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(18)), Ok(0.25));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(19)), Ok(0.25));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(20)), Ok(0.5));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(21)), Ok(0.5));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(22)), Ok(0.5));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(40)), Ok(2.0));
+        state.temporary[1][3] = 0.0;
+        assert_eq!(evaluate_scalar_alu(&state, &alu(15)), Ok(-f32::MAX));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(17)), Ok(f32::MAX));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(18)), Ok(0.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(19)), Ok(f32::INFINITY));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(48)), Ok(0.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(49)), Ok(1.0));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(20)), Ok(f32::MAX));
+        assert_eq!(evaluate_scalar_alu(&state, &alu(21)), Ok(0.0));
     }
 
     #[test]
