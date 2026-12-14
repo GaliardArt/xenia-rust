@@ -943,6 +943,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("Xenia Rust rewrite — experimental diagnostic tools");
             println!();
             println!("Usage:");
+            println!("  xenia-rust probe-vulkan");
             println!("  xenia-rust inspect-xex <file.xex>");
             println!("  xenia-rust inspect-pe <decompressed-image.bin>");
             println!("  xenia-rust trace-xex <synthetic-diagnostic.xex>");
