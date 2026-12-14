@@ -13,6 +13,7 @@ pub mod memory;
 pub mod pe;
 pub mod security;
 pub mod xex;
+pub mod vfs;
 
 pub use address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 pub use cpu::{
