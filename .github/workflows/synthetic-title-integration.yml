@@ -1,0 +1,83 @@
+name: Synthetic title integration and boot evidence
+
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/generate_synthetic_xex.py"
+      - "tools/verify_synthetic_title_boot.py"
+      - "tools/tests/test_synthetic_title_boot.py"
+      - ".github/workflows/synthetic-title-integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-title-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-boot:
+    name: Integrated synthetic XEX / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout Rust-only branch
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify fixture and evidence-test regressions
+        shell: bash
+        run: python -m unittest discover -s tools/tests -p 'test_*.py' -v
+      - name: XEX boot, PowerPC, syscall, hardware fault, shutdown
+        shell: bash
+        run: cargo test --locked -p xenia-core --lib integrated_synthetic_xex_boot_syscall_exception_and_shutdown
+      - name: XEX import thunk, branch-and-link and LEV2 syscall
+        shell: bash
+        run: cargo test --locked -p xenia-core --lib integrated_xex_import_thunk_branches_into_kernel_syscall
+      - name: APC callback rundown on process termination
+        shell: bash
+        run: cargo test --locked -p xenia-core --lib process_termination_runs_rundown_and_waits_for_active_callbacks
+      - name: Data-storage exception delivery from guest PPC
+        shell: bash
+        run: cargo test --locked -p xenia-core --lib guest_data_load_and_store_faults_route_to_data_storage_vector
+      - name: Generate reproducible synthetic title
+        shell: bash
+        run: |
+          python tools/generate_synthetic_xex.py --output synthetic-boot.xex --manifest synthetic-boot-manifest.json
+      - name: Execute XEX through Rust CLI and capture real loader/CPU trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          XENIA_RUST_REVISION="$(git rev-parse HEAD)" cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-boot.xex > synthetic-boot-trace.json
+      - name: Fail closed on missing or fabricated boot evidence
+        shell: bash
+        run: |
+          python tools/verify_synthetic_title_boot.py \
+            --fixture synthetic-boot.xex \
+            --manifest synthetic-boot-manifest.json \
+            --trace synthetic-boot-trace.json \
+            --report synthetic-boot-evidence.json
+      - name: Publish reproducible synthetic boot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-title-evidence-${{ runner.os }}
+          path: |
+            synthetic-boot-manifest.json
+            synthetic-boot-trace.json
+            synthetic-boot-evidence.json
+          if-no-files-found: warn
