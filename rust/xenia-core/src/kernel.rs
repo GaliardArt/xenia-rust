@@ -15985,7 +15985,9 @@ mod guest_apc_dpc_export_tests {
             Ok(true)
         );
 
-        kernel.terminate_process(process_id, STATUS_SUCCESS).unwrap();
+        kernel
+            .terminate_process(process_id, STATUS_SUCCESS)
+            .unwrap();
 
         let cleared = GuestApc::decode(
             &kernel
