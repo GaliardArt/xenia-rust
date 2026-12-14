@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Formatar permutações endian conforme rustfmt (mesmo commit)
+- **Pacotes/frentes:** P18/P21/B10, aceitação inalterada.
+- **Alterações:** ajustado o estilo dos dois braços do `match` de byte order no `vertex_fetch.rs`, conforme relatório do `cargo fmt --check`.
+- **Validação:** o commit `44ff7b8b` falhou apenas em formatação no workflow `Rust rewrite checks` (run 49423014119); este novo SHA requer nova validação completa.
+- **Bloqueios:** nenhum frame guest real; P18/P21 continuam parciais.
+
 ### 2026-12-14 — Modos completos de endian para vertex fetch float32 (mesmo commit)
 - **Pacotes/frentes:** P18/P21 / B10 — **parciais**, sem mudança no placar.
 - **Alterações:** inclusão de `Swap8In16` e `Swap16In32` na decodificação de buffers de vértice; mapeamento integral dos quatro modos de endian do fetch constant; testes de valores binários e integração com `GuestMemory`; teste negativo preservando registradores em formato/endian inválidos; atualização de `GPU.md`.

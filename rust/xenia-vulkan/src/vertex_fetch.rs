@@ -99,12 +99,8 @@ pub fn fetch_float_vertex_into_registers(
         let bits = match order {
             VertexByteOrder::BigEndian => u32::from_be_bytes(data),
             VertexByteOrder::LittleEndian => u32::from_le_bytes(data),
-            VertexByteOrder::Swap8In16 => {
-                u32::from_le_bytes([data[1], data[0], data[3], data[2]])
-            }
-            VertexByteOrder::Swap16In32 => {
-                u32::from_le_bytes([data[2], data[3], data[0], data[1]])
-            }
+            VertexByteOrder::Swap8In16 => u32::from_le_bytes([data[1], data[0], data[3], data[2]]),
+            VertexByteOrder::Swap16In32 => u32::from_le_bytes([data[2], data[3], data[0], data[1]]),
         };
         values[i] = f32::from_bits(bits);
     }
