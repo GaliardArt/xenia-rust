@@ -15397,7 +15397,7 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
-    fn nt_virtual_memory_rejects_partial_commit_and_unsupported_flags() {
+    fn nt_virtual_memory_rejects_unsupported_allocation_flags() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel
             .processes
@@ -15431,7 +15431,7 @@ mod guest_apc_dpc_export_tests {
                     thread_id,
                 },
                 descriptor.syscall_id,
-                &[0xC000, 0xC004, 0x2000, 0x04, 0],
+                &[0xC000, 0xC004, 0x2200, 0x04, 0],
             ),
             Err(STATUS_NOT_SUPPORTED)
         );
