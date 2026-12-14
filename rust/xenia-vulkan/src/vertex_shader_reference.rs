@@ -237,14 +237,7 @@ mod tests {
         let reg = 0x4800 + 4 * 2;
         gpu_registers[reg] = 0x1003;
         gpu_registers[reg + 1] = (8 << 2) | 2;
-        prepare_draw_resources(
-            &draw(),
-            code,
-            &pixel_code(),
-            &[1, 0],
-            &gpu_registers,
-        )
-        .unwrap()
+        prepare_draw_resources(&draw(), code, &pixel_code(), &[1, 0], &gpu_registers).unwrap()
     }
 
     fn plan() -> DrawResourcePlan {
