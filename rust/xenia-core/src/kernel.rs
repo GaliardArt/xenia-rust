@@ -12237,30 +12237,36 @@ mod tests {
             .write_memory(process_id, pointer_size, 0x1_0000)
             .unwrap();
         assert_eq!(invoke(0x1000), Ok(0));
-        assert!(kernel
-            .processes
-            .query_memory(process_id, GuestAddress(base))
-            .unwrap()
-            .permissions
-            .write);
+        assert!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base))
+                .unwrap()
+                .permissions
+                .write
+        );
         let next = base + 0x10000;
         kernel
             .processes
             .write_memory(process_id, pointer_base, next)
             .unwrap();
         assert_eq!(invoke(0x1000), Ok(0));
-        assert!(kernel
-            .processes
-            .query_memory(process_id, GuestAddress(next))
-            .unwrap()
-            .permissions
-            .write);
-        assert!(!kernel
-            .processes
-            .query_memory(process_id, GuestAddress(next + 0x10000))
-            .unwrap()
-            .permissions
-            .read);
+        assert!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(next))
+                .unwrap()
+                .permissions
+                .write
+        );
+        assert!(
+            !kernel
+                .processes
+                .query_memory(process_id, GuestAddress(next + 0x10000))
+                .unwrap()
+                .permissions
+                .read
+        );
         kernel
             .processes
             .write_memory(process_id, pointer_base, base)
@@ -12290,10 +12296,12 @@ mod tests {
                 .unwrap(),
             0x1F00_0000
         );
-        assert!(kernel
-            .processes
-            .query_memory(process_id, GuestAddress(next))
-            .is_err());
+        assert!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(next))
+                .is_err()
+        );
     }
 
     #[test]
