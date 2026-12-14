@@ -4,31 +4,38 @@ on:
   push:
     branches: [rust-rewrite]
     paths:
+      - "rust/**"
       - "tools/instrument_canary_guest.py"
+      - "tools/prepare_canary_cpu_fixture.py"
       - "tools/extract_canary_guest_checkpoint.py"
       - "tools/probe_canary_guest_fixture.py"
       - "tools/compare_runtime_traces.py"
       - "tools/generate_synthetic_xex.py"
+      - "tools/tests/**"
       - ".github/workflows/canary-instrumented-differential.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: instrumented-canary-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   guest-cpu-checkpoint:
-    name: Guest CPU checkpoint / ${{ matrix.os }}
+    name: Canary PPC runtime / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - name: Checkout Rust diagnostics (no C++ in rust-rewrite)
+      - name: Checkout Rust diagnostics
         uses: actions/checkout@v4
 
-      - name: Checkout Canary C++ in a disposable directory
+      - name: Checkout C++ Canary into disposable directory
         uses: actions/checkout@v4
         with:
           ref: canary_experimental
@@ -43,21 +50,46 @@ jobs:
       - name: Configure Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Instrument Canary guest function boundary
+      - name: Check diagnostic utilities
+        shell: bash
+        run: python -m unittest discover -s tools/tests -p 'test_*.py' -v
+
+      - name: Generate single-source diagnostic XEX and real Rust trace
         shell: bash
         run: |
+          set -euo pipefail
+          python tools/generate_synthetic_xex.py --output synthetic-ppc.xex --manifest synthetic-ppc-manifest.json
+          XENIA_RUST_REVISION="$(git rev-parse HEAD)" cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_guest_trace.json
+
+      - name: Instrument disposable Canary PPC backend and prepare same guest bytes
+        shell: bash
+        run: |
+          set -euo pipefail
           python tools/instrument_canary_guest.py --checkout canary-reference
+          python tools/prepare_canary_cpu_fixture.py --fixture synthetic-ppc.xex --manifest synthetic-ppc-manifest.json --checkout canary-reference
           git -C canary-reference diff --check
           git -C canary-reference rev-parse HEAD > canary_reference_revision.txt
 
-      - name: Install Linux C++ build dependencies
-        if: runner.os == 'Linux'
+      - name: Identify C++ source revision for reusable build cache
+        id: canary-revision
+        shell: bash
+        run: echo "sha=$(git -C canary-reference rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Canary PPC CPU build cache
+        id: cpu-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: canary-reference/build
+          key: canary-ppc-cpu-${{ runner.os }}-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
+
+      - name: Install Linux C++ dependencies (cache miss)
+        if: runner.os == 'Linux' && steps.cpu-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgtk-3-dev libsdl2-dev libvulkan-dev libx11-xcb-dev spirv-tools glslang-tools libfuse2 xvfb
+          sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgtk-3-dev libsdl2-dev libvulkan-dev libx11-xcb-dev spirv-tools glslang-tools libfuse2
 
-      - name: Install Windows Vulkan SDK
-        if: runner.os == 'Windows'
+      - name: Install Windows Vulkan SDK for linking (cache miss)
+        if: runner.os == 'Windows' && steps.cpu-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile "vulkan-sdk.exe"
@@ -67,50 +99,42 @@ jobs:
           "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
           "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
 
-      - name: Initialize Canary submodules
+      - name: Initialize C++ build dependencies (cache miss)
+        if: steps.cpu-cache.outputs.cache-hit != 'true'
         shell: bash
         working-directory: canary-reference
         run: git submodule update --init --depth=1 -j 4
 
-      - name: Build disposable instrumented Canary
+      - name: Compile only Canary headless PPC CPU tests (cache miss)
+        if: steps.cpu-cache.outputs.cache-hit != 'true'
         shell: bash
         working-directory: canary-reference
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            python xenia-build.py build --config=Release --target=xenia-app
-          else
-            python xenia-build.py build --config=Release
-          fi
+        run: python xenia-build.py build --config=Release --build-tests --target=xenia-cpu-ppc-tests
 
-      - name: Generate synthetic diagnostic XEX
-        shell: bash
-        run: |
-          python tools/generate_synthetic_xex.py --output synthetic-ppc.xex --manifest synthetic-ppc-manifest.json
+      - name: Preserve successful C++ build even if later guest test fails
+        if: steps.cpu-cache.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: canary-reference/build
+          key: canary-ppc-cpu-${{ runner.os }}-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
 
-      - name: Collect actual Rust PPC trace
-        shell: bash
-        run: |
-          XENIA_RUST_REVISION="$(git rev-parse HEAD)" cargo run --locked --quiet -p xenia-rust -- trace-xex synthetic-ppc.xex > rust_guest_trace.json
-
-      - name: Execute the same guest fixture on instrumented Canary
+      - name: Execute actual PPC bytes from XEX on the Canary CPU core
         shell: bash
         env:
           XENIA_DIFFERENTIAL_TRACE: "1"
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = "Windows" ]; then
-            exe="canary-reference/build/bin/Windows/Release/xenia_canary.exe"
-            probe=(python)
+            exe="canary-reference/build/bin/Windows/Release/xenia-cpu-ppc-tests.exe"
           else
-            exe="canary-reference/build/bin/Linux/Release/xenia_canary"
-            probe=(xvfb-run -a python)
+            exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
           fi
           test -f "$exe"
-          "${probe[@]}" tools/probe_canary_guest_fixture.py \
-            --executable "$exe" --fixture synthetic-ppc.xex \
-            --timeout 35 --report canary_guest_probe.json
+          python tools/probe_canary_guest_fixture.py \
+            --mode cpu-test --executable "$exe" --fixture synthetic-ppc.xex \
+            --timeout 90 --report canary_guest_probe.json
 
-      - name: Require actual guest CPU evidence and compare
+      - name: Require actual Canary PPC register evidence and compare
         shell: bash
         run: |
           set -euo pipefail
@@ -125,11 +149,11 @@ jobs:
             --rust rust_guest_comparable.json \
             --report differential_guest_cpu_report.json
 
-      - name: Publish evidence regardless of differential outcome
+      - name: Publish provenance and trace evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: instrumented-canary-differential-${{ runner.os }}
+          name: canary-ppc-cpu-differential-${{ runner.os }}
           path: |
             canary_reference_revision.txt
             synthetic-ppc-manifest.json
