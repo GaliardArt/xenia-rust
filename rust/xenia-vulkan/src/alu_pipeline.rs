@@ -35,7 +35,7 @@ pub enum AluPipelineError {
     UnsupportedVertexSideEffect(u8),
 }
 
-fn read_component(
+pub(crate) fn read_component(
     registers: &ShaderRegisterFile,
     operand: AluOperand,
     component: usize,
