@@ -2284,7 +2284,7 @@ impl PpcInterpreter {
                         }
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
-                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310)
+                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310 | 1010)
                         {
                             let exception = self.raise_program_exception(
                                 pc,
@@ -2304,6 +2304,10 @@ impl PpcInterpreter {
                             (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
                             (339, 310) => {
                                 self.state.gpr[rt_rs] = self.hypervisor_decrementer as u64
+                            }
+                            (339, 1010) => {
+                                self.state.gpr[rt_rs] =
+                                    self.instruction_address_breakpoint.unwrap_or(0) as u64
                             },
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
@@ -2318,6 +2322,10 @@ impl PpcInterpreter {
                             }
                             (467, 310) => {
                                 self.set_hypervisor_decrementer(self.state.gpr[rt_rs] as u32);
+                            }
+                            (467, 1010) => {
+                                let address = self.state.gpr[rt_rs] as u32;
+                                self.set_instruction_address_breakpoint((address != 0).then_some(address));
                             }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
