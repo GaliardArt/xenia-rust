@@ -5018,7 +5018,14 @@ impl KernelRuntime {
             }
             allocate(
                 context,
-                &[arguments[0], arguments[1], arguments[2], 0, u32::MAX as u64, 0],
+                &[
+                    arguments[0],
+                    arguments[1],
+                    arguments[2],
+                    0,
+                    u32::MAX as u64,
+                    0,
+                ],
             )
         });
         self.exports.bind_contextual_export(
@@ -10224,10 +10231,12 @@ mod tests {
             ),
             Ok(0)
         );
-        assert!(runtime
-            .processes
-            .read_memory(process_id, GuestAddress(address))
-            .is_err());
+        assert!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(address))
+                .is_err()
+        );
     }
 
     #[test]
