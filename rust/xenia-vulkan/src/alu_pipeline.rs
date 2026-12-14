@@ -8,8 +8,7 @@ use crate::scalar_alu::{
     PreviousScalar, ScalarAluError, ScalarPredicate, evaluate_scalar_with_address,
 };
 use crate::shader::{
-    AluOperand, AluOperands, RegisterAluError, ShaderRegisterFile,
-    evaluate_vector_alu_in_registers,
+    AluOperand, AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
 use crate::shader_addressing::{
     ShaderAddressError, ShaderAddressRegisters, resolve_alu_addressing,
@@ -70,8 +69,8 @@ pub fn execute_alu_reference(
             return Ok(false);
         }
     }
-    let mut operation = resolve_alu_addressing(alu, state.address)
-        .map_err(AluPipelineError::RelativeAddress)?;
+    let mut operation =
+        resolve_alu_addressing(alu, state.address).map_err(AluPipelineError::RelativeAddress)?;
     operation.predicated = false;
     let mut new_registers = registers.clone();
     let mut new_exports = exports.clone();
@@ -118,8 +117,7 @@ pub fn execute_alu_reference(
             } else {
                 value
             };
-            for (i, lane) in new_registers.temporary
-                [usize::from(operation.vector_destination)]
+            for (i, lane) in new_registers.temporary[usize::from(operation.vector_destination)]
                 .iter_mut()
                 .enumerate()
             {
@@ -145,9 +143,7 @@ pub fn execute_alu_reference(
                     .map_err(AluPipelineError::Vector)?;
             }
         }
-        if operation.scalar_mask != 0
-            || matches!(operation.scalar_opcode, 23 | 24 | 27..=34)
-        {
+        if operation.scalar_mask != 0 || matches!(operation.scalar_opcode, 23 | 24 | 27..=34) {
             // The scalar result must observe the *pre-instruction* registers.
             let result = evaluate_scalar_with_address(
                 registers,
@@ -157,8 +153,7 @@ pub fn execute_alu_reference(
                 &mut new_state.address,
             )
             .map_err(AluPipelineError::Scalar)?;
-            for (i, lane) in new_registers.temporary
-                [usize::from(operation.scalar_destination)]
+            for (i, lane) in new_registers.temporary[usize::from(operation.scalar_destination)]
                 .iter_mut()
                 .enumerate()
             {
@@ -205,22 +200,15 @@ mod tests {
         registers.temporary[1] = [2.0, 0.0, 0.0, 2.6];
         let mut exports = VertexExportFile::default();
         let mut state = ShaderAluState::default();
-        let mut mova = decode_alu_operands([
-            (4 << 8) | (15 << 20) | (23 << 26),
-            0,
-            1 | (1 << 29),
-        ]);
+        let mut mova = decode_alu_operands([(4 << 8) | (15 << 20) | (23 << 26), 0, 1 | (1 << 29)]);
         mova.vector_mask = 0;
         execute_alu_reference(&mut registers, &mut exports, &mova, &mut state).unwrap();
         assert_eq!(state.address.a0, Some(3));
         assert_eq!(registers.temporary[4], [2.6; 4]);
 
         registers.constant[8] = [6.0; 4];
-        let mut relative = decode_alu_operands([
-            5 | (15 << 16),
-            1 << 29,
-            (5 << 16) | (1 << 8) | (1 << 30),
-        ]);
+        let mut relative =
+            decode_alu_operands([5 | (15 << 16), 1 << 29, (5 << 16) | (1 << 8) | (1 << 30)]);
         relative.sources[0].is_temporary = false;
         relative.sources[0].register = 5;
         relative.sources[0].constant_relative = true;
@@ -238,7 +226,9 @@ mod tests {
         op.scalar_opcode = 41;
         assert!(matches!(
             execute_alu_reference(&mut registers, &mut exports, &op, &mut state),
-            Err(AluPipelineError::Scalar(ScalarAluError::UnsupportedOpcode(41)))
+            Err(AluPipelineError::Scalar(ScalarAluError::UnsupportedOpcode(
+                41
+            )))
         ));
         assert_eq!(registers, previous_registers);
         assert_eq!(state, ShaderAluState::default());
