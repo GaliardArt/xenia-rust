@@ -521,24 +521,18 @@ mod tests {
         let mut p0 = ScalarPredicate::default();
         let mut address = ShaderAddressRegisters::default();
         assert_eq!(
-            evaluate_scalar_with_address(
-                &registers, &alu(23), &mut ps, &mut p0, &mut address
-            ),
+            evaluate_scalar_with_address(&registers, &alu(23), &mut ps, &mut p0, &mut address),
             Ok(2.6)
         );
         assert_eq!(address.a0, Some(3));
         assert_eq!(ps.value, Some(2.6));
         assert_eq!(
-            evaluate_scalar_with_address(
-                &registers, &alu(24), &mut ps, &mut p0, &mut address
-            ),
+            evaluate_scalar_with_address(&registers, &alu(24), &mut ps, &mut p0, &mut address),
             Ok(2.6)
         );
         assert_eq!(address.a0, Some(2));
         registers.temporary[1][3] = -500.0;
-        evaluate_scalar_with_address(
-            &registers, &alu(24), &mut ps, &mut p0, &mut address
-        ).unwrap();
+        evaluate_scalar_with_address(&registers, &alu(24), &mut ps, &mut p0, &mut address).unwrap();
         assert_eq!(address.a0, Some(-256));
     }
 
