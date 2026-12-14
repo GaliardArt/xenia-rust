@@ -729,7 +729,8 @@ impl PpcInterpreter {
             self.machine_check_pending = false;
             PpcException::MachineCheck { next_pc }
         } else if self.external_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
-            self.external_interrupt_pending = false;
+            // The external input is level-sensitive and remains asserted until
+            // the device/controller explicitly deasserts it.
             PpcException::ExternalInterrupt { next_pc }
         } else if self.decrementer_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
             self.decrementer_interrupt_pending = false;
@@ -6156,6 +6157,33 @@ mod tests {
         );
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.pc, PPC_VECTOR_ASSIST_VECTOR);
+    }
+
+    #[test]
+    fn external_interrupt_remains_asserted_until_controller_clears_line() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        put_instruction(&mut memory, 0x1004, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_EE;
+        cpu.request_external_interrupt();
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::ExternalInterrupt { .. }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        cpu.state.msr |= PPC_MSR_EE;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::ExternalInterrupt { .. }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        cpu.clear_external_interrupt();
+        cpu.state.msr |= PPC_MSR_EE;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
     }
 
     #[test]
