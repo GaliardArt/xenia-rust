@@ -30,6 +30,8 @@ pub struct DrawResourcePlan {
     pub pixel_clause_count: usize,
     /// Guest-programmed Xenos SHADER_CONSTANT_LOOP_00..31 registers.
     pub loop_constants: [u32; 32],
+    /// Raw vertex-stage float constants c0..c255 from PM4 registers 0x4000..0x43FF.
+    pub vertex_constant_bits: [[u32; 4]; 256],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +106,9 @@ pub fn prepare_draw_resources(
         vertex_clause_count: vertex.clauses.len(),
         pixel_clause_count: pixel.clauses.len(),
         loop_constants: std::array::from_fn(|i| registers[0x4908 + i]),
+        vertex_constant_bits: std::array::from_fn(|i| {
+            std::array::from_fn(|component| registers[0x4000 + i * 4 + component])
+        }),
     })
 }
 
