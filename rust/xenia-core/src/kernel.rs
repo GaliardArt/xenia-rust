@@ -12686,6 +12686,58 @@ mod tests {
     }
 
     #[test]
+    fn invalid_irql_transitions_do_not_mutate_thread_level() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(923, 8, 0x3F))
+            .unwrap();
+        let raise = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KfRaiseIrql".to_owned()),
+            )
+            .unwrap();
+        let lower = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KfLowerIrql".to_owned()),
+            )
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 2;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, raise.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(kernel.current_irql(923), 2);
+
+        // Raising to a lower level and lowering to a higher one are rejected.
+        context.gpr[3] = 1;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, raise.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(kernel.current_irql(923), 2);
+
+        context.gpr[3] = 3;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, lower.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(kernel.current_irql(923), 2);
+
+        context.gpr[3] = 32;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, raise.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(kernel.current_irql(923), 2);
+
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, lower.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(kernel.current_irql(923), 0);
+    }
+
+    #[test]
     fn kernel_runtime_initializes_and_releases_guest_mutants_with_thread_ownership() {
         let kernel = KernelRuntime::new().unwrap();
         let initialize = kernel
