@@ -186,8 +186,11 @@ pub fn fetch_float_vertex_from_gpu_registers<M: GuestMemoryAccess>(
     let pair = gpu_registers
         .get(word..word + 2)
         .ok_or(RegisteredVertexFetchError::RegisterBankTooSmall)?;
-    let constant = decode_guest_vertex_fetch_constant([pair[0], pair[1]])
-        .map_err(RegisteredVertexFetchError::Fetch)?;
+    let constant = decode_guest_vertex_fetch_constant([pair[0], pair[1]]).map_err(|_| {
+        RegisteredVertexFetchError::Fetch(GuestVertexFetchError::InvalidConstantType(
+            (pair[0] & 3) as u8,
+        ))
+    })?;
     if header.source_relative {
         return Err(RegisteredVertexFetchError::Fetch(
             GuestVertexFetchError::UnsupportedFetch(
