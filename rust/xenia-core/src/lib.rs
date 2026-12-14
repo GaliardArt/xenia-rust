@@ -33,8 +33,8 @@ pub use cpu::{
     PpcProgramExceptionCause, PpcState,
 };
 pub use gpu::{
-    GpuCommandBlocker, GpuCommandProgress, GpuConfigError, GpuDrawCommand, GpuDrawDecodeError,
-    GpuDrawIndexSource, GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind,
+    GpuCommandBlocker, GpuCommandProgress, GpuConfigError, GpuDrawBackend, GpuDrawBackendError,
+    GpuDrawCommand, GpuDrawDecodeError, GpuDrawIndexSource, GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind,
     GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot, GuestGpuState, decode_gpu_draw_packet,
     decode_pm4_packets,
 };
