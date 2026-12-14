@@ -35,8 +35,8 @@ pub use cpu::{
 pub use gpu::{
     GpuCommandBlocker, GpuCommandProgress, GpuConfigError, GpuDrawCommand, GpuDrawDecodeError,
     GpuDrawIndexSource, GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind,
-    GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot, GuestGpuState,
-    decode_gpu_draw_packet, decode_pm4_packets,
+    GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot, GuestGpuState, decode_gpu_draw_packet,
+    decode_pm4_packets,
 };
 pub use imports::{
     XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
