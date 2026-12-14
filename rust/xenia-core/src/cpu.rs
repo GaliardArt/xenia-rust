@@ -5819,6 +5819,7 @@ mod tests {
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.gpr[5] = 1;
+        cpu.state.dsisr = 0xDEAD_BEEF;
 
         assert!(matches!(
             cpu.step(&mut memory),
@@ -5868,6 +5869,7 @@ mod tests {
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.gpr[5] = 4;
+        cpu.state.dsisr = 0xDEAD_BEEF;
 
         assert!(matches!(
             cpu.step(&mut memory),
