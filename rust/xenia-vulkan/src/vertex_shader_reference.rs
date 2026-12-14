@@ -8,27 +8,25 @@
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
-use crate::scalar_alu::{
-    PreviousScalar, ScalarAluError, ScalarPredicate, evaluate_scalar_with_predicate_in_registers,
-};
+use crate::alu_pipeline::{AluPipelineError, ShaderAluState, execute_alu_reference};
+use crate::scalar_alu::{ScalarAluError, ScalarPredicate};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
-    evaluate_vector_alu_in_registers,
 };
-use crate::shader_exports::{
-    VertexExportError, VertexExportFile, evaluate_vector_export_with_previous,
-};
+use crate::shader_addressing::ShaderAddressRegisters;
+use crate::shader_exports::{VertexExportError, VertexExportFile};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexReferenceResult {
     pub vertex_index: u32,
     /// Temporary register snapshot after executing all supported clauses.
-    /// Only the vector-only export subset is evaluated.
+    /// Supported scalar and vector export lanes are evaluated.
     pub registers: ShaderRegisterFile,
     pub exports: VertexExportFile,
     /// State of p0 after the supported straight-line reference clauses.
     pub predicate: ScalarPredicate,
+    pub address: ShaderAddressRegisters,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +40,7 @@ pub enum VertexReferenceError {
     Scalar(ScalarAluError),
     Export(VertexExportError),
     PredicateUninitialized,
+    Pipeline(AluPipelineError),
 }
 
 /// Execute straight-line vertex fetch and vector ALU instructions in CF order.
@@ -71,46 +70,32 @@ pub fn evaluate_vertex_shader_reference(
     for &index in &plan.vertex_indices {
         let mut registers = ShaderRegisterFile::default();
         let mut exports = VertexExportFile::default();
-        let mut previous = PreviousScalar::default();
-        let mut predicate = ScalarPredicate::default();
+        let mut alu_state = ShaderAluState::default();
         registers.temporary[0][0] = index as f32;
         for clause in &ir.clauses {
             match clause.kind {
                 ClauseInstructionKind::Alu => {
-                    let mut alu = decode_alu_operands(clause.words);
-                    // ALU predication is a gating condition, not a request to
-                    // execute predicated arithmetic in the pure evaluators.
-                    // No destination, export, ps or p0 may change on a skip.
-                    if alu.predicated {
-                        let active = predicate
-                            .value
-                            .ok_or(VertexReferenceError::PredicateUninitialized)?;
-                        if active != alu.predicate_condition {
-                            continue;
+                    let alu = decode_alu_operands(clause.words);
+                    match execute_alu_reference(
+                        &mut registers,
+                        &mut exports,
+                        &alu,
+                        &mut alu_state,
+                    ) {
+                        Ok(_) => {}
+                        Err(AluPipelineError::PredicateUninitialized) => {
+                            return Err(VertexReferenceError::PredicateUninitialized);
                         }
-                        alu.predicated = false;
-                    }
-                    if alu.export {
-                        evaluate_vector_export_with_previous(
-                            &registers,
-                            &mut exports,
-                            &alu,
-                            &mut previous,
-                        )
-                        .map_err(VertexReferenceError::Export)?;
-                    } else if alu.vector_mask == 0
-                        && (alu.scalar_mask != 0 || (27..=34).contains(&alu.scalar_opcode))
-                    {
-                        evaluate_scalar_with_predicate_in_registers(
-                            &mut registers,
-                            &alu,
-                            &mut previous,
-                            &mut predicate,
-                        )
-                        .map_err(VertexReferenceError::Scalar)?;
-                    } else {
-                        evaluate_vector_alu_in_registers(&mut registers, &alu)
-                            .map_err(VertexReferenceError::Alu)?;
+                        Err(AluPipelineError::Vector(error)) => {
+                            return Err(VertexReferenceError::Alu(error));
+                        }
+                        Err(AluPipelineError::Scalar(error)) => {
+                            return Err(VertexReferenceError::Scalar(error));
+                        }
+                        Err(AluPipelineError::Export(error)) => {
+                            return Err(VertexReferenceError::Export(error));
+                        }
+                        Err(other) => return Err(VertexReferenceError::Pipeline(other)),
                     }
                 }
                 ClauseInstructionKind::VertexFetch => {
@@ -136,7 +121,8 @@ pub fn evaluate_vertex_shader_reference(
             vertex_index: index,
             registers,
             exports,
-            predicate,
+            predicate: alu_state.predicate,
+            address: alu_state.address,
         });
     }
     Ok(output)
