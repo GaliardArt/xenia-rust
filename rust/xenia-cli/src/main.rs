@@ -97,6 +97,54 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
+        Some("probe-title") => {
+            let path = args
+                .next()
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing XEX file path"))?;
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unexpected extra arguments",
+                )
+                .into());
+            }
+            let bytes = fs::read(&path)?;
+            if bytes.len() > 64 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "XEX probe input exceeds 64 MiB limit",
+                )
+                .into());
+            }
+            let image = load_xex2_image(&bytes)?;
+            println!("probe-title: XEX image decoded; {} bytes", image.image.len());
+            let runtime = KernelRuntime::new()
+                .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            let boot = runtime
+                .load_xex_process(0xCAFE, &image)
+                .map_err(|error| io::Error::other(format!("process initialization: {error}")))?;
+            println!(
+                "probe-title: process initialized; imports={}, entry=0x{:08X}",
+                boot.imports.len(),
+                image.layout.entry_point
+            );
+            let mut interpreter = PpcInterpreter::default();
+            let quantum = runtime
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .map_err(|error| io::Error::other(format!("first guest quantum: {error:?}")))?
+                .ok_or_else(|| io::Error::other("first guest quantum: no scheduled thread"))?;
+            if quantum.0 != boot.main_thread_id || quantum.1 != 1 {
+                return Err(io::Error::other("first guest quantum: unexpected thread").into());
+            }
+            println!(
+                "probe-title: first guest instruction completed; pc=0x{:08X}, gpr3=0x{:016X}",
+                interpreter.state.pc, interpreter.state.gpr[3]
+            );
+            println!("probe-title: diagnostic only; title boot was not demonstrated");
+            Ok(())
+        }
         Some("trace-xex") => {
             let path = args.next().ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidInput, "missing diagnostic XEX path")
@@ -174,6 +222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("  xenia-rust inspect-xex <file.xex>");
             println!("  xenia-rust inspect-pe <decompressed-image.bin>");
             println!("  xenia-rust trace-xex <synthetic-diagnostic.xex>");
+            println!("  xenia-rust probe-title <homebrew-title.xex>");
             println!("  xenia-rust --version");
             println!("  xenia-rust --help");
             println!();
