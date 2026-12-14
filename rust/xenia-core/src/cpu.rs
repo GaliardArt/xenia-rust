@@ -1885,6 +1885,8 @@ impl PpcInterpreter {
         }
         if let Some(
             exception @ (PpcException::InstructionStorage { .. }
+            | PpcException::DataSegment { .. }
+            | PpcException::InstructionSegment { .. }
             | PpcException::Alignment { .. }
             | PpcException::Program { .. }
             | PpcException::FloatingPointUnavailable { .. }
@@ -1892,9 +1894,11 @@ impl PpcInterpreter {
             | PpcException::MachineCheck { .. }
             | PpcException::ExternalInterrupt { .. }
             | PpcException::DecrementerInterrupt { .. }
+            | PpcException::HypervisorDecrementer { .. }
             | PpcException::Trace { .. }
             | PpcException::PerformanceMonitor { .. }
-            | PpcException::FloatingPointAssist { .. }
+            | PpcException::Maintenance { .. }
+            | PpcException::Thermal { .. }
             | PpcException::AltivecUnavailable { .. }
             | PpcException::VectorAssist { .. }
             | PpcException::FloatingPointEnableTransition { .. }),
