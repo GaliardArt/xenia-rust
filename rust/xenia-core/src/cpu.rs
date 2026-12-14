@@ -2621,12 +2621,7 @@ impl PpcInterpreter {
                                     .map_err(Into::into)? as u64
                             }
                             343 | 375 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    2,
-                                    PpcMemoryAccess::Read,
-                                )?;
+                                self.check_data_alignment(pc, address, 2, PpcMemoryAccess::Read)?;
                                 (memory
                                     .read_u16_be(GuestAddress(address))
                                     .map_err(Into::into)? as i16
@@ -2668,16 +2663,14 @@ impl PpcInterpreter {
                                         self.state.gpr[rt_rs] as u16,
                                     )
                                     .map_err(Into::into)?
-                            },
+                            }
                             151 | 183 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    4,
-                                    PpcMemoryAccess::Write,
-                                )?;
+                                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Write)?;
                                 memory
-                                    .write_u32_be(GuestAddress(address), self.state.gpr[rt_rs] as u32)
+                                    .write_u32_be(
+                                        GuestAddress(address),
+                                        self.state.gpr[rt_rs] as u32,
+                                    )
                                     .map_err(Into::into)?
                             },
                             _ => unreachable!(),
@@ -5567,12 +5560,11 @@ impl PpcInterpreter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PPC_ALIGNMENT_VECTOR, PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR,
-        PPC_DSISR_STORE, PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR,
-        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
-        PPC_MSR_PR, PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION,
-        PPC_SRR1_IMPRECISE, PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter,
-        PpcMemoryAccess, PpcProgramExceptionCause,
+        PPC_ALIGNMENT_VECTOR, PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
+        PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR,
+        PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_MSR_PR, PPC_PROGRAM_EXCEPTION_VECTOR,
+        PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError, PpcException,
+        PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
@@ -5725,9 +5717,9 @@ mod tests {
         cpu.state.msr |= PPC_MSR_EE;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::ExternalInterrupt {
-                next_pc: 0x1004,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::ExternalInterrupt { next_pc: 0x1004 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
@@ -5750,9 +5742,9 @@ mod tests {
         cpu.state.msr |= PPC_MSR_EE;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::DecrementerInterrupt {
-                next_pc: 0x1004,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::DecrementerInterrupt { next_pc: 0x1004 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
