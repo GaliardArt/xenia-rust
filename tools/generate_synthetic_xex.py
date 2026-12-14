@@ -56,6 +56,8 @@ def generate():
     header_size = format_offset + 8
     result = bytearray(header_size) + image
     result[0:4] = b"XEX2"
+    # Canary's Emulator::CompleteLaunch requires XEX_MODULE_TITLE (bit 0).
+    u32_be(result, 4, 0x00000001)
     u32_be(result, 8, header_size)
     u32_be(result, 16, security_offset)
     u32_be(result, 20, 1)
