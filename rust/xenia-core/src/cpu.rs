@@ -654,18 +654,13 @@ impl PpcInterpreter {
             PpcException::DecrementerInterrupt { next_pc } => {
                 (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
             }
-            PpcException::Trace { next_pc } => {
-                (next_pc as u64, false, false, PPC_TRACE_VECTOR)
-            }
+            PpcException::Trace { next_pc } => (next_pc as u64, false, false, PPC_TRACE_VECTOR),
             PpcException::PerformanceMonitor { next_pc } => {
                 (next_pc as u64, false, false, PPC_PERFORMANCE_MONITOR_VECTOR)
             }
-            PpcException::FloatingPointAssist { instruction_pc } => (
-                instruction_pc as u64,
-                false,
-                false,
-                PPC_FP_ASSIST_VECTOR,
-            ),
+            PpcException::FloatingPointAssist { instruction_pc } => {
+                (instruction_pc as u64, false, false, PPC_FP_ASSIST_VECTOR)
+            }
             PpcException::AltivecUnavailable { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -5740,8 +5735,7 @@ mod tests {
         PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE,
         PPC_SYSTEM_RESET_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError,
         PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
-        PpcProgramExceptionCause,
-        decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
+        PpcProgramExceptionCause, decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
 
@@ -6034,9 +6028,9 @@ mod tests {
 
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::PerformanceMonitor {
-                next_pc: 0x1000,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::PerformanceMonitor { next_pc: 0x1000 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.pc, PPC_PERFORMANCE_MONITOR_VECTOR);
