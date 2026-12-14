@@ -16968,8 +16968,8 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE_EXECUTE,
             )
             .unwrap();
-        // lwz r3,1(r4) must fault before the unmapped memory access.
-        let instruction = (32_u32 << 26) | (3 << 21) | (4 << 16) | 1;
+        // lmw r3,1(r4) must raise Alignment before the unmapped memory access.
+        let instruction = (46_u32 << 26) | (3 << 21) | (4 << 16) | 1;
         kernel
             .processes
             .write_guest_bytes(process_id, GuestAddress(0x1000), &instruction.to_be_bytes())
@@ -16992,7 +16992,7 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(saved.pc, crate::cpu::PPC_ALIGNMENT_VECTOR);
         assert_eq!(saved.srr0, 0x1000);
         assert_eq!(saved.dar, 0x2001);
-        assert_eq!(saved.dsisr, 0x0000_0064);
+        assert_eq!(saved.dsisr, 0x0000_1C64);
     }
 
     #[test]
