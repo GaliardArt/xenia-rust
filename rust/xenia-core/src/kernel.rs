@@ -13554,8 +13554,7 @@ mod tests {
             .processes
             .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
             .unwrap();
-        let shared_system_ticks =
-            u64::from_be_bytes(timestamp_bundle[8..16].try_into().unwrap());
+        let shared_system_ticks = u64::from_be_bytes(timestamp_bundle[8..16].try_into().unwrap());
         // The host clock tick may refresh the shared kernel timestamp
         // concurrently after KeQuerySystemTime returns, so exact equality
         // is not guaranteed. Both values must remain ordered and close.
