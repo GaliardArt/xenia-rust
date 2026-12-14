@@ -214,7 +214,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
-            let mut recent_steps = VecDeque::with_capacity(32);
+            let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
             for _ in 1..1_000_000 {
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed % 100_000 == 0 {
