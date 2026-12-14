@@ -65,6 +65,26 @@ jobs:
           "$exe" probe-title upstream-homebrew.xex > homebrew-guest-probe.log 2>&1
           cat homebrew-guest-probe.log
           grep -q 'probe-title: bounded continuation;' homebrew-guest-probe.log
+      - name: Diagnose XSDK sbrk bootstrap reentry (guest-only experimental bypass)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            exe="target/release/xenia-rust.exe"
+          else
+            exe="target/release/xenia-rust"
+          fi
+          "$exe" probe-title upstream-homebrew.xex --diagnostic-skip-xsdk-sbrk-log > homebrew-xsdk-bypass.log 2>&1
+          grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|architectural exception|blocked by unimplemented guest export|total virtual allocation calls)' homebrew-xsdk-bypass.log || true
+          grep -q 'probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call' homebrew-xsdk-bypass.log
+          grep -q 'probe-title: bounded continuation;' homebrew-xsdk-bypass.log
+      - name: Publish experimental guest diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-homebrew-xsdk-bypass-${{ runner.os }}
+          path: homebrew-xsdk-bypass.log
+          if-no-files-found: warn
       - name: Publish guest execution evidence
         if: always()
         uses: actions/upload-artifact@v4
