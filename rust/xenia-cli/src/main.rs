@@ -348,8 +348,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let pc = interpreter.state.pc;
                     if matches!(pc, 0x8234_3CF0 | 0x8234_52D0 | 0x8234_52D8) {
                         let key_pointer = interpreter.state.gpr[10] as u32;
-                        let key_read_address = (interpreter.state.gpr[30] as u32)
-                            .wrapping_add(0xFFFF_CF08);
+                        let key_read_address =
+                            (interpreter.state.gpr[30] as u32).wrapping_add(0xFFFF_CF08);
                         let key_at_store = runtime
                             .processes
                             .read_memory(boot.process_id, GuestAddress(key_pointer))
