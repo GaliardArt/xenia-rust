@@ -2263,8 +2263,15 @@ impl PpcInterpreter {
                         }
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
-                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27)
+                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310)
                         {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::PrivilegedInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                        if spr == 310 && self.state.msr & PPC_MSR_HV == 0 {
                             let exception = self.raise_program_exception(
                                 pc,
                                 PpcProgramExceptionCause::PrivilegedInstruction,
@@ -2274,6 +2281,9 @@ impl PpcInterpreter {
                         match (extended_opcode, spr) {
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
                             (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
+                            (339, 310) => {
+                                self.state.gpr[rt_rs] = self.hypervisor_decrementer as u64
+                            },
                             (339, 8) => self.state.gpr[rt_rs] = self.state.lr,
                             (339, 9) => self.state.gpr[rt_rs] = self.state.ctr,
                             (339, 18) => self.state.gpr[rt_rs] = self.state.dsisr as u64,
@@ -2284,6 +2294,9 @@ impl PpcInterpreter {
                             (467, 22) => {
                                 self.decrementer = self.state.gpr[rt_rs] as u32;
                                 self.decrementer_interrupt_pending = false;
+                            }
+                            (467, 310) => {
+                                self.set_hypervisor_decrementer(self.state.gpr[rt_rs] as u32);
                             }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
