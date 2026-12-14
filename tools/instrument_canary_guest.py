@@ -93,6 +93,94 @@ def instrument(root: Path) -> None:
     test_source = test_source.replace(
         old_start, "constexpr uint32_t START_ADDRESS = 0x82001000;", 1
     )
+
+    # A second headless path exercises the REAL C++ XexModule::Load and
+    # LoadContinue production functions, not the raw-PPC fixture adapter.
+    # No GUI, Vulkan, Xbox kernel, or imported C++ files on rust-rewrite.
+    test_source = test_source.replace(
+        '#include "xenia/cpu/raw_module.h"',
+        '#include "xenia/cpu/raw_module.h"\\n#include "xenia/cpu/xex_module.h"'.replace('\\n', '\n'),
+        1,
+    )
+    for header in ("<fstream>", "<iterator>"):
+        if "#include " + header not in test_source:
+            test_source = test_source.replace(
+                "#include <atomic>", "#include " + header + "\n#include <atomic>", 1
+            )
+    flag_anchor = 'DEFINE_transient_string(test_name, "", "Test suite name.", "General");'
+    if test_source.count(flag_anchor) != 1:
+        raise ValueError("Canary PPC test cvar location changed")
+    test_source = test_source.replace(
+        flag_anchor,
+        flag_anchor + '\nDEFINE_transient_path(xex_probe_path, "", '
+        '"Synthetic XEX loader diagnostic path.", "General");',
+        1,
+    )
+    main_anchor = 'int main(const std::vector<std::string>& args) {'
+    if test_source.count(main_anchor) != 1:
+        raise ValueError("Canary PPC test main location changed")
+    headless = r"""
+  if (!cvars::xex_probe_path.empty()) {
+    std::ifstream in(cvars::xex_probe_path, std::ios::binary);
+    if (!in) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=open\\n");
+      return 2;
+    }
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+    if (bytes.empty()) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=empty\\n");
+      return 2;
+    }
+    auto memory = std::make_unique<Memory>();
+    memory->Initialize();
+    std::unique_ptr<xe::cpu::backend::Backend> backend;
+#if XE_ARCH_AMD64
+    backend.reset(new xe::cpu::backend::x64::X64Backend());
+#elif XE_ARCH_ARM64
+    backend.reset(new xe::cpu::backend::a64::A64Backend());
+#endif
+    if (!backend) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=backend\\n");
+      return 3;
+    }
+    auto processor = std::make_unique<Processor>(memory.get(), nullptr);
+    processor->Setup(std::move(backend));
+    auto xex = std::make_unique<XexModule>(processor.get(), nullptr);
+    if (!xex->Load("synthetic", "synthetic.xex", bytes.data(), bytes.size())) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=load\\n");
+      return 4;
+    }
+    if (!xex->LoadContinue()) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=continue\\n");
+      return 5;
+    }
+    uint32_t entry = 0;
+    if (!xex->GetOptHeader(XEX_HEADER_ENTRY_POINT, &entry)) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=entry\\n");
+      return 6;
+    }
+    uint8_t* code = memory->TranslateVirtual(entry);
+    if (!code) {
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=mapped_code\\n");
+      return 7;
+    }
+    auto opcode = [code](unsigned index) -> uint32_t {
+      const unsigned pos = 4 * index;
+      return (uint32_t(code[pos]) << 24) |
+             (uint32_t(code[pos + 1]) << 16) |
+             (uint32_t(code[pos + 2]) << 8) | uint32_t(code[pos + 3]);
+    };
+    std::fprintf(stdout,
+                 "XENIA_XEX_LOADED base=%08X entry_pc=%08X "
+                 "op0=%08X op1=%08X op2=%08X\\n",
+                 xex->base_address(), entry, opcode(0), opcode(1), opcode(2));
+    std::fflush(stdout);
+    return 0;
+  }
+"""
+    test_source = test_source.replace(main_anchor, main_anchor + "\n" + headless, 1)
+
     test_path.write_text(test_source, encoding="utf-8")
 
 
