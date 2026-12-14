@@ -87,6 +87,9 @@ def main():
     args.report.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print("Canary synthetic fixture probe: " + out["status"])
     print("Canary guest log markers: " + json.dumps(out.get("log_markers", []))[-4500:])
+    print("Canary stdout tail: " + out.get("stdout_tail", "")[-3500:])
+    print("Canary stderr tail: " + out.get("stderr_tail", "")[-3500:])
+    print("Canary log excerpt: " + out.get("log_excerpt", "")[-6000:])
     # This is an evidence-gathering job. A timeout does not prove acceptance,
     # and a zero exit does not prove executed guest PPC instructions.
     return 0
