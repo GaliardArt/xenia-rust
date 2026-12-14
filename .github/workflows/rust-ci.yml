@@ -33,6 +33,15 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Resolve backend dependencies for lockfile review
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          cargo generate-lockfile
+          echo 'XENIA_VULKAN_LOCK_BEGIN'
+          cat Cargo.lock
+          echo 'XENIA_VULKAN_LOCK_END'
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
