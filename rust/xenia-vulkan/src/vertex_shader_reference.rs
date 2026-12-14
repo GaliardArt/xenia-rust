@@ -9,7 +9,7 @@ use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
 use crate::scalar_alu::{
-    PreviousScalar, ScalarAluError, evaluate_scalar_with_previous_in_registers,
+    PreviousScalar, ScalarAluError, ScalarPredicate, evaluate_scalar_with_predicate_in_registers,
 };
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
@@ -27,6 +27,8 @@ pub struct VertexReferenceResult {
     /// Only the vector-only export subset is evaluated.
     pub registers: ShaderRegisterFile,
     pub exports: VertexExportFile,
+    /// State of p0 after the supported straight-line reference clauses.
+    pub predicate: ScalarPredicate,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,7 @@ pub fn evaluate_vertex_shader_reference(
         let mut registers = ShaderRegisterFile::default();
         let mut exports = VertexExportFile::default();
         let mut previous = PreviousScalar::default();
+        let mut predicate = ScalarPredicate::default();
         registers.temporary[0][0] = index as f32;
         for clause in &ir.clauses {
             match clause.kind {
@@ -82,11 +85,14 @@ pub fn evaluate_vertex_shader_reference(
                             &mut previous,
                         )
                         .map_err(VertexReferenceError::Export)?;
-                    } else if alu.vector_mask == 0 && alu.scalar_mask != 0 {
-                        evaluate_scalar_with_previous_in_registers(
+                    } else if alu.vector_mask == 0
+                        && (alu.scalar_mask != 0 || (27..=34).contains(&alu.scalar_opcode))
+                    {
+                        evaluate_scalar_with_predicate_in_registers(
                             &mut registers,
                             &alu,
                             &mut previous,
+                            &mut predicate,
                         )
                         .map_err(VertexReferenceError::Scalar)?;
                     } else {
@@ -117,6 +123,7 @@ pub fn evaluate_vertex_shader_reference(
             vertex_index: index,
             registers,
             exports,
+            predicate,
         });
     }
     Ok(output)
@@ -268,6 +275,30 @@ mod tests {
         let result = evaluate_vertex_shader_reference(&scalar_code, &plan, &mut callback).unwrap();
         assert_eq!(result[0].registers.temporary[4], [0.0; 4]);
         assert_eq!(result[0].registers.temporary[5], [0.0; 4]);
+    }
+
+    #[test]
+    fn vertex_reference_retains_predicate_across_two_scalar_clauses() {
+        let cf = (2_u64 << 44) | 1 | (2 << 12);
+        let mut code = pack(cf, 0).to_vec();
+        // Scalar SETP_EQ writes p0=true for r1.w=0 and r4.
+        code.extend_from_slice(&[
+            (4 << 8) | (15 << 20) | (27 << 26),
+            0,
+            (1 << 16) | (1 << 31),
+        ]);
+        // SETP_CLR clears p0 even without a scalar destination mask.
+        code.extend_from_slice(&[
+            (33_u32 << 26),
+            0,
+            0,
+        ]);
+        let mut p = plan();
+        p.vertex_indices = vec![0];
+        let mut callback = |_address: u32| None;
+        let results = evaluate_vertex_shader_reference(&code, &p, &mut callback).unwrap();
+        assert_eq!(results[0].registers.temporary[4], [0.0; 4]);
+        assert_eq!(results[0].predicate.value, Some(false));
     }
 
     #[test]
