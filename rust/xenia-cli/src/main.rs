@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image,
+    KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
+    load_xex2_image,
     parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
 };
 
@@ -50,7 +52,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             match load_xex2_image(&bytes) {
                 Ok(image) => {
-                    println!("  load profile:        unencrypted/uncompressed");
+                    println!("  load profile:        unencrypted, none/basic compression");
                     println!("  mapped base:         0x{:08X}", image.layout.load_base);
                     println!("  entry point:         0x{:08X}", image.layout.entry_point);
                     println!("  PE sections:         {}", image.layout.sections.len());
@@ -121,6 +123,40 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            let mut missing_exports = BTreeSet::new();
+            if let Some(imports) = &image.imports {
+                for library in &imports.libraries {
+                    for record in &library.records {
+                        let offset = record
+                            .checked_sub(image.layout.load_base)
+                            .map(|offset| offset as usize);
+                        let Some(raw) = offset
+                            .and_then(|offset| image.image.get(offset..offset.saturating_add(4)))
+                        else {
+                            continue;
+                        };
+                        if raw.len() != 4 {
+                            continue;
+                        }
+                        let word = u32::from_be_bytes(raw.try_into().expect("four-byte slice"));
+                        let ordinal = (word & 0xFFFF) as u16;
+                        if runtime
+                            .modules
+                            .resolve(&library.name, &KernelImportSymbol::Ordinal(ordinal))
+                            .is_err()
+                        {
+                            missing_exports.insert((library.name.clone(), ordinal));
+                        }
+                    }
+                }
+            }
+            println!(
+                "probe-title: unresolved unique kernel imports={}",
+                missing_exports.len()
+            );
+            for (library, ordinal) in missing_exports.iter().take(20) {
+                println!("probe-title: missing export {library} ordinal=0x{ordinal:04X}");
+            }
             let boot = runtime
                 .load_xex_process(0xCAFE, &image)
                 .map_err(|error| io::Error::other(format!("process initialization: {error}")))?;
