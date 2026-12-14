@@ -15785,6 +15785,93 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn direct_guest_thread_termination_clears_queued_apc_guest_linkage() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA000),
+                crate::kernel_abi::GUEST_APC_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+
+        let thread_id = 0x617;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x9000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap(),
+            )
+            .unwrap();
+        let apc_address = 0xA000;
+        let apc_list = apc_address + 8;
+        let guest_apc = GuestApc {
+            object_type: GuestObjectType::Apc as u16,
+            processor_mode: 1,
+            enqueued: 1,
+            thread: 0x9000,
+            list_entry: GuestListEntry {
+                forward: apc_list,
+                backward: apc_list,
+            },
+            kernel_routine: 0,
+            rundown_routine: 0,
+            normal_routine: 0,
+            normal_context: 0,
+            argument1: 0,
+            argument2: 0,
+        };
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())
+            .unwrap();
+        assert_eq!(
+            kernel.scheduler.insert_apc(KernelApc {
+                apc_address,
+                thread_id,
+                kernel_routine: 0,
+                rundown_routine: 0,
+                normal_routine: 0,
+                normal_context: 0,
+                argument1: 0,
+                argument2: 0,
+                processor_mode: 1,
+            }),
+            Ok(true)
+        );
+
+        kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
+
+        let cleared = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cleared.enqueued, 0);
+        assert_eq!(cleared.list_entry.forward, apc_list);
+        assert_eq!(cleared.list_entry.backward, apc_list);
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(0));
+    }
+
+    #[test]
     fn guest_thread_runs_queued_apc_rundown_before_termination() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
