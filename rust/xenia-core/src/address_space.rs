@@ -384,7 +384,7 @@ impl GuestAddressSpace {
             }
             let bytes = backing.read_bytes(address, length)?;
             let mut memory = GuestMemory::try_new(address, length)?;
-            memory.write_bytes(address, &bytes)?;
+            memory.write_bytes(address, bytes)?;
             survivors.push(Region {
                 base: address,
                 allocation_base: old.allocation_base,
