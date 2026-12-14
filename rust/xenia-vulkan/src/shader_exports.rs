@@ -140,7 +140,8 @@ fn evaluate_vector_export_impl(
             .map_err(VertexExportError::Alu)?;
         result = scratch.temporary[usize::from(scratch_destination)];
     }
-    if scalar_mask != 0 || (predicate.is_some() && matches!(alu.scalar_opcode, 23 | 24 | 27..=34)) {
+    // Stateful exports update ps even when the scalar mask is empty.
+    if scalar_mask != 0 || (predicate.is_some() && alu.scalar_opcode != 50) {
         let value = match (previous, predicate, address) {
             (Some(previous), Some(predicate), Some(address)) => {
                 evaluate_scalar_with_address(input, alu, previous, predicate, address)
