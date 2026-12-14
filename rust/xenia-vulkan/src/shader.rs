@@ -322,7 +322,7 @@ pub fn evaluate_vector_alu(
     if alu.scalar_mask != 0 {
         return Err(VectorAluError::ScalarCoissue);
     }
-    if !matches!(alu.vector_opcode, 0..=17 | 19 | 28) {
+    if !matches!(alu.vector_opcode, 0..=19 | 28) {
         return Err(VectorAluError::UnsupportedOpcode(alu.vector_opcode));
     }
     let mut sources = [[0.0_f32; 4]; 3];
@@ -349,6 +349,38 @@ pub fn evaluate_vector_alu(
         16 => Some((0..3).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
         17 => Some(sources[0][0] * sources[1][0] + sources[0][1] * sources[1][1] + sources[2][0]),
         _ => None,
+    };
+    // Canary cube expects src0 in Z_ZXY form after its component-relative
+    // swizzle. Reconstruct XYZ from src0.z, src0.w, src0.x.
+    let cube = if alu.vector_opcode == 18 {
+        let x = sources[0][2];
+        let y = sources[0][3];
+        let z = sources[0][0];
+        let value = if z.abs() >= x.abs() && z.abs() >= y.abs() {
+            [
+                -y,
+                if z < 0.0 { -x } else { x },
+                2.0 * z,
+                if z < 0.0 { 5.0 } else { 4.0 },
+            ]
+        } else if y.abs() >= x.abs() {
+            [
+                if y < 0.0 { -z } else { z },
+                x,
+                2.0 * y,
+                if y < 0.0 { 3.0 } else { 2.0 },
+            ]
+        } else {
+            [
+                -y,
+                if x < 0.0 { z } else { -z },
+                2.0 * x,
+                if x < 0.0 { 1.0 } else { 0.0 },
+            ]
+        };
+        Some(value)
+    } else {
+        None
     };
     let max4 = if alu.vector_opcode == 19 {
         Some(
@@ -415,6 +447,7 @@ pub fn evaluate_vector_alu(
                 }
             }
             15..=17 => dot.expect("dot product computed"),
+            18 => cube.expect("cube value computed")[component],
             19 => max4.expect("maximum computed"),
             28 => match component {
                 0 => 1.0,
@@ -483,7 +516,7 @@ pub fn evaluate_vector_alu_in_registers(
     if alu.scalar_mask != 0 {
         return Err(RegisterAluError::Vector(VectorAluError::ScalarCoissue));
     }
-    if !matches!(alu.vector_opcode, 0..=17 | 19 | 28) {
+    if !matches!(alu.vector_opcode, 0..=19 | 28) {
         return Err(RegisterAluError::Vector(VectorAluError::UnsupportedOpcode(
             alu.vector_opcode,
         )));
@@ -684,6 +717,22 @@ mod tests {
         assert_eq!(
             evaluate_vector_alu(&alu, [a, b, [0.0; 4]], [0.0; 4]),
             Ok([-1.0; 4])
+        );
+    }
+
+    #[test]
+    fn cube_uses_canary_z_x_y_operand_layout_and_major_axis() {
+        let mut alu = decode_alu_operands([15 << 16, 0, 0]);
+        alu.vector_opcode = 18;
+        let input = [4.0, 4.0, 1.0, 2.0];
+        assert_eq!(
+            evaluate_vector_alu(&alu, [input, [0.0; 4], [0.0; 4]], [0.0; 4]),
+            Ok([-2.0, 1.0, 8.0, 4.0])
+        );
+        let input = [-4.0, -4.0, 1.0, 2.0];
+        assert_eq!(
+            evaluate_vector_alu(&alu, [input, [0.0; 4], [0.0; 4]], [0.0; 4]),
+            Ok([-2.0, -1.0, -8.0, 5.0])
         );
     }
 
