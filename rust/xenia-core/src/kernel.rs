@@ -9069,6 +9069,47 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
+    pub fn request_maintenance_interrupt(
+        &mut self,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_maintenance_interrupt();
+        Ok(())
+    }
+
+    pub fn request_thermal_interrupt(
+        &mut self,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_thermal_interrupt();
+        Ok(())
+    }
+
+    pub fn clear_thermal_interrupt(
+        &mut self,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .clear_thermal_interrupt();
+        Ok(())
+    }
+
+    pub fn advance_hypervisor_decrementer(
+        &mut self,
+        hardware_thread: u8,
+        time_base_ticks: u32,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .advance_hypervisor_decrementer(time_base_ticks);
+        Ok(())
+    }
+
     pub fn request_trace_exception(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
         self.interpreter_mut(hardware_thread)
             .ok_or(KernelError::InvalidParameter)?
