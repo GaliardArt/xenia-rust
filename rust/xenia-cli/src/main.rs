@@ -319,7 +319,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         GuestAddress(format_address),
                         160,
                     ) {
-                        let terminator = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                        let terminator = bytes
+                            .iter()
+                            .position(|byte| *byte == 0)
+                            .unwrap_or(bytes.len());
                         println!(
                             "probe-title: allocator logging format at 0x{format_address:08X}: {:?}",
                             String::from_utf8_lossy(&bytes[..terminator]),
