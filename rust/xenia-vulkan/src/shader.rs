@@ -206,6 +206,10 @@ pub struct AluOperands {
     pub const_address_register_relative: bool,
     pub vector_mask: u8,
     pub scalar_mask: u8,
+    /// The scalar CONST_* family treats src3 as a constant regardless of src3_sel.
+    pub scalar_special_const_register: u8,
+    pub scalar_special_temp_register: u8,
+    pub scalar_special_const_relative: bool,
     pub export: bool,
     pub predicated: bool,
     pub predicate_condition: bool,
@@ -273,6 +277,15 @@ pub fn decode_alu_operands(words: [u32; 3]) -> AluOperands {
         const_address_register_relative: ((w1 >> 29) & 1) != 0,
         vector_mask: ((w0 >> 16) & 0xF) as u8,
         scalar_mask: ((w0 >> 20) & 0xF) as u8,
+        scalar_special_const_register: source_registers[2],
+        scalar_special_temp_register: (((w0 >> 26) & 1) as u8)
+            | (u8::from(temporary[2]) << 1)
+            | (swizzles[2] & 0x3C),
+        scalar_special_const_relative: if temporary[0] && temporary[1] {
+            const_relative_0
+        } else {
+            const_relative_1
+        },
         export: ((w0 >> 15) & 1) != 0,
         predicated: ((w1 >> 28) & 1) != 0,
         predicate_condition: ((w1 >> 27) & 1) != 0,
