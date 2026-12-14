@@ -1591,6 +1591,70 @@ impl ProcessTable {
         }
     }
 
+    /// Reserve guest virtual addresses without committing physical host storage.
+    pub fn reserve_memory(
+        &self,
+        process_id: u32,
+        preferred_base: Option<GuestAddress>,
+        size: usize,
+        alignment: u32,
+    ) -> Result<GuestAddress, KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.state == GuestProcessState::Terminated {
+            return Err(KernelError::InvalidParameter);
+        }
+        if let Some(base) = preferred_base {
+            let end = (base.0 as u64)
+                .checked_add(size as u64)
+                .ok_or(KernelError::AddressSpace(
+                    AddressSpaceError::AddressRangeOverflow,
+                ))?;
+            if base.0 >= 0xF000_0000 || end > 0xF000_0000 {
+                return Err(KernelError::AddressSpace(
+                    AddressSpaceError::AddressRangeOverflow,
+                ));
+            }
+            process
+                .address_space
+                .reserve(base, size)
+                .map_err(KernelError::AddressSpace)?;
+            Ok(base)
+        } else {
+            process
+                .address_space
+                .reserve_first_fit(
+                    size,
+                    alignment,
+                    GuestAddress(0x10000),
+                    0x4000_0000,
+                )
+                .map_err(KernelError::AddressSpace)
+        }
+    }
+
+    /// Commit an existing full virtual reservation without changing its base.
+    pub fn commit_reserved_memory(
+        &self,
+        process_id: u32,
+        base: GuestAddress,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        process
+            .address_space
+            .commit_reserved(base, size, permissions)
+            .map_err(KernelError::AddressSpace)
+    }
+
     pub fn query_memory(
         &self,
         process_id: u32,
@@ -4922,14 +4986,22 @@ impl KernelRuntime {
                 } else {
                     permissions
                 };
-                let address = processes
-                    .allocate_memory(
+                let address = if reserved_only {
+                    processes.reserve_memory(
+                        context.process_id,
+                        base,
+                        adjusted_size as usize,
+                        alignment,
+                    )
+                } else {
+                    processes.allocate_memory(
                         context.process_id,
                         base,
                         adjusted_size as usize,
                         alignment,
                         new_permissions,
                     )
+                }
                     .map_err(|error| match error {
                         KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
                             STATUS_ACCESS_DENIED
@@ -4947,10 +5019,30 @@ impl KernelRuntime {
                 if region.base != address || region.size != adjusted_size as usize {
                     return Err(STATUS_NOT_SUPPORTED);
                 }
-                processes
-                    .protect_memory(context.process_id, address, permissions)
-                    .map_err(|_| STATUS_ACCESS_DENIED)?;
-                (address, Some(region.permissions))
+                // A whole-region commit is atomic: allocate backing before
+                // exposing the requested protections to guest code.
+                let committed = processes
+                    .with_address_space_mut(context.process_id, |space| {
+                        space.is_committed(address)
+                    })
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+                if committed {
+                    processes
+                        .protect_memory(context.process_id, address, permissions)
+                        .map_err(|_| STATUS_ACCESS_DENIED)?;
+                    (address, Some(region.permissions))
+                } else {
+                    processes
+                        .commit_reserved_memory(
+                            context.process_id,
+                            address,
+                            adjusted_size as usize,
+                            permissions,
+                        )
+                        .map_err(|_| STATUS_NO_MEMORY)?;
+                    (address, Some(region.permissions))
+                }
             };
             if processes
                 .write_memory(context.process_id, base_pointer, address.0)
