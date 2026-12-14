@@ -1,8 +1,12 @@
 # Etapa 5 — critérios obrigatórios de saída
 
-A Etapa 5 (Kernel e runtime Xbox 360) só pode ser encerrada quando todos os sete
-objetivos abaixo estiverem implementados, integrados e validados. Marcar uma
-frente como concluída exige evidência reproduzível no código, testes e CI.
+A Etapa 5 (kernel, runtime e GPU Xenos completa do Xbox 360) só pode ser encerrada
+quando **todos os oito objetivos** abaixo estiverem implementados, integrados e
+validados. Os sete objetivos originais continuam obrigatórios; a GPU completa
+foi incorporada como oitavo objetivo em 14/12/2026. Marcar uma frente como
+concluída exige evidência reproduzível no código, testes e CI.
+As 12 frentes detalhadas B01–B12 em `BOOT_GERAL_BLOQUEIOS.md` permanecem critérios
+obrigatórios adicionais, sem dispensas.
 
 ## Objetivos obrigatórios
 
@@ -51,15 +55,34 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
    - O boot de título real só pode ser declarado validado com fixture legal,
      resultado reproduzível e registro do título/configuração usada.
 
+8. **GPU Xenos completa integrada ao core e boot**
+   - Processador de comandos PM4 e ring buffer com semântica correta de
+     registradores, buffers indiretos, DMA, sincronização, eventos, writeback,
+     interrupções e fences. Um pacote não suportado não pode ser descartado
+     silenciosamente nem sinalizar trabalho concluído.
+   - Tradução e execução de shaders Xenos, gerenciamento de recursos, texturas,
+     render targets/EDRAM, depth/stencil, estado gráfico, rasterização,
+     draw calls, framebuffer, swap e apresentação de frames efetivos.
+   - Backend Vulkan funcional nos **dois hosts obrigatórios: Windows e Linux**.
+     D3D12 pode ser adicionado posteriormente, mas não substitui Vulkan.
+   - Comparação diferencial dos comandos e resultados observáveis com Canary,
+     testes de regressão positivos e negativos e artefatos de imagem/frame
+     reproduzíveis; a GPU só pode ser aprovada após produzir frames reais
+     durante a execução de um homebrew aberto, não só em fixtures sintéticas.
+   - O trabalho gráfico **não é transferido para a Etapa 6**. Esta etapa só
+     encerra quando B10 e B12 demonstrarem a execução visual funcional.
+
 ## Regras de aceitação
 
 - CI verde em Linux e Windows: format, check/build, Clippy e todos os testes.
+- GPU funcional e primeira apresentação real de frame, com inicialização completa, menu/loop de eventos e prova reproduzível **sem bypass** em ambos os hosts. Executar apenas o XEX, incrementar o RPTR ou armazenar microcódigo **não** conclui a Etapa 5.
 - Testes novos para cada correção de regressão e para cada contrato de ABI.
 - Nenhuma alegação de boot/compatibilidade sem evidência reproduzível.
 - A branch original em C++ permanece intacta como referência comportamental;
   a branch rust-rewrite não contém o código herdado C++.
 - A etapa continua aberta enquanto qualquer objetivo estiver parcial, sem teste
-  ou sem evidência.
+  ou sem evidência. Oito objetivos obrigatórios devem ser aceitos, assim como as
+  12 frentes B01–B12; a conclusão por "CI verde" isoladamente é proibida.
 
 ## Estado após a auditoria e alterações desta execução
 
@@ -282,3 +305,21 @@ Esta evidência **substitui o bloqueio de `ExportNotFound` acima**.
   demonstra a inicialização completa da homebrew, menu ou game loop**.
 
 O item 7 permanece **parcial para boot de um título real**.
+
+## Objetivo 8 — situação atual da GPU (14/12/2026)
+
+A GPU `gpu.rs` já oferece MMIO, ring buffer e read pointer writeback,
+decodificação de PM4 e execução limitada de comandos reconhecidos. A execução
+autêntica do XEX avançou até **179 pacotes, RPTR=769**, carregando **24 dwords
+de shader de vértice e 9 de pixel**, com o mesmo estado final em Windows e Linux.
+O primeiro comando bloqueador é `PM4_DRAW_INDX_2` (opcode `0x36`);
+**fence 0 e nenhum frame apresentado**. Evidência:
+[homebrew real Windows/Linux #49360536554](https://github.com/GaliardArt/xenia-rust/actions/runs/49360536554)
+no commit `7f933802`. O workflow está aprovado enquanto os critérios de
+boot real e renderização permanecem **abertos**.
+
+Para fechar o objetivo 8 são obrigatórios, em conjunto, processador PM4 completo
+com sincronização causal, tradução/execução de shaders, pipeline de draw,
+resource/memory model, rasterização e apresentação reais, backend Vulkan
+Windows/Linux e demonstração funcional reproduzível. Não interpretar o
+carregamento de microcódigo como execução dos shaders.
