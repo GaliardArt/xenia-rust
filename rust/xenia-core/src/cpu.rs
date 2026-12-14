@@ -9661,10 +9661,10 @@ mod tests {
 
         assert_eq!(
             cpu.step(&mut memory),
-            Err(PpcError::UnsupportedInstruction {
-                pc: 0x1000,
-                opcode: 31
-            })
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::IllegalInstruction
+            }))
         );
         assert_eq!(cpu.state.msr, 0);
         assert_eq!(cpu.state.pc, 0x1000);
@@ -10235,11 +10235,11 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (146 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.gpr[3] = 0xA123_4567_89AB_C7EF;
+        cpu.state.gpr[3] = 0xA123_4567_89AB_C1EF;
 
         cpu.step(&mut memory).unwrap();
 
-        assert_eq!(cpu.state.msr, 0xA123_4567_89AB_C7EF);
+        assert_eq!(cpu.state.msr, 0xA123_4567_89AB_C1EF);
         assert_eq!(cpu.state.pc, 0x1004);
     }
     #[test]
@@ -10281,11 +10281,11 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.msr = 0xA121_4567_89AB_87EF;
+        cpu.state.msr = 0xA121_4567_89AB_81EF;
 
         cpu.step(&mut memory).unwrap();
 
-        assert_eq!(cpu.state.gpr[3], 0xA121_4567_89AB_87EF);
+        assert_eq!(cpu.state.gpr[3], 0xA121_4567_89AB_81EF);
         assert_eq!(cpu.state.pc, 0x1004);
     }
 
