@@ -11,6 +11,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod shader;
+
 use ash::{Device, Entry, Instance, vk};
 use std::fmt;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
