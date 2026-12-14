@@ -98,11 +98,7 @@ mod tests {
         let mut registers = ShaderRegisterFile::default();
         registers.temporary[1] = [3.0, 0.0, -2.0, 4.0];
         registers.temporary[2] = [0.0, 1.0, -2.0, 5.0];
-        let mut alu = decode_alu_operands([
-            0,
-            0,
-            (1 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
-        ]);
+        let mut alu = decode_alu_operands([0, 0, (1 << 16) | (2 << 8) | (1 << 31) | (1 << 30)]);
         alu.vector_opcode = 24;
         assert_eq!(
             evaluate_pixel_kill(&registers, &alu, ShaderAddressRegisters::default(), None),
@@ -138,7 +134,12 @@ mod tests {
             Err(PixelKillError::MissingPredicate)
         );
         assert_eq!(
-            evaluate_pixel_kill(&registers, &alu, ShaderAddressRegisters::default(), Some(true)),
+            evaluate_pixel_kill(
+                &registers,
+                &alu,
+                ShaderAddressRegisters::default(),
+                Some(true)
+            ),
             Ok(PixelKillOutcome::Skipped)
         );
     }
