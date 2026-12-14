@@ -3956,6 +3956,29 @@ fn write_ke_timestamp_bundle(
     processes.write_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, &bytes)
 }
 
+fn run_kernel_clock_ticks(
+    processes: &ProcessTable,
+    clock: &KernelClock,
+    scheduler: &GuestScheduler,
+    guest_objects: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    ticks_until_decay: &mut u8,
+    elapsed_ticks: u64,
+) {
+    let _ = write_ke_timestamp_bundle(processes, clock);
+    let total_ticks = u64::from(*ticks_until_decay).saturating_add(elapsed_ticks);
+    *ticks_until_decay = (total_ticks % 20) as u8;
+    if total_ticks >= 20 {
+        // A host scheduling pause is not guest CPU time. Apply at most one
+        // decay to threads that actually ran since the previous boundary.
+        for thread_id in scheduler.take_recently_running_threads() {
+            if scheduler.decay_priority(thread_id).is_ok() {
+                let _ = sync_guest_thread_state_for(processes, scheduler, guest_objects, thread_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn run_kernel_clock_tick(
     processes: &ProcessTable,
     clock: &KernelClock,
@@ -3963,16 +3986,14 @@ fn run_kernel_clock_tick(
     guest_objects: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     ticks_until_decay: &mut u8,
 ) {
-    let _ = write_ke_timestamp_bundle(processes, clock);
-    *ticks_until_decay += 1;
-    if *ticks_until_decay >= 20 {
-        *ticks_until_decay = 0;
-        for thread_id in scheduler.take_recently_running_threads() {
-            if scheduler.decay_priority(thread_id).is_ok() {
-                let _ = sync_guest_thread_state_for(processes, scheduler, guest_objects, thread_id);
-            }
-        }
-    }
+    run_kernel_clock_ticks(
+        processes,
+        clock,
+        scheduler,
+        guest_objects,
+        ticks_until_decay,
+        1,
+    );
 }
 
 struct KernelClockWorker {
@@ -3993,15 +4014,33 @@ impl KernelClockWorker {
             .name("xenia-kernel-clock".to_owned())
             .spawn(move || {
                 let mut ticks_until_decay = 0;
+                let tick_period = Duration::from_millis(1);
+                let mut next_tick = Instant::now();
                 while !thread_stop.load(Ordering::Acquire) {
-                    run_kernel_clock_tick(
+                    let now = Instant::now();
+                    if now < next_tick {
+                        std::thread::sleep(next_tick.saturating_duration_since(now));
+                        continue;
+                    }
+                    // Account for missed host wake-ups without pretending
+                    // that the guest thread consumed CPU while paused.
+                    let elapsed_ticks = now
+                        .saturating_duration_since(next_tick)
+                        .as_millis()
+                        .saturating_add(1)
+                        .min(u64::MAX as u128) as u64;
+                    run_kernel_clock_ticks(
                         &processes,
                         &clock,
                         &scheduler,
                         &guest_objects,
                         &mut ticks_until_decay,
+                        elapsed_ticks,
                     );
-                    std::thread::sleep(Duration::from_millis(1));
+                    let elapsed = Duration::from_millis(elapsed_ticks);
+                    next_tick = next_tick
+                        .checked_add(elapsed)
+                        .unwrap_or_else(|| now + tick_period);
                 }
             })
             .map_err(|_| KernelError::ThreadCreationFailed)?;
