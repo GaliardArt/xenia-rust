@@ -5178,7 +5178,7 @@ impl KernelRuntime {
                 let _guard = lock.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
                 let mut bytes = [0_u8; 0x1C];
                 bytes[0] = 1;
-                bytes[1] = ((spin as u64 + 255) / 256).min(255) as u8;
+                bytes[1] = (spin as u64).div_ceil(256).min(255) as u8;
                 bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
                 processes
                     .write_guest_bytes(context.process_id, address, &bytes)
