@@ -4972,6 +4972,38 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("GetTimeZoneInformation".to_owned()),
             timezone,
         )?;
+
+        let processes = self.processes.clone();
+        let launch_size: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = guest_ppc_pointer(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)?)?;
+            if pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            processes
+                .write_memory(context.process_id, GuestAddress(pointer), 0)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            // No launch data has been configured for this title. XAM
+            // returns Win32 ERROR_NOT_FOUND (0x490), not an NTSTATUS.
+            Ok(0x490)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamLoaderGetLaunchDataSize".to_owned()),
+            launch_size,
+        )?;
+
+        let launch_data: ContextualKernelCall = Arc::new(move |_context, _arguments| {
+            // A title launched directly (rather than by another title) has
+            // no XAM launch data, matching Canary's initial loader state.
+            Ok(0x490)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamLoaderGetLaunchData".to_owned()),
+            launch_data,
+        )?;
         Ok(())
     }
 
@@ -10026,6 +10058,48 @@ mod tests {
         assert_eq!(&bytes[88..96], &[0, 85, 0, 84, 0, 67, 0, 0]);
         assert!(bytes[68..88].iter().all(|value| *value == 0));
         assert!(bytes[152..172].iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn xam_launch_data_size_reports_not_found_and_zero_for_direct_launch() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(3, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x5000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x5000), 32)
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Name("XamLoaderGetLaunchDataSize".to_owned()),
+            )
+            .unwrap();
+        assert!(export.implemented);
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                export.syscall_id,
+                &[0x5000],
+            ),
+            Ok(0x490)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x5000)),
+            Ok(0)
+        );
     }
 
     #[test]
