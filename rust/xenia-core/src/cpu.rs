@@ -858,11 +858,8 @@ impl PpcInterpreter {
     /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
     /// processor time; instruction count is deliberately not used as a clock.
     pub fn advance_decrementer(&mut self, ticks: u32) {
-        let previous = self.decrementer;
-        self.decrementer = previous.wrapping_sub(ticks);
-        if previous & 0x8000_0000 == 0 && self.decrementer & 0x8000_0000 != 0 {
-            self.decrementer_interrupt_pending = true;
-        }
+        self.decrementer = self.decrementer.wrapping_sub(ticks);
+        self.decrementer_interrupt_pending = self.decrementer & 0x8000_0000 != 0;
     }
 
     /// Requests the DEC exception independently of the current MSR[EE] state.
