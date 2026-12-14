@@ -9026,6 +9026,30 @@ impl XenonExecutionLoop {
         self.interpreters.get(hardware_thread as usize)
     }
 
+    pub fn interpreter_mut(&mut self, hardware_thread: u8) -> Option<&mut PpcInterpreter> {
+        self.interpreters.get_mut(hardware_thread as usize)
+    }
+
+    /// Asserts the external interrupt input for one Xenon hardware thread.
+    pub fn request_external_interrupt(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_external_interrupt();
+        Ok(())
+    }
+
+    /// Advances a hardware thread's DEC register by elapsed time-base ticks.
+    pub fn advance_decrementer(
+        &mut self,
+        hardware_thread: u8,
+        time_base_ticks: u32,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .advance_decrementer(time_base_ticks);
+        Ok(())
+    }
+
     /// Runs one scheduler round in hardware-thread order, persisting every
     /// selected guest context through the runtime's trap/exception dispatcher.
     pub fn run_round<R>(
