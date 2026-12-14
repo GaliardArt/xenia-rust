@@ -75,11 +75,15 @@ jobs:
             exe="target/release/xenia-rust"
           fi
           "$exe" probe-title upstream-homebrew.xex --diagnostic-skip-xsdk-sbrk-log --diagnostic-trace-xsdk-reentry > homebrew-xsdk-bypass.log 2>&1
-          grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|architectural exception|blocked by unimplemented guest export|total virtual allocation calls|xsdk reentry|syscall LEV2|distinct syscall result|preceding pc)' homebrew-xsdk-bypass.log | tail -100 || true
+          grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|continuation error|architectural exception|blocked by unimplemented guest export|total virtual allocation calls|xsdk reentry|syscall LEV2|distinct syscall result|preceding pc)' homebrew-xsdk-bypass.log | tail -100 || true
           grep 'probe-title: xsdk TLS key instruction' homebrew-xsdk-bypass.log | head -25 || true
           grep 'probe-title: xsdk TLS' homebrew-xsdk-bypass.log | head -100 || true
           grep -q 'probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call' homebrew-xsdk-bypass.log
           grep -q 'probe-title: bounded continuation;' homebrew-xsdk-bypass.log
+          # The genuine XSDK fixture must create a valid TLS slot. Previously
+          # broken PPC X-form 'or/mr' merged stale r9 bits into 0x82390001.
+          grep -q 'probe-title: xsdk TLS first dispatch ordinal=0x0155 slot=0x00000001' homebrew-xsdk-bypass.log
+          ! grep -q 'probe-title: xsdk TLS first dispatch ordinal=0x0155 slot=0x82390001' homebrew-xsdk-bypass.log
       - name: Publish experimental guest diagnostics
         if: always()
         uses: actions/upload-artifact@v4
