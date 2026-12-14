@@ -187,9 +187,20 @@ O Dashboard será considerado completo quando as sete etapas tiverem seus crité
 ## Estado atual
 
 - Etapa 1: em andamento — esqueleto Cargo/Slint e CI Windows/Linux adicionados; aguardando validação automatizada e runtime.
-- Etapa 2: não iniciada.
+- Etapa 2: em andamento — shell visual Slint, navegação por seções, tiles reutilizáveis, tokens visuais e estados de seleção implementados; validação de compilação e revisão visual pendentes.
 - Etapa 3: não iniciada.
 - Etapa 4: não iniciada.
 - Etapa 5: não iniciada.
 - Etapa 6: não iniciada.
 - Etapa 7: não iniciada.
+
+
+## Registro de execução — Etapa 2
+
+- Substituída a tela técnica inicial por um shell panorâmico inspirado no Xbox 360 2011–2012.
+- Criados componentes reutilizáveis `DashboardTab` e `DashboardTile`.
+- Criado arquivo de tokens visuais `ui/theme.slint` e conectado à janela principal.
+- Adicionadas seis seções de navegação, mosaico principal, perfil local demonstrativo e legenda de comandos.
+- Implementada seleção visual de seção e tile por clique; a navegação por controle permanece para a Etapa 3.
+- Dados e estados apresentados são demonstrativos; não representam integração real com Xbox Live, Core ou Content Manager.
+- A compilação Slint e a validação visual em Windows/Linux ainda precisam ser confirmadas pela CI e execução gráfica.
