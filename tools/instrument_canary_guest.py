@@ -123,13 +123,13 @@ def instrument(root: Path) -> None:
   if (!cvars::xex_probe_path.empty()) {
     std::ifstream in(cvars::xex_probe_path, std::ios::binary);
     if (!in) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=open\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=open\n");
       return 2;
     }
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
     if (bytes.empty()) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=empty\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=empty\n");
       return 2;
     }
     auto memory = std::make_unique<Memory>();
@@ -141,28 +141,28 @@ def instrument(root: Path) -> None:
     backend.reset(new xe::cpu::backend::a64::A64Backend());
 #endif
     if (!backend) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=backend\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=backend\n");
       return 3;
     }
     auto processor = std::make_unique<Processor>(memory.get(), nullptr);
     processor->Setup(std::move(backend));
     auto xex = std::make_unique<XexModule>(processor.get(), nullptr);
     if (!xex->Load("synthetic", "synthetic.xex", bytes.data(), bytes.size())) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=load\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=load\n");
       return 4;
     }
     if (!xex->LoadContinue()) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=continue\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=continue\n");
       return 5;
     }
     uint32_t entry = 0;
     if (!xex->GetOptHeader(XEX_HEADER_ENTRY_POINT, &entry)) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=entry\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=entry\n");
       return 6;
     }
     uint8_t* code = memory->TranslateVirtual(entry);
     if (!code) {
-      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=mapped_code\\n");
+      std::fprintf(stderr, "XENIA_XEX_PROBE_FAILED stage=mapped_code\n");
       return 7;
     }
     auto opcode = [code](unsigned index) -> uint32_t {
@@ -173,7 +173,7 @@ def instrument(root: Path) -> None:
     };
     std::fprintf(stdout,
                  "XENIA_XEX_LOADED base=%08X entry_pc=%08X "
-                 "op0=%08X op1=%08X op2=%08X\\n",
+                 "op0=%08X op1=%08X op2=%08X\n",
                  xex->base_address(), entry, opcode(0), opcode(1), opcode(2));
     std::fflush(stdout);
     return 0;
