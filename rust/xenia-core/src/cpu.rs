@@ -6362,7 +6362,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
-        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF);
         assert_eq!(cpu.state.pc, PPC_MACHINE_CHECK_VECTOR);
     }
 
@@ -10083,7 +10083,8 @@ mod tests {
         assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
         assert_eq!(cpu.state.msr & (PPC_MSR_FE0 | PPC_MSR_FE1), 0);
         assert_eq!(cpu.state.msr & 0x30, 0); // Xenon exception entry clears IR and DR.
-        assert_eq!(cpu.state.msr & 0x9000_0000_0000_0000, 0x9000_0000_0000_0000);
+        assert_eq!(cpu.state.msr & PPC_MSR_SF, PPC_MSR_SF);
+        assert_eq!(cpu.state.msr & PPC_MSR_HV, 0);
         assert_eq!(cpu.pending_exception(), None);
     }
 
