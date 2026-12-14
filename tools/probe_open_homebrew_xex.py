@@ -42,6 +42,15 @@ def audit(archive, cli, output, title):
     text = (result.stdout + "\n" + result.stderr)
     if result.returncode == 0 and "image load profile:  not available" in text:
         profile = "unsupported_loader_profile"
+    # The diagnostic runtime attempts process bootstrap and at most one
+    # instruction; a blocked runtime is evidence, not a passing game boot.
+    guest = subprocess.run(
+        [str(cli), "probe-title", str(title)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    guest_log = (guest.stdout + "\n" + guest.stderr)[-10000:]
     report = {
         "schema": "xenia.homebrew_compatibility_probe.v1",
         "release": RELEASE,
@@ -49,6 +58,13 @@ def audit(archive, cli, output, title):
         "xex_sha256": hashlib.sha256(raw).hexdigest(),
         "xex_size": len(raw),
         "inspection_exit_code": result.returncode,
+        "process_initialized": "probe-title: process initialized;" in guest.stdout,
+        "first_guest_instruction_completed": (
+            "probe-title: first guest instruction completed;" in guest.stdout
+            and guest.returncode == 0
+        ),
+        "runtime_probe_exit_code": guest.returncode,
+        "runtime_probe_log": guest_log,
         "inspection": profile,
         "boot_executed": False,
         "boot_result": "not_tested_no_full_title_runner",
@@ -56,7 +72,7 @@ def audit(archive, cli, output, title):
         "source": "https://github.com/xenosworks/homebrew-app-store/releases/tag/v0.1.0.0",
     }
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({k: v for k, v in report.items() if k != "inspection_log"}, indent=2))
+    print(json.dumps({k: v for k, v in report.items() if k not in ("inspection_log", "runtime_probe_log")}, indent=2))
     if result.returncode != 0:
         raise ValueError("Homebrew XEX parser failed (not a game boot failure)")
     return report
