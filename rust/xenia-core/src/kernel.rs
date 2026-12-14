@@ -5098,6 +5098,7 @@ impl KernelRuntime {
             // XRTL_CRITICAL_SECTION: 16-byte header, signed LockCount,
             // RecursionCount and OwningThread (all big-endian).
             let mut bytes = [0_u8; 0x1C];
+            bytes[0] = 1; // EventSynchronizationObject (auto-reset)
             bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
             processes
                 .write_guest_bytes(context.process_id, GuestAddress(address), &bytes)
@@ -11829,7 +11830,8 @@ mod tests {
             .processes
             .read_guest_bytes(process, GuestAddress(0xA020), 0x1C)
             .unwrap();
-        assert_eq!(&bytes[..0x10], &[0; 0x10]);
+        assert_eq!(bytes[0], 1);
+        assert_eq!(&bytes[1..0x10], &[0; 15]);
         assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
         assert_eq!(&bytes[0x14..], &[0; 8]);
         assert_eq!(
