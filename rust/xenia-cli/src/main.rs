@@ -346,6 +346,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 if trace_xsdk_reentry {
                     let pc = interpreter.state.pc;
+                    if matches!(pc, 0x8234_3CF0 | 0x8234_52D0 | 0x8234_52D8) {
+                        let key_pointer = interpreter.state.gpr[10] as u32;
+                        let key_read_address = (interpreter.state.gpr[30] as u32)
+                            .wrapping_add(0xFFFF_CF08);
+                        let key_at_store = runtime
+                            .processes
+                            .read_memory(boot.process_id, GuestAddress(key_pointer))
+                            .ok();
+                        let key_at_read = runtime
+                            .processes
+                            .read_memory(boot.process_id, GuestAddress(key_read_address))
+                            .ok();
+                        println!(
+                            "probe-title: xsdk TLS key instruction pc=0x{pc:08X} r3=0x{:08X} r9=0x{:08X} r10=0x{key_pointer:08X} r30=0x{:08X} key_read=0x{key_read_address:08X} stored_value={key_at_store:?} read_value={key_at_read:?}",
+                            interpreter.state.gpr[3] as u32,
+                            interpreter.state.gpr[9] as u32,
+                            interpreter.state.gpr[30] as u32,
+                        );
+                    }
                     if let Some(index) = reentry_pcs.iter().position(|entry| *entry == pc) {
                         reentry_hits[index] += 1;
                         let hits = reentry_hits[index];
