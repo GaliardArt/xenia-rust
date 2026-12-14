@@ -16470,7 +16470,6 @@ mod guest_apc_dpc_export_tests {
         }
     }
 
-
     #[test]
     fn contextual_ex_terminate_thread_runs_apc_rundown_before_exit() {
         let kernel = KernelRuntime::new().unwrap();
