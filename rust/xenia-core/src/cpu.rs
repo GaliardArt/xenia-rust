@@ -217,27 +217,39 @@ pub const PPC_MSR_FP: u64 = 1 << 50;
 pub const PPC_SYSTEM_RESET_VECTOR: u32 = 0x100;
 pub const PPC_MACHINE_CHECK_VECTOR: u32 = 0x200;
 pub const PPC_DATA_STORAGE_VECTOR: u32 = 0x300;
+pub const PPC_DATA_SEGMENT_VECTOR: u32 = 0x380;
 pub const PPC_DSISR_STORE: u32 = 1 << 25;
 pub const PPC_INSTRUCTION_STORAGE_VECTOR: u32 = 0x400;
+pub const PPC_INSTRUCTION_SEGMENT_VECTOR: u32 = 0x480;
 pub const PPC_EXTERNAL_INTERRUPT_VECTOR: u32 = 0x500;
 pub const PPC_ALIGNMENT_VECTOR: u32 = 0x600;
 pub const PPC_PROGRAM_EXCEPTION_VECTOR: u32 = 0x700;
-/// Effective address of the Xenon Floating-Point Unavailable vector.
 pub const PPC_FP_UNAVAILABLE_VECTOR: u32 = 0x800;
 pub const PPC_DECREMENTER_VECTOR: u32 = 0x900;
+pub const PPC_HYPERVISOR_DECREMENTER_VECTOR: u32 = 0x980;
 pub const PPC_SYSTEM_CALL_VECTOR: u32 = 0xC00;
 pub const PPC_TRACE_VECTOR: u32 = 0xD00;
-pub const PPC_FP_ASSIST_VECTOR: u32 = 0xE00;
 pub const PPC_PERFORMANCE_MONITOR_VECTOR: u32 = 0xF00;
-pub const PPC_ALTIVEC_UNAVAILABLE_VECTOR: u32 = 0xF20;
-pub const PPC_VECTOR_ASSIST_VECTOR: u32 = 0xF30;
-/// MSR[EE] and MSR[PR] in Xenon's 64-bit register representation.
+pub const PPC_VPU_UNAVAILABLE_VECTOR: u32 = 0xF20;
+pub const PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR: u32 = 0x1300;
+pub const PPC_MAINTENANCE_VECTOR: u32 = 0x1600;
+pub const PPC_VPU_ASSIST_VECTOR: u32 = 0x1700;
+pub const PPC_THERMAL_VECTOR: u32 = 0x1800;
+/// Compatibility names for the Xenon VPU exception vectors.
+pub const PPC_ALTIVEC_UNAVAILABLE_VECTOR: u32 = PPC_VPU_UNAVAILABLE_VECTOR;
+pub const PPC_VECTOR_ASSIST_VECTOR: u32 = PPC_VPU_ASSIST_VECTOR;
 pub const PPC_MSR_EE: u64 = 1 << 48;
 pub const PPC_MSR_PR: u64 = 1 << 49;
 pub const PPC_MSR_ME: u64 = 1 << 51;
+pub const PPC_MSR_FE0: u64 = 1 << 52;
 pub const PPC_MSR_SE: u64 = 1 << 53;
 pub const PPC_MSR_BE: u64 = 1 << 54;
+pub const PPC_MSR_FE1: u64 = 1 << 55;
+pub const PPC_MSR_HV: u64 = 1 << 60;
+pub const PPC_MSR_SF: u64 = 1 << 63;
+pub const PPC_MSR_VP: u64 = 1 << 25;
 pub const PPC_SPR_DECREMENTER: u16 = 22;
+pub const PPC_SPR_HYPERVISOR_DECREMENTER: u16 = 310;
 /// SRR1 bit 43: the program exception was a floating-point enabled exception.
 pub const PPC_SRR1_FP_ENABLED_EXCEPTION: u64 = 1 << 20;
 /// SRR1 bit 47: SRR0 identifies a subsequent instruction, not the faulting one.
@@ -251,7 +263,7 @@ pub struct PpcState {
     /// VMX128 register file. Each vector is stored in guest byte order.
     pub vr: [[u8; 16]; 128],
     pub pc: u32,
-    /// Xenon's 64-bit Machine State Register (FE0/FE1 occupy bits 11 and 8).
+    /// Xenon's 64-bit Machine State Register.
     pub msr: u64,
     /// Machine Status Save/Restore Register 0.
     pub srr0: u64,
