@@ -35,7 +35,7 @@ pub enum AluPipelineError {
     UnsupportedVertexSideEffect(u8),
 }
 
-fn read_component(registers: &ShaderRegisterFile, operand: AluOperand, component: usize) -> f32 {
+fn read_component(registers: &ShaderRegisterFile, operand: AluOperand, component: usize, abs_constants: bool) -> f32 {
     let values = if operand.is_temporary {
         registers.temporary[usize::from(operand.register)]
     } else {
@@ -43,7 +43,9 @@ fn read_component(registers: &ShaderRegisterFile, operand: AluOperand, component
     };
     let offset = (usize::from(operand.swizzle) >> (2 * component)) & 3;
     let mut value = values[(component + offset) & 3];
-    if operand.is_temporary && operand.temporary_absolute {
+    if (operand.is_temporary && operand.temporary_absolute)
+        || (!operand.is_temporary && abs_constants)
+    {
         value = value.abs();
     }
     if operand.negate {
@@ -99,10 +101,10 @@ pub fn execute_alu_reference(
             return Err(AluPipelineError::OverlappingRegisterDestinations);
         }
         if (20..=23).contains(&operation.vector_opcode) {
-            let a_w = read_component(registers, operation.sources[0], 3);
-            let b_w = read_component(registers, operation.sources[1], 3);
-            let a_x = read_component(registers, operation.sources[0], 0);
-            let b_x = read_component(registers, operation.sources[1], 0);
+            let a_w = read_component(registers, operation.sources[0], 3, operation.abs_constants);
+            let b_w = read_component(registers, operation.sources[1], 3, operation.abs_constants);
+            let a_x = read_component(registers, operation.sources[0], 0, operation.abs_constants);
+            let b_x = read_component(registers, operation.sources[1], 0, operation.abs_constants);
             let check = |a: f32, b: f32| match operation.vector_opcode {
                 20 => a == 0.0 && b == 0.0,
                 21 => a == 0.0 && b != 0.0,
@@ -129,7 +131,7 @@ pub fn execute_alu_reference(
             let mut vector = operation;
             vector.scalar_mask = 0;
             if vector.vector_opcode == 29 {
-                let w = read_component(registers, vector.sources[0], 3);
+                let w = read_component(registers, vector.sources[0], 3, vector.abs_constants);
                 let rounded = (w + 0.5).floor();
                 new_state.address.a0 = Some(if rounded.is_nan() {
                     -256
