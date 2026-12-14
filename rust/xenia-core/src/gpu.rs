@@ -551,19 +551,17 @@ impl GuestGpuState {
                     match decode_gpu_draw_packet(((header >> 8) & 0x7F) as u8, &arguments) {
                         Ok(draw) => {
                             engine.progress.pending_draw = Some(draw);
-                            engine.progress.stalled = Some(
-                                GpuCommandBlocker::DrawBackendUnavailable {
-                                    read_index: index,
-                                    header,
-                                },
-                            );
-                        }
-                        Err(_) => {
                             engine.progress.stalled =
-                                Some(GpuCommandBlocker::InvalidDrawPacket {
+                                Some(GpuCommandBlocker::DrawBackendUnavailable {
                                     read_index: index,
                                     header,
                                 });
+                        }
+                        Err(_) => {
+                            engine.progress.stalled = Some(GpuCommandBlocker::InvalidDrawPacket {
+                                read_index: index,
+                                header,
+                            });
                         }
                     }
                     break;
@@ -659,10 +657,7 @@ mod tests {
         // DMA, 32-bit indices, explicit major mode, four vertices.
         let initiator = 0x0004_0904;
         assert_eq!(
-            decode_gpu_draw_packet(
-                0x22,
-                &[0xA5, initiator, 0xA000_4001, 0x4000_0006]
-            ),
+            decode_gpu_draw_packet(0x22, &[0xA5, initiator, 0xA000_4001, 0x4000_0006]),
             Ok(GpuDrawCommand {
                 header_opcode: 0x22,
                 raw_initiator: initiator,
