@@ -2470,7 +2470,7 @@ impl PpcInterpreter {
                             }
                             // Preserve only the selected field in the
                             // architectural CR bit position.
-                            self.packed_cr() & (0xF000_0000 >> (fxm.leading_zeros() - 24) * 4)
+                            self.packed_cr() & (0xF000_0000 >> (fxm.leading_zeros() * 4))
                         } else {
                             self.packed_cr()
                         };
