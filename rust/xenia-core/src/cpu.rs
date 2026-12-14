@@ -1071,6 +1071,19 @@ impl PpcInterpreter {
         mask
     }
 
+    fn rotate_mask64(begin: u32, end: u32) -> u64 {
+        let mut mask = 0_u64;
+        let mut bit = begin;
+        loop {
+            mask |= 1_u64 << (63 - bit);
+            if bit == end {
+                break;
+            }
+            bit = (bit + 1) & 0x3F;
+        }
+        mask
+    }
+
     fn copy_fpscr_to_cr1(&mut self) {
         // PowerPC record-form floating-point instructions copy FPSCR[0:3]
         // (FX, FEX, VX, OX) into CR1; CR1 is not a sign/zero compare.
@@ -2128,6 +2141,53 @@ impl PpcInterpreter {
                 self.state.gpr[ra] = value as u64;
                 if instruction & (1 << 10) != 0 {
                     self.set_cr_field(0, (value as i32).cmp(&0));
+                }
+                self.state.pc = next_pc;
+            }
+            // Rotate Left Doubleword (MD and MDS forms). RS is the
+            // source, RA is the destination, and the high mask/shift
+            // bits are encoded non-contiguously at instruction bits 5/1.
+            // This includes clrldi (rldicl RA,RS,0,MB), needed by XSDK.
+            30 => {
+                let secondary = (instruction >> 1) & 0xF;
+                let mask_bit = (instruction >> 5) & 1;
+                let mb = ((instruction >> 6) & 0x1F) | (mask_bit << 5);
+                let source = self.state.gpr[rt_rs];
+                let value = match secondary {
+                    // rldicl, rldicr, rldic, rldimi: MD-form.
+                    0..=7 => {
+                        let kind = (instruction >> 2) & 0x7;
+                        let shift = ((instruction >> 11) & 0x1F)
+                            | (((instruction >> 1) & 1) << 5);
+                        let rotated = source.rotate_left(shift);
+                        let mask = match kind {
+                            0 => Self::rotate_mask64(mb, 63),
+                            1 => Self::rotate_mask64(0, mb),
+                            2 | 3 => Self::rotate_mask64(mb, 63 - shift),
+                            _ => return Err(PpcError::UnsupportedInstruction { pc, opcode }),
+                        };
+                        if kind == 3 {
+                            (self.state.gpr[ra] & !mask) | (rotated & mask)
+                        } else {
+                            rotated & mask
+                        }
+                    }
+                    // rldcl, rldcr: MDS-form; shift comes from RB.
+                    8 | 9 => {
+                        let rb = ((instruction >> 11) & 0x1F) as usize;
+                        let shift = (self.state.gpr[rb] & 0x3F) as u32;
+                        let mask = if secondary == 8 {
+                            Self::rotate_mask64(mb, 63)
+                        } else {
+                            Self::rotate_mask64(0, mb)
+                        };
+                        source.rotate_left(shift) & mask
+                    }
+                    _ => return Err(PpcError::UnsupportedInstruction { pc, opcode }),
+                };
+                self.state.gpr[ra] = value;
+                if instruction & 1 != 0 {
+                    self.set_cr_field(0, (value as i64).cmp(&0));
                 }
                 self.state.pc = next_pc;
             }
@@ -12599,6 +12659,77 @@ mod tests {
             assert_eq!(cpu.state.gpr[9], expected, "logical XO={xo}");
             assert_eq!(cpu.state.gpr[3], source, "RS must remain unchanged");
             assert_eq!(cpu.state.gpr[4], right, "RB must remain unchanged");
+        }
+    }
+
+    #[test]
+    fn doubleword_rotate_masks_preserve_powerpc_bit_numbering() {
+        assert_eq!(PpcInterpreter::rotate_mask64(0, 63), u64::MAX);
+        assert_eq!(PpcInterpreter::rotate_mask64(0, 31), 0xFFFF_FFFF_0000_0000);
+        assert_eq!(PpcInterpreter::rotate_mask64(32, 63), 0x0000_0000_FFFF_FFFF);
+        assert_eq!(PpcInterpreter::rotate_mask64(63, 0), 0x8000_0000_0000_0001);
+    }
+
+    #[test]
+    fn xex_clrldi_instruction_zero_extends_register_to_32_bits() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // Actual homebrew opcode at 0x82375BC8: rldicl r21,r21,0,32.
+        put_instruction(&mut memory, 0x1000, 0x7AB5_0020);
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[21] = 0xFFFF_0000_8239_ABCD;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[21], 0x8239_ABCD);
+    }
+
+    #[test]
+    fn rotate_doubleword_md_and_mds_forms_handle_high_fields_and_merge() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        let md = |kind: u32, shift: u32, mask: u32, rc: u32| {
+            (30 << 26)
+                | (3 << 21)
+                | (9 << 16)
+                | ((shift & 31) << 11)
+                | ((mask & 31) << 6)
+                | (((mask >> 5) & 1) << 5)
+                | (kind << 2)
+                | (((shift >> 5) & 1) << 1)
+                | rc
+        };
+        let mds = |kind: u32, rb: u32, mask: u32| {
+            (30 << 26)
+                | (3 << 21)
+                | (9 << 16)
+                | (rb << 11)
+                | ((mask & 31) << 6)
+                | (((mask >> 5) & 1) << 5)
+                | (kind << 1)
+        };
+        let source = 0x0123_4567_89AB_CDEF_u64;
+        let stale = 0xFFFF_0000_FFFF_0000_u64;
+        let cases = [
+            (md(0, 36, 40, 0), source.rotate_left(36) & 0x0000_00FF_FFFF_FFFF),
+            (md(1, 0, 31, 0), source & 0xFFFF_FFFF_0000_0000),
+            (md(2, 8, 48, 0), source.rotate_left(8) & PpcInterpreter::rotate_mask64(48, 55)),
+            (
+                md(3, 4, 32, 1),
+                (stale & !PpcInterpreter::rotate_mask64(32, 59))
+                    | (source.rotate_left(4) & PpcInterpreter::rotate_mask64(32, 59)),
+            ),
+            (mds(8, 4, 32), source.rotate_left(6) & 0x0000_0000_FFFF_FFFF),
+            (mds(9, 4, 31), source.rotate_left(6) & 0xFFFF_FFFF_0000_0000),
+        ];
+        for (index, (opcode, expected)) in cases.into_iter().enumerate() {
+            let pc = 0x1000 + (index as u32) * 4;
+            put_instruction(&mut memory, pc, opcode);
+            let mut cpu = fp_enabled_cpu();
+            cpu.state.pc = pc;
+            cpu.state.gpr[3] = source;
+            cpu.state.gpr[4] = 6;
+            cpu.state.gpr[9] = stale;
+            cpu.step(&mut memory).unwrap();
+            assert_eq!(cpu.state.gpr[9], expected, "opcode={opcode:08X}");
+            assert_eq!(cpu.state.gpr[3], source, "source RS must be unchanged");
         }
     }
 
