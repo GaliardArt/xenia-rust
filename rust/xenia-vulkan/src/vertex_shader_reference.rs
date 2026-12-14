@@ -15,8 +15,8 @@ use crate::shader::{
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
 };
 use crate::shader_addressing::ShaderAddressRegisters;
-use crate::shader_loop::{ShaderLoopError, schedule_shader_loop_clauses};
 use crate::shader_exports::{VertexExportError, VertexExportFile};
+use crate::shader_loop::{ShaderLoopError, schedule_shader_loop_clauses};
 use crate::vertex_fetch::fetch_format;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,8 +62,8 @@ pub fn evaluate_vertex_shader_reference(
 ) -> Result<Vec<VertexReferenceResult>, VertexReferenceError> {
     let ir = decode_shader_inspection_ir(ShaderStage::Vertex, microcode)
         .map_err(VertexReferenceError::Decode)?;
-    let scheduled = schedule_shader_loop_clauses(&ir, &plan.loop_constants)
-        .map_err(|error| match error {
+    let scheduled =
+        schedule_shader_loop_clauses(&ir, &plan.loop_constants).map_err(|error| match error {
             ShaderLoopError::UnsupportedControlFlow(opcode) => {
                 VertexReferenceError::UnsupportedControlFlow(opcode)
             }
@@ -437,20 +437,14 @@ mod tests {
         let mut microcode = pack(start, execute).to_vec();
         microcode.extend_from_slice(&pack(end, terminate));
         // ADDv r[1+aL].x = r0.x + r0.x.
-        microcode.extend_from_slice(&[
-            1 | (1 << 6) | (1 << 16),
-            0,
-            (1 << 31) | (1 << 30),
-        ]);
+        microcode.extend_from_slice(&[1 | (1 << 6) | (1 << 16), 0, (1 << 31) | (1 << 30)]);
         let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         gpu_registers[0x4908] = 3 | (1 << 16); // 3 iterations, start 0, step +1
-        let plan = prepare_draw_resources(
-            &draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers,
-        ).unwrap();
+        let plan =
+            prepare_draw_resources(&draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers)
+                .unwrap();
         let mut memory = |_address: u32| None;
-        let output = evaluate_vertex_shader_reference(
-            &microcode, &plan, &mut memory,
-        ).unwrap();
+        let output = evaluate_vertex_shader_reference(&microcode, &plan, &mut memory).unwrap();
         for register in 1..=3 {
             assert_eq!(output[0].registers.temporary[register][0], 2.0);
             assert_eq!(output[1].registers.temporary[register][0], 0.0);
