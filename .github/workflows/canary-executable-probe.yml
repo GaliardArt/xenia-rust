@@ -37,7 +37,7 @@ jobs:
             README.md
 
       - name: Download actual Canary executable from existing successful build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.artifact }}
           path: canary-artifact
