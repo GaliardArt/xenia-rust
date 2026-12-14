@@ -10520,8 +10520,12 @@ mod tests {
     #[test]
     fn gpu_mmio_is_shared_across_guest_processes_and_accessible_to_powerpc_loads() {
         let runtime = KernelRuntime::new().unwrap();
-        let first = runtime.create_process(11, 0x8200_0000, 0x8200_1000).unwrap();
-        let second = runtime.create_process(12, 0x8200_0000, 0x8200_1000).unwrap();
+        let first = runtime
+            .create_process(11, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let second = runtime
+            .create_process(12, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         let register = GuestAddress(0x7FC8_07D4);
         assert_eq!(runtime.processes.read_memory(first, register), Ok(0));
         runtime
@@ -10536,10 +10540,12 @@ mod tests {
             runtime.guest_gpu_state().read_mmio_bytes(register.0, 4),
             Ok(vec![0x12, 0x34, 0x56, 0x78])
         );
-        assert!(runtime
-            .processes
-            .read_guest_bytes(first, GuestAddress(0x7FC8_FFFF), 4)
-            .is_err());
+        assert!(
+            runtime
+                .processes
+                .read_guest_bytes(first, GuestAddress(0x7FC8_FFFF), 4)
+                .is_err()
+        );
     }
 
     #[test]
