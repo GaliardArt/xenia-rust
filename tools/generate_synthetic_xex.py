@@ -83,7 +83,7 @@ def main():
     args.output.write_bytes(payload)
     args.manifest.parent.mkdir(parents=True, exist_ok=True)
     args.manifest.write_text(json.dumps({
-        "fixture": "synthetic-ppc-li42-nop-loop-v1",
+        "fixture": "synthetic-ppc-li42-nop-return-v1",
         "size": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
         "source": "generated solely from open diagnostic instructions",
