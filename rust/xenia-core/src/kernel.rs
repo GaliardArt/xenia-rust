@@ -7125,6 +7125,13 @@ impl KernelRuntime {
         self.processes
             .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
         self.terminate_thread(thread_id, status)?;
+        if self
+            .scheduler
+            .thread(thread_id)
+            .is_some_and(|thread| thread.state != GuestThreadState::Terminated)
+        {
+            return Ok(());
+        }
         self.objects.terminate_thread_object(handle)?;
         guest_thread.set_thread_state(GuestKThreadState::Terminated);
         guest_thread.set_exit_status(status);
@@ -7499,6 +7506,9 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
             .remove(&thread_id);
+        if let Some(process_id) = process_id {
+            self.finish_pending_process_termination(process_id)?;
+        }
         Ok(())
     }
 
