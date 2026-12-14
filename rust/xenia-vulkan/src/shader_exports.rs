@@ -6,8 +6,10 @@
 //! Mixed scalar/vector exports and predication are deliberately rejected.
 
 use crate::scalar_alu::{
-    PreviousScalar, ScalarAluError, evaluate_scalar_alu, evaluate_scalar_with_previous,
+    PreviousScalar, ScalarAluError, ScalarPredicate, evaluate_scalar_alu,
+    evaluate_scalar_with_address, evaluate_scalar_with_previous,
 };
+use crate::shader_addressing::ShaderAddressRegisters;
 use crate::shader::{
     AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
@@ -41,7 +43,7 @@ pub fn evaluate_vector_export(
     exports: &mut VertexExportFile,
     alu: &AluOperands,
 ) -> Result<(), VertexExportError> {
-    evaluate_vector_export_impl(input, exports, alu, None)
+    evaluate_vector_export_impl(input, exports, alu, None, None, None)
 }
 
 /// Execute vector/scalar exports sharing the same previous-scalar state as
@@ -52,7 +54,37 @@ pub fn evaluate_vector_export_with_previous(
     alu: &AluOperands,
     previous: &mut PreviousScalar,
 ) -> Result<(), VertexExportError> {
-    evaluate_vector_export_impl(input, exports, alu, Some(previous))
+    evaluate_vector_export_impl(input, exports, alu, Some(previous), None, None)
+}
+
+/// Stateful vector/scalar export path for the checked CPU ALU executor.
+/// a0, p0, ps and export buffers are committed only after successful
+/// evaluation of every co-issued operation.
+pub fn evaluate_vector_export_with_state(
+    input: &ShaderRegisterFile,
+    exports: &mut VertexExportFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+    predicate: &mut ScalarPredicate,
+    address: &mut ShaderAddressRegisters,
+) -> Result<(), VertexExportError> {
+    let mut pending_exports = exports.clone();
+    let mut pending_previous = *previous;
+    let mut pending_predicate = *predicate;
+    let mut pending_address = *address;
+    evaluate_vector_export_impl(
+        input,
+        &mut pending_exports,
+        alu,
+        Some(&mut pending_previous),
+        Some(&mut pending_predicate),
+        Some(&mut pending_address),
+    )?;
+    *exports = pending_exports;
+    *previous = pending_previous;
+    *predicate = pending_predicate;
+    *address = pending_address;
+    Ok(())
 }
 
 fn evaluate_vector_export_impl(
@@ -60,6 +92,8 @@ fn evaluate_vector_export_impl(
     exports: &mut VertexExportFile,
     alu: &AluOperands,
     previous: Option<&mut PreviousScalar>,
+    predicate: Option<&mut ScalarPredicate>,
+    address: Option<&mut ShaderAddressRegisters>,
 ) -> Result<(), VertexExportError> {
     if !alu.export {
         return Err(VertexExportError::NotAnExport);
@@ -106,10 +140,15 @@ fn evaluate_vector_export_impl(
             .map_err(VertexExportError::Alu)?;
         result = scratch.temporary[usize::from(scratch_destination)];
     }
-    if scalar_mask != 0 {
-        let value = match previous {
-            Some(previous) => evaluate_scalar_with_previous(input, alu, previous),
-            None => evaluate_scalar_alu(input, alu),
+    if scalar_mask != 0
+        || (predicate.is_some() && matches!(alu.scalar_opcode, 23 | 24 | 27..=34))
+    {
+        let value = match (previous, predicate, address) {
+            (Some(previous), Some(predicate), Some(address)) => {
+                evaluate_scalar_with_address(input, alu, previous, predicate, address)
+            }
+            (Some(previous), _, _) => evaluate_scalar_with_previous(input, alu, previous),
+            _ => evaluate_scalar_alu(input, alu),
         }
         .map_err(VertexExportError::Scalar)?;
         for (component, lane) in result.iter_mut().enumerate() {
