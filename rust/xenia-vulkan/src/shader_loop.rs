@@ -1,0 +1,185 @@
+//! Bounded control-flow scheduling of nonpredicated Xenos loops.
+//!
+//! This reference implementation expands LOOP_START/LOOP_END using the PM4
+//! SHADER_CONSTANT_LOOP register bank. It does not implement boolean-constant
+//! conditionals, per-wave predicated breaks or function calls.
+
+use crate::shader::{CfOpcode, ShaderInspectionIr};
+
+pub const SHADER_CONSTANT_LOOP_BASE: usize = 0x4908;
+pub const SHADER_LOOP_COUNT: usize = 32;
+const MAX_REFERENCE_CLAUSES: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderLoopConstant {
+    pub count: u8,
+    pub start: u8,
+    pub step: i8,
+}
+
+pub fn decode_shader_loop_constant(word: u32) -> ShaderLoopConstant {
+    ShaderLoopConstant {
+        count: word as u8,
+        start: (word >> 8) as u8,
+        step: ((word >> 16) as u8) as i8,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderLoopError {
+    UnsupportedControlFlow(CfOpcode),
+    InvalidLoopTarget,
+    MismatchedLoop,
+    LoopDepthExceeded,
+    LoopAddressOutOfRange,
+    ExecutionLimitExceeded,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoopFrame {
+    id: usize,
+    count: u8,
+    iteration: u8,
+    start: i32,
+    step: i32,
+}
+
+/// Return clause index and effective aL for each actual execution. Supports
+/// nested loops up to the Xenos four-level stack, with an explicit execution
+/// budget to prevent malformed shaders from hanging the host.
+pub fn schedule_shader_loop_clauses(
+    ir: &ShaderInspectionIr,
+    loop_registers: &[u32; SHADER_LOOP_COUNT],
+) -> Result<Vec<(usize, Option<i32>)>, ShaderLoopError> {
+    let mut sequence = Vec::new();
+    let mut frames: Vec<LoopFrame> = Vec::new();
+    let mut pc = 0_usize;
+    let mut iterations = 0_usize;
+    while pc < ir.control_flow.instructions.len() {
+        iterations += 1;
+        if iterations > MAX_REFERENCE_CLAUSES {
+            return Err(ShaderLoopError::ExecutionLimitExceeded);
+        }
+        let cf = ir.control_flow.instructions[pc];
+        match cf.opcode {
+            CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {
+                pc += 1;
+            }
+            CfOpcode::Exec | CfOpcode::ExecEnd => {
+                let address = frames
+                    .last()
+                    .map(|frame| frame.start + i32::from(frame.iteration) * frame.step);
+                for (index, clause) in ir.clauses.iter().enumerate() {
+                    if clause.cf_index == pc {
+                        sequence.push((index, address));
+                        if sequence.len() > MAX_REFERENCE_CLAUSES {
+                            return Err(ShaderLoopError::ExecutionLimitExceeded);
+                        }
+                    }
+                }
+                if cf.opcode == CfOpcode::ExecEnd {
+                    if !frames.is_empty() {
+                        return Err(ShaderLoopError::MismatchedLoop);
+                    }
+                    return Ok(sequence);
+                }
+                pc += 1;
+            }
+            CfOpcode::LoopStart => {
+                let id = ((cf.raw >> 16) & 0x1F) as usize;
+                let value = decode_shader_loop_constant(loop_registers[id]);
+                if value.count == 0 {
+                    // Skip to the instruction after the matching LOOP_END.
+                    let target = (cf.raw & 0x1FFF) as usize;
+                    if target <= pc || target >= ir.control_flow.instructions.len() {
+                        return Err(ShaderLoopError::InvalidLoopTarget);
+                    }
+                    pc = target;
+                    continue;
+                }
+                if frames.len() >= 4 {
+                    return Err(ShaderLoopError::LoopDepthExceeded);
+                }
+                if (cf.raw & (1 << 13)) != 0 || (cf.raw & (1 << 43)) != 0 {
+                    return Err(ShaderLoopError::UnsupportedControlFlow(cf.opcode));
+                }
+                frames.push(LoopFrame {
+                    id,
+                    count: value.count,
+                    iteration: 0,
+                    start: i32::from(value.start),
+                    step: i32::from(value.step),
+                });
+                pc += 1;
+            }
+            CfOpcode::LoopEnd => {
+                let id = ((cf.raw >> 16) & 0x1F) as usize;
+                if (cf.raw & (1 << 21)) != 0 || (cf.raw & (1 << 43)) != 0 {
+                    return Err(ShaderLoopError::UnsupportedControlFlow(cf.opcode));
+                }
+                let Some(frame) = frames.last_mut() else {
+                    return Err(ShaderLoopError::MismatchedLoop);
+                };
+                if frame.id != id {
+                    return Err(ShaderLoopError::MismatchedLoop);
+                }
+                frame.iteration += 1;
+                if frame.iteration < frame.count {
+                    let address = frame.start + i32::from(frame.iteration) * frame.step;
+                    if !(-256..=256).contains(&address) {
+                        return Err(ShaderLoopError::LoopAddressOutOfRange);
+                    }
+                    let target = (cf.raw & 0x1FFF) as usize;
+                    if target >= pc {
+                        return Err(ShaderLoopError::InvalidLoopTarget);
+                    }
+                    pc = target;
+                } else {
+                    frames.pop();
+                    pc += 1;
+                }
+            }
+            unsupported => return Err(ShaderLoopError::UnsupportedControlFlow(unsupported)),
+        }
+    }
+    Err(ShaderLoopError::MismatchedLoop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader::{ShaderStage, decode_shader_inspection_ir};
+
+    fn pack(a: u64, b: u64) -> [u32; 3] {
+        [
+            a as u32,
+            ((a >> 32) as u32 & 0xFFFF) | ((b as u32 & 0xFFFF) << 16),
+            (b >> 16) as u32,
+        ]
+    }
+
+    #[test]
+    fn loop_constant_decodes_signed_step() {
+        assert_eq!(
+            decode_shader_loop_constant(3 | (4 << 8) | (0xFE << 16)),
+            ShaderLoopConstant { count: 3, start: 4, step: -2 }
+        );
+    }
+
+    #[test]
+    fn simple_loop_repeats_clause_with_a_l_increment() {
+        let start = (7_u64 << 44) | 3;
+        let exec = (1_u64 << 44) | 2 | (1 << 12);
+        let end = (8_u64 << 44) | 1;
+        let terminate = (2_u64 << 44) | 3;
+        let mut shader = pack(start, exec).to_vec();
+        shader.extend_from_slice(&pack(end, terminate));
+        shader.extend_from_slice(&[0, 0, 0]);
+        shader.extend_from_slice(&[0, 0, 0]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
+        let mut constants = [0_u32; 32];
+        constants[0] = 3 | (1 << 8) | (1 << 16);
+        let clauses = schedule_shader_loop_clauses(&ir, &constants).unwrap();
+        assert_eq!(clauses, vec![(0, Some(1)), (0, Some(2)), (0, Some(3))]);
+    }
+}
