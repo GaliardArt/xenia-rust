@@ -5,7 +5,9 @@
 //! scalar_dest_rel is set, unselected components are constant zero.
 //! Mixed scalar/vector exports and predication are deliberately rejected.
 
-use crate::scalar_alu::{PreviousScalar, ScalarAluError, evaluate_scalar_alu, evaluate_scalar_with_previous};
+use crate::scalar_alu::{
+    PreviousScalar, ScalarAluError, evaluate_scalar_alu, evaluate_scalar_with_previous,
+};
 use crate::shader::{
     AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
