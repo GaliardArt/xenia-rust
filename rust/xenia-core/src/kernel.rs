@@ -9353,6 +9353,81 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn xboxkrnl_real_variable_exports_are_backed_and_disjoint() {
+        let runtime = KernelRuntime::new().unwrap();
+        let object = runtime
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_THREAD_OBJECT_TYPE_ORDINAL)
+            .unwrap();
+        let command = runtime
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_LOADED_COMMAND_LINE_ORDINAL)
+            .unwrap();
+        let image = runtime
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_LOADED_IMAGE_NAME_ORDINAL)
+            .unwrap();
+        assert_ne!(object, command);
+        assert_ne!(command, image);
+        assert!(u64::from(object) + X_OBJECT_TYPE_SIZE as u64 <= u64::from(command));
+        assert!(
+            u64::from(command) + EX_LOADED_COMMAND_LINE_SIZE as u64 <= u64::from(image)
+        );
+        let header = runtime
+            .processes
+            .read_shared_kernel_bytes(GuestAddress(object), X_OBJECT_TYPE_SIZE)
+            .unwrap();
+        assert_eq!(&header[0x18..0x1C], &0x6572_6854_u32.to_be_bytes());
+        assert!(header[..0x18].iter().all(|byte| *byte == 0));
+        let process_id = runtime
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        runtime
+            .set_loaded_title_identity("hdd1:/apps/hbstore/homebrew_app_store.xex")
+            .unwrap();
+        let cmd = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(command), EX_LOADED_COMMAND_LINE_SIZE)
+            .unwrap();
+        assert!(cmd.starts_with(b"\\\"homebrew_app_store.xex\\\"\\0"));
+        let name = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(image), EX_LOADED_IMAGE_NAME_SIZE)
+            .unwrap();
+        assert!(name.starts_with(b"hdd1:/apps/hbstore/homebrew_app_store.xex\\0"));
+        assert_eq!(cmd[EX_LOADED_COMMAND_LINE_SIZE - 1], 0);
+        assert_eq!(name[EX_LOADED_IMAGE_NAME_SIZE - 1], 0);
+    }
+
+    #[test]
+    fn xboxkrnl_loaded_title_identity_rejects_invalid_names_without_overwriting_data() {
+        let runtime = KernelRuntime::new().unwrap();
+        let image = runtime
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_LOADED_IMAGE_NAME_ORDINAL)
+            .unwrap();
+        let before = runtime
+            .processes
+            .read_shared_kernel_bytes(GuestAddress(image), EX_LOADED_IMAGE_NAME_SIZE)
+            .unwrap();
+        assert_eq!(
+            runtime.set_loaded_title_identity(&"x".repeat(EX_LOADED_IMAGE_NAME_SIZE)),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            runtime.set_loaded_title_identity("bad\\0path"),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_shared_kernel_bytes(GuestAddress(image), EX_LOADED_IMAGE_NAME_SIZE)
+                .unwrap(),
+            before
+        );
+    }
+
+    #[test]
     fn xenon_execution_loop_runs_one_bounded_round_on_all_six_processors() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
