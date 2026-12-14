@@ -5875,7 +5875,11 @@ impl PpcInterpreter {
                     return Err(PpcError::PendingException(exception));
                 }
                 let displacement = ((instruction & 0xFFFC) as i16 as i64) as u32;
-                let base = if ra == 0 { 0 } else { self.state.gpr[ra] as u32 };
+                let base = if ra == 0 {
+                    0
+                } else {
+                    self.state.gpr[ra] as u32
+                };
                 let address = base.wrapping_add(displacement);
                 let width = if variant == 2 { 4 } else { 8 };
                 self.check_data_alignment(pc, address, width, PpcMemoryAccess::Read)?;
@@ -5904,7 +5908,11 @@ impl PpcInterpreter {
                     return Err(PpcError::PendingException(exception));
                 }
                 let displacement = ((instruction & 0xFFFC) as i16 as i64) as u32;
-                let base = if ra == 0 { 0 } else { self.state.gpr[ra] as u32 };
+                let base = if ra == 0 {
+                    0
+                } else {
+                    self.state.gpr[ra] as u32
+                };
                 let address = base.wrapping_add(displacement);
                 self.check_data_alignment(pc, address, 8, PpcMemoryAccess::Write)?;
                 memory
