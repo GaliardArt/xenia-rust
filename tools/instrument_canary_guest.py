@@ -42,14 +42,22 @@ def instrument(root: Path) -> None:
         raise ValueError("Canary null GPU Vulkan creation site changed")
     null_source = null_source.replace(
         vulkan_call,
-        '  if (std::getenv("XENIA_DIFFERENTIAL_TRACE") == nullptr) {\\n'
-        + vulkan_call + '\\n  } else {\\n    provider_ = nullptr;\\n  }'.replace('\\n', '\n'),
+        "\n".join([
+            '  if (std::getenv("XENIA_DIFFERENTIAL_TRACE") == nullptr) {',
+            vulkan_call,
+            "  } else {",
+            "    provider_ = nullptr;",
+            "  }",
+        ]),
         1,
     )
     if "#include <cstdlib>" not in null_source:
         null_source = null_source.replace(
             '#include "xenia/gpu/null/null_graphics_system.h"',
-            '#include "xenia/gpu/null/null_graphics_system.h"\\n\\n#include <cstdlib>'.replace('\\n', '\n'),
+            "\n".join([
+                '#include "xenia/gpu/null/null_graphics_system.h"',
+                "#include <cstdlib>",
+            ]),
             1,
         )
     null_path.write_text(null_source, encoding="utf-8")
