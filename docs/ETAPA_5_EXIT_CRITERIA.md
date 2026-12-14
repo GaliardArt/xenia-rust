@@ -186,3 +186,52 @@ de compatibilidade de jogos com origem, configuração e resultado repetíveis.
 As fixtures Rust e do comparador Canary são sintéticas. Portanto, este
 objetivo possui integração substancial comprovada, mas permanece **parcial**
 nos critérios de boot de título real; não deve ser rotulado como 100%.
+
+
+## Objetivo 7 — auditoria end-to-end e probe de homebrew público
+
+**Execução sintética unificada:** o teste
+`synthetic_title_single_process_imports_syscalls_fault_apc_and_shutdown`
+exercita, **na mesma thread e no mesmo processo XEX**, o patch do thunk
+xboxkrnl, o branch-and-link para syscall LEV=2 e retorno por LR, a
+syscall LEV=0, uma exceção PPC Data Storage com SRR0/DAR preservados,
+a terminação com APC rundown executado em código PPC da própria imagem,
+a remoção da APC guest/host e a finalização sem threads residuais.
+A suíte foi validada em
+[`Synthetic title integration #49232300728`](https://github.com/GaliardArt/xenia-rust/actions/runs/49232300728)
+**Windows e Linux: success**. O
+[`Rust CI #49232300694`](https://github.com/GaliardArt/xenia-rust/actions/runs/49232300694)
+passou nas mesmas plataformas.
+
+**XEX real de origem rastreável:** o workflow
+[`open-homebrew-xex-audit.yml`](../.github/workflows/open-homebrew-xex-audit.yml)
+baixa transitoriamente o release público
+[xenosworks/homebrew-app-store v0.1.0.0](https://github.com/xenosworks/homebrew-app-store/releases/tag/v0.1.0.0),
+valida o ZIP pela SHA-256
+`43eaec792e733b5cacb85e299af93ac9bac00891e5abd816da65e9db0f929d33`
+e obtém `homebrew_app_store.xex` (SHA-256
+`0b0aa7c227be84426bb6ae5eda3382ca7474e00093d251767e3139b161a8193e`).
+O XEX não é incorporado nem redistribuído pela branch Rust.
+`inspect-xex` passa nos dois sistemas: o decoder agora corresponde ao
+Canary ao preservar caudas de páginas inicializadas com zeros em
+compressão XEX BASIC. `probe-title` valida a criação do processo e
+executa **no máximo um** quantum de uma instrução; seu resultado é
+sempre classificado como *diagnóstico*, nunca como boot concluído.
+A auditoria foi aprovada em
+[`#49232300677`](https://github.com/GaliardArt/xenia-rust/actions/runs/49232300677)
+no sentido de **coleta de evidência**, não execução de título.
+
+**Bloqueio real identificado:** o XEX público usa ordinais registrados
+de xboxkrnl cujos endereços guest de variáveis ainda não existem no
+kernel Rust: `ExThreadObjectType` (`0x001B`),
+`ExLoadedCommandLine` (`0x01AE`) e `ExLoadedImageName`
+(`0x01AF`). O boot não foi demonstrado; `probe-title` falha
+explicitamente com `ExportNotFound` na inicialização, antes de executar
+a primeira instrução. A correção dessas variáveis deve preservar a ABI
+e os backing objects reais, evitando registrar ponteiros fictícios.
+
+**Aceitação restante:** iniciar o homebrew real com todas as variáveis
+backed, prosseguir no loop de emulação executando seu código convidado
+e registrar saída/estado reproduzíveis nos dois hosts. Enquanto essas
+condições não estiverem atendidas, o item 7 segue **parcial** quanto
+a boot de título real; a integração sintética completa está aprovada.
