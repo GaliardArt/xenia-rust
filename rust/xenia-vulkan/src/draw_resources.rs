@@ -5,7 +5,7 @@
 //! Building the plan is a bounded preparation step for a future renderer.
 
 use crate::guest_vertex_fetch::{
-    GuestVertexFetchConstant, GuestVertexFetchError, RegisteredVertexFetchError,
+    GuestVertexFetchConstant, RegisteredVertexFetchError,
     read_vertex_fetch_constant_from_registers,
 };
 use crate::shader::{
@@ -106,6 +106,7 @@ pub fn prepare_draw_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_vertex_fetch::GuestVertexFetchError;
     use xenia_core::gpu::GpuDrawIndexSource;
 
     fn draw(count: u16) -> GpuDrawCommand {
