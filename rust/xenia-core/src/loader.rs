@@ -1257,5 +1257,4 @@ mod tests {
             crate::kernel::GuestProcessState::Terminated
         );
     }
-
 }
