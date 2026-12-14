@@ -1056,9 +1056,9 @@ impl PpcInterpreter {
     }
 
     fn store_cr_fields(&mut self, bits: u32, fxm: u8) {
-        for field in 0..8 {
+        for (field, nibble) in self.state.cr.iter_mut().enumerate() {
             if fxm & (0x80 >> field) != 0 {
-                self.state.cr[field] = ((bits >> (28 - 4 * field)) & 0xF) as u8;
+                *nibble = ((bits >> (28 - 4 * field)) & 0xF) as u8;
             }
         }
     }
