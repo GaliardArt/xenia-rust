@@ -26,6 +26,15 @@ pub type ThreadId = u32;
 pub type NtStatus = i32;
 
 const KERNEL_TLS_SLOT_COUNT: u32 = 1024;
+// ABI sizes are taken from Canary X_OBJECT_TYPE (0x1C) and
+// XboxkrnlModule::kExLoaded{CommandLine,ImageName}Size.
+const X_OBJECT_TYPE_SIZE: usize = 0x1C;
+const EX_LOADED_COMMAND_LINE_SIZE: usize = 1024;
+const EX_LOADED_IMAGE_NAME_SIZE: usize = 256;
+const EX_THREAD_OBJECT_TYPE_ORDINAL: u16 = 0x001B;
+const EX_LOADED_COMMAND_LINE_ORDINAL: u16 = 0x01AE;
+const EX_LOADED_IMAGE_NAME_ORDINAL: u16 = 0x01AF;
+
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
 #[cfg(target_os = "linux")]
@@ -4161,11 +4170,96 @@ impl KernelRuntime {
             pool_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
         };
+        runtime.register_default_guest_variable_backings()?;
         runtime.register_default_event_shims()?;
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
         Ok(runtime)
+    }
+
+    /// Back real process-visible guest memory for the kernel variable exports.
+    ///
+    /// Canary's X_OBJECT_TYPE is seven big-endian u32s: five callbacks,
+    /// unknown size/object, and pool tag. The thread type's pool tag is
+    /// 'Thre' (0x65726854). Its callback slots remain zero until the
+    /// guest object-manager trampoline bridge is implemented; this does
+    /// NOT claim callback-level object manager compatibility.
+    fn register_default_guest_variable_backings(&self) -> Result<(), KernelError> {
+        let object_type = self.processes.allocate_shared_kernel_memory(
+            X_OBJECT_TYPE_SIZE,
+            4,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        let mut descriptor = [0_u8; X_OBJECT_TYPE_SIZE];
+        descriptor[0x18..0x1C].copy_from_slice(&0x6572_6854_u32.to_be_bytes());
+        self.processes
+            .write_shared_kernel_bytes(object_type, &descriptor)?;
+        self.modules.register_variable_address(
+            "xboxkrnl.exe",
+            EX_THREAD_OBJECT_TYPE_ORDINAL,
+            object_type.0,
+        )?;
+
+        let command_line = self.processes.allocate_shared_kernel_memory(
+            EX_LOADED_COMMAND_LINE_SIZE,
+            16,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        let image_name = self.processes.allocate_shared_kernel_memory(
+            EX_LOADED_IMAGE_NAME_SIZE,
+            16,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        self.modules.register_variable_address(
+            "xboxkrnl.exe",
+            EX_LOADED_COMMAND_LINE_ORDINAL,
+            command_line.0,
+        )?;
+        self.modules.register_variable_address(
+            "xboxkrnl.exe",
+            EX_LOADED_IMAGE_NAME_ORDINAL,
+            image_name.0,
+        )?;
+        self.set_loaded_title_identity("default.xex")?;
+        Ok(())
+    }
+
+    /// Updates the bytes exposed to the guest by ExLoadedCommandLine and
+    /// ExLoadedImageName. Both buffers are NUL-terminated and are distinctly
+    /// backed (no overlapping or dangling guest virtual addresses).
+    pub fn set_loaded_title_identity(&self, image_path: &str) -> Result<(), KernelError> {
+        if image_path.is_empty()
+            || image_path.as_bytes().contains(&0)
+            || image_path.len() >= EX_LOADED_IMAGE_NAME_SIZE
+        {
+            return Err(KernelError::InvalidParameter);
+        }
+        let file_name = image_path
+            .rsplit(['/', '\\\\'])
+            .next()
+            .filter(|part| !part.is_empty())
+            .ok_or(KernelError::InvalidParameter)?;
+        let command = format!("\\\"{file_name}\\\"");
+        if command.len() >= EX_LOADED_COMMAND_LINE_SIZE {
+            return Err(KernelError::InvalidParameter);
+        }
+        let mut command_bytes = [0_u8; EX_LOADED_COMMAND_LINE_SIZE];
+        command_bytes[..command.len()].copy_from_slice(command.as_bytes());
+        let mut image_bytes = [0_u8; EX_LOADED_IMAGE_NAME_SIZE];
+        image_bytes[..image_path.len()].copy_from_slice(image_path.as_bytes());
+        let command_address = self.modules.resolve_variable_address(
+            "xboxkrnl.exe", EX_LOADED_COMMAND_LINE_ORDINAL
+        )?;
+        let image_address = self.modules.resolve_variable_address(
+            "xboxkrnl.exe", EX_LOADED_IMAGE_NAME_ORDINAL
+        )?;
+        self.processes.write_shared_kernel_bytes(
+            GuestAddress(command_address), &command_bytes
+        )?;
+        self.processes.write_shared_kernel_bytes(
+            GuestAddress(image_address), &image_bytes
+        )
     }
 
     fn refresh_ke_timestamp_bundle(&self) -> Result<(), KernelError> {
