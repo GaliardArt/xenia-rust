@@ -1,11 +1,11 @@
 //! Reproducible Rust-side observations for the Canary source-differential CI.
 //! Deliberately prints stable semantic values, never wall-clock timestamps.
+use std::time::Duration;
 use xenia_core::{
     GUEST_APC_SIZE, GUEST_DPC_SIZE, GUEST_KMUTANT_SIZE, GUEST_KPCR_SIZE, GUEST_KPRCB_SIZE,
     GUEST_KSEMAPHORE_SIZE, GUEST_KTHREAD_SIZE, GUEST_KTIMER_SIZE, GUEST_KWAIT_BLOCK_SIZE,
     GuestScheduler, GuestThread, KernelDpc, ObjectTable, WaitResult,
 };
-use std::time::Duration;
 
 fn observation(name: &str, value: impl std::fmt::Display) {
     println!("{name}={value}");
@@ -31,14 +31,23 @@ fn main() {
     variable.make_ready().unwrap();
     scheduler.register_thread(variable).unwrap();
     scheduler.set_dynamic_priority(101, 31).unwrap();
-    observation("priority.variable.peak", scheduler.thread(101).unwrap().priority);
+    observation(
+        "priority.variable.peak",
+        scheduler.thread(101).unwrap().priority,
+    );
     scheduler.decay_priority(101).unwrap();
-    observation("priority.variable.first_decay", scheduler.thread(101).unwrap().priority);
+    observation(
+        "priority.variable.first_decay",
+        scheduler.thread(101).unwrap().priority,
+    );
     let realtime = GuestThread::new(102, 0x50000, 0x1000, 0x1000, 0, 20, 1).unwrap();
     scheduler.register_thread(realtime).unwrap();
     scheduler.set_dynamic_priority(102, 30).unwrap();
     scheduler.decay_priority(102).unwrap();
-    observation("priority.realtime.after_decay", scheduler.thread(102).unwrap().priority);
+    observation(
+        "priority.realtime.after_decay",
+        scheduler.thread(102).unwrap().priority,
+    );
     let negative = GuestThread::new(103, 0x60000, 0x1000, 0x1000, 0, -5, 1).unwrap();
     observation("priority.negative_base", negative.base_priority);
 
@@ -46,27 +55,52 @@ fn main() {
     let event = objects.create_event(false, true, None).unwrap();
     observation(
         "dispatcher.auto_event.first",
-        matches!(objects.wait_one(event, 999, Some(Duration::ZERO)).unwrap(), WaitResult::Signaled(0)) as u8,
+        matches!(
+            objects.wait_one(event, 999, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Signaled(0)
+        ) as u8,
     );
     observation(
         "dispatcher.auto_event.second",
-        matches!(objects.wait_one(event, 999, Some(Duration::ZERO)).unwrap(), WaitResult::Timeout) as u8,
+        matches!(
+            objects.wait_one(event, 999, Some(Duration::ZERO)).unwrap(),
+            WaitResult::Timeout
+        ) as u8,
     );
 
     let timer = objects.create_timer(false, None).unwrap();
-    objects.arm_timer(timer, Duration::from_secs(30), None).unwrap();
+    objects
+        .arm_timer(timer, Duration::from_secs(30), None)
+        .unwrap();
     observation("timer.armed", objects.timer_armed(timer).unwrap() as u8);
     observation("timer.cancel", objects.cancel_timer(timer).unwrap() as u8);
-    observation("timer.disarmed", (!objects.timer_armed(timer).unwrap()) as u8);
+    observation(
+        "timer.disarmed",
+        (!objects.timer_armed(timer).unwrap()) as u8,
+    );
 
     let dpc = |address, importance| KernelDpc {
-        dpc_address: address, target_cpu: 1, importance,
-        routine: 0x1000, context: 0, argument1: 0, argument2: 0,
+        dpc_address: address,
+        target_cpu: 1,
+        importance,
+        routine: 0x1000,
+        context: 0,
+        argument1: 0,
+        argument2: 0,
     };
     scheduler.insert_dpc(dpc(0x100, 0)).unwrap();
     scheduler.insert_dpc(dpc(0x200, 2)).unwrap();
     scheduler.insert_dpc(dpc(0x300, 2)).unwrap();
-    observation("dpc.first", scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address);
-    observation("dpc.second", scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address);
-    observation("dpc.third", scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address);
+    observation(
+        "dpc.first",
+        scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address,
+    );
+    observation(
+        "dpc.second",
+        scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address,
+    );
+    observation(
+        "dpc.third",
+        scheduler.dequeue_dpc(1).unwrap().unwrap().dpc_address,
+    );
 }
