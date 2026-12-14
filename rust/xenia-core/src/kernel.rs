@@ -4357,6 +4357,7 @@ impl KernelRuntime {
         let guest_objects = self.guest_objects.clone();
         let objects = self.objects.clone();
         let callback_frames = self.callback_frames.clone();
+        let pending_terminations = self.pending_terminations.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let kpcr_by_thread = self.kpcr_by_thread.clone();
         let terminate_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
@@ -4374,6 +4375,73 @@ impl KernelRuntime {
                 })
                 .map(|(handle, binding)| (*handle, *binding))
                 .ok_or(STATUS_INVALID_PARAMETER)?;
+            let queued_apcs = scheduler
+                .queued_apcs(context.thread_id)
+                .map_err(kernel_error_status)?;
+            let callback_active = callback_frames
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .get(&context.thread_id)
+                .is_some_and(|frames| !frames.is_empty());
+            let queued_rundown = queued_apcs.iter().any(|apc| apc.rundown_routine != 0);
+            let already_pending = pending_terminations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .contains_key(&context.thread_id);
+            if already_pending || callback_active || queued_rundown {
+                if !already_pending {
+                    let thread_address = Some(binding.address.0);
+                    for apc in &queued_apcs {
+                        let bytes = processes
+                            .read_guest_bytes(
+                                context.process_id,
+                                GuestAddress(apc.apc_address),
+                                crate::kernel_abi::GUEST_APC_SIZE,
+                            )
+                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                        let guest_apc =
+                            GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                        if guest_apc.object_type != GuestObjectType::Apc as u16
+                            || guest_apc.enqueued == 0
+                            || guest_apc.thread != thread_address.expect("binding is present")
+                        {
+                            return Err(STATUS_INVALID_PARAMETER);
+                        }
+                    }
+                    pending_terminations
+                        .lock()
+                        .map_err(|_| STATUS_NOT_SUPPORTED)?
+                        .insert(
+                            context.thread_id,
+                            PendingThreadTermination {
+                                status,
+                                rundown_apcs: queued_apcs.into(),
+                                active_rundown: false,
+                            },
+                        );
+                }
+                if let Err(error) = scheduler.make_runnable_for_termination(context.thread_id) {
+                    pending_terminations
+                        .lock()
+                        .map_err(|_| STATUS_NOT_SUPPORTED)?
+                        .remove(&context.thread_id);
+                    return Err(kernel_error_status(error));
+                }
+                if let Err(error) = sync_guest_thread_state_for(
+                    &processes,
+                    &scheduler,
+                    &guest_objects,
+                    context.thread_id,
+                ) {
+                    pending_terminations
+                        .lock()
+                        .map_err(|_| STATUS_NOT_SUPPORTED)?
+                        .remove(&context.thread_id);
+                    return Err(kernel_error_status(error));
+                }
+                objects.notify_waiters();
+                return Ok(0);
+            }
             let kpcr_address = kpcr_by_thread
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
