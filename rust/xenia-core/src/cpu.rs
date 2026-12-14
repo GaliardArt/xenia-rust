@@ -6320,7 +6320,7 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_EXTERNAL_INTERRUPT_VECTOR);
-        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV | PPC_MSR_ME);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_ME);
     }
 
     #[test]
@@ -6339,7 +6339,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
-        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF);
         assert_eq!(cpu.state.pc, PPC_SYSTEM_RESET_VECTOR);
     }
 
@@ -6463,8 +6463,8 @@ mod tests {
     }
 
     #[test]
-    fn hypervisor_decrementer_obeys_hv_and_ee_delivery_rules() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+    fn hypervisor_decrementer_uses_hsrr_and_hrfid_return_path() {
+        let mut memory = GuestMemory::new(GuestAddress(0), 0x2000);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
         put_instruction(&mut memory, 0x1004, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
@@ -6472,17 +6472,34 @@ mod tests {
         cpu.state.msr = PPC_MSR_HV;
         cpu.advance_hypervisor_decrementer(1);
 
+        // HDEC is masked while executing in hypervisor mode with EE clear.
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.pc, 0x1004);
         cpu.state.msr |= PPC_MSR_EE;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(
-                PpcException::HypervisorDecrementer { next_pc: 0x1004 }
-            ))
+            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
+                next_pc: 0x1004,
+            }))
         ));
         cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.hsrr0, 0x1004);
+        assert_eq!(cpu.state.hsrr1, PPC_MSR_HV | PPC_MSR_EE);
+        assert_eq!(cpu.state.srr0, 0);
+        assert_eq!(cpu.state.srr1, 0);
+        assert_eq!(cpu.state.msr, PPC_MSR_SF | PPC_MSR_HV);
         assert_eq!(cpu.state.pc, PPC_HYPERVISOR_DECREMENTER_VECTOR);
+
+        // The hypervisor acknowledges HDEC, then returns with HRFID.
+        cpu.set_hypervisor_decrementer(0x1000);
+        put_instruction(
+            &mut memory,
+            PPC_HYPERVISOR_DECREMENTER_VECTOR,
+            (19 << 26) | (274 << 1),
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
+        assert_eq!(cpu.state.msr, PPC_MSR_HV | PPC_MSR_EE);
     }
 
     #[test]
