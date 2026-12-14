@@ -16865,12 +16865,12 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
 
         let mut load_thread = GuestThread::new(0xA20, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
-        load_thread.context.gpr[4] = 0xDEAD_BEEF;
+        load_thread.context.gpr[4] = 0xDEAD_BEE0;
         kernel.create_thread(process, load_thread).unwrap();
         kernel.scheduler.make_ready(0xA20).unwrap();
 
         let mut store_thread = GuestThread::new(0xA21, 0x35000, 0x4000, 0x1100, 0, 8, 2).unwrap();
-        store_thread.context.gpr[4] = 0xCAFE_BABE;
+        store_thread.context.gpr[4] = 0xCAFE_BAB0;
         kernel.create_thread(process, store_thread).unwrap();
         kernel.scheduler.make_ready(0xA21).unwrap();
 
@@ -16880,7 +16880,7 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         assert_eq!(load_cpu.state.pc, crate::cpu::PPC_DATA_STORAGE_VECTOR);
         assert_eq!(load_cpu.state.srr0, 0x1000);
-        assert_eq!(load_cpu.state.dar, 0xDEAD_BEEF);
+        assert_eq!(load_cpu.state.dar, 0xDEAD_BEE0);
         assert_eq!(load_cpu.state.dsisr, 0);
 
         let mut store_cpu = PpcInterpreter::default();
@@ -16889,7 +16889,7 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         assert_eq!(store_cpu.state.pc, crate::cpu::PPC_DATA_STORAGE_VECTOR);
         assert_eq!(store_cpu.state.srr0, 0x1100);
-        assert_eq!(store_cpu.state.dar, 0xCAFE_BABE);
+        assert_eq!(store_cpu.state.dar, 0xCAFE_BAB0);
         assert_eq!(store_cpu.state.dsisr, crate::cpu::PPC_DSISR_STORE);
     }
 
