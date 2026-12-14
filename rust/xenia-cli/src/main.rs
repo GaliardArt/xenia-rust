@@ -210,6 +210,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if (0x100..=0x1600).contains(&interpreter.state.pc)
                     && interpreter.state.pc % 0x100 == 0
                 {
+                    println!(
+                        "probe-title: architectural exception pc=0x{:08X}, srr0=0x{:08X}, srr1=0x{:016X}, dar=0x{:08X}, dsisr=0x{:08X}, gpr3=0x{:016X}, gpr4=0x{:016X}",
+                        interpreter.state.pc,
+                        interpreter.state.srr0,
+                        interpreter.state.srr1,
+                        interpreter.state.dar,
+                        interpreter.state.dsisr,
+                        interpreter.state.gpr[3],
+                        interpreter.state.gpr[4],
+                    );
                     stop_reason = "architectural_exception";
                     break;
                 }
