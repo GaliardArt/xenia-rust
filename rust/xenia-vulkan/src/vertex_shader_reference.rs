@@ -232,19 +232,23 @@ mod tests {
         }
     }
 
-    fn plan() -> DrawResourcePlan {
+    fn plan_for_microcode(code: &[u32]) -> DrawResourcePlan {
         let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let reg = 0x4800 + 4 * 2;
         gpu_registers[reg] = 0x1003;
         gpu_registers[reg + 1] = (8 << 2) | 2;
         prepare_draw_resources(
             &draw(),
-            &vertex_code(),
+            code,
             &pixel_code(),
             &[1, 0],
             &gpu_registers,
         )
         .unwrap()
+    }
+
+    fn plan() -> DrawResourcePlan {
+        plan_for_microcode(&vertex_code())
     }
 
     #[test]
@@ -409,7 +413,7 @@ mod tests {
         code[4] |= 1 << 31;
         let mut callback = |_address: u32| None;
         assert_eq!(
-            evaluate_vertex_shader_reference(&code, &plan(), &mut callback),
+            evaluate_vertex_shader_reference(&code, &plan_for_microcode(&code), &mut callback),
             Err(VertexReferenceError::PredicateUninitialized)
         );
     }
@@ -420,7 +424,7 @@ mod tests {
         // Read the vertex index from r1.x instead of r0.x.
         code[3] |= 1 << 5;
         let mut callback = |_address: u32| None;
-        let mut resource_plan = plan();
+        let mut resource_plan = plan_for_microcode(&code);
         resource_plan.vertex_indices = vec![0];
         // r1.x defaults to zero, so fetch must attempt guest address 0x1000.
         assert_eq!(
