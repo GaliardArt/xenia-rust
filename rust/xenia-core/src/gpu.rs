@@ -74,6 +74,8 @@ pub struct GpuCommandProgress {
     pub vertex_shader_dwords: usize,
     pub pixel_shader_dwords: usize,
     pub pending_draw: Option<GpuDrawCommand>,
+    pub event_writes: u64,
+    pub last_event_initiator: Option<u8>,
 }
 
 /// Xenos VGT_DRAW_INITIATOR fields. These describe actual guest draw work,
@@ -157,6 +159,21 @@ pub fn decode_gpu_draw_packet(
         viz_query_condition,
         index_source,
     })
+}
+
+/// Xenos PM4 endianness transforms a 32-bit value before a host-endian
+/// physical store. The Rust guest memory interface stores big-endian words,
+/// so the final byte swap converts the Canary host-side store into the
+/// equivalent CPU-visible guest word.
+fn event_word_for_guest_memory(value: u32, endian: u32) -> u32 {
+    let gpu_word = match endian {
+        0 => value,
+        1 => ((value & 0x00FF_00FF) << 8) | ((value & 0xFF00_FF00) >> 8),
+        2 => value.swap_bytes(),
+        3 => value.rotate_left(16),
+        _ => unreachable!("two-bit Xenos endian mode"),
+    };
+    gpu_word.swap_bytes()
 }
 
 /// A successful submission must represent a fully completed draw, including
@@ -582,6 +599,29 @@ impl GuestGpuState {
                     // Type-3 NOP explicitly has no effects.
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x58,
+                    predicated: false,
+                } if arguments.len() == 3 && arguments[0] & 0x8000_0000 == 0 => {
+                    // Canary EVENT_WRITE_SHD writes a physical word after
+                    // earlier GPU work has completed. GPU counter writes
+                    // (initiator bit 31) remain unsupported until a faithful
+                    // counter exists. The payload address's low two bits are
+                    // Xenos endianness flags, not part of the physical offset.
+                    let physical = arguments[1] & !3;
+                    if physical > 0x1FFF_FFFF
+                        || !write_physical(
+                            physical,
+                            event_word_for_guest_memory(arguments[2], arguments[1] & 3),
+                        )
+                    {
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                        break;
+                    }
+                    engine.progress.last_event_initiator = Some((arguments[0] & 0x3F) as u8);
+                    engine.progress.event_writes += 1;
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x22 | 0x36,
                     predicated: false,
                 } => {
@@ -716,21 +756,78 @@ mod tests {
             0x1000,
             1,
         ];
+        let writes = std::cell::RefCell::new(Vec::new());
         let progress = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |address| ring.get((address / 4) as usize).copied(),
-            |_, _| true,
+            |address, value| {
+                writes.borrow_mut().push((address, value));
+                true
+            },
         );
         assert_eq!(backend.0.load(Ordering::SeqCst), 1);
-        assert_eq!(progress.read_index, 10);
-        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(progress.read_index, ring.len() as u32);
+        assert_eq!(progress.packets_executed, 4);
         assert_eq!(progress.pending_draw, None);
-        // EVENT_WRITE_SHD is still unsupported: no invented fence completion.
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.event_writes, 1);
+        assert_eq!(progress.last_event_initiator, Some(7));
+        // Endian=kNone stores little-endian host bytes, represented as a
+        // big-endian guest word by the memory callback.
+        assert_eq!(*writes.borrow(), vec![(0x1000, 0x0100_0000)]);
+    }
+
+    #[test]
+    fn pm4_event_write_shd_respects_endianness_and_memory_failures() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let ring = [0xC002_5800, 3, 0x0001_0022, 0x0102_0304];
+        let mut written = None;
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |address, value| {
+                written = Some((address, value));
+                true
+            },
+        );
+        assert_eq!(written, Some((0x0001_0020, 0x0102_0304)));
+        assert_eq!(progress.read_index, 4);
+        assert_eq!(progress.event_writes, 1);
+        assert_eq!(progress.last_event_initiator, Some(3));
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let rejected = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| false,
+        );
+        assert_eq!(rejected.read_index, 0);
+        assert_eq!(rejected.event_writes, 0);
+        assert_eq!(
+            rejected.stalled,
+            Some(GpuCommandBlocker::InvalidPhysicalAddress(0x0001_0020))
+        );
+    }
+
+    #[test]
+    fn pm4_event_counter_mode_never_writes_an_unimplemented_counter() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let ring = [0xC002_5800, 0x8000_0003, 0x0001_0022, 5];
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| panic!("unimplemented GPU counter must never produce writeback"),
+        );
+        assert_eq!(progress.read_index, 0);
+        assert_eq!(progress.event_writes, 0);
         assert_eq!(
             progress.stalled,
             Some(GpuCommandBlocker::UnsupportedPacket {
-                read_index: 10,
-                header: 0xC002_5800,
+                read_index: 0,
+                header: ring[0],
             })
         );
     }
