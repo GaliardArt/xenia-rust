@@ -802,12 +802,7 @@ impl PpcInterpreter {
         effective_address: u32,
     ) -> Result<(), PpcError> {
         if effective_address & 3 != 0 && (effective_address & 0x1F) + 4 > 32 {
-            self.check_data_alignment(
-                instruction_pc,
-                effective_address,
-                4,
-                PpcMemoryAccess::Read,
-            )?;
+            self.check_data_alignment(instruction_pc, effective_address, 4, PpcMemoryAccess::Read)?;
         }
         Ok(())
     }
@@ -2116,8 +2111,8 @@ impl PpcInterpreter {
                         // Xenon inherits the 970 reservation alignment rules:
                         // lwarx/stwcx. require word alignment; ldarx/stdcx.
                         // require doubleword alignment.
-                        let effective_address = (if ra == 0 { 0 } else { left as u32 })
-                            .wrapping_add(right as u32);
+                        let effective_address =
+                            (if ra == 0 { 0 } else { left as u32 }).wrapping_add(right as u32);
                         let (alignment, access) = match extended_opcode {
                             20 => (4, PpcMemoryAccess::Read),
                             84 => (8, PpcMemoryAccess::Read),
@@ -2548,7 +2543,11 @@ impl PpcInterpreter {
                         self.check_fp_store_alignment(
                             pc,
                             address,
-                            if matches!(extended_opcode, 663 | 695) { 4 } else { 8 },
+                            if matches!(extended_opcode, 663 | 695) {
+                                4
+                            } else {
+                                8
+                            },
                         )?;
                         if extended_opcode == 663 || extended_opcode == 695 {
                             memory
@@ -2805,22 +2804,20 @@ impl PpcInterpreter {
                             87 | 119 => {
                                 memory.read_u8(GuestAddress(address)).map_err(Into::into)? as u64
                             }
-                            279 | 311 => {
-                                memory
-                                    .read_u16_be(GuestAddress(address))
-                                    .map_err(Into::into)? as u64
-                            }
+                            279 | 311 => memory
+                                .read_u16_be(GuestAddress(address))
+                                .map_err(Into::into)?
+                                as u64,
                             343 | 375 => {
                                 (memory
                                     .read_u16_be(GuestAddress(address))
                                     .map_err(Into::into)? as i16
                                     as i64) as u64
                             }
-                            23 | 55 => {
-                                memory
-                                    .read_u32_be(GuestAddress(address))
-                                    .map_err(Into::into)? as u64
-                            }
+                            23 | 55 => memory
+                                .read_u32_be(GuestAddress(address))
+                                .map_err(Into::into)?
+                                as u64,
                             _ => unreachable!(),
                         };
                         self.state.gpr[rt_rs] = value;
@@ -2847,22 +2844,12 @@ impl PpcInterpreter {
                             215 | 247 => memory
                                 .write_u8(GuestAddress(address), self.state.gpr[rt_rs] as u8)
                                 .map_err(Into::into)?,
-                            407 | 439 => {
-                                memory
-                                    .write_u16_be(
-                                        GuestAddress(address),
-                                        self.state.gpr[rt_rs] as u16,
-                                    )
-                                    .map_err(Into::into)?
-                            }
-                            151 | 183 => {
-                                memory
-                                    .write_u32_be(
-                                        GuestAddress(address),
-                                        self.state.gpr[rt_rs] as u32,
-                                    )
-                                    .map_err(Into::into)?
-                            }
+                            407 | 439 => memory
+                                .write_u16_be(GuestAddress(address), self.state.gpr[rt_rs] as u16)
+                                .map_err(Into::into)?,
+                            151 | 183 => memory
+                                .write_u32_be(GuestAddress(address), self.state.gpr[rt_rs] as u32)
+                                .map_err(Into::into)?,
                             _ => unreachable!(),
                         }
                         if update {
@@ -5627,17 +5614,13 @@ impl PpcInterpreter {
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
                 let value = match opcode {
-                    33 => {
-                        memory
-                            .read_u32_be(GuestAddress(address))
-                            .map_err(Into::into)? as u64
-                    }
+                    33 => memory
+                        .read_u32_be(GuestAddress(address))
+                        .map_err(Into::into)? as u64,
                     35 => memory.read_u8(GuestAddress(address)).map_err(Into::into)? as u64,
-                    41 => {
-                        memory
-                            .read_u16_be(GuestAddress(address))
-                            .map_err(Into::into)? as u64
-                    }
+                    41 => memory
+                        .read_u16_be(GuestAddress(address))
+                        .map_err(Into::into)? as u64,
                     43 => {
                         (memory
                             .read_u16_be(GuestAddress(address))
@@ -5671,19 +5654,15 @@ impl PpcInterpreter {
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
                 match opcode {
-                    37 => {
-                        memory
-                            .write_u32_be(GuestAddress(address), self.state.gpr[rt_rs] as u32)
-                            .map_err(Into::into)?
-                    }
+                    37 => memory
+                        .write_u32_be(GuestAddress(address), self.state.gpr[rt_rs] as u32)
+                        .map_err(Into::into)?,
                     39 => memory
                         .write_u8(GuestAddress(address), self.state.gpr[rt_rs] as u8)
                         .map_err(Into::into)?,
-                    45 => {
-                        memory
-                            .write_u16_be(GuestAddress(address), self.state.gpr[rt_rs] as u16)
-                            .map_err(Into::into)?
-                    }
+                    45 => memory
+                        .write_u16_be(GuestAddress(address), self.state.gpr[rt_rs] as u16)
+                        .map_err(Into::into)?,
                     _ => unreachable!(),
                 }
                 self.state.gpr[ra] = address as u64;
@@ -5875,8 +5854,7 @@ mod tests {
     fn misaligned_stwcx_enters_alignment_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         // stwcx. r3,r4,r5
-        let instruction =
-            (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (150 << 1) | 1;
+        let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (150 << 1) | 1;
         put_instruction(&mut memory, 0x1000, instruction);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
@@ -5942,7 +5920,6 @@ mod tests {
         );
         assert_eq!(cpu.state.pc, 0x1008);
     }
-
 
     #[test]
     fn unaligned_lfs_only_faults_when_crossing_32_byte_boundary() {
