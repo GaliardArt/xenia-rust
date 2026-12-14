@@ -4248,18 +4248,16 @@ impl KernelRuntime {
         command_bytes[..command.len()].copy_from_slice(command.as_bytes());
         let mut image_bytes = [0_u8; EX_LOADED_IMAGE_NAME_SIZE];
         image_bytes[..image_path.len()].copy_from_slice(image_path.as_bytes());
-        let command_address = self.modules.resolve_variable_address(
-            "xboxkrnl.exe", EX_LOADED_COMMAND_LINE_ORDINAL
-        )?;
-        let image_address = self.modules.resolve_variable_address(
-            "xboxkrnl.exe", EX_LOADED_IMAGE_NAME_ORDINAL
-        )?;
-        self.processes.write_shared_kernel_bytes(
-            GuestAddress(command_address), &command_bytes
-        )?;
-        self.processes.write_shared_kernel_bytes(
-            GuestAddress(image_address), &image_bytes
-        )
+        let command_address = self
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_LOADED_COMMAND_LINE_ORDINAL)?;
+        let image_address = self
+            .modules
+            .resolve_variable_address("xboxkrnl.exe", EX_LOADED_IMAGE_NAME_ORDINAL)?;
+        self.processes
+            .write_shared_kernel_bytes(GuestAddress(command_address), &command_bytes)?;
+        self.processes
+            .write_shared_kernel_bytes(GuestAddress(image_address), &image_bytes)
     }
 
     fn refresh_ke_timestamp_bundle(&self) -> Result<(), KernelError> {
