@@ -213,6 +213,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut quanta_completed = 1_usize;
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
+            let mut seen_syscall_results = BTreeSet::new();
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
             let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
             for _ in 1..1_000_000 {
@@ -278,6 +279,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     interpreter.state.gpr[1],
                     interpreter.state.lr,
                 ));
+                let mut completed_syscall = None;
                 match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
@@ -291,6 +293,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     import.library_name, import.ordinal, import.implemented
                                 );
                             }
+                            completed_syscall =
+                                Some((import.library_name.clone(), import.ordinal));
                             if !import.implemented {
                                 println!(
                                     "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X}",
@@ -308,6 +312,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if thread_id == boot.main_thread_id && executed == 1 =>
                     {
                         quanta_completed += 1;
+                        if let Some((library, ordinal)) = completed_syscall {
+                            let value = interpreter.state.gpr[3] as u32;
+                            if seen_syscall_results.insert((library.clone(), ordinal)) {
+                                println!(
+                                    "probe-title: first syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
+                                );
+                            }
+                        }
                     }
                     Ok(_) => {
                         stop_reason = "guest_thread_not_runnable";
