@@ -4908,7 +4908,8 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("XeCryptRandom".to_owned()),
             xecrypt_random,
-        )
+        )?;
+        Ok(())
     }
 
     fn register_default_pool_shims(&self) -> Result<(), KernelError> {
