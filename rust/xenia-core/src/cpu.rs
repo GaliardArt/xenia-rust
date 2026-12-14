@@ -386,6 +386,7 @@ pub enum PpcException {
         instruction_pc: u32,
         effective_address: u32,
         access: PpcMemoryAccess,
+        instruction: u32,
     },
     Program {
         instruction_pc: u32,
@@ -445,6 +446,7 @@ pub struct PpcInterpreter {
     machine_check_pending: bool,
     external_interrupt_pending: bool,
     decrementer_interrupt_pending: bool,
+    current_instruction: u32,
     trace_pending: bool,
     performance_monitor_pending: bool,
     last_step_was_branch: bool,
@@ -525,6 +527,7 @@ impl PpcInterpreter {
             instruction_pc,
             effective_address,
             access,
+            instruction: self.current_instruction,
         };
         self.pending_exception = Some(exception);
         exception
@@ -616,13 +619,11 @@ impl PpcInterpreter {
             PpcException::Alignment {
                 instruction_pc,
                 effective_address,
-                access,
+                instruction,
+                ..
             } => {
                 self.state.dar = effective_address;
-                self.state.dsisr = match access {
-                    PpcMemoryAccess::Read => 0,
-                    PpcMemoryAccess::Write => PPC_DSISR_STORE,
-                };
+                self.state.dsisr = Self::alignment_dsisr(instruction);
                 (instruction_pc as u64, false, false, PPC_ALIGNMENT_VECTOR)
             }
             PpcException::Program {
@@ -780,6 +781,21 @@ impl PpcInterpreter {
             || (to & 0x04 != 0 && unsigned_lhs == unsigned_rhs)
             || (to & 0x02 != 0 && signed_lhs > signed_rhs)
             || (to & 0x01 != 0 && signed_lhs < signed_rhs)
+    }
+
+    fn alignment_dsisr(instruction: u32) -> u32 {
+        let opcode = instruction >> 26;
+        let addressing_syndrome = if opcode == 31 {
+            (((instruction >> 1) & 0x3) << 15)
+                | (((instruction >> 6) & 0x1) << 17)
+                | (((instruction >> 7) & 0xF) << 18)
+        } else {
+            (((instruction >> 26) & 0x1) << 17)
+                | (((instruction >> 27) & 0xF) << 18)
+        };
+        addressing_syndrome
+            | (((instruction >> 21) & 0x1F) << 22)
+            | (((instruction >> 16) & 0x1F) << 27)
     }
 
     fn check_data_alignment(
@@ -1790,6 +1806,7 @@ impl PpcInterpreter {
                 return Err(error);
             }
         };
+        self.current_instruction = instruction;
         let opcode = instruction >> 26;
         if Self::is_fpu_instruction(opcode, instruction) && self.state.msr & PPC_MSR_FP == 0 {
             let exception = PpcException::FloatingPointUnavailable { instruction_pc: pc };
