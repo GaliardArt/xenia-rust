@@ -4172,6 +4172,7 @@ impl KernelRuntime {
         };
         runtime.register_default_guest_variable_backings()?;
         runtime.register_default_event_shims()?;
+        runtime.register_default_critical_section_shims()?;
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
@@ -5078,6 +5079,36 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("NtQueryVirtualMemory".to_owned()),
             query_virtual_memory,
+        )?;
+        Ok(())
+    }
+
+    /// Initialize the 28-byte Xbox 360 RTL_CRITICAL_SECTION in guest memory.
+    /// The first 16 bytes are a dispatcher header; the lock state follows.
+    /// Only initialization is supported here: enter/leave require separate
+    /// ownership and contention handling and remain unimplemented.
+    fn register_default_critical_section_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let initialize: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+            let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if address == 0 || address & 3 != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // XRTL_CRITICAL_SECTION: 16-byte header, signed LockCount,
+            // RecursionCount and OwningThread (all big-endian).
+            let mut bytes = [0_u8; 0x1C];
+            bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(address), &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(STATUS_SUCCESS as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("RtlInitializeCriticalSection".to_owned()),
+            initialize,
         )?;
         Ok(())
     }
@@ -11756,6 +11787,65 @@ mod tests {
             GuestThreadState::Ready
         );
         assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
+    }
+
+    #[test]
+    fn rtl_initialize_critical_section_writes_guest_layout_and_rejects_bad_pointers() {
+        let kernel = KernelRuntime::new().unwrap();
+        let descriptor = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("RtlInitializeCriticalSection".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(descriptor.ordinal, 0x012E);
+        assert!(descriptor.implemented);
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(922, 8, 0x3F))
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &[0xAA; 0x100])
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA020;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA020), 0x1C)
+            .unwrap();
+        assert_eq!(&bytes[..0x10], &[0; 0x10]);
+        assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
+        assert_eq!(&bytes[0x14..], &[0; 8]);
+        assert_eq!(
+            kernel.processes.read_guest_bytes(process, GuestAddress(0xA01F), 1).unwrap(),
+            vec![0xAA]
+        );
+        assert_eq!(
+            kernel.processes.read_guest_bytes(process, GuestAddress(0xA03C), 1).unwrap(),
+            vec![0xAA]
+        );
+
+        for address in [0_u64, 0xA001, 0xA0F0, 0xB000, 0x1_0000_A020] {
+            context.gpr[3] = address;
+            kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
+            assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
+        }
     }
 
     #[test]
