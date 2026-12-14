@@ -76,10 +76,7 @@ pub fn schedule_shader_loop_clauses_with_bools(
             CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {
                 pc += 1;
             }
-            CfOpcode::Exec
-            | CfOpcode::ExecEnd
-            | CfOpcode::CondExec
-            | CfOpcode::CondExecEnd => {
+            CfOpcode::Exec | CfOpcode::ExecEnd | CfOpcode::CondExec | CfOpcode::CondExecEnd => {
                 let conditional = matches!(cf.opcode, CfOpcode::CondExec | CfOpcode::CondExecEnd);
                 let condition_met = if conditional {
                     let bit = ((cf.raw >> 34) & 0xFF) as usize;
