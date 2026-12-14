@@ -320,7 +320,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
-                quanta_completed, interpreter.state.pc, interpreter.state.gpr[1], lowest_stack_pointer, stop_reason
+                quanta_completed,
+                interpreter.state.pc,
+                interpreter.state.gpr[1],
+                lowest_stack_pointer,
+                stop_reason
             );
             println!("probe-title: diagnostic only; title boot was not demonstrated");
             Ok(())
