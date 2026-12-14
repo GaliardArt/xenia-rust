@@ -315,16 +315,14 @@ mod tests {
     }
 
     #[test]
-    fn predicated_scalar_is_skipped_without_changing_registers_or_p0() {
-        // SETP_EQ on an initialized zero r1.w sets p0=true.
+    fn mismatched_predicate_skips_scalar_without_side_effects() {
+        // SETP_EQ on an initialized zero r1.w sets p0=true and ps=0.
         let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
-        // An ADD_PREV with p0=false requirement must not run or consume ps.
-        // This is also a regression for the evaluator rejecting instructions
-        // that reach it with the raw predicated flag still set.
+        // SETP_CLR would set p0=false, ps=MAX and fill r5 if executed.
         let conditional = [
-            (5 << 8) | (15 << 20) | (1 << 26),
-            1 << 28,
-            (1 << 16) | (1 << 31),
+            (5 << 8) | (15 << 20) | (33_u32 << 26),
+            1 << 28, // require p0=false
+            0,
         ];
         let code = two_scalar_clauses(setp_eq, conditional);
         let mut resource_plan = plan();
@@ -337,13 +335,12 @@ mod tests {
     }
 
     #[test]
-    fn matching_predicated_scalar_executes_and_updates_registers() {
+    fn matching_predicate_executes_and_updates_p0_and_registers() {
         let setp_eq = [(4 << 8) | (15 << 20) | (27 << 26), 0, (1 << 16) | (1 << 31)];
-        // Since SETP_EQ sets ps=0 and p0=true, ADD_PREV=0 must execute.
         let conditional = [
-            (5 << 8) | (15 << 20) | (1 << 26),
-            (1 << 28) | (1 << 27),
-            (1 << 16) | (1 << 31),
+            (5 << 8) | (15 << 20) | (33_u32 << 26),
+            (1 << 28) | (1 << 27), // require p0=true
+            0,
         ];
         let code = two_scalar_clauses(setp_eq, conditional);
         let mut resource_plan = plan();
@@ -351,8 +348,8 @@ mod tests {
         let mut callback = |_address: u32| None;
         let output = evaluate_vertex_shader_reference(&code, &resource_plan, &mut callback)
             .unwrap();
-        assert_eq!(output[0].predicate.value, Some(true));
-        assert_eq!(output[0].registers.temporary[5], [0.0; 4]);
+        assert_eq!(output[0].predicate.value, Some(false));
+        assert_eq!(output[0].registers.temporary[5], [f32::MAX; 4]);
     }
 
     #[test]
