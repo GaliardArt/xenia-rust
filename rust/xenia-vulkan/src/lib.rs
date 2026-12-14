@@ -16,6 +16,7 @@ pub mod draw_resources;
 pub mod guest_vertex_fetch;
 pub mod shader;
 pub mod vertex_fetch;
+pub mod vertex_shader_reference;
 
 use ash::{Device, Entry, Instance, vk};
 use std::fmt;
@@ -741,8 +742,8 @@ impl GpuDrawBackend for VulkanBackend {
         registers: &[u32],
         read_physical: &mut dyn FnMut(u32) -> Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
-        use draw_guest_memory::sample_draw_vertex_resources;
         use draw_resources::{DrawPreparationError, prepare_draw_resources};
+        use vertex_shader_reference::evaluate_vertex_shader_reference;
 
         let plan =
             prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers);
@@ -759,10 +760,10 @@ impl GpuDrawBackend for VulkanBackend {
             }
             Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
         };
-        if sample_draw_vertex_resources(&plan, read_physical).is_err() {
+        if evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical).is_err() {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
-        // Samples are CPU reference attributes, not ALU outputs or a Vulkan
+        // Reference ALU results are not exports, a Vulkan pipeline or a
         // draw. Shader translation, rasterization and synchronization still
         // need implementation. Do NOT retire the PM4 command or signal a fence.
         Err(GpuDrawBackendError::UnsupportedState)
