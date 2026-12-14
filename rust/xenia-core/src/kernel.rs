@@ -4236,11 +4236,11 @@ impl KernelRuntime {
             return Err(KernelError::InvalidParameter);
         }
         let file_name = image_path
-            .rsplit(['/', '\\\\'])
+            .rsplit(['/', char::from(92)])
             .next()
             .filter(|part| !part.is_empty())
             .ok_or(KernelError::InvalidParameter)?;
-        let command = format!("\\\"{file_name}\\\"");
+        let command = format!("{}{}{}", '"', file_name, '"');
         if command.len() >= EX_LOADED_COMMAND_LINE_SIZE {
             return Err(KernelError::InvalidParameter);
         }
