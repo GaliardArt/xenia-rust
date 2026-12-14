@@ -67,8 +67,13 @@ def main():
         with log_path.open("rb") as fp:
             fp.seek(0, os.SEEK_END)
             size = fp.tell()
-            fp.seek(max(0, size - 120000))
-            log = fp.read().decode("utf-8", errors="replace")
+            fp.seek(0)
+            head = fp.read(30000)
+            fp.seek(max(len(head), size - 90000))
+            tail = fp.read()
+        log = (head + b"\\n...original log truncated...\\n" + tail).decode(
+            "utf-8", errors="replace"
+        )
         if size > 120000:
             log_path.write_text(log, encoding="utf-8")
         out["log_path"] = log_path.name
