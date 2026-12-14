@@ -5860,7 +5860,7 @@ mod tests {
     }
 
     fn vmx_enabled_cpu() -> PpcInterpreter {
-        let mut cpu = vmx_enabled_cpu();
+        let mut cpu = PpcInterpreter::default();
         cpu.state.msr |= PPC_MSR_VP;
         cpu
     }
