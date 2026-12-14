@@ -44,6 +44,40 @@ fn scalar_source(
     Ok(value)
 }
 
+/// CONST-family scalar ALU uses an encoded scalar float constant and an
+/// independently packed temporary register in the same src3 fields.
+fn evaluate_scalar_constant_family(
+    registers: &ShaderRegisterFile,
+    alu: &AluOperands,
+) -> Result<f32, ScalarAluError> {
+    let swizzle = usize::from(alu.sources[2].swizzle);
+    let constant_component = (3 + ((swizzle >> 6) & 3)) & 3;
+    let temporary_component = swizzle & 3;
+    let mut a = registers.constant[usize::from(alu.scalar_special_const_register)]
+        [constant_component];
+    let mut b = registers.temporary[usize::from(alu.scalar_special_temp_register)]
+        [temporary_component];
+    if alu.abs_constants {
+        a = a.abs();
+        b = b.abs();
+    }
+    if alu.sources[2].negate {
+        a = -a;
+        b = -b;
+    }
+    let result = match alu.scalar_opcode {
+        42 | 43 => a * b,
+        44 | 45 => a + b,
+        46 | 47 => a - b,
+        other => return Err(ScalarAluError::UnsupportedOpcode(other)),
+    };
+    Ok(if alu.scalar_clamp {
+        result.clamp(0.0, 1.0)
+    } else {
+        result
+    })
+}
+
 /// Evaluate scalar operations without side effects. The scalar result is
 /// broadcast to components selected by the caller's scalar write mask.
 pub fn evaluate_scalar_alu(
@@ -54,6 +88,9 @@ pub fn evaluate_scalar_alu(
         return Err(ScalarAluError::Predication);
     }
     // Only pure arithmetic/comparison instructions: no ps, p0, a0, kill.
+    if (42..=47).contains(&alu.scalar_opcode) {
+        return evaluate_scalar_constant_family(registers, alu);
+    }
     if !matches!(alu.scalar_opcode, 0 | 2 | 5..=22 | 25 | 40 | 48 | 49) {
         return Err(ScalarAluError::UnsupportedOpcode(alu.scalar_opcode));
     }
@@ -430,6 +467,27 @@ mod tests {
         let mut op = alu(11);
         op.scalar_clamp = true;
         assert_eq!(evaluate_scalar_alu(&state, &op), Ok(0.75));
+    }
+
+    #[test]
+    fn scalar_constant_family_uses_packed_temp_and_const_indices() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.constant[8][3] = 3.0;
+        registers.temporary[2][0] = 4.0;
+        let operation = decode_alu_operands([
+            (3 << 8) | (15 << 20) | (42 << 26),
+            0,
+            8 | (1 << 29),
+        ]);
+        assert_eq!(operation.scalar_special_const_register, 8);
+        assert_eq!(operation.scalar_special_temp_register, 2);
+        assert_eq!(evaluate_scalar_alu(&registers, &operation), Ok(12.0));
+
+        let mut plus = operation;
+        plus.scalar_opcode = 44;
+        assert_eq!(evaluate_scalar_alu(&registers, &plus), Ok(7.0));
+        plus.scalar_opcode = 46;
+        assert_eq!(evaluate_scalar_alu(&registers, &plus), Ok(-1.0));
     }
 
     #[test]
