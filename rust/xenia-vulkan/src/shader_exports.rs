@@ -167,14 +167,19 @@ mod tests {
         let mut alu = export_alu(15, false);
         alu.scalar_mask = 1;
         // The Xenos overlap bit exports constant 1, not an ALU result.
-        assert_eq!(evaluate_vector_export(&registers, &mut exports, &alu), Ok(()));
+        assert_eq!(
+            evaluate_vector_export(&registers, &mut exports, &alu),
+            Ok(())
+        );
         assert_eq!(exports.slots[2], Some([1.0, 0.0, 0.0, 0.0]));
         exports.slots[2] = None;
         alu.scalar_mask = 0b0010;
         alu.scalar_opcode = 1; // Previous scalar: explicitly unsupported.
         assert_eq!(
             evaluate_vector_export(&registers, &mut exports, &alu),
-            Err(VertexExportError::Scalar(ScalarAluError::UnsupportedOpcode(1)))
+            Err(VertexExportError::Scalar(
+                ScalarAluError::UnsupportedOpcode(1)
+            ))
         );
         assert_eq!(exports.slots[2], None);
     }
