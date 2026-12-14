@@ -31,6 +31,7 @@ pub enum ShaderLoopError {
     InvalidLoopTarget,
     MismatchedLoop,
     LoopDepthExceeded,
+    CallDepthExceeded,
     LoopAddressOutOfRange,
     ExecutionLimitExceeded,
 }
@@ -64,6 +65,7 @@ pub fn schedule_shader_loop_clauses_with_bools(
 ) -> Result<Vec<(usize, Option<i32>)>, ShaderLoopError> {
     let mut sequence = Vec::new();
     let mut frames: Vec<LoopFrame> = Vec::new();
+    let mut calls: Vec<usize> = Vec::new();
     let mut pc = 0_usize;
     let mut iterations = 0_usize;
     while pc < ir.control_flow.instructions.len() {
@@ -107,6 +109,40 @@ pub fn schedule_shader_loop_clauses_with_bools(
                     return Ok(sequence);
                 }
                 pc += 1;
+            }
+            CfOpcode::CondCall | CfOpcode::CondJump => {
+                let unconditional = (cf.raw & (1 << 13)) != 0;
+                let predicated = (cf.raw & (1 << 14)) != 0;
+                if !unconditional && predicated {
+                    // p0 is computed by executing ALU clauses, so it cannot
+                    // be pre-scheduled from a static shader inspection IR.
+                    return Err(ShaderLoopError::UnsupportedControlFlow(cf.opcode));
+                }
+                let taken = if unconditional {
+                    true
+                } else {
+                    let bit = ((cf.raw >> 34) & 0xFF) as usize;
+                    let expected = ((cf.raw >> 42) & 1) != 0;
+                    ((bool_registers[bit / 32] >> (bit % 32)) & 1 != 0) == expected
+                };
+                if taken {
+                    let target = (cf.raw & 0x1FFF) as usize;
+                    if target >= ir.control_flow.instructions.len() {
+                        return Err(ShaderLoopError::InvalidLoopTarget);
+                    }
+                    if cf.opcode == CfOpcode::CondCall {
+                        if calls.len() >= 4 {
+                            return Err(ShaderLoopError::CallDepthExceeded);
+                        }
+                        calls.push(pc + 1);
+                    }
+                    pc = target;
+                } else {
+                    pc += 1;
+                }
+            }
+            CfOpcode::Return => {
+                pc = calls.pop().unwrap_or(pc + 1);
             }
             CfOpcode::LoopStart => {
                 let id = ((cf.raw >> 16) & 0x1F) as usize;
@@ -223,6 +259,42 @@ mod tests {
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
             vec![(1, None)]
+        );
+    }
+
+    #[test]
+    fn boolean_conditional_jump_and_call_return_are_bounded() {
+        // CF0 conditional jump skips CF1 if bool 33 is true.
+        // CF1 would execute one clause, CF2 unconditionally ends.
+        let jump = (11_u64 << 44) | 2 | (33_u64 << 34) | (1_u64 << 42);
+        let exec = (1_u64 << 44) | 3 | (1 << 12);
+        let end = (2_u64 << 44) | 4 | (1 << 12);
+        let mut code = pack(jump, exec).to_vec();
+        code.extend_from_slice(&pack(end, 0));
+        code.extend_from_slice(&[0; 6]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
+        let mut bools = [0; 8];
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(0, None), (1, None)]
+        );
+        bools[1] = 1 << 1;
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(1, None)]
+        );
+
+        // CF0 calls CF2, CF2 returns to CF1; CF1 ends.
+        let call = (9_u64 << 44) | 2 | (1 << 13);
+        let end = (2_u64 << 44) | 3 | (1 << 12);
+        let ret = 10_u64 << 44;
+        let mut code = pack(call, end).to_vec();
+        code.extend_from_slice(&pack(ret, 0));
+        code.extend_from_slice(&[0; 3]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]).unwrap(),
+            vec![(0, None)]
         );
     }
 
