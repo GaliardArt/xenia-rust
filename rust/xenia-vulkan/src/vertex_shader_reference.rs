@@ -63,12 +63,13 @@ pub fn evaluate_vertex_shader_reference(
     let ir = decode_shader_inspection_ir(ShaderStage::Vertex, microcode)
         .map_err(VertexReferenceError::Decode)?;
     let scheduled =
-        schedule_shader_loop_clauses_with_bools(&ir, &plan.loop_constants, &plan.bool_constants).map_err(|error| match error {
-            ShaderLoopError::UnsupportedControlFlow(opcode) => {
-                VertexReferenceError::UnsupportedControlFlow(opcode)
-            }
-            other => VertexReferenceError::Loop(other),
-        })?;
+        schedule_shader_loop_clauses_with_bools(&ir, &plan.loop_constants, &plan.bool_constants)
+            .map_err(|error| match error {
+                ShaderLoopError::UnsupportedControlFlow(opcode) => {
+                    VertexReferenceError::UnsupportedControlFlow(opcode)
+                }
+                other => VertexReferenceError::Loop(other),
+            })?;
     let reader = PhysicalGuestReader::new(read_physical);
     let mut output = Vec::with_capacity(plan.vertex_indices.len());
     for &index in &plan.vertex_indices {
@@ -459,15 +460,13 @@ mod tests {
         shader.extend_from_slice(&[4 | (1 << 16), 0, 1 << 31]);
         shader.extend_from_slice(&[5 | (1 << 16), 0, 1 << 31]);
         let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
-        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs)
-            .unwrap();
+        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs).unwrap();
         let mut read = |_address: u32| None;
         let result = evaluate_vertex_shader_reference(&shader, &plan, &mut read).unwrap();
         assert_eq!(result[0].registers.temporary[4][0], 0.0);
         assert_eq!(result[0].registers.temporary[5][0], 1.0);
         regs[0x4901] = 1 << 5;
-        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs)
-            .unwrap();
+        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs).unwrap();
         let result = evaluate_vertex_shader_reference(&shader, &plan, &mut read).unwrap();
         assert_eq!(result[0].registers.temporary[4][0], 1.0);
         assert_eq!(result[0].registers.temporary[5][0], 1.0);
