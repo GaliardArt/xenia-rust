@@ -64,6 +64,28 @@ jobs:
           path: target/release/xenia-rust.exe
           if-no-files-found: error
 
+      - name: Probe Vulkan device availability on host runner
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            executable="target/release/xenia-rust.exe"
+          else
+            executable="target/release/xenia-rust"
+          fi
+          if "$executable" probe-vulkan > vulkan-probe.log 2>&1; then
+            echo "Vulkan loader and graphics device initialized on this runner."
+          else
+            echo "Vulkan loader or graphics device unavailable on this runner; build tests remain mandatory."
+          fi
+          cat vulkan-probe.log
+
+      - name: Upload Vulkan availability evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: xenia-vulkan-host-probe-${{ runner.os }}
+          path: vulkan-probe.log
+          if-no-files-found: error
+
       - name: Run workspace tests
         run: cargo test --workspace --all-targets
 
