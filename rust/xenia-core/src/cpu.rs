@@ -6175,15 +6175,19 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         cpu.state.msr |= PPC_MSR_EE;
+        cpu.state.pc = 0x1004;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::ExternalInterrupt { .. }))
+            Err(PpcError::PendingException(PpcException::ExternalInterrupt {
+                next_pc: 0x1004,
+            }))
         ));
         cpu.enter_pending_exception().unwrap();
         cpu.clear_external_interrupt();
         cpu.state.msr |= PPC_MSR_EE;
+        cpu.state.pc = 0x1004;
         cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.pc, 0x1004);
+        assert_eq!(cpu.state.pc, 0x1008);
     }
 
     #[test]
