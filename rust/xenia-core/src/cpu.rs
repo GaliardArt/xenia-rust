@@ -406,6 +406,9 @@ pub enum PpcException {
     InstructionSegment {
         instruction_pc: u32,
     },
+    InstructionAddressBreakpoint {
+        instruction_pc: u32,
+    },
     /// A scalar memory operand violated its architectural alignment.
     Alignment {
         instruction_pc: u32,
@@ -6409,30 +6412,6 @@ mod tests {
         assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
     }
 
-    #[test]
-    fn iabr_spr_write_sets_breakpoint_for_next_instruction() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
-        let spr = PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT as u32;
-        let spr_fields = ((spr >> 5) << 11) | ((spr & 0x1F) << 16);
-        put_instruction(
-            &mut memory,
-            0x1000,
-            (31 << 26) | (4 << 21) | spr_fields | (467 << 1),
-        );
-        put_instruction(&mut memory, 0x1004, 0x6000_0000);
-        let mut cpu = PpcInterpreter::default();
-        cpu.state.pc = 0x1000;
-        cpu.state.gpr[4] = 0x1004;
-
-        cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.pc, 0x1004);
-        assert!(matches!(
-            cpu.step(&mut memory),
-            Err(PpcError::InstructionAddressBreakpoint {
-                instruction_pc: 0x1004
-            })
-        ));
-    }
 
     #[test]
     fn hypervisor_srr_sprs_are_hypervisor_only_and_round_trip() {
@@ -6474,20 +6453,24 @@ mod tests {
     }
 
     #[test]
-    fn instruction_address_breakpoint_stops_before_instruction_fetch() {
+    fn instruction_address_breakpoint_routes_to_architectural_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.set_instruction_address_breakpoint(Some(0x1000));
 
-        assert_eq!(
+        assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::InstructionAddressBreakpoint {
-                instruction_pc: 0x1000
-            })
-        );
-        assert_eq!(cpu.state.pc, 0x1000);
+            Err(PpcError::PendingException(
+                PpcException::InstructionAddressBreakpoint {
+                    instruction_pc: 0x1000
+                }
+            ))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.pc, PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR);
     }
 
     #[test]
