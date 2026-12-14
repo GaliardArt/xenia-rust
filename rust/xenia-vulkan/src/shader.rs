@@ -178,6 +178,89 @@ pub fn decode_control_flow(
     Err(ShaderDecodeError::MissingUnconditionalEnd)
 }
 
+/// Raw decoded instruction type. This is an inspection IR, not executable
+/// shader bytecode: ALU operands, fetch resources, and predication still need
+/// full semantic decoding before SPIR-V generation can be enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClauseInstructionKind {
+    Alu,
+    VertexFetch,
+    TextureFetch,
+    OtherFetch { opcode: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClauseInstruction {
+    pub cf_index: usize,
+    /// Address in units of three 32-bit words.
+    pub address: usize,
+    pub slot: u8,
+    pub serialize: bool,
+    pub kind: ClauseInstructionKind,
+    /// Preserve all bits for future ALU / fetch operand decoding.
+    pub words: [u32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShaderInspectionIr {
+    pub stage: ShaderStage,
+    pub control_flow: ShaderControlFlow,
+    pub clauses: Vec<ClauseInstruction>,
+}
+
+/// Build a lossless, bounded inspection IR from the EXEC sequence bits.
+/// The Xenos EXEC sequence uses two bits per slot: bit 0 is the ALU/fetch
+/// selector, bit 1 is the serialize flag. Fetch opcode is 5 low bits of
+/// its first dword, as in Canary's VertexFetchInstruction layout.
+///
+/// No ALU or fetch operation is executed or translated by this function.
+pub fn decode_shader_inspection_ir(
+    stage: ShaderStage,
+    microcode: &[u32],
+) -> Result<ShaderInspectionIr, ShaderDecodeError> {
+    let control_flow = decode_control_flow(stage, microcode)?;
+    let mut clauses = Vec::new();
+    for cf in &control_flow.instructions {
+        let (Some(address), Some(count)) = (cf.clause_address(), cf.clause_count()) else {
+            continue;
+        };
+        // The bounds were already validated by decode_control_flow.
+        let sequence = ((cf.raw >> 16) & 0xFFF) as u16;
+        for slot in 0..count {
+            let sequence_pair = ((sequence >> (slot * 2)) & 0b11) as u8;
+            let instruction_offset = (address + slot) * 3;
+            let words = [
+                microcode[instruction_offset],
+                microcode[instruction_offset + 1],
+                microcode[instruction_offset + 2],
+            ];
+            let kind = if sequence_pair & 1 == 0 {
+                ClauseInstructionKind::Alu
+            } else {
+                let opcode = (words[0] & 0x1F) as u8;
+                match opcode {
+                    0 => ClauseInstructionKind::VertexFetch,
+                    1 => ClauseInstructionKind::TextureFetch,
+                    opcode => ClauseInstructionKind::OtherFetch { opcode },
+                }
+            };
+            clauses.push(ClauseInstruction {
+                cf_index: cf.index,
+                address: address + slot,
+                slot: slot as u8,
+                serialize: sequence_pair & 2 != 0,
+                kind,
+                words,
+            });
+        }
+    }
+    Ok(ShaderInspectionIr {
+        stage,
+        control_flow,
+        clauses,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +283,53 @@ mod tests {
         assert_eq!(result.instructions[0].opcode, CfOpcode::Alloc);
         assert_eq!(result.instructions[1].raw, b);
         assert_eq!(result.instructions[1].opcode, CfOpcode::ExecEnd);
+    }
+
+    #[test]
+    fn decode_exec_sequence_preserves_alu_and_fetch_words() {
+        // First CF: EXEC_END, clauses at group 1, count 3.
+        // Slot 0 = ALU, slot 1 = serialized vertex fetch,
+        // slot 2 = texture fetch.
+        let cf = (2_u64 << 44)
+            | 1
+            | (3 << 12)
+            | ((0b01_11_00_u64) << 16);
+        let mut shader = pack(cf, 0).to_vec();
+        shader.extend_from_slice(&[0xDEAD_BEE0, 0x1234_5678, 0xCAFE_BABE]);
+        shader.extend_from_slice(&[0, 0xAA, 0xBB]);
+        shader.extend_from_slice(&[1, 0xCC, 0xDD]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
+        assert_eq!(ir.clauses.len(), 3);
+        assert_eq!(ir.clauses[0].kind, ClauseInstructionKind::Alu);
+        assert_eq!(ir.clauses[0].words, [0xDEAD_BEE0, 0x1234_5678, 0xCAFE_BABE]);
+        assert_eq!(ir.clauses[1].kind, ClauseInstructionKind::VertexFetch);
+        assert!(ir.clauses[1].serialize);
+        assert_eq!(ir.clauses[2].kind, ClauseInstructionKind::TextureFetch);
+        assert!(!ir.clauses[2].serialize);
+        assert_eq!(ir.clauses[2].address, 3);
+    }
+
+    #[test]
+    fn unknown_fetch_opcode_is_preserved_not_silently_executed() {
+        let cf = (2_u64 << 44) | 1 | (1 << 12) | (1 << 16);
+        let mut shader = pack(cf, 0).to_vec();
+        shader.extend_from_slice(&[31, 0xDEAD_BEEF, 0]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Pixel, &shader).unwrap();
+        assert_eq!(
+            ir.clauses[0].kind,
+            ClauseInstructionKind::OtherFetch { opcode: 31 }
+        );
+        assert_eq!(ir.clauses[0].words[1], 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn clause_out_of_bounds_is_rejected_before_ir_access() {
+        let cf = (2_u64 << 44) | 1 | (2 << 12);
+        let shader = pack(cf, 0);
+        assert!(matches!(
+            decode_shader_inspection_ir(ShaderStage::Vertex, &shader),
+            Err(ShaderDecodeError::ClauseOutOfBounds { .. })
+        ));
     }
 
     #[test]
