@@ -5829,7 +5829,7 @@ mod tests {
         ));
         assert_eq!(cpu.state.srr0, 0x1000);
         assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0);
+        assert_eq!(cpu.state.dsisr, 0x0000_0064);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
