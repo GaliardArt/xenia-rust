@@ -319,6 +319,25 @@ pub trait GpuDrawBackend: Send + Sync {
         indices: &[u32],
         registers: &[u32],
     ) -> Result<(), GpuDrawBackendError>;
+
+    /// Provide access to physical guest words while the PM4 draw is pending.
+    /// Values match the CPU-visible big-endian word convention used by the
+    /// command processor; the backend must not retain this callback.
+    ///
+    /// Existing renderers remain compatible via the default forwarding path.
+    /// A return of Ok(()) still means rendering and all associated writes
+    /// have fully completed, not merely that resource reads succeeded.
+    fn execute_draw_with_guest_memory(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        _read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<(), GpuDrawBackendError> {
+        self.execute_draw(draw, vertex_microcode, pixel_microcode, indices, registers)
+    }
 }
 
 #[derive(Default)]
@@ -836,12 +855,13 @@ impl GuestGpuState {
                                             break;
                                         }
                                     };
-                                match renderer.execute_draw(
+                                match renderer.execute_draw_with_guest_memory(
                                     &draw,
                                     &engine.active_vertex_shader,
                                     &engine.active_pixel_shader,
                                     &indices,
                                     &register_values,
+                                    &mut read_physical,
                                 ) {
                                     Ok(()) => {
                                         // Only a completed draw is consumed.
