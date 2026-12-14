@@ -51,6 +51,17 @@ pub fn schedule_shader_loop_clauses(
     ir: &ShaderInspectionIr,
     loop_registers: &[u32; SHADER_LOOP_COUNT],
 ) -> Result<Vec<(usize, Option<i32>)>, ShaderLoopError> {
+    schedule_shader_loop_clauses_with_bools(ir, loop_registers, &[0; 8])
+}
+
+/// Expand clauses with PM4 shader boolean constants, supporting conditional
+/// EXEC / EXEC_END in addition to bounded nonpredicated loops. Predicate-based
+/// CF is intentionally not precomputed: p0 changes while ALU clauses execute.
+pub fn schedule_shader_loop_clauses_with_bools(
+    ir: &ShaderInspectionIr,
+    loop_registers: &[u32; SHADER_LOOP_COUNT],
+    bool_registers: &[u32; 8],
+) -> Result<Vec<(usize, Option<i32>)>, ShaderLoopError> {
     let mut sequence = Vec::new();
     let mut frames: Vec<LoopFrame> = Vec::new();
     let mut pc = 0_usize;
@@ -65,7 +76,22 @@ pub fn schedule_shader_loop_clauses(
             CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::MarkVsFetchDone => {
                 pc += 1;
             }
-            CfOpcode::Exec | CfOpcode::ExecEnd => {
+            CfOpcode::Exec
+            | CfOpcode::ExecEnd
+            | CfOpcode::CondExec
+            | CfOpcode::CondExecEnd => {
+                let conditional = matches!(cf.opcode, CfOpcode::CondExec | CfOpcode::CondExecEnd);
+                let condition_met = if conditional {
+                    let bit = ((cf.raw >> 34) & 0xFF) as usize;
+                    let expected = ((cf.raw >> 42) & 1) != 0;
+                    ((bool_registers[bit / 32] >> (bit % 32)) & 1 != 0) == expected
+                } else {
+                    true
+                };
+                if !condition_met {
+                    pc += 1;
+                    continue;
+                }
                 let address = frames
                     .last()
                     .map(|frame| frame.start + i32::from(frame.iteration) * frame.step);
@@ -77,7 +103,7 @@ pub fn schedule_shader_loop_clauses(
                         }
                     }
                 }
-                if cf.opcode == CfOpcode::ExecEnd {
+                if matches!(cf.opcode, CfOpcode::ExecEnd | CfOpcode::CondExecEnd) {
                     if !frames.is_empty() {
                         return Err(ShaderLoopError::MismatchedLoop);
                     }
@@ -167,6 +193,39 @@ mod tests {
                 start: 4,
                 step: -2
             }
+        );
+    }
+
+    #[test]
+    fn conditional_exec_uses_pm4_bool_bank_and_true_end_only() {
+        let first = (3_u64 << 44) | 2 | (1 << 12) | (37_u64 << 34) | (1_u64 << 42);
+        let second = (2_u64 << 44) | 3 | (1 << 12);
+        let mut shader = pack(first, second).to_vec();
+        shader.extend_from_slice(&[0, 0, 0]);
+        shader.extend_from_slice(&[0, 0, 0]);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
+        let mut bools = [0; 8];
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(1, None)]
+        );
+        bools[1] = 1 << 5;
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(0, None), (1, None)]
+        );
+
+        let early_end = (4_u64 << 44) | 2 | (1 << 12) | (37_u64 << 34) | (1_u64 << 42);
+        let shader = [pack(early_end, second).as_slice(), &[0, 0, 0], &[0, 0, 0]].concat();
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(0, None)]
+        );
+        bools[1] = 0;
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
+            vec![(1, None)]
         );
     }
 
