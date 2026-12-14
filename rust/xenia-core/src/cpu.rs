@@ -1717,8 +1717,8 @@ impl PpcInterpreter {
         }
     }
 
-    /// Executes one instruction, advances DEC, then recognizes enabled
-    /// asynchronous interrupts at the completed instruction boundary.
+    /// Executes one instruction, then recognizes pending hardware exceptions
+    /// at the appropriate instruction boundary. DEC advances from time-base ticks.
     pub fn step<M>(&mut self, memory: &mut M) -> Result<(), PpcError>
     where
         M: GuestMemoryAccess,
@@ -1958,6 +1958,13 @@ impl PpcInterpreter {
                 let extended_opcode = (instruction >> 1) & 0x3FF;
                 if extended_opcode == 18 {
                     self.last_step_was_rfid = true;
+                    if self.state.msr & PPC_MSR_PR != 0 {
+                        let exception = self.raise_program_exception(
+                            pc,
+                            PpcProgramExceptionCause::PrivilegedInstruction,
+                        );
+                        return Err(PpcError::PendingException(exception));
+                    }
                     // rfid restores the architecturally defined MSR fields
                     // from SRR1. Exception syndrome bits 43:47 are not MSR
                     // state and must not leak back into the running context.
@@ -5891,6 +5898,46 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn privileged_rfid_enters_program_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, (19 << 26) | (18 << 1));
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_PR;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::PrivilegedInstruction,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn privileged_mfspr_decrementer_enters_program_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // mfspr r3,DEC (SPR 22).
+        let instruction = (31 << 26) | (3 << 21) | (22 << 16) | (339 << 1);
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_PR;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                cause: PpcProgramExceptionCause::PrivilegedInstruction,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
     }
 
     #[test]
