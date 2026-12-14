@@ -48,6 +48,40 @@ impl GuestMemoryAccess for PhysicalGuestReader<'_> {
         Err(PhysicalReadError::ReadOnly)
     }
 
+    /// Snapshot each aligned guest word once, even for unaligned byte ranges.
+    /// Stage the entire read so a missing word never changes caller output.
+    fn read_bytes(&self, address: GuestAddress, data: &mut [u8]) -> Result<(), Self::Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        const LAST_PHYSICAL_BYTE: u64 = 0x1FFF_FFFF;
+        let start = u64::from(address.0);
+        let end = start + data.len() as u64 - 1;
+        if start > LAST_PHYSICAL_BYTE {
+            return Err(PhysicalReadError::OutOfAperture(address.0));
+        }
+        if end > LAST_PHYSICAL_BYTE {
+            return Err(PhysicalReadError::OutOfAperture(
+                u32::try_from(end).unwrap_or(u32::MAX),
+            ));
+        }
+        let mut staged = vec![0_u8; data.len()];
+        let mut aligned = start & !3;
+        while aligned <= end {
+            let word = (self.read_word.borrow_mut())(aligned as u32)
+                .ok_or(PhysicalReadError::Unmapped(aligned as u32))?;
+            let bytes = word.to_be_bytes();
+            let copy_start = start.max(aligned);
+            let copy_end = end.min(aligned + 3);
+            for offset in copy_start..=copy_end {
+                staged[(offset - start) as usize] = bytes[(offset - aligned) as usize];
+            }
+            aligned += 4;
+        }
+        data.copy_from_slice(&staged);
+        Ok(())
+    }
+
     fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
         let mut bytes = [0; 4];
         self.read_bytes(address, &mut bytes)?;
@@ -190,6 +224,62 @@ mod tests {
                 GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1000),)
             ))
         );
+    }
+
+    #[test]
+    fn byte_ranges_snapshot_each_physical_word_only_once() {
+        let mut calls = Vec::new();
+        let mut read = |addr: u32| {
+            calls.push(addr);
+            Some(match addr {
+                0x1000 => 0x1122_3344,
+                0x1004 => 0x5566_7788,
+                _ => return None,
+            })
+        };
+        let reader = PhysicalGuestReader::new(&mut read);
+        let mut data = [0; 6];
+        reader.read_bytes(GuestAddress(0x1001), &mut data).unwrap();
+        assert_eq!(data, [0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        assert_eq!(calls, [0x1000, 0x1004]);
+    }
+
+    #[test]
+    fn failed_physical_range_does_not_partially_modify_output() {
+        let mut calls = Vec::new();
+        let mut read = |addr: u32| {
+            calls.push(addr);
+            (addr == 0x1000).then_some(0x1234_5678)
+        };
+        let reader = PhysicalGuestReader::new(&mut read);
+        let mut data = [0xAA; 8];
+        assert_eq!(
+            reader.read_bytes(GuestAddress(0x1000), &mut data),
+            Err(PhysicalReadError::Unmapped(0x1004))
+        );
+        assert_eq!(data, [0xAA; 8]);
+        assert_eq!(calls, [0x1000, 0x1004]);
+    }
+
+    #[test]
+    fn physical_range_cannot_cross_aperture_or_wrap_address_space() {
+        let mut reads = 0;
+        let mut read = |_addr: u32| {
+            reads += 1;
+            Some(u32::MAX)
+        };
+        let reader = PhysicalGuestReader::new(&mut read);
+        let mut data = [0xAA; 2];
+        assert_eq!(
+            reader.read_bytes(GuestAddress(0x1FFF_FFFF), &mut data),
+            Err(PhysicalReadError::OutOfAperture(0x2000_0000))
+        );
+        assert_eq!(
+            reader.read_bytes(GuestAddress(u32::MAX), &mut data),
+            Err(PhysicalReadError::OutOfAperture(u32::MAX))
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(data, [0xAA; 2]);
     }
 
     #[test]

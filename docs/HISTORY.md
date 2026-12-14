@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Snapshot coerente de dwords físicos para fetch gráfico (mesmo commit)
+- **Pacotes/frentes:** P18/P26 / B10 — permanecem parciais.
+- **Alterações:** `PhysicalGuestReader::read_bytes` agora lê cada dword físico alinhado apenas uma vez, usa staging antes de atualizar o destino e rejeita intervalos que cruzem a janela física sem executar callbacks. Três regressões adicionadas, `GPU.md` atualizado.
+- **Validação:** compilação/testes Windows/Linux e workflows Canary exigidos neste commit; resultado ainda não presumido.
+- **Bloqueios:** sem evidência de mudança no `PM4_DRAW_INDX_2` de RPTR 769; Vulkan draw/present ainda pendentes.
+
 ### 2026-12-14 — Corrigir expectativa de lane z na regressão ALU (mesmo commit)
 - **Pacotes/frentes:** P20/P21, B10 — sem mudança de aceite.
 - **Alterações:** corrigido o valor esperado da componente `z` de ADDv: `r0.z` é zero, pois o índice guest é injetado somente em `r0.x`. Sem alteração da semântica do executor.
