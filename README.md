@@ -12,7 +12,12 @@ A branch `rust-rewrite` contém exclusivamente o workspace Rust, documentação 
 
 - `rust/xenia-core` — CPU PowerPC, memória, loader XEX, kernel e interfaces do runtime.
 - `rust/xenia-cli` — interface de linha de comando.
-- `docs/` — plano, inventários, contratos e critérios da Etapa 5.
+- `docs/TRACKER.md` — **fonte única para prioridades, checklist fixo (36 pacotes) e critérios de aceite**.
+- `docs/CPU.md` — lacunas e validações da CPU Xenon.
+- `docs/GPU.md` — implementação e bloqueios da GPU Xenos.
+- `docs/KERNEL.md` — kernel, runtime, memória, loader XEX, VFS, APU/HID e XAM.
+- `docs/README.md` — índice de documentação vigente e referências históricas.
+- `docs/` — inventários, auditorias e evidências de suporte, preservados para rastreabilidade.
 - `.github/workflows/` — validação Windows/Linux e testes Rust.
 
 ## Compilar e testar
