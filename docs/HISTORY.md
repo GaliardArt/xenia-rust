@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Ponte tipada de exports VS para stream de vértices (mesmo commit)
+- **Pacotes/frentes:** P21/P26 / B10 — ainda parciais. P24/SPIR-V continua pendente.
+- **Alterações:** criado `vertex_position_stream.rs` para extrair posição do export 62 e codificar 4 componentes little-endian em ordem de draw (inclusive índices repetidos); validação de exports ausentes/não finitos; regressões diretas e prova integrada no `vertex_shader_reference.rs`; módulo exportado no `lib.rs`; atualizado `GPU.md`.
+- **Validação:** testes e GitHub Actions para Windows/Linux deste commit a verificar após publicação. Não há dispositivo Vulkan real, SPIR-V ou frame guest produzido.
+- **Bloqueios e próximos passos:** conectar stream a buffers Vulkan e criar pipeline real em P24/P26/P28/P29. Último bloqueio real conhecido: `PM4_DRAW_INDX_2` / RPTR 769 / fence 0 / zero frames.
+
 ### 2026-12-14 — Formatar permutações endian conforme rustfmt (mesmo commit)
 - **Pacotes/frentes:** P18/P21/B10, aceitação inalterada.
 - **Alterações:** ajustado o estilo dos dois braços do `match` de byte order no `vertex_fetch.rs`, conforme relatório do `cargo fmt --check`.

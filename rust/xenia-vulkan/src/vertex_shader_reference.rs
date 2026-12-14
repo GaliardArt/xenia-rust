@@ -330,6 +330,22 @@ mod tests {
         let result = evaluate_vertex_shader_reference(&code, &plan, &mut callback).unwrap();
         assert_eq!(result[0].exports.slots[62], Some([20.0, 24.0, 28.0, 32.0]));
         assert_eq!(result[1].exports.slots[62], Some([4.0, 8.0, 12.0, 16.0]));
+        // Carry the actual guest-produced exports into the upload-ready
+        // clip-position stream, preserving the order of draw indices.
+        let stream = crate::vertex_position_stream::encode_vertex_positions(&result).unwrap();
+        assert_eq!(stream.len(), 32);
+        for (vertex, values) in [
+            [20.0_f32, 24.0, 28.0, 32.0],
+            [4.0, 8.0, 12.0, 16.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (component, expected) in values.into_iter().enumerate() {
+                let offset = vertex * 16 + component * 4;
+                assert_eq!(&stream[offset..offset + 4], &expected.to_le_bytes());
+            }
+        }
         assert_eq!(result[0].registers.temporary[3], [10.0, 12.0, 14.0, 16.0]);
     }
 
