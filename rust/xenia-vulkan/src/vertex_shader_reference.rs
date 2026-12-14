@@ -13,6 +13,7 @@ use crate::shader::{
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
     evaluate_vector_alu_in_registers,
 };
+use crate::scalar_alu::{ScalarAluError, evaluate_scalar_alu_in_registers};
 use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +33,7 @@ pub enum VertexReferenceError {
     MissingBoundFetch(usize),
     Fetch(GuestVertexFetchError<PhysicalReadError>),
     Alu(RegisterAluError),
+    Scalar(ScalarAluError),
     Export(VertexExportError),
 }
 
@@ -70,6 +72,9 @@ pub fn evaluate_vertex_shader_reference(
                     if alu.export {
                         evaluate_vector_export(&registers, &mut exports, &alu)
                             .map_err(VertexReferenceError::Export)?;
+                    } else if alu.vector_mask == 0 && alu.scalar_mask != 0 {
+                        evaluate_scalar_alu_in_registers(&mut registers, &alu)
+                            .map_err(VertexReferenceError::Scalar)?;
                     } else {
                         evaluate_vector_alu_in_registers(&mut registers, &alu)
                             .map_err(VertexReferenceError::Alu)?;
