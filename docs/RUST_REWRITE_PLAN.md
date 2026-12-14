@@ -88,32 +88,55 @@ The current loader extension is being revalidated after its final allocation gua
 
 See [CPU Interpreter Coverage Audit](CPU_INTERPRETER_COVERAGE.md) for the inspected opcode-family inventory, correctness risks, source map, and completion gates.
 
-### M4 — Kernel and runtime
+### M4 — Etapa 5: kernel, runtime e GPU Xenos completa
 
-**Mandatory closeout gate:** all seven criteria in [Etapa 5 — critérios obrigatórios de saída](ETAPA_5_EXIT_CRITERIA.md) are required. This includes CPU-loop/quantum/trap integration, hardware exception routing, XEX process/module loading with import patching, APC rundown, kernel timing fidelity, differential validation against Canary, and integrated tests/title boot validation. No partial item may be waived.
-- [x] Model threads, scheduling, synchronization, virtual objects, and guest API dispatch foundations.
-- [ ] Add module loading and complete required system-call behavior.
-- [x] Track API coverage and known gaps in `docs/kernel-rust-coverage.md` and `docs/kernel-export-inventory.md`.
+**Regra de escopo vigente a partir de 14/12/2026:** os sete critérios originais
+de `ETAPA_5_EXIT_CRITERIA.md` continuam obrigatórios e receberam o **objetivo 8:
+GPU Xenos completa**. As **12 frentes B01–B12** de `BOOT_GERAL_BLOQUEIOS.md`
+também são obrigatórias. A Etapa 5 não encerra por CI verde, por um XEX
+percorrer milhões de instruções ou por chegar ao início do desenho sem
+renderizar: o critério inclui **primeiro frame real**, menu e loop de eventos
+sem bypass em Windows e Linux.
 
-Progress: the Rust kernel now has guest-backed dispatcher objects, cooperative scheduling
-across all six Xenon hardware threads, guest PPC quanta, shared KPCR/KPRCB state,
-APC/DPC delivery (including deferred DPC execution after IRQL lowering), process-private
-virtual memory, shared classic kernel-pool allocation, ExCreateThread/ExTerminateThread,
-a deterministic six-processor quantum round and 57 bound xboxkrnl shims. Linux,
-Windows and workspace CI are used as acceptance gates. The milestone remains open
-until the CPU loop owns quantum scheduling and trap/exception routing, import
-patching and loader/process ABI integration are connected, and differential
-kernel tests plus title boot validation are available..
+- [x] Fundações: threads, scheduler, objetos guest, traps e despacho de API.
+- [ ] Completar o kernel, ABI e serviços Xbox/XAM, APIs e ciclo de vida.
+- [ ] Concluir todas as lacunas de CPU/Xenon, memória, loader XEX, VFS, tempo,
+      interrupções, APU/HID e runtime necessários aos critérios B01–B12.
+- [ ] **GPU completa neste milestone/Etapa 5:** processador de comandos PM4,
+      efeitos de registradores e DMA/aliases, coerência GPU-CPU, recursos,
+      texturas/samplers, buffers, render targets/EDRAM/depth, rasterização e draw,
+      tradução e execução de vertex/pixel shaders, fences/interrupts/swap,
+      apresentação efetiva de frames e **backend Vulkan Windows/Linux**.
+- [ ] Comparar implementação com Canary, incluindo GPU e integração end-to-end,
+      com regressões positivas/negativas e evidência de boot visual real.
 
-### M5 — Graphics, audio, and input
-- [ ] Define graphics command/state interfaces and backend boundary.
-- [ ] Implement shader translation and rendering incrementally.
-- [ ] Add testable audio and controller abstractions.
+**Evidência atual da GPU:** MMIO e ring de 32 KiB, decoder PM4, `RPTR=769`
+e **179 pacotes executados**; microcódigo de shader vertex/pixel (24/9 dwords)
+carregado. O próximo comando real bloqueado é `PM4_DRAW_INDX_2` (`0x36`).
+**Ainda não há rasterização, fence concluído nem primeiro frame.**
+Windows e Linux reproduziram o mesmo estado no
+[homebrew real #49360536554](https://github.com/GaliardArt/xenia-rust/actions/runs/49360536554)
+(commit `7f933802`).
+
+### M5 — Trabalhos posteriores à Etapa 5 (sem transferir a GPU)
+
+- [ ] Integração e estabilização das APIs do core para consumidores externos,
+      preservando dashboard, HUD e content manager como projetos separados.
+- [ ] Melhorias avançadas de compatibilidade e da experiência dos subsistemas
+      depois do boot funcional obrigatório da Etapa 5.
+- [ ] Definir o escopo definitivo da Etapa 6 no roadmap de sete etapas,
+      **sem reintroduzir implementação principal da GPU como pendência**.
 
 ### M6 — Performance and compatibility
 - [ ] Add JIT only after interpreter behavior is well-tested.
 - [ ] Add profiling, cache invalidation, and repeatable benchmarks.
 - [ ] Build a game-by-game compatibility matrix.
+
+> **Precedência de planejamento:** as seções históricas abaixo documentam
+> o começo do rewrite e podem ter estado técnico desatualizado. Para o
+> estado de aceite atual, usar `docs/BOOT_GERAL_BLOQUEIOS.md` e
+> `docs/ETAPA_5_EXIT_CRITERIA.md`; GPU completa pertence integralmente
+> à Etapa 5 e não à Etapa 6.
 
 ## Current implementation status
 
