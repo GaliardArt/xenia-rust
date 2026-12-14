@@ -4339,6 +4339,7 @@ impl KernelRuntime {
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
         runtime.register_default_file_shims()?;
+        runtime.register_default_xam_shims()?;
         Ok(runtime)
     }
 
@@ -4941,6 +4942,41 @@ impl KernelRuntime {
     /// resolved in-memory; no host path or writable directory is implicitly
     /// exposed. The current syscall window supplies eight GPR parameters,
     /// so extended NT file options still require typed stack-argument support.
+    /// Guest XAM bootstrap services. The default virtual console runs in UTC
+    /// until a title-specific timezone configuration service is connected.
+    /// This API writes the full 172-byte Xbox TIME_ZONE_INFORMATION layout
+    /// with big-endian UTF-16 names and no daylight transition rules.
+    fn register_default_xam_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let timezone: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = guest_ppc_pointer(
+                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?,
+            )?;
+            if pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let mut info = [0_u8; 172];
+            for (offset, name) in [(4_usize, "UTC"), (88_usize, "UTC")] {
+                for (index, character) in name.encode_utf16().enumerate() {
+                    let at = offset + index * 2;
+                    info[at..at + 2].copy_from_slice(&character.to_be_bytes());
+                }
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(pointer), &info)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            // TIME_ZONE_ID_UNKNOWN: no daylight changes; bias is zero.
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("GetTimeZoneInformation".to_owned()),
+            timezone,
+        )?;
+        Ok(())
+    }
+
     fn register_default_file_shims(&self) -> Result<(), KernelError> {
         let processes = self.processes.clone();
         let vfs = self.vfs.clone();
