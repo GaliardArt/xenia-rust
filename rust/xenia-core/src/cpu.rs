@@ -864,8 +864,16 @@ impl PpcInterpreter {
     /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
     /// processor time; instruction count is deliberately not used as a clock.
     pub fn advance_decrementer(&mut self, ticks: u32) {
-        self.decrementer = self.decrementer.wrapping_sub(ticks);
-        self.decrementer_interrupt_pending = self.decrementer & 0x8000_0000 != 0;
+        let previous = self.decrementer;
+        self.decrementer = previous.wrapping_sub(ticks);
+        if previous & 0x8000_0000 == 0 && self.decrementer & 0x8000_0000 != 0 {
+            self.decrementer_interrupt_pending = true;
+        }
+    }
+
+    pub fn set_decrementer(&mut self, value: u32) {
+        self.decrementer = value;
+        self.decrementer_interrupt_pending = value & 0x8000_0000 != 0;
     }
 
     /// Requests the DEC exception independently of the current MSR[EE] state.
@@ -2365,9 +2373,7 @@ impl PpcInterpreter {
                             (339, 27) => self.state.gpr[rt_rs] = self.state.srr1,
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
                             (467, 22) => {
-                                self.decrementer = self.state.gpr[rt_rs] as u32;
-                                self.decrementer_interrupt_pending =
-                                    self.decrementer & 0x8000_0000 != 0;
+                                self.set_decrementer(self.state.gpr[rt_rs] as u32);
                             }
                             (467, 310) => {
                                 self.set_hypervisor_decrementer(self.state.gpr[rt_rs] as u32);
@@ -6708,8 +6714,8 @@ mod tests {
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_DECREMENTER_VECTOR);
         assert!(cpu.decrementer_interrupt_pending);
-        cpu.advance_decrementer(0x8000_0000);
-        assert_eq!(cpu.decrementer, 0x7FFF_FFFF);
+        cpu.set_decrementer(1);
+        assert_eq!(cpu.decrementer, 1);
         assert!(!cpu.decrementer_interrupt_pending);
     }
 
