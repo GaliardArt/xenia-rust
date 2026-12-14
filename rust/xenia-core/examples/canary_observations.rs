@@ -112,7 +112,10 @@ fn main() {
     ppc.gpr[3] = 1;
     kernel.dispatch_ppc_syscall_for_thread(&mut ppc, thread_id, lookup("KfRaiseIrql"));
     observation("syscalls.inverted_raise.previous", ppc.gpr[3]);
-    observation("syscalls.inverted_raise.current", kernel.current_irql(thread_id));
+    observation(
+        "syscalls.inverted_raise.current",
+        kernel.current_irql(thread_id),
+    );
     ppc.gpr[3] = 0;
     kernel.dispatch_ppc_syscall_for_thread(&mut ppc, thread_id, lookup("KfLowerIrql"));
     observation("syscalls.lower.current", kernel.current_irql(thread_id));
