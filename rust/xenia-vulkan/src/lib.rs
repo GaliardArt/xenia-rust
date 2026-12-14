@@ -425,7 +425,10 @@ impl VulkanBackend {
                 .image(target.image)
                 .subresource_range(range)
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                );
             // SAFETY: the barrier orders the transfer write before subsequent
             // color attachment access on the same graphics queue.
             unsafe {
