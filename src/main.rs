@@ -31,10 +31,12 @@ fn run() -> Result<(), slint::PlatformError> {
         }
     };
     let gilrs = Rc::new(RefCell::new(gilrs));
-    let connected =
-        Rc::new(RefCell::new(gilrs.borrow().as_ref().is_some_and(|g| {
-            g.gamepads().any(|(_, pad)| pad.is_connected())
-        })));
+    let connected = Rc::new(RefCell::new(
+        gilrs
+            .borrow()
+            .as_ref()
+            .is_some_and(|gamepads| gamepads.gamepads().any(|(_, pad)| pad.is_connected())),
+    ));
 
     window.set_input_status(if *connected.borrow() {
         "CONTROLLER CONNECTED".into()
@@ -42,41 +44,20 @@ fn run() -> Result<(), slint::PlatformError> {
         "KEYBOARD / MOUSE".into()
     });
 
-    let command_window = window.as_weak();
-    window.window().on_key_pressed(move |event| {
-        let command = match event.text.as_str() {
-            "Left" => Some(InputCommand::Left),
-            "Right" => Some(InputCommand::Right),
-            "Up" => Some(InputCommand::Up),
-            "Down" => Some(InputCommand::Down),
-            "Return" | "Enter" | " " => Some(InputCommand::Confirm),
-            "Escape" | "Backspace" => Some(InputCommand::Back),
-            "d" | "D" => Some(InputCommand::Details),
-            "f" | "F" => Some(InputCommand::Search),
-            _ => None,
-        };
-        if let (Some(command), Some(window)) = (command, command_window.upgrade()) {
-            dispatch_command(&window, command);
-            slint::platform::KeyEventResult::EventAccepted
-        } else {
-            slint::platform::KeyEventResult::EventIgnored
-        }
-    });
-
     let poll_gilrs = gilrs.clone();
     let poll_connected = connected.clone();
     let poll_window = window.as_weak();
-    let _gamepad_timer = Timer::default();
-    _gamepad_timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
-        let Some(mut gilrs) = poll_gilrs.borrow_mut().take() else {
+    let gamepad_timer = Timer::default();
+    gamepad_timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
+        let Some(mut gamepads) = poll_gilrs.borrow_mut().take() else {
             return;
         };
-        while let Some(event) = gilrs.next_event() {
+        while let Some(event) = gamepads.next_event() {
             match event.event {
                 EventType::Connected => *poll_connected.borrow_mut() = true,
                 EventType::Disconnected => {
                     *poll_connected.borrow_mut() =
-                        gilrs.gamepads().any(|(_, pad)| pad.is_connected());
+                        gamepads.gamepads().any(|(_, pad)| pad.is_connected());
                 }
                 _ => {
                     if let Some(command) = command_from_gamepad_event(&event.event) {
@@ -95,7 +76,7 @@ fn run() -> Result<(), slint::PlatformError> {
             };
             window.set_input_status(status.into());
         }
-        *poll_gilrs.borrow_mut() = Some(gilrs);
+        *poll_gilrs.borrow_mut() = Some(gamepads);
     });
 
     log::info!("Dashboard window initialized");
@@ -112,8 +93,7 @@ fn dispatch_command(window: &MainWindow, command: InputCommand) {
         InputCommand::Right => window.set_active_section((section + 1) % 6),
         InputCommand::Up => {
             window.set_selected_tile(match tile {
-                0 => 0,
-                1 | 2 => 0,
+                0 | 1 | 2 => 0,
                 3 | 4 => 1,
                 _ => 0,
             });
