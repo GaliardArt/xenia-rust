@@ -744,16 +744,14 @@ impl GpuDrawBackend for VulkanBackend {
         use draw_guest_memory::sample_draw_vertex_resources;
         use draw_resources::{DrawPreparationError, prepare_draw_resources};
 
-        let plan = prepare_draw_resources(
-            draw,
-            vertex_microcode,
-            pixel_microcode,
-            indices,
-            registers,
-        );
+        let plan =
+            prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers);
         let plan = match plan {
             Ok(plan) => plan,
-            Err(DrawPreparationError::MissingVertexShader | DrawPreparationError::MissingPixelShader) => {
+            Err(
+                DrawPreparationError::MissingVertexShader
+                | DrawPreparationError::MissingPixelShader,
+            ) => {
                 return Err(GpuDrawBackendError::MissingShader);
             }
             Err(DrawPreparationError::FetchConstant(_)) => {
