@@ -72,10 +72,12 @@ pub fn evaluate_vertex_shader_reference(
     let reader = PhysicalGuestReader::new(read_physical);
     let mut output = Vec::with_capacity(plan.vertex_indices.len());
     for &index in &plan.vertex_indices {
-        let mut registers = ShaderRegisterFile::default();
-        registers.constant = std::array::from_fn(|i| {
-            std::array::from_fn(|component| f32::from_bits(plan.vertex_constant_bits[i][component]))
-        });
+        let mut registers = ShaderRegisterFile {
+            constant: std::array::from_fn(|i| {
+                std::array::from_fn(|component| f32::from_bits(plan.vertex_constant_bits[i][component]))
+            }),
+            ..Default::default()
+        };
         let mut exports = VertexExportFile::default();
         let mut alu_state = ShaderAluState::default();
         registers.temporary[0][0] = index as f32;
