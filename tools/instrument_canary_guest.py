@@ -28,9 +28,35 @@ def instrument(root: Path) -> None:
     source = source.replace(ANCHOR, ANCHOR + "\n" + PROBE, 1)
     path.write_text(source, encoding="utf-8")
 
+    # The upstream "null" GPU still initializes Vulkan to support its GUI.
+    # That fails in Linux CI without a compatible Vulkan driver, even when
+    # --gpu=null is correctly recognized. Suppress it ONLY in this throwaway
+    # diagnostic build, and only when the explicit trace env var is set.
+    null_path = root / "src/xenia/gpu/null/null_graphics_system.cc"
+    null_source = null_path.read_text(encoding="utf-8")
+    vulkan_call = (
+        "  provider_ = xe::ui::vulkan::VulkanProvider::Create("
+        "false, with_presentation);"
+    )
+    if null_source.count(vulkan_call) != 1:
+        raise ValueError("Canary null GPU Vulkan creation site changed")
+    null_source = null_source.replace(
+        vulkan_call,
+        '  if (std::getenv("XENIA_DIFFERENTIAL_TRACE") == nullptr) {\\n'
+        + vulkan_call + '\\n  } else {\\n    provider_ = nullptr;\\n  }'.replace('\\n', '\n'),
+        1,
+    )
+    if "#include <cstdlib>" not in null_source:
+        null_source = null_source.replace(
+            '#include "xenia/gpu/null/null_graphics_system.h"',
+            '#include "xenia/gpu/null/null_graphics_system.h"\\n\\n#include <cstdlib>'.replace('\\n', '\n'),
+            1,
+        )
+    null_path.write_text(null_source, encoding="utf-8")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkout", type=Path, required=True)
     args = parser.parse_args()
     instrument(args.checkout)
-    print("Instrumented disposable Canary guest-function return checkpoint")
+    print("Instrumented disposable Canary guest-return checkpoint and null GPU diagnostic override")
