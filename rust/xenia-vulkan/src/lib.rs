@@ -216,19 +216,32 @@ impl VulkanBackend {
     /// Allocates an offscreen RGBA8 color attachment in actual Vulkan device
     /// memory. This does NOT submit a guest draw or signal any guest fence.
     /// The target is owned by this backend and replaced transactionally.
-    pub fn create_offscreen_target(&mut self, width: u32, height: u32) -> Result<(), VulkanInitError> {
+    pub fn create_offscreen_target(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), VulkanInitError> {
         if width == 0 || height == 0 {
             return Err(VulkanInitError::InvalidImageExtent);
         }
         let device = self.device.as_ref().expect("Vulkan device initialized");
-        let properties = unsafe { self.instance.get_physical_device_properties(self.physical_device) };
-        if width > properties.limits.max_image_dimension2_d || height > properties.limits.max_image_dimension2_d {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+        };
+        if width > properties.limits.max_image_dimension2_d
+            || height > properties.limits.max_image_dimension2_d
+        {
             return Err(VulkanInitError::InvalidImageExtent);
         }
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D { width, height, depth: 1 })
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
             .mip_levels(1)
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -241,9 +254,14 @@ impl VulkanBackend {
             .map_err(VulkanInitError::ImageCreation)?;
         // SAFETY: image is owned by the same live device.
         let requirements = unsafe { device.get_image_memory_requirements(image) };
-        let memory_properties = unsafe { self.instance.get_physical_device_memory_properties(self.physical_device) };
+        let memory_properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
+        };
         let Some(memory_type_index) = select_memory_type(
-            &memory_properties, requirements.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            &memory_properties,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         ) else {
             unsafe { device.destroy_image(image, None) };
             return Err(VulkanInitError::NoCompatibleImageMemory);
@@ -261,7 +279,10 @@ impl VulkanBackend {
         };
         // SAFETY: allocation meets the queried image size, alignment and type.
         if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            unsafe { device.destroy_image(image, None); device.free_memory(memory, None); }
+            unsafe {
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
             return Err(VulkanInitError::ImageMemoryBinding(error));
         }
         let subresource_range = vk::ImageSubresourceRange::default()
@@ -277,26 +298,45 @@ impl VulkanBackend {
         let view = match unsafe { device.create_image_view(&view_info, None) } {
             Ok(view) => view,
             Err(error) => {
-                unsafe { device.destroy_image(image, None); device.free_memory(memory, None); }
+                unsafe {
+                    device.destroy_image(image, None);
+                    device.free_memory(memory, None);
+                }
                 return Err(VulkanInitError::ImageViewCreation(error));
             }
         };
         // No commands have been recorded against the previous attachment yet;
         // wait for idle nevertheless so future consumers cannot race replacement.
         unsafe { device.device_wait_idle() }.map_err(|error| {
-            unsafe { device.destroy_image_view(view, None); device.destroy_image(image, None); device.free_memory(memory, None); }
+            unsafe {
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+            }
             VulkanInitError::ImageMemoryBinding(error)
         })?;
         if let Some(previous) = self.offscreen_target.take() {
-            unsafe { device.destroy_image_view(previous.view, None); device.destroy_image(previous.image, None); device.free_memory(previous.memory, None); }
+            unsafe {
+                device.destroy_image_view(previous.view, None);
+                device.destroy_image(previous.image, None);
+                device.free_memory(previous.memory, None);
+            }
         }
-        self.offscreen_target = Some(OffscreenTarget { image, memory, view, width, height });
+        self.offscreen_target = Some(OffscreenTarget {
+            image,
+            memory,
+            view,
+            width,
+            height,
+        });
         Ok(())
     }
 
     /// Resource allocation is not guest rasterization or presentation.
     pub fn offscreen_target_extent(&self) -> Option<(u32, u32)> {
-        self.offscreen_target.as_ref().map(|target| (target.width, target.height))
+        self.offscreen_target
+            .as_ref()
+            .map(|target| (target.width, target.height))
     }
 
     pub fn device_info(&self) -> &VulkanDeviceInfo {
@@ -370,14 +410,30 @@ mod tests {
 
     #[test]
     fn image_memory_type_selection_honors_allowed_bits_and_flags() {
-        let mut properties = vk::PhysicalDeviceMemoryProperties { memory_type_count: 3, ..Default::default() };
+        let mut properties = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: 3,
+            ..Default::default()
+        };
         properties.memory_types[0].property_flags = vk::MemoryPropertyFlags::HOST_VISIBLE;
         properties.memory_types[1].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        properties.memory_types[2].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
-        assert_eq!(select_memory_type(&properties, 0b110, vk::MemoryPropertyFlags::DEVICE_LOCAL), Some(1));
-        assert_eq!(select_memory_type(&properties, 0b100, vk::MemoryPropertyFlags::DEVICE_LOCAL), Some(2));
-        assert_eq!(select_memory_type(&properties, 0b001, vk::MemoryPropertyFlags::DEVICE_LOCAL), None);
-        assert_eq!(select_memory_type(&properties, 0, vk::MemoryPropertyFlags::empty()), None);
+        properties.memory_types[2].property_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        assert_eq!(
+            select_memory_type(&properties, 0b110, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            Some(1)
+        );
+        assert_eq!(
+            select_memory_type(&properties, 0b100, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            Some(2)
+        );
+        assert_eq!(
+            select_memory_type(&properties, 0b001, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            None
+        );
+        assert_eq!(
+            select_memory_type(&properties, 0, vk::MemoryPropertyFlags::empty()),
+            None
+        );
     }
 
     #[test]
