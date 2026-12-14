@@ -6480,7 +6480,7 @@ mod tests {
         put_instruction(&mut memory, 0x1004, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
-        cpu.state.msr |= PPC_MSR_EE;
+        cpu.state.msr |= PPC_MSR_EE | PPC_MSR_ME;
         cpu.request_external_interrupt();
 
         assert!(matches!(
