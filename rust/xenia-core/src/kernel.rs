@@ -9079,20 +9079,14 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
-    pub fn request_thermal_interrupt(
-        &mut self,
-        hardware_thread: u8,
-    ) -> Result<(), KernelError> {
+    pub fn request_thermal_interrupt(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
         self.interpreter_mut(hardware_thread)
             .ok_or(KernelError::InvalidParameter)?
             .request_thermal_interrupt();
         Ok(())
     }
 
-    pub fn clear_thermal_interrupt(
-        &mut self,
-        hardware_thread: u8,
-    ) -> Result<(), KernelError> {
+    pub fn clear_thermal_interrupt(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
         self.interpreter_mut(hardware_thread)
             .ok_or(KernelError::InvalidParameter)?
             .clear_thermal_interrupt();
