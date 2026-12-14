@@ -1,0 +1,92 @@
+export component DashboardTile inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <color> accent: #3b9b42;
+    in property <bool> selected: false;
+    callback activated();
+
+    background: selected ? #263b2b : #202833;
+    border-width: selected ? 3px : 1px;
+    border-color: selected ? #8edb72 : #394554;
+    border-radius: 2px;
+    clip: true;
+
+    animate background { duration: 160ms; }
+    animate border-color { duration: 160ms; }
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 8px;
+
+        Rectangle {
+            height: 4px;
+            width: 42px;
+            background: root.accent;
+        }
+
+        Text {
+            text: root.title;
+            color: #f4f6f8;
+            font-size: 21px;
+            font-weight: 700;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+
+        Text {
+            text: root.subtitle;
+            color: #b3becb;
+            font-size: 13px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+
+        Rectangle { height: 1px; background: #ffffff18; }
+        Text {
+            text: root.selected ? "A  SELECT" : " ";
+            color: #a7d98b;
+            font-size: 11px;
+            font-weight: 700;
+        }
+    }
+
+    TouchArea {
+        clicked => { root.activated(); }
+    }
+}
+
+export component DashboardTab inherits Rectangle {
+    in property <string> title;
+    in property <bool> active: false;
+    callback activated();
+
+    background: active ? #293b2c : #18202a;
+    border-width: 0px;
+    clip: true;
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 5px;
+
+        Text {
+            text: root.title;
+            color: root.active ? #ffffff : #aeb8c5;
+            font-size: 15px;
+            font-weight: root.active ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            height: 3px;
+            background: root.active ? #8edb72 : transparent;
+        }
+    }
+
+    TouchArea {
+        clicked => { root.activated(); }
+    }
+}

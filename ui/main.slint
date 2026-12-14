@@ -1,58 +1,123 @@
+import { DashboardTab, DashboardTile } from "components.slint";
+import { DashboardTheme } from "theme.slint";
+
 export component MainWindow inherits Window {
     title: "Xenia Dashboard";
+    min-width: 960px;
+    min-height: 600px;
     width: 1280px;
     height: 720px;
-    background: #10141c;
+    background: DashboardTheme.background;
+    in-out property <int> active-section: 0;
+    in-out property <int> selected-tile: 0;
 
-    Text {
-        x: 72px;
-        y: 64px;
-        text: "XENIA";
-        color: #f2f4f8;
-        font-size: 42px;
-        font-weight: 700;
-    }
-
-    Text {
-        x: 74px;
-        y: 124px;
-        text: "DASHBOARD";
-        color: #8d98aa;
-        font-size: 16px;
-        letter-spacing: 3px;
-    }
-
-    Rectangle {
-        x: 72px;
-        y: 190px;
-        width: 1136px;
-        height: 1px;
-        background: #303847;
-    }
-
-    Text {
-        x: 72px;
-        y: 230px;
-        text: "Application foundation";
-        color: #f2f4f8;
-        font-size: 28px;
-        font-weight: 600;
-    }
-
-    Text {
-        x: 72px;
-        y: 278px;
-        text: "Rust runtime and Slint UI initialized.";
-        color: #aab4c3;
-        font-size: 17px;
-    }
-
-    Text {
-        x: 72px;
-        y: 650px;
-        text: "STAGE 1  /  FOUNDATION";
-        color: #758196;
-        font-size: 12px;
-        letter-spacing: 2px;
+    VerticalLayout {
+        padding: 28px;
+        spacing: 18px;
+        HorizontalLayout {
+            height: 54px;
+            spacing: 16px;
+            VerticalLayout {
+                spacing: 0px;
+                alignment: center;
+                Text { text: "XBOX"; color: #f4f6f8; font-size: 13px; font-weight: 700; letter-spacing: 3px; }
+                Text { text: "XENIA"; color: DashboardTheme.accent; font-size: 25px; font-weight: 800; letter-spacing: 1px; }
+            }
+            Rectangle { width: 1px; background: DashboardTheme.divider; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text { text: "DASHBOARD"; color: DashboardTheme.text-primary; font-size: 18px; font-weight: 600; }
+                Text { text: "HOME  /  CONSOLE EXPERIENCE"; color: #8491a1; font-size: 10px; letter-spacing: 2px; }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 10px;
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 17px;
+                    background: #354252;
+                    Text { text: "X"; color: #ffffff; font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+                    Text { text: "LOCAL PROFILE"; color: #f1f3f6; font-size: 12px; font-weight: 700; }
+                    Text { text: "Offline"; color: #91a0af; font-size: 11px; }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 48px;
+            spacing: 5px;
+            DashboardTab { title: "HOME"; active: root.active-section == 0; activated => { root.active-section = 0; } }
+            DashboardTab { title: "GAMES"; active: root.active-section == 1; activated => { root.active-section = 1; } }
+            DashboardTab { title: "SOCIAL"; active: root.active-section == 2; activated => { root.active-section = 2; } }
+            DashboardTab { title: "MEDIA"; active: root.active-section == 3; activated => { root.active-section = 3; } }
+            DashboardTab { title: "APPS"; active: root.active-section == 4; activated => { root.active-section = 4; } }
+            DashboardTab { title: "SETTINGS"; active: root.active-section == 5; activated => { root.active-section = 5; } }
+            Rectangle { background: transparent; }
+        }
+        Rectangle { height: 1px; background: DashboardTheme.divider; }
+        HorizontalLayout {
+            height: 42px;
+            spacing: 12px;
+            Text {
+                text: root.active-section == 0 ? "WELCOME BACK" : root.active-section == 1 ? "YOUR GAMES" : root.active-section == 2 ? "SOCIAL" : root.active-section == 3 ? "MEDIA" : root.active-section == 4 ? "APPLICATIONS" : "SYSTEM SETTINGS";
+                color: DashboardTheme.text-primary;
+                font-size: 25px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Rectangle { width: 4px; background: DashboardTheme.accent; }
+            Text { text: "XENIA  /  XBOX 360 EXPERIENCE"; color: #8996a5; font-size: 11px; letter-spacing: 1px; vertical-alignment: center; }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            DashboardTile {
+                title: root.active-section == 1 ? "GAME LIBRARY" : "RECENTLY PLAYED";
+                subtitle: root.active-section == 1 ? "Browse your collection" : "Continue where you left off";
+                accent: DashboardTheme.accent;
+                selected: root.selected-tile == 0;
+                width: 2*1fr;
+                height: 330px;
+                activated => { root.selected-tile = 0; }
+            }
+            VerticalLayout {
+                spacing: 12px;
+                DashboardTile {
+                    title: root.active-section == 5 ? "DISPLAY" : "DISCOVER";
+                    subtitle: root.active-section == 5 ? "Interface preferences" : "Explore your library";
+                    accent: #5aa9d6;
+                    selected: root.selected-tile == 1;
+                    height: 159px;
+                    activated => { root.selected-tile = 1; }
+                }
+                DashboardTile {
+                    title: root.active-section == 5 ? "SYSTEM" : "WHAT'S NEW";
+                    subtitle: root.active-section == 5 ? "Runtime status and options" : "Updates and activity";
+                    accent: #c18ad9;
+                    selected: root.selected-tile == 2;
+                    height: 159px;
+                    activated => { root.selected-tile = 2; }
+                }
+            }
+            VerticalLayout {
+                spacing: 12px;
+                DashboardTile { title: "PROFILE"; subtitle: "Local user"; accent: #d7a65b; selected: root.selected-tile == 3; height: 159px; activated => { root.selected-tile = 3; } }
+                DashboardTile { title: "CONTENT"; subtitle: "Manager connection"; accent: #5bb9ae; selected: root.selected-tile == 4; height: 159px; activated => { root.selected-tile = 4; } }
+            }
+        }
+        Rectangle { height: 1px; background: DashboardTheme.divider; }
+        HorizontalLayout {
+            height: 28px;
+            spacing: 20px;
+            Text { text: "A  SELECT"; color: #c3ccd6; font-size: 11px; font-weight: 700; }
+            Text { text: "B  BACK"; color: #c3ccd6; font-size: 11px; font-weight: 700; }
+            Text { text: "Y  SEARCH"; color: #c3ccd6; font-size: 11px; font-weight: 700; }
+            Rectangle { background: transparent; }
+            Text { text: "PREVIEW BUILD  /  SERVICES MAY BE UNAVAILABLE"; color: #718092; font-size: 10px; letter-spacing: 1px; }
+        }
     }
 }
