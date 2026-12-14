@@ -81,6 +81,9 @@ impl From<MemoryError> for AddressSpaceError {
 #[derive(Clone, Debug)]
 struct Region {
     base: GuestAddress,
+    // All committed and uncommitted fragments of one reservation have
+    // the same allocation_base, allowing MEM_RELEASE to free them as one.
+    allocation_base: GuestAddress,
     size: usize,
     // A reservation consumes guest address space, not host physical memory.
     // Backing is installed when the complete region is committed.
@@ -226,6 +229,7 @@ impl GuestAddressSpace {
         };
         self.regions.push(Region {
             base,
+            allocation_base: base,
             size,
             memory: None,
             allocation_permissions: no_access,
@@ -271,6 +275,7 @@ impl GuestAddressSpace {
         let memory = GuestMemory::try_new(base, size)?;
         self.regions.push(Region {
             base,
+            allocation_base: base,
             size,
             memory: Some(memory),
             allocation_permissions: permissions,
@@ -280,25 +285,76 @@ impl GuestAddressSpace {
         Ok(())
     }
 
-    /// Commit a previously reserved complete region. Partial commits will
-    /// require page-granular backing metadata and are not silently accepted.
+    /// Commit a page-aligned subrange of a virtual reservation. Leave all
+    /// other addresses reserved and inaccessible, without host backing.
+    /// Backing allocation is attempted before any region metadata is changed.
     pub fn commit_reserved(
         &mut self,
         base: GuestAddress,
         size: usize,
         permissions: MemoryPermissions,
     ) -> Result<(), AddressSpaceError> {
-        let region = self
-            .regions
-            .iter_mut()
-            .find(|region| region.base == base)
-            .ok_or(AddressSpaceError::RegionNotFound)?;
-        if region.size != size || region.memory.is_some() {
-            return Err(AddressSpaceError::OverlappingRegion);
+        if size == 0 || base.0 & 0xFFF != 0 || size & 0xFFF != 0 {
+            return Err(AddressSpaceError::AddressRangeOverflow);
         }
+        let end = u64::from(base.0)
+            .checked_add(size as u64)
+            .ok_or(AddressSpaceError::AddressRangeOverflow)?;
+        let index = self
+            .regions
+            .iter()
+            .position(|region| {
+                region.contains(base) && end <= region.end() && region.memory.is_none()
+            })
+            .ok_or(AddressSpaceError::RegionNotFound)?;
         let backing = GuestMemory::try_new(base, size)?;
-        region.memory = Some(backing);
-        region.permissions = permissions;
+        let old = self.regions.remove(index);
+        let reservation_base = old.allocation_base;
+        let previous = old.permissions;
+        let old_end = old.end();
+        if base.0 > old.base.0 {
+            self.regions.push(Region {
+                base: old.base,
+                allocation_base: reservation_base,
+                size: (base.0 - old.base.0) as usize,
+                memory: None,
+                allocation_permissions: previous,
+                permissions: previous,
+            });
+        }
+        self.regions.push(Region {
+            base,
+            allocation_base: reservation_base,
+            size,
+            memory: Some(backing),
+            allocation_permissions: permissions,
+            permissions,
+        });
+        if end < old_end {
+            self.regions.push(Region {
+                base: GuestAddress(end as u32),
+                allocation_base: reservation_base,
+                size: (old_end - end) as usize,
+                memory: None,
+                allocation_permissions: previous,
+                permissions: previous,
+            });
+        }
+        self.regions.sort_by_key(Region::start);
+        Ok(())
+    }
+
+    /// Release all fragments of one reservation (even if only some pages
+    /// were committed). Non-reserved mappings also have a unique base.
+    pub fn release_reservation(&mut self, base: GuestAddress) -> Result<(), AddressSpaceError> {
+        if !self
+            .regions
+            .iter()
+            .any(|region| region.allocation_base == base && region.base == base)
+        {
+            return Err(AddressSpaceError::RegionNotFound);
+        }
+        self.regions.retain(|region| region.allocation_base != base);
         Ok(())
     }
 
@@ -616,6 +672,43 @@ mod tests {
             .write_u32_be(GuestAddress(0x50000), 0x1234_5678)
             .unwrap();
         assert_eq!(space.read_u32_be(GuestAddress(0x50000)), Ok(0x1234_5678));
+    }
+
+    #[test]
+    fn partial_commits_preserve_sparse_reservation_and_release_all_fragments() {
+        let mut space = GuestAddressSpace::new();
+        let base = GuestAddress(0x20000);
+        space.reserve(base, 0x1F00_0000).unwrap();
+        space
+            .commit_reserved(base, 0x10000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        assert_eq!(space.is_committed(base), Ok(true));
+        assert_eq!(space.is_committed(GuestAddress(0x30000)), Ok(false));
+        assert_eq!(
+            space.read_u8(GuestAddress(0x30000)),
+            Err(AddressSpaceError::PermissionDenied)
+        );
+        space
+            .write_u32_be(GuestAddress(0x20000), 0xCAFE_BABE)
+            .unwrap();
+        space
+            .commit_reserved(
+                GuestAddress(0x30000),
+                0x10000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0x20000)),
+            Ok(0xCAFE_BABE)
+        );
+        assert_eq!(space.is_committed(GuestAddress(0x30000)), Ok(true));
+        assert_eq!(space.is_committed(GuestAddress(0x40000)), Ok(false));
+        space.release_reservation(base).unwrap();
+        assert_eq!(
+            space.query_region(GuestAddress(0x30000)),
+            Err(AddressSpaceError::UnmappedAddress)
+        );
     }
 
     #[test]
