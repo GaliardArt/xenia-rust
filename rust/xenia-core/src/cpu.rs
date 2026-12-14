@@ -641,14 +641,42 @@ impl PpcInterpreter {
                     PPC_PROGRAM_EXCEPTION_VECTOR,
                 )
             }
+            PpcException::SystemReset { next_pc } => {
+                (next_pc as u64, false, false, PPC_SYSTEM_RESET_VECTOR)
+            }
+            PpcException::MachineCheck { next_pc } => {
+                (next_pc as u64, false, false, PPC_MACHINE_CHECK_VECTOR)
+            }
             PpcException::ExternalInterrupt { next_pc } => {
-                self.external_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_EXTERNAL_INTERRUPT_VECTOR)
             }
             PpcException::DecrementerInterrupt { next_pc } => {
-                self.decrementer_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
             }
+            PpcException::Trace { next_pc } => {
+                (next_pc as u64, false, false, PPC_TRACE_VECTOR)
+            }
+            PpcException::PerformanceMonitor { next_pc } => {
+                (next_pc as u64, false, false, PPC_PERFORMANCE_MONITOR_VECTOR)
+            }
+            PpcException::FloatingPointAssist { instruction_pc } => (
+                instruction_pc as u64,
+                false,
+                false,
+                PPC_FP_ASSIST_VECTOR,
+            ),
+            PpcException::AltivecUnavailable { instruction_pc } => (
+                instruction_pc as u64,
+                false,
+                false,
+                PPC_ALTIVEC_UNAVAILABLE_VECTOR,
+            ),
+            PpcException::VectorAssist { instruction_pc } => (
+                instruction_pc as u64,
+                false,
+                false,
+                PPC_VECTOR_ASSIST_VECTOR,
+            ),
             PpcException::FloatingPointUnavailable { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -682,27 +710,44 @@ impl PpcInterpreter {
             | exception_status
             | program_syndrome;
         self.state.msr = (self.state.msr & PROGRAM_ENTRY_MSR_MASK) | PROGRAM_ENTRY_MSR_BITS;
-        self.state.msr &= !PPC_MSR_EE;
+        self.state.msr &= !(PPC_MSR_EE | PPC_MSR_SE | PPC_MSR_BE);
         self.state.pc = vector;
 
         Some(exception)
     }
 
-    /// Delivers a pending maskable interrupt at an instruction boundary.
-    fn queue_enabled_interrupt(&mut self) -> Option<PpcException> {
-        if self.state.msr & PPC_MSR_EE == 0 || self.pending_exception.is_some() {
-            return None;
+    /// Selects the highest-priority pending Xenon hardware exception.
+    fn queue_enabled_interrupt(&mut self) -> Result<Option<PpcException>, PpcError> {
+        if self.pending_exception.is_some() {
+            return Ok(None);
         }
         let next_pc = self.state.pc;
-        let exception = if self.external_interrupt_pending {
+        let exception = if self.system_reset_pending {
+            self.system_reset_pending = false;
+            PpcException::SystemReset { next_pc }
+        } else if self.machine_check_pending {
+            if self.state.msr & PPC_MSR_ME == 0 {
+                return Err(PpcError::MachineCheckCheckstop);
+            }
+            self.machine_check_pending = false;
+            PpcException::MachineCheck { next_pc }
+        } else if self.external_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
+            self.external_interrupt_pending = false;
             PpcException::ExternalInterrupt { next_pc }
-        } else if self.decrementer_interrupt_pending {
+        } else if self.decrementer_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
+            self.decrementer_interrupt_pending = false;
             PpcException::DecrementerInterrupt { next_pc }
+        } else if self.trace_pending {
+            self.trace_pending = false;
+            PpcException::Trace { next_pc }
+        } else if self.performance_monitor_pending && self.state.msr & PPC_MSR_EE != 0 {
+            self.performance_monitor_pending = false;
+            PpcException::PerformanceMonitor { next_pc }
         } else {
-            return None;
+            return Ok(None);
         };
         self.pending_exception = Some(exception);
-        Some(exception)
+        Ok(Some(exception))
     }
 
     /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
@@ -1683,11 +1728,17 @@ impl PpcInterpreter {
         M: GuestMemoryAccess,
         M::Error: Into<PpcError>,
     {
-        if let Some(exception) = self.queue_enabled_interrupt() {
+        if let Some(exception) = self.queue_enabled_interrupt()? {
             return Err(PpcError::PendingException(exception));
         }
+        self.last_step_was_branch = false;
         self.step_inner(memory)?;
-        if let Some(exception) = self.queue_enabled_interrupt() {
+        if (self.state.msr & PPC_MSR_SE != 0)
+            || (self.state.msr & PPC_MSR_BE != 0 && self.last_step_was_branch)
+        {
+            self.trace_pending = true;
+        }
+        if let Some(exception) = self.queue_enabled_interrupt()? {
             return Err(PpcError::PendingException(exception));
         }
         Ok(())
@@ -1715,8 +1766,15 @@ impl PpcInterpreter {
             | PpcException::Alignment { .. }
             | PpcException::Program { .. }
             | PpcException::FloatingPointUnavailable { .. }
+            | PpcException::SystemReset { .. }
+            | PpcException::MachineCheck { .. }
             | PpcException::ExternalInterrupt { .. }
             | PpcException::DecrementerInterrupt { .. }
+            | PpcException::Trace { .. }
+            | PpcException::PerformanceMonitor { .. }
+            | PpcException::FloatingPointAssist { .. }
+            | PpcException::AltivecUnavailable { .. }
+            | PpcException::VectorAssist { .. }
             | PpcException::FloatingPointEnableTransition { .. }),
         ) = self.pending_exception
         {
