@@ -21,8 +21,7 @@ fn scalar_source(
     component: usize,
 ) -> Result<f32, ScalarAluError> {
     let src = alu.sources[0];
-    if (src.is_temporary && src.temporary_relative)
-        || (!src.is_temporary && src.constant_relative)
+    if (src.is_temporary && src.temporary_relative) || (!src.is_temporary && src.constant_relative)
     {
         return Err(ScalarAluError::RelativeAddressing);
     }
@@ -64,8 +63,20 @@ pub fn evaluate_scalar_alu(
     let value = match alu.scalar_opcode {
         0 => w + x,
         2 => w * x,
-        5 => if w >= x { w } else { x },
-        6 => if w < x { w } else { x },
+        5 => {
+            if w >= x {
+                w
+            } else {
+                x
+            }
+        }
+        6 => {
+            if w < x {
+                w
+            } else {
+                x
+            }
+        }
         7 => f32::from(w == 0.0),
         8 => f32::from(w > 0.0),
         9 => f32::from(w >= 0.0),
@@ -151,15 +162,17 @@ mod tests {
         state.temporary[3] = [7.0; 4];
         let old = state.clone();
         let mut op = alu(1); // needs previous scalar register
-        assert_eq!(evaluate_scalar_alu_in_registers(&mut state, &op), Err(
-            ScalarAluError::UnsupportedOpcode(1)
-        ));
+        assert_eq!(
+            evaluate_scalar_alu_in_registers(&mut state, &op),
+            Err(ScalarAluError::UnsupportedOpcode(1))
+        );
         assert_eq!(state, old);
         op = alu(0);
         op.sources[0].temporary_relative = true;
-        assert_eq!(evaluate_scalar_alu_in_registers(&mut state, &op), Err(
-            ScalarAluError::RelativeAddressing
-        ));
+        assert_eq!(
+            evaluate_scalar_alu_in_registers(&mut state, &op),
+            Err(ScalarAluError::RelativeAddressing)
+        );
         assert_eq!(state, old);
     }
 }
