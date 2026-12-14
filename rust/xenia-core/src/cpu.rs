@@ -623,12 +623,20 @@ impl PpcInterpreter {
         Some(exception)
     }
 
-    fn retire_decrementer_tick(&mut self) {
+    /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
+    /// processor time; instruction count is deliberately not used as a clock.
+    pub fn advance_decrementer(&mut self, ticks: u32) {
         let previous = self.state.decrementer;
-        self.state.decrementer = previous.wrapping_sub(1);
+        self.state.decrementer = previous.wrapping_sub(ticks);
         if previous & 0x8000_0000 == 0 && self.state.decrementer & 0x8000_0000 != 0 {
             self.decrementer_interrupt_pending = true;
         }
+    }
+
+    /// Requests the DEC exception independently of the current MSR[EE] state.
+    /// Delivery is deferred until EE is set and an instruction boundary is reached.
+    pub fn request_decrementer_interrupt(&mut self) {
+        self.decrementer_interrupt_pending = true;
     }
 
     /// Checks the alignment required by a scalar load/store and queues the
@@ -646,7 +654,7 @@ impl PpcInterpreter {
         };
         (to & 0x10 != 0 && unsigned_lhs > unsigned_rhs)
             || (to & 0x08 != 0 && unsigned_lhs < unsigned_rhs)
-            || (to & 0x04 != 0 && lhs == rhs)
+            || (to & 0x04 != 0 && unsigned_lhs == unsigned_rhs)
             || (to & 0x02 != 0 && signed_lhs > signed_rhs)
             || (to & 0x01 != 0 && signed_lhs < signed_rhs)
     }
@@ -1600,7 +1608,6 @@ impl PpcInterpreter {
             return Err(PpcError::PendingException(exception));
         }
         self.step_inner(memory)?;
-        self.retire_decrementer_tick();
         if let Some(exception) = self.queue_enabled_interrupt() {
             return Err(PpcError::PendingException(exception));
         }
@@ -1911,6 +1918,16 @@ impl PpcInterpreter {
                 let left = self.state.gpr[ra];
                 let right = self.state.gpr[rb];
                 match extended_opcode {
+                    4 => {
+                        let to = ((instruction >> 21) & 0x1F) as u8;
+                        if Self::trap_condition(to, left, right, false) {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::Trap,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                    }
                     83 => {
                         // mfmsr is privileged on Xenon.
                         if record || instruction & 0x001F_0000 != 0 {
