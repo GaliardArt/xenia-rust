@@ -10736,7 +10736,9 @@ mod tests {
     #[test]
     fn video_ring_rejects_region_smaller_than_xenon_eight_byte_unit_span() {
         let runtime = KernelRuntime::new().unwrap();
-        let process_id = runtime.create_process(12, 0x8200_0000, 0x8200_1000).unwrap();
+        let process_id = runtime
+            .create_process(12, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         runtime
             .processes
             .map_memory(
