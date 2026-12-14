@@ -274,10 +274,9 @@ mod tests {
     fn resolves_float_index_and_fetch_constant_from_pm4_bank() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
         for (i, value) in [1.0_f32, 2.0, 3.0, 4.0].iter().enumerate() {
-            memory.write_u32_be(
-                GuestAddress(0x1010 + (i as u32) * 4),
-                value.to_bits(),
-            ).unwrap();
+            memory
+                .write_u32_be(GuestAddress(0x1010 + (i as u32) * 4), value.to_bits())
+                .unwrap();
         }
         let mut gpu_registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
         let pair = SHADER_CONSTANT_FETCH_BASE + 4 * 2;
@@ -286,9 +285,13 @@ mod tests {
         let mut registers = ShaderRegisterFile::default();
         registers.temporary[1][0] = 0.75;
         fetch_float_vertex_from_gpu_registers(
-            &memory, &mut registers, &gpu_registers,
-            &header(), [0, (38 << 16) | (1 << 15), 0],
-        ).unwrap();
+            &memory,
+            &mut registers,
+            &gpu_registers,
+            &header(),
+            [0, (38 << 16) | (1 << 15), 0],
+        )
+        .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
     }
 
@@ -302,8 +305,11 @@ mod tests {
         let gpu_registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
         assert_eq!(
             fetch_float_vertex_from_gpu_registers(
-                &memory, &mut registers, &gpu_registers,
-                &header(), [0, 38 << 16, 0],
+                &memory,
+                &mut registers,
+                &gpu_registers,
+                &header(),
+                [0, 38 << 16, 0],
             ),
             Err(RegisteredVertexFetchError::Fetch(
                 GuestVertexFetchError::InvalidConstantType(0)
