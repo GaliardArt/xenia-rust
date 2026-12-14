@@ -11,6 +11,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod guest_vertex_fetch;
 pub mod shader;
 pub mod vertex_fetch;
 
