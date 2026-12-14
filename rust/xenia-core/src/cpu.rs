@@ -5826,21 +5826,29 @@ impl PpcInterpreter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PPC_ALIGNMENT_VECTOR, PPC_ALTIVEC_UNAVAILABLE_VECTOR, PPC_DATA_STORAGE_VECTOR,
-        PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE, PPC_EXTERNAL_INTERRUPT_VECTOR,
-        PPC_FP_ASSIST_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR,
-        PPC_MACHINE_CHECK_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
-        PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_PERFORMANCE_MONITOR_VECTOR,
-        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE,
-        PPC_SYSTEM_RESET_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError,
-        PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
-        PpcProgramExceptionCause, decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
+        PPC_ALIGNMENT_VECTOR, PPC_ALTIVEC_UNAVAILABLE_VECTOR, PPC_DATA_SEGMENT_VECTOR,
+        PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
+        PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR, PPC_HYPERVISOR_DECREMENTER_VECTOR,
+        PPC_INSTRUCTION_SEGMENT_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
+        PPC_MAINTENANCE_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
+        PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_VP,
+        PPC_PERFORMANCE_MONITOR_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR,
+        PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
+        PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException,
+        PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
+        decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
 
     fn fp_enabled_cpu() -> PpcInterpreter {
         let mut cpu = PpcInterpreter::default();
-        cpu.state.msr |= PPC_MSR_FP;
+        cpu.state.msr |= PPC_MSR_FP | PPC_MSR_VP;
+        cpu
+    }
+
+    fn vmx_enabled_cpu() -> PpcInterpreter {
+        let mut cpu = vmx_enabled_cpu();
+        cpu.state.msr |= PPC_MSR_VP;
         cpu
     }
 
@@ -5857,7 +5865,7 @@ mod tests {
         memory
             .write_u32_be(GuestAddress(0x1000), 0x6000_0000)
             .unwrap();
-        let mut interpreter = PpcInterpreter::default();
+        let mut interpreter = vmx_enabled_cpu();
         interpreter.state.pc = 0x2000;
 
         assert!(matches!(
@@ -5883,7 +5891,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
         // lmw r3,1(r4)
         put_instruction(&mut memory, 0x1000, (46 << 26) | (3 << 21) | (4 << 16) | 1);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.dsisr = 0xDEAD_BEEF;
@@ -5909,7 +5917,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
         // stmw r3,2(r4)
         put_instruction(&mut memory, 0x1000, (47 << 26) | (3 << 21) | (4 << 16) | 2);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.dsisr = 0xDEAD_BEEF;
@@ -5934,7 +5942,7 @@ mod tests {
         // lwarx r3,r4,r5
         let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (20 << 1);
         put_instruction(&mut memory, 0x1000, instruction);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.gpr[5] = 1;
@@ -5960,7 +5968,7 @@ mod tests {
         // stwcx. r3,r4,r5
         let instruction = (31 << 26) | (3 << 21) | (4 << 16) | (5 << 11) | (150 << 1) | 1;
         put_instruction(&mut memory, 0x1000, instruction);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.gpr[5] = 1;
@@ -6065,7 +6073,7 @@ mod tests {
     fn unaligned_fp_store_crossing_page_boundary_enters_alignment_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
         put_instruction(&mut memory, 0x1000, (52 << 26) | (1 << 21) | (4 << 16));
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.msr |= PPC_MSR_FP;
         cpu.state.gpr[4] = 0x1FFF;
@@ -6088,7 +6096,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         let instruction = (3 << 26) | (0x10 << 21) | (3 << 16) | 4;
         put_instruction(&mut memory, 0x1000, instruction);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[3] = 5;
 
@@ -6110,7 +6118,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         // lwzu r3,0(r0) is an invalid update-form load (RA must not be zero).
         put_instruction(&mut memory, 0x1000, (33 << 26) | (3 << 21));
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
 
         assert!(matches!(
@@ -6149,7 +6157,7 @@ mod tests {
     fn privileged_rfid_enters_program_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, (19 << 26) | (18 << 1));
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.msr = PPC_MSR_PR;
 
@@ -6170,7 +6178,7 @@ mod tests {
         // mfspr r3,DEC (SPR 22).
         let instruction = (31 << 26) | (3 << 21) | (22 << 16) | (339 << 1);
         put_instruction(&mut memory, 0x1000, instruction);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.msr = PPC_MSR_PR;
 
@@ -6189,7 +6197,7 @@ mod tests {
     fn privileged_mfmsr_enters_program_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.msr = PPC_MSR_PR;
 
@@ -6252,7 +6260,7 @@ mod tests {
     fn machine_check_requires_me_and_enters_machine_check_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.request_machine_check();
 
@@ -6313,7 +6321,7 @@ mod tests {
     fn performance_monitor_interrupt_uses_ee_and_its_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.msr |= PPC_MSR_EE;
         cpu.request_performance_monitor_interrupt();
@@ -6329,23 +6337,18 @@ mod tests {
     }
 
     #[test]
-    fn assist_exception_causes_have_distinct_architectural_vectors() {
+    fn vpu_unavailable_and_assist_use_xenon_vectors() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // VMX128 opcode group: MSR[VP] clear must raise VPU unavailable.
+        put_instruction(&mut memory, 0x1000, 0x1000_0000);
         let mut cpu = PpcInterpreter::default();
-        assert_eq!(
-            cpu.raise_floating_point_assist(0x1000),
-            PpcException::FloatingPointAssist {
+        cpu.state.pc = 0x1000;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::AltivecUnavailable {
                 instruction_pc: 0x1000
-            }
-        );
-        cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.pc, PPC_FP_ASSIST_VECTOR);
-
-        assert_eq!(
-            cpu.raise_altivec_unavailable(0x1004),
-            PpcException::AltivecUnavailable {
-                instruction_pc: 0x1004
-            }
-        );
+            }))
+        ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.pc, PPC_ALTIVEC_UNAVAILABLE_VECTOR);
 
@@ -9919,7 +9922,7 @@ mod tests {
 
     #[test]
     fn data_storage_exception_sets_dar_dsisr_and_enters_vector() {
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         let exception =
             cpu.raise_data_storage_exception(0x1000, 0xDEAD_BEEF, PpcMemoryAccess::Write);
@@ -10100,7 +10103,7 @@ mod tests {
             0x1000,
             (63 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1),
         );
-        let mut cpu = PpcInterpreter::default();
+        let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
         cpu.state.fpr[1] = 99.0;
         cpu.state.fpr[2] = 2.0;
