@@ -5,9 +5,9 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    GuestAddress, KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED,
-    XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
-    parse_xex2_security_info,
+    GuestAddress, KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter,
+    STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32,
+    parse_xex2_header, parse_xex2_security_info,
 };
 
 fn main() {
