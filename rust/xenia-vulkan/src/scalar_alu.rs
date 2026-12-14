@@ -1,6 +1,6 @@
 //! Restricted Xenos scalar ALU reference evaluation.
 //!
-//! Source operand for ordinary scalar arithmetic is src1.w (and src1.x
+//! Source operand for ordinary scalar arithmetic is src3.w (and src3.x
 //! for two-component instructions) after component-relative swizzle.
 //! Previous scalar (ps), address-register updates, predicate changes,
 //! pixel discard and scalar constant special forms are not implemented.
@@ -21,7 +21,8 @@ fn scalar_source(
     alu: &AluOperands,
     component: usize,
 ) -> Result<f32, ScalarAluError> {
-    let src = alu.sources[0];
+    // Canary's scalar source operand is the third encoded ALU source.
+    let src = alu.sources[2];
     if (src.is_temporary && src.temporary_relative) || (!src.is_temporary && src.constant_relative)
     {
         return Err(ScalarAluError::RelativeAddressing);
@@ -331,11 +332,11 @@ mod tests {
     use crate::shader::decode_alu_operands;
 
     fn alu(opcode: u8) -> AluOperands {
-        // Scalar mask all, r1 as temporary src1, scalar destination r3.
+        // Scalar mask all, r1 as temporary src3, scalar destination r3.
         decode_alu_operands([
             (3 << 8) | (15 << 20) | ((u32::from(opcode)) << 26),
             0,
-            (1 << 16) | (1 << 31),
+            1 | (1 << 29),
         ])
     }
 
@@ -432,14 +433,14 @@ mod tests {
         let snapshot = registers.clone();
         let mut previous = PreviousScalar { value: Some(7.0) };
         let mut op = alu(1);
-        op.sources[0].temporary_relative = true;
+        op.sources[2].temporary_relative = true;
         assert_eq!(
             evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous),
             Err(ScalarAluError::RelativeAddressing)
         );
         assert_eq!(registers, snapshot);
         assert_eq!(previous.value, Some(7.0));
-        op.sources[0].temporary_relative = false;
+        op.sources[2].temporary_relative = false;
         op.scalar_mask = 0b0101;
         evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous).unwrap();
         assert_eq!(registers.temporary[3], [7.0, 8.0, 7.0, 8.0]);
@@ -502,7 +503,7 @@ mod tests {
             assert_eq!(predicate.value, Some(flag));
         }
         let mut clear = alu(33);
-        clear.sources[0].temporary_relative = true;
+        clear.sources[2].temporary_relative = true;
         // CLEAR does not read an operand and must reset the predicate.
         assert_eq!(
             evaluate_scalar_with_predicate(&registers, &clear, &mut previous, &mut predicate),
@@ -519,7 +520,7 @@ mod tests {
         let mut previous = PreviousScalar { value: Some(9.0) };
         let mut predicate = ScalarPredicate { value: Some(true) };
         let mut operation = alu(27);
-        operation.sources[0].temporary_relative = true;
+        operation.sources[2].temporary_relative = true;
         assert_eq!(
             evaluate_scalar_with_predicate_in_registers(
                 &mut registers,
@@ -546,7 +547,7 @@ mod tests {
         );
         assert_eq!(state, old);
         op = alu(0);
-        op.sources[0].temporary_relative = true;
+        op.sources[2].temporary_relative = true;
         assert_eq!(
             evaluate_scalar_alu_in_registers(&mut state, &op),
             Err(ScalarAluError::RelativeAddressing)
