@@ -62,7 +62,7 @@ jobs:
           else
             exe="target/release/xenia-rust"
           fi
-          "$exe" probe-title upstream-homebrew.xex --diagnostic-trace-hot-loop > homebrew-guest-probe.log 2>&1
+          "$exe" probe-title upstream-homebrew.xex --diagnostic-trace-hot-loop --diagnostic-instruction-limit 5000000 > homebrew-guest-probe.log 2>&1
           grep -E 'probe-title: (progress|hottrace checkpoint|hottrace pc_page|bounded continuation|blocked by unimplemented|architectural exception|diagnostic only)' homebrew-guest-probe.log | tail -90 || true
           grep 'probe-title: hottrace step=' homebrew-guest-probe.log | head -40 || true
           grep 'probe-title: hottrace step=' homebrew-guest-probe.log | tail -40 || true
