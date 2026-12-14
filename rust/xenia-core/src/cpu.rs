@@ -6394,33 +6394,27 @@ mod tests {
         assert_eq!(cpu.state.pc, 0x1004);
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(
-                PpcException::InstructionAddressBreakpoint {
-                    instruction_pc: 0x1004
-                }
-            ))
+            Err(PpcError::InstructionAddressBreakpoint {
+                instruction_pc: 0x1004
+            })
         ));
     }
 
     #[test]
-    fn instruction_address_breakpoint_uses_iabr_vector() {
+    fn instruction_address_breakpoint_stops_before_instruction_fetch() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.set_instruction_address_breakpoint(Some(0x1000));
 
-        assert!(matches!(
+        assert_eq!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(
-                PpcException::InstructionAddressBreakpoint {
-                    instruction_pc: 0x1000
-                }
-            ))
-        ));
-        cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.srr0, 0x1000);
-        assert_eq!(cpu.state.pc, PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR);
+            Err(PpcError::InstructionAddressBreakpoint {
+                instruction_pc: 0x1000
+            })
+        );
+        assert_eq!(cpu.state.pc, 0x1000);
     }
 
     #[test]
