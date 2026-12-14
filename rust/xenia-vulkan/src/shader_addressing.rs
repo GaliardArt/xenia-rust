@@ -57,6 +57,21 @@ pub fn resolve_alu_addressing(
         }
         source.register = resolved as u8;
     }
+    if (42..=47).contains(&alu.scalar_opcode) && alu.scalar_special_const_relative {
+        let offset = if alu.const_address_register_relative {
+            address
+                .a0
+                .ok_or(ShaderAddressError::MissingAddressRegister)?
+        } else {
+            address.a_l.ok_or(ShaderAddressError::MissingLoopRegister)?
+        };
+        let index = i32::from(alu.scalar_special_const_register) + offset;
+        if !(0..256).contains(&index) {
+            return Err(ShaderAddressError::ConstantOutOfRange(index));
+        }
+        result.scalar_special_const_register = index as u8;
+        result.scalar_special_const_relative = false;
+    }
     if result.vector_destination_relative {
         if result.export {
             return Err(ShaderAddressError::ExportDestinationCannotBeRelative);
