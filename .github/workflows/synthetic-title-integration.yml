@@ -42,6 +42,9 @@ jobs:
       - name: Verify fixture and evidence-test regressions
         shell: bash
         run: python -m unittest discover -s tools/tests -p 'test_*.py' -v
+      - name: Single synthetic title exercises import thunk, LEV0/2, fault, APC and process termination
+        shell: bash
+        run: cargo test --locked -p xenia-core --lib synthetic_title_single_process_imports_syscalls_fault_apc_and_shutdown
       - name: XEX boot, PowerPC, syscall, hardware fault, shutdown
         shell: bash
         run: cargo test --locked -p xenia-core --lib integrated_synthetic_xex_boot_syscall_exception_and_shutdown
