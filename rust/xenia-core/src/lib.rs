@@ -26,8 +26,8 @@ pub use cpu::{
     PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT,
     PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_CALL_VECTOR,
     PPC_SYSTEM_RESET_VECTOR, PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR,
-    PPC_VPU_ASSIST_VECTOR, PPC_VPU_UNAVAILABLE_VECTOR, PpcError, PpcException,
-    PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause, PpcState,
+    PPC_VPU_ASSIST_VECTOR, PPC_VPU_UNAVAILABLE_VECTOR, PpcError, PpcException, PpcFpExceptionMode,
+    PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause, PpcState,
 };
 pub use imports::{
     XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
