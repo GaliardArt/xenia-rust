@@ -571,10 +571,10 @@ impl GuestGpuState {
             };
             let packet = GpuPm4Packet::from_header(header, index as usize);
             let total_packet_dwords = packet.payload_dwords as u32 + 1;
-            let available = if write_index > index {
+            let available = if write_index >= index {
                 write_index - index
             } else {
-                total_dwords - index
+                total_dwords - index + write_index
             };
             if total_packet_dwords > available || total_packet_dwords > budget {
                 engine.progress.stalled = Some(GpuCommandBlocker::IncompletePacket {
@@ -586,7 +586,10 @@ impl GuestGpuState {
             let mut arguments = Vec::with_capacity(packet.payload_dwords);
             let mut read_failed = None;
             for offset in 1..total_packet_dwords {
-                let at = ring.physical_base.checked_add((index + offset) * 4);
+                // PM4 payloads may cross the ring boundary. Never read
+                // beyond the configured physical ring or outside the WPTR.
+                let ring_offset = (index + offset) % total_dwords;
+                let at = ring.physical_base.checked_add(ring_offset * 4);
                 let value = at.and_then(&mut read_physical);
                 match (at, value) {
                     (Some(_), Some(word)) => arguments.push(word),
@@ -1314,6 +1317,71 @@ mod tests {
         assert_eq!(
             decode_gpu_draw_packet(0x22, &[]),
             Err(GpuDrawDecodeError::MissingInitiator)
+        );
+    }
+
+    #[test]
+    fn pm4_ring_wraps_packet_payload_and_pointer_writeback() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let ring_dwords = 8192;
+        let mut ring = vec![0_u32; ring_dwords];
+        ring[ring_dwords - 1] = 0xC002_5800;
+        ring[0] = 7;
+        ring[1] = 0x1000;
+        ring[2] = 0x1234_5678;
+        gpu.command_engine
+            .lock()
+            .unwrap()
+            .progress
+            .read_index = (ring_dwords - 1) as u32;
+        let writes = std::cell::RefCell::new(Vec::new());
+        let progress = gpu.execute_known_pm4_prefix(
+            3,
+            |address| ring.get((address / 4) as usize).copied(),
+            |address, value| {
+                writes.borrow_mut().push((address, value));
+                true
+            },
+        );
+        assert_eq!(progress.read_index, 3);
+        assert_eq!(progress.packets_executed, 1);
+        assert_eq!(progress.event_writes, 1);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(
+            *writes.borrow(),
+            vec![(0x1000, 0x7856_3412), (0x10000, 3)]
+        );
+    }
+
+    #[test]
+    fn pm4_ring_rejects_incomplete_wrapped_packet_before_side_effects() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let ring_dwords = 8192;
+        let mut ring = vec![0_u32; ring_dwords];
+        ring[ring_dwords - 1] = 0xC002_5800;
+        ring[0] = 7;
+        gpu.command_engine
+            .lock()
+            .unwrap()
+            .progress
+            .read_index = (ring_dwords - 1) as u32;
+        let progress = gpu.execute_known_pm4_prefix(
+            1,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| panic!("truncated command must not issue a GPU memory write"),
+        );
+        assert_eq!(progress.read_index, (ring_dwords - 1) as u32);
+        assert_eq!(progress.packets_executed, 0);
+        assert_eq!(progress.event_writes, 0);
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::IncompletePacket {
+                read_index: (ring_dwords - 1) as u32,
+                header: 0xC002_5800,
+            })
         );
     }
 
