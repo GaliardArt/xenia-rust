@@ -6,8 +6,7 @@
 //! Mixed scalar/vector exports and predication are deliberately rejected.
 
 use crate::shader::{
-    AluOperands, RegisterAluError, ShaderRegisterFile,
-    evaluate_vector_alu_in_registers,
+    AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,8 +73,7 @@ pub fn evaluate_vector_export(
         .expect("three operands cannot occupy every temporary register");
     operation.vector_destination = scratch_destination;
     scratch.temporary[usize::from(scratch_destination)] = initial;
-    evaluate_vector_alu_in_registers(&mut scratch, &operation)
-        .map_err(VertexExportError::Alu)?;
+    evaluate_vector_alu_in_registers(&mut scratch, &operation).map_err(VertexExportError::Alu)?;
     exports.slots[destination] = Some(scratch.temporary[usize::from(scratch_destination)]);
     Ok(())
 }
@@ -111,11 +109,9 @@ mod tests {
         registers.temporary[1] = [1.0, 2.0, 3.0, 4.0];
         let mut exports = VertexExportFile::default();
         exports.slots[2] = Some([10.0; 4]);
-        evaluate_vector_export(&registers, &mut exports, &export_alu(0b0101, false))
-            .unwrap();
+        evaluate_vector_export(&registers, &mut exports, &export_alu(0b0101, false)).unwrap();
         assert_eq!(exports.slots[2], Some([2.0, 10.0, 6.0, 10.0]));
-        evaluate_vector_export(&registers, &mut exports, &export_alu(0b0101, true))
-            .unwrap();
+        evaluate_vector_export(&registers, &mut exports, &export_alu(0b0101, true)).unwrap();
         assert_eq!(exports.slots[2], Some([2.0, 0.0, 6.0, 0.0]));
     }
 
