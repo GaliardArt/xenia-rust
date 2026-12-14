@@ -13995,6 +13995,42 @@ mod interpreter_context_tests {
     }
 
     #[test]
+    fn failed_syscall_quantum_releases_cpu_and_keeps_retryable_pc() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let thread_id = 0x5A3;
+        kernel
+            .create_thread(
+                process_id,
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        let mut code = crate::memory::GuestMemory::new(GuestAddress(0x1000), 4);
+        code.write_u32_be(GuestAddress(0x1000), 0x4400_0002)
+            .unwrap();
+        let mut interpreter = PpcInterpreter::default();
+
+        assert!(matches!(
+            kernel.run_next_guest_quantum_timed(
+                0,
+                &mut interpreter,
+                8,
+                Duration::from_millis(10),
+                |_| Ok(code),
+                |_, _| Err(STATUS_NOT_SUPPORTED),
+            ),
+            Err(KernelExecutionError::Status(STATUS_NOT_SUPPORTED))
+        ));
+        assert_eq!(kernel.scheduler.active_cpu(thread_id), None);
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Ready
+        );
+        assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().pc, 0x1000);
+    }
+
+    #[test]
     fn guest_cpu_step_routes_system_call_and_saves_thread_context() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
