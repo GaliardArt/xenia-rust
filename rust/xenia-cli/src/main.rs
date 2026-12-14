@@ -4,8 +4,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
-    parse_xex2_security_info,
+    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
+    load_xex2_image, parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
 };
 
 fn main() {
@@ -97,6 +97,60 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
+        Some("trace-xex") => {
+            let path = args.next().ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "missing diagnostic XEX path")
+            })?;
+            if args.next().is_some() {
+                return Err(
+                    io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
+                );
+            }
+            let bytes = fs::read(&path)?;
+            let runtime = KernelRuntime::new()
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            let boot = runtime
+                .load_xex_process_from_bytes(0xCAFE, &bytes)
+                .map_err(|error| io::Error::other(format!("{error:?}")))?;
+            let process = runtime
+                .processes
+                .process(boot.process_id)
+                .ok_or_else(|| io::Error::other("missing guest process after bootstrap"))?;
+            let mut interpreter = PpcInterpreter::default();
+            let result = runtime
+                .run_guest_quantum(0, &mut interpreter, 2, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .map_err(|error| io::Error::other(format!("{error:?}")))?
+                .ok_or_else(|| io::Error::other("guest thread was not scheduled"))?;
+            if result.0 != boot.main_thread_id || result.1 != 2 {
+                return Err(io::Error::other("unexpected guest quantum result").into());
+            }
+            // Stable diagnostic trace, not a claim of commercial-title boot.
+            // This initial runner covers the synthetic fixture with exactly
+            // two PPC instructions and no imported guest callbacks.
+            println!(
+                concat!(
+                    "{{\"schema\":\"xenia.kernel.trace.v1\",",
+                    "\"fixture\":\"synthetic-ppc-li42-nop-loop-v1\",",
+                    "\"revision\":\"rust-diagnostic-v1\",",
+                    "\"events\":[",
+                    "{{\"domain\":\"loader\",\"event\":\"load_xex\",",
+                    "\"state\":{{\"entry_point\":{},\"imports\":{}}}}},",
+                    "{{\"domain\":\"cpu\",\"event\":\"quantum\",",
+                    "\"state\":{{\"thread\":{},\"executed\":{},",
+                    "\"pc\":{},\"gpr3\":{}}}}}",
+                    "]}}"
+                ),
+                process.entry_point,
+                boot.imports.len(),
+                boot.main_thread_id,
+                result.1,
+                interpreter.state.pc,
+                interpreter.state.gpr[3]
+            );
+            Ok(())
+        }
         Some("--version") | Some("-V") => {
             println!("xenia-rust {}", env!("CARGO_PKG_VERSION"));
             println!("experimental Rust rewrite; game execution is not implemented");
@@ -108,6 +162,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("Usage:");
             println!("  xenia-rust inspect-xex <file.xex>");
             println!("  xenia-rust inspect-pe <decompressed-image.bin>");
+            println!("  xenia-rust trace-xex <synthetic-diagnostic.xex>");
             println!("  xenia-rust --version");
             println!("  xenia-rust --help");
             println!();
