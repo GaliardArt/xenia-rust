@@ -500,11 +500,8 @@ mod tests {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         for (index, value) in [(0x800_u32, 0xF0F0_u32), (0x801, 0x0FF0), (0x802, 0x1001)] {
-            gpu.write_mmio_bytes(
-                XENON_GPU_MMIO_BASE + index * 4,
-                &value.to_be_bytes(),
-            )
-            .unwrap();
+            gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + index * 4, &value.to_be_bytes())
+                .unwrap();
         }
         let words = [
             0xC002_2100,
