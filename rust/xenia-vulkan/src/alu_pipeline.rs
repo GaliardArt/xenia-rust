@@ -145,7 +145,8 @@ pub fn execute_alu_reference(
                     .map_err(AluPipelineError::Vector)?;
             }
         }
-        if operation.scalar_mask != 0 || matches!(operation.scalar_opcode, 23 | 24 | 27..=34) {
+        // Even without destination writes, scalar opcodes update ps.
+        if operation.scalar_mask != 0 || operation.scalar_opcode != 50 {
             // The scalar result must observe the *pre-instruction* registers.
             let result = evaluate_scalar_with_address(
                 registers,
