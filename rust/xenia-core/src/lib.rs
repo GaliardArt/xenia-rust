@@ -33,8 +33,8 @@ pub use cpu::{
     PpcProgramExceptionCause, PpcState,
 };
 pub use gpu::{
-    GpuConfigError, GpuInterruptCallback, GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot,
-    GuestGpuState,
+    GpuConfigError, GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind,
+    GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot, GuestGpuState, decode_pm4_packets,
 };
 pub use imports::{
     XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
