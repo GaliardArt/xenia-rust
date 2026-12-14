@@ -6387,6 +6387,33 @@ mod tests {
     }
 
     #[test]
+    fn iabr_spr_write_sets_breakpoint_for_next_instruction() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        let spr = PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT as u32;
+        let spr_fields = ((spr >> 5) << 11) | ((spr & 0x1F) << 16);
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (31 << 26) | (4 << 21) | spr_fields | (467 << 1),
+        );
+        put_instruction(&mut memory, 0x1004, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x1004;
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(
+                PpcException::InstructionAddressBreakpoint {
+                    instruction_pc: 0x1004
+                }
+            ))
+        ));
+    }
+
+    #[test]
     fn instruction_address_breakpoint_uses_iabr_vector() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
@@ -6588,9 +6615,9 @@ mod tests {
         put_instruction(&mut memory, 0x1000, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
-        cpu.state.decrementer = 1;
+        cpu.decrementer = 1;
         cpu.advance_decrementer(2);
-        assert_eq!(cpu.state.decrementer, u32::MAX);
+        assert_eq!(cpu.decrementer, u32::MAX);
 
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.pc, 0x1004);
