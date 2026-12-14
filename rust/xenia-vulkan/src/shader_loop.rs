@@ -328,15 +328,18 @@ mod tests {
 
     #[test]
     fn nested_calls_restore_return_addresses_in_last_in_first_out_order() {
-        // CF0 CALL CF2; CF1 EXEC_END; CF2 CALL CF4;
-        // CF3 RETURN; CF4 RETURN. The two return addresses must unwind.
-        let call_inner = (9_u64 << 44) | 4 | (1 << 13);
-        let call_outer = (9_u64 << 44) | 2 | (1 << 13);
+        // CF0 CALL CF3; CF1 JUMP CF6; CF3 CALL CF5;
+        // CF4 RETURN (outer); CF5 RETURN (inner); CF6 EXEC_END.
+        // EXEC_END must appear last in the decoded CF stream.
+        let call_inner = (9_u64 << 44) | 5 | (1 << 13);
+        let call_outer = (9_u64 << 44) | 3 | (1 << 13);
+        let jump_to_end = (11_u64 << 44) | 6 | (1 << 13);
         let end = 2_u64 << 44;
         let ret = 10_u64 << 44;
-        let mut code = pack(call_outer, end).to_vec();
-        code.extend_from_slice(&pack(call_inner, ret));
-        code.extend_from_slice(&pack(ret, 0));
+        let mut code = pack(call_outer, jump_to_end).to_vec();
+        code.extend_from_slice(&pack(0, call_inner));
+        code.extend_from_slice(&pack(ret, ret));
+        code.extend_from_slice(&pack(end, 0));
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]),
@@ -347,9 +350,10 @@ mod tests {
     #[test]
     fn shader_cannot_terminate_with_unreturned_call_frame() {
         // CF0 CALL CF2; CF2 EXEC_END without RETURN.
+        // Put EXEC_END after the call target so the decoder sees CF2.
         let call = (9_u64 << 44) | 2 | (1 << 13);
         let end = 2_u64 << 44;
-        let mut code = pack(call, end).to_vec();
+        let mut code = pack(call, 0).to_vec();
         code.extend_from_slice(&pack(end, 0));
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
         assert_eq!(

@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Corrigir fixtures de CALL/RETURN após CI (mesmo commit)
+- **Pacotes/frentes:** P19/B10; sem mudança de aceite.
+- **Alterações:** corrigidas as duas fixtures de fluxo de controle para colocar `EXEC_END` depois dos destinos CALL e preservar o alcance do decodificador; encadeamento de retorno aninhado agora percorre CF0→CF3→CF5→CF4→CF1→CF6.
+- **Validação:** o commit anterior `0b264a19` falhou em duas regressões (`InvalidLoopTarget`) no `Rust rewrite checks` (run 49419883351); nova execução Windows/Linux exigida neste SHA.
+- **Bloqueios:** GPU sem draw real/frame, P19 permanece parcial.
+
 ### 2026-12-14 — Validar retorno aninhado e impedir término com chamada pendente (mesmo commit)
 - **Pacotes/frentes:** P19 / B10 — permanecem parciais.
 - **Alterações:** `shader_loop.rs` rejeita `EXEC_END` quando há call frames sem `RETURN`, com erro `UnmatchedCall`; regressões para chamadas aninhadas LIFO e término inválido; atualizado `GPU.md` e comentário do módulo.
