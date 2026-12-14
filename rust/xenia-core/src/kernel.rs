@@ -1837,13 +1837,12 @@ fn update_guest_irql(
     kpcr_by_thread: &Mutex<HashMap<ThreadId, GuestAddress>>,
     thread_id: ThreadId,
     new_irql: u8,
-    direction: i8,
+    _direction: i8,
 ) -> Result<u8, NtStatus> {
     let mut irqls = irql_by_thread.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
     let current = irqls.get(&thread_id).copied().unwrap_or(0);
-    if (direction > 0 && new_irql < current) || (direction < 0 && new_irql > current) {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
+    // Canary logs inverted raise/lower transitions but still updates KPCR.
+    // Mirror its observable state even when the caller uses the wrong verb.
     let kpcr_address = kpcr_by_thread
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
@@ -12896,7 +12895,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_irql_transitions_do_not_mutate_thread_level() {
+    fn irql_transitions_follow_canary_kpcr_write_semantics() {
         let kernel = KernelRuntime::new().unwrap();
         let process = kernel
             .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
@@ -12918,6 +12917,13 @@ mod tests {
                 &KernelImportSymbol::Name("KfLowerIrql".to_owned()),
             )
             .unwrap();
+        let dpc = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("KeRaiseIrqlToDpcLevel".to_owned()),
+            )
+            .unwrap();
 
         let mut context = PpcState::default();
         context.gpr[3] = 2;
@@ -12925,17 +12931,25 @@ mod tests {
         assert_eq!(context.gpr[3], 0);
         assert_eq!(kernel.current_irql(923), 2);
 
-        // Raising to a lower level and lowering to a higher one are rejected.
+        // Canary logs an inverted raise but still sets the requested KPCR IRQL.
         context.gpr[3] = 1;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, raise.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
-        assert_eq!(kernel.current_irql(923), 2);
+        assert_eq!(context.gpr[3], 2);
+        assert_eq!(kernel.current_irql(923), 1);
 
+        // KfLowerIrql is void in Canary; an inverted lower still writes KPCR.
         context.gpr[3] = 3;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, lower.syscall_id);
-        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(context.gpr[3], 0);
+        assert_eq!(kernel.current_irql(923), 3);
+
+        // Canary's KeRaiseIrqlToDpcLevel sets 2 even if old IRQL is higher.
+        context.gpr[3] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, dpc.syscall_id);
+        assert_eq!(context.gpr[3], 3);
         assert_eq!(kernel.current_irql(923), 2);
 
+        // Values outside the supported Xenon IRQL band remain rejected.
         context.gpr[3] = 32;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, raise.syscall_id);
         assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
@@ -12943,7 +12957,6 @@ mod tests {
 
         context.gpr[3] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 923, lower.syscall_id);
-        assert_eq!(context.gpr[3], 0);
         assert_eq!(kernel.current_irql(923), 0);
     }
 
