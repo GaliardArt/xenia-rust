@@ -13689,8 +13689,7 @@ mod tests {
 
     #[test]
     fn guest_title_thread_enables_fpu_and_vmx_without_changing_cpu_reset_state() {
-        let thread =
-            GuestThread::new(935, 0x10000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        let thread = GuestThread::new(935, 0x10000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
         assert_eq!(
             thread.context.msr & (PPC_MSR_FP | PPC_MSR_VP),
             PPC_MSR_FP | PPC_MSR_VP
@@ -13699,7 +13698,9 @@ mod tests {
         let scheduler = GuestScheduler::new();
         scheduler.register_thread(thread).unwrap();
         let mut interpreter = PpcInterpreter::default();
-        scheduler.load_interpreter_state(935, &mut interpreter).unwrap();
+        scheduler
+            .load_interpreter_state(935, &mut interpreter)
+            .unwrap();
         assert_eq!(
             interpreter.state.msr & (PPC_MSR_FP | PPC_MSR_VP),
             PPC_MSR_FP | PPC_MSR_VP
