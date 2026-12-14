@@ -4998,11 +4998,11 @@ impl KernelRuntime {
                     )
                 }
                 .map_err(|error| match error {
-                        KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
-                            STATUS_ACCESS_DENIED
-                        }
-                        _ => STATUS_NO_MEMORY,
-                    })?;
+                    KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
+                        STATUS_ACCESS_DENIED
+                    }
+                    _ => STATUS_NO_MEMORY,
+                })?;
                 (address, None)
             } else {
                 // MEM_COMMIT without MEM_RESERVE commits a previously reserved
