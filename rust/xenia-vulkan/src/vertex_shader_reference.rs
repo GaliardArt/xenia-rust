@@ -73,6 +73,9 @@ pub fn evaluate_vertex_shader_reference(
     let mut output = Vec::with_capacity(plan.vertex_indices.len());
     for &index in &plan.vertex_indices {
         let mut registers = ShaderRegisterFile::default();
+        registers.constant = std::array::from_fn(|i| {
+            std::array::from_fn(|component| f32::from_bits(plan.vertex_constant_bits[i][component]))
+        });
         let mut exports = VertexExportFile::default();
         let mut alu_state = ShaderAluState::default();
         registers.temporary[0][0] = index as f32;
@@ -426,6 +429,30 @@ mod tests {
                 GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1000))
             ))
         );
+    }
+
+    #[test]
+    fn vertex_shader_reads_pm4_programmed_float_constants() {
+        let cf = (2_u64 << 44) | 1 | (1 << 12);
+        let mut microcode = pack(cf, 0).to_vec();
+        // ADDv r2 = c7 + r0 (PM4 input vertex index is in r0.x).
+        microcode.extend_from_slice(&[
+            2 | (15 << 16),
+            0,
+            (7 << 16) | (1 << 30),
+        ]);
+        let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        gpu_registers[0x4000 + 7 * 4] = 3.0_f32.to_bits();
+        gpu_registers[0x4000 + 7 * 4 + 1] = 5.0_f32.to_bits();
+        let plan = prepare_draw_resources(
+            &draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers
+        ).unwrap();
+        let mut callback = |_address: u32| None;
+        let result = evaluate_vertex_shader_reference(
+            &microcode, &plan, &mut callback
+        ).unwrap();
+        assert_eq!(result[0].registers.temporary[2], [4.0, 5.0, 0.0, 0.0]);
+        assert_eq!(result[1].registers.temporary[2], [3.0, 5.0, 0.0, 0.0]);
     }
 
     #[test]
