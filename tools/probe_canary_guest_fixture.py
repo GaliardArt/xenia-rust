@@ -30,7 +30,7 @@ def main():
         "--gpu=null",
         "--apu=null",
         "--hid=nop",
-        "--log_level=3",
+        "--log_level=2",
         "--log_file=" + str(log_path),
     ]
     out = {
@@ -63,9 +63,16 @@ def main():
         out["status"] = "launch_error"
         out["error"] = str(exc)
     if log_path.is_file():
-        log = log_path.read_text(encoding="utf-8", errors="replace")
+        # Prevent an infinite guest loop from exhausting CI artifact space.
+        with log_path.open("rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            size = fp.tell()
+            fp.seek(max(0, size - 120000))
+            log = fp.read().decode("utf-8", errors="replace")
+        if size > 120000:
+            log_path.write_text(log, encoding="utf-8")
         out["log_path"] = log_path.name
-        out["log_size"] = len(log)
+        out["log_size"] = size
         out["log_excerpt"] = log[-20000:]
         out["log_markers"] = [
             line[-500:] for line in log.splitlines()
