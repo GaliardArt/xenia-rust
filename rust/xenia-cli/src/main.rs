@@ -789,7 +789,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                         // Record the beginning and the tail of the actual
                         // submitted ring without modifying guest memory.
-                        for index in 0..dwords.min(32) {
+                        for index in 0..dwords.min(64) {
                             let word = ring
                                 .physical_base
                                 .checked_add(index * 4)
