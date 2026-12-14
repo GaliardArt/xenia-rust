@@ -1081,4 +1081,79 @@ mod tests {
             MemoryPermissions::READ_EXECUTE
         );
     }
+
+    #[test]
+    fn integrated_synthetic_xex_boot_syscall_exception_and_shutdown() {
+        use crate::cpu::{PPC_DATA_STORAGE_VECTOR, PpcInterpreter};
+        use crate::kernel::{GuestProcessState, GuestThreadState, STATUS_NOT_SUPPORTED, STATUS_SUCCESS};
+
+        // One legally synthetic XEX enters through the real byte parser,
+        // maps the PPC image, creates a process and runnable main thread.
+        let mut bytes = valid_xex();
+        let image_offset = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        put_u32_be(&mut bytes, image_offset + 0x1000, 0x3860_002A); // li r3,42
+        put_u32_be(&mut bytes, image_offset + 0x1004, 0x4400_0002); // sc LEV=0
+        put_u32_be(&mut bytes, image_offset + 0x1008, 0x8064_0000); // lwz r3,0(r4)
+
+        let runtime = KernelRuntime::new().unwrap();
+        let boot = runtime.load_xex_process_from_bytes(0xCAFE, &bytes).unwrap();
+        let entry = runtime.processes.process(boot.process_id).unwrap().entry_point;
+        assert_eq!(entry, 0x8200_1000);
+        assert_eq!(runtime.processes.thread_owner(boot.main_thread_id), Some(boot.process_id));
+
+        let syscall = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &crate::kernel::KernelImportSymbol::Name(
+                    "KeQueryPerformanceFrequency".to_owned(),
+                ),
+            )
+            .unwrap()
+            .syscall_id;
+        let mut interpreter = PpcInterpreter::default();
+        let first = runtime
+            .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+        assert_eq!(first, Some((boot.main_thread_id, 1)));
+        assert_eq!(interpreter.state.gpr[3], 42);
+        assert_eq!(runtime.scheduler.load_context(boot.main_thread_id).unwrap().pc, entry + 4);
+
+        // The same thread executes a kernel syscall via the PPC trap bridge.
+        let syscall_quantum = runtime
+            .run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
+                assert_eq!((pc, level), (entry + 4, 0));
+                Ok(syscall)
+            })
+            .unwrap();
+        assert_eq!(syscall_quantum, Some((boot.main_thread_id, 1)));
+        assert_eq!(interpreter.state.pc, entry + 8);
+        assert_eq!(
+            interpreter.state.gpr[3],
+            crate::kernel::DEFAULT_GUEST_TICK_FREQUENCY
+        );
+
+        // Attempt to read unmapped guest address zero. The CPU must preserve
+        // SRR0 and route the fault to the architectural data-storage vector.
+        let fault_quantum = runtime
+            .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+        assert_eq!(fault_quantum, Some((boot.main_thread_id, 1)));
+        assert_eq!(interpreter.state.pc, PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(interpreter.state.srr0, entry + 8);
+        assert_eq!(runtime.scheduler.load_context(boot.main_thread_id).unwrap().pc,
+                   PPC_DATA_STORAGE_VECTOR);
+
+        runtime.terminate_thread(boot.main_thread_id, STATUS_SUCCESS).unwrap();
+        assert_eq!(
+            runtime.scheduler.thread(boot.main_thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        runtime.terminate_process(boot.process_id, STATUS_SUCCESS).unwrap();
+        let exited = runtime.processes.process(boot.process_id).unwrap();
+        assert_eq!(exited.state, GuestProcessState::Terminated);
+        assert_eq!(exited.exit_status, Some(STATUS_SUCCESS));
+        assert!(exited.threads.is_empty());
+    }
+
 }
