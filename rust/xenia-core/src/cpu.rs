@@ -2803,6 +2803,21 @@ impl PpcInterpreter {
                             self.set_cr_field(0, (value as i64).cmp(&0));
                         }
                     }
+                    233 | 745 => {
+                        // mulld/mulldo use the low 64 bits of the signed
+                        // 128-bit product; OE updates XER[OV/SO].
+                        let a = self.state.gpr[ra] as i64;
+                        let b = self.state.gpr[rb] as i64;
+                        let product = (a as i128) * (b as i128);
+                        let value = product as u64;
+                        self.state.gpr[rt_rs] = value;
+                        if oe {
+                            self.update_overflow(product != (product as i64 as i128));
+                        }
+                        if record {
+                            self.set_cr_field(0, (value as i64).cmp(&0));
+                        }
+                    }
                     235 | 747 => {
                         let a = self.state.gpr[ra] as u32 as i32 as i64;
                         let b = self.state.gpr[rb] as u32 as i32 as i64;
@@ -12902,6 +12917,32 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.cr[0], 2);
         assert_eq!(cpu.state.cr[1], 7);
+    }
+
+    #[test]
+    fn xex_mulld_uses_64bit_operands_and_tracks_signed_overflow() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 16);
+        // 0x7D4A31D2: mulld r10,r10,r6, from XSDK startup.
+        put_instruction(&mut memory, 0x1000, 0x7D4A_31D2);
+        // mulldo. r10,r10,r6
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (10 << 21) | (10 << 16) | (6 << 11) | (745 << 1) | 1,
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[10] = 0x1_0000_0000;
+        cpu.state.gpr[6] = 3;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0x3_0000_0000);
+        cpu.state.gpr[10] = 1 << 63;
+        cpu.state.gpr[6] = 2;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0);
+        assert_ne!(cpu.state.xer & (1 << 30), 0);
+        assert_ne!(cpu.state.xer & (1 << 31), 0);
+        assert_eq!(cpu.state.cr[0] & 0b1110, 0b0010);
     }
 
     #[test]
