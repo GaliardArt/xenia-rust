@@ -1337,6 +1337,7 @@ struct ProcessTableInner {
 pub struct ProcessTable {
     inner: Arc<Mutex<ProcessTableInner>>,
     shared_kernel_space: Arc<Mutex<GuestAddressSpace>>,
+    gpu_mmio: GuestGpuState,
 }
 
 impl ProcessTable {
@@ -1347,7 +1348,12 @@ impl ProcessTable {
                 ..ProcessTableInner::default()
             })),
             shared_kernel_space: Arc::new(Mutex::new(GuestAddressSpace::new())),
+            gpu_mmio: GuestGpuState::default(),
         }
+    }
+
+    pub fn gpu_state(&self) -> GuestGpuState {
+        self.gpu_mmio.clone()
     }
 
     pub fn create_process(
@@ -1776,6 +1782,13 @@ impl ProcessTable {
             .processes
             .get(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
+        if GuestGpuState::intersects_mmio(address.0, size) {
+            drop(inner);
+            return self
+                .gpu_mmio
+                .read_mmio_bytes(address.0, size)
+                .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
+        }
         if process.address_space.query_region(address).is_ok() {
             return Ok(process
                 .address_space
@@ -1805,6 +1818,13 @@ impl ProcessTable {
             .processes
             .get_mut(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
+        if GuestGpuState::intersects_mmio(address.0, bytes.len()) {
+            drop(inner);
+            return self
+                .gpu_mmio
+                .write_mmio_bytes(address.0, bytes)
+                .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
+        }
         if process.address_space.query_region(address).is_ok() {
             return process
                 .address_space
@@ -4298,6 +4318,7 @@ impl KernelRuntime {
             time_scale_denominator,
         )?);
         let processes = ProcessTable::new();
+        let processes_gpu = processes.gpu_state();
         processes.map_shared_kernel_memory_at(
             KE_TIMESTAMP_BUNDLE_ADDRESS,
             KE_TIMESTAMP_BUNDLE_SIZE,
@@ -4335,7 +4356,7 @@ impl KernelRuntime {
             physical_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
             vfs: GuestVfs::default(),
-            gpu: GuestGpuState::default(),
+            gpu: processes_gpu,
         };
         runtime.register_default_guest_variable_backings()?;
         runtime.register_default_event_shims()?;
@@ -10494,6 +10515,31 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn gpu_mmio_is_shared_across_guest_processes_and_accessible_to_powerpc_loads() {
+        let runtime = KernelRuntime::new().unwrap();
+        let first = runtime.create_process(11, 0x8200_0000, 0x8200_1000).unwrap();
+        let second = runtime.create_process(12, 0x8200_0000, 0x8200_1000).unwrap();
+        let register = GuestAddress(0x7FC8_07D4);
+        assert_eq!(runtime.processes.read_memory(first, register), Ok(0));
+        runtime
+            .processes
+            .write_memory(first, register, 0x1234_5678)
+            .unwrap();
+        assert_eq!(
+            runtime.processes.read_memory(second, register),
+            Ok(0x1234_5678)
+        );
+        assert_eq!(
+            runtime.guest_gpu_state().read_mmio_bytes(register.0, 4),
+            Ok(vec![0x12, 0x34, 0x56, 0x78])
+        );
+        assert!(runtime
+            .processes
+            .read_guest_bytes(first, GuestAddress(0x7FC8_FFFF), 4)
+            .is_err());
     }
 
     #[test]
