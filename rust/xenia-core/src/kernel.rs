@@ -12039,10 +12039,7 @@ mod tests {
     #[test]
     fn ppc_guest_pointers_allow_canonical_sign_extension_only() {
         assert_eq!(guest_ppc_pointer(0x8239_CEB4), Ok(0x8239_CEB4));
-        assert_eq!(
-            guest_ppc_pointer(0xFFFF_FFFF_8239_CEB4),
-            Ok(0x8239_CEB4)
-        );
+        assert_eq!(guest_ppc_pointer(0xFFFF_FFFF_8239_CEB4), Ok(0x8239_CEB4));
         assert_eq!(
             guest_ppc_pointer(0x0000_0001_8239_CEB4),
             Err(STATUS_INVALID_PARAMETER)
