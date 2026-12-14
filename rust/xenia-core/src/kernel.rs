@@ -1626,12 +1626,7 @@ impl ProcessTable {
         } else {
             process
                 .address_space
-                .reserve_first_fit(
-                    size,
-                    alignment,
-                    GuestAddress(0x10000),
-                    0x4000_0000,
-                )
+                .reserve_first_fit(size, alignment, GuestAddress(0x10000), 0x4000_0000)
                 .map_err(KernelError::AddressSpace)
         }
     }
@@ -5002,7 +4997,7 @@ impl KernelRuntime {
                         new_permissions,
                     )
                 }
-                    .map_err(|error| match error {
+                .map_err(|error| match error {
                         KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
                             STATUS_ACCESS_DENIED
                         }
@@ -5022,9 +5017,7 @@ impl KernelRuntime {
                 // A whole-region commit is atomic: allocate backing before
                 // exposing the requested protections to guest code.
                 let committed = processes
-                    .with_address_space_mut(context.process_id, |space| {
-                        space.is_committed(address)
-                    })
+                    .with_address_space_mut(context.process_id, |space| space.is_committed(address))
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
                 if committed {
