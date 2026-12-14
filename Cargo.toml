@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rust/xenia-core", "rust/xenia-cli"]
+members = ["rust/xenia-core", "rust/xenia-cli", "rust/xenia-vulkan"]
 
 [workspace.package]
 edition = "2024"
