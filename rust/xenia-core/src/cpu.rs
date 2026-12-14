@@ -5913,11 +5913,10 @@ mod tests {
         PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_MSR_HV, PPC_MSR_ME,
         PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_SF, PPC_MSR_VP, PPC_PERFORMANCE_MONITOR_VECTOR,
         PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SPR_HYPERVISOR_DECREMENTER,
-        PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT, PPC_SRR1_FP_ENABLED_EXCEPTION,
-        PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR, PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR,
-        PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter,
-        PpcMemoryAccess, PpcProgramExceptionCause, decode_vmx128_register_fields, f16_bits_to_f32,
-        f32_to_f16_bits,
+        PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE,
+        PPC_SYSTEM_RESET_VECTOR, PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR,
+        PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
+        PpcProgramExceptionCause, decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
 
