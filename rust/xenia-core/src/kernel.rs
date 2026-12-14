@@ -9062,6 +9062,13 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
+    pub fn request_trace_exception(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_trace_exception();
+        Ok(())
+    }
+
     /// Advances a hardware thread's DEC register by elapsed time-base ticks.
     pub fn advance_decrementer(
         &mut self,
