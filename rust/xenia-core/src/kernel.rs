@@ -5166,31 +5166,26 @@ impl KernelRuntime {
         // initialized with the sentinel identifier 0xBEEF0000 and a
         // secondary identifier at p1. No graphics commands are executed.
         let processes = self.processes.clone();
-        let system_command_buffer: ContextualKernelCall =
-            Arc::new(move |context, arguments| {
-                if arguments.len() < 2 {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                let first = arguments[0] as u32;
-                let second = arguments[1] as u32;
-                if first == 0 || second == 0 {
-                    return Err(STATUS_INVALID_PARAMETER);
-                }
-                processes
-                    .write_guest_bytes(
-                        context.process_id,
-                        GuestAddress(first),
-                        &[0; 0x94],
-                    )
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                processes
-                    .write_memory(context.process_id, GuestAddress(first), 0xBEEF_0000)
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                processes
-                    .write_memory(context.process_id, GuestAddress(second), 0xBEEF_0001)
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                Ok(0)
-            });
+        let system_command_buffer: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let first = arguments[0] as u32;
+            let second = arguments[1] as u32;
+            if first == 0 || second == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(first), &[0; 0x94])
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_memory(context.process_id, GuestAddress(first), 0xBEEF_0000)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            processes
+                .write_memory(context.process_id, GuestAddress(second), 0xBEEF_0001)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -10504,7 +10499,9 @@ mod tests {
     #[test]
     fn video_system_command_buffer_stub_writes_canary_sentinel_layout() {
         let runtime = KernelRuntime::new().unwrap();
-        let process_id = runtime.create_process(10, 0x8200_0000, 0x8200_1000).unwrap();
+        let process_id = runtime
+            .create_process(10, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         runtime
             .processes
             .map_memory(
@@ -10533,11 +10530,15 @@ mod tests {
             Ok(0)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x10000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x10000)),
             Ok(0xBEEF_0000)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0x10200)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x10200)),
             Ok(0xBEEF_0001)
         );
         let bytes = runtime
