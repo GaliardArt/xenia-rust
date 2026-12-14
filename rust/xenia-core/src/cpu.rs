@@ -5847,7 +5847,8 @@ mod tests {
         PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_VP,
         PPC_PERFORMANCE_MONITOR_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR,
         PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
-        PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException,
+        PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PPC_MSR_SF,
+        PPC_SPR_HYPERVISOR_DECREMENTER, PpcError, PpcException,
         PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
@@ -6328,6 +6329,100 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
+    }
+
+    #[test]
+    fn segment_exceptions_route_to_their_architectural_vectors() {
+        let mut cpu = PpcInterpreter::default();
+        cpu.raise_data_segment_exception(0x1000, 0xDEAD_BEEF);
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.dar, 0xDEAD_BEEF);
+        assert_eq!(cpu.state.pc, PPC_DATA_SEGMENT_VECTOR);
+
+        cpu.raise_instruction_segment_exception(0x2000);
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x2000);
+        assert_eq!(cpu.state.pc, PPC_INSTRUCTION_SEGMENT_VECTOR);
+    }
+
+    #[test]
+    fn hypervisor_decrementer_obeys_hv_and_ee_delivery_rules() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        put_instruction(&mut memory, 0x1004, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_HV;
+        cpu.advance_hypervisor_decrementer(1);
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
+        cpu.state.msr |= PPC_MSR_EE;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
+                next_pc: 0x1004,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_HYPERVISOR_DECREMENTER_VECTOR);
+    }
+
+    #[test]
+    fn hypervisor_decrementer_spr_is_privileged_and_round_trips() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        let spr_fields = (9 << 11) | (22 << 16);
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (31 << 26) | (3 << 21) | spr_fields | (339 << 1),
+        );
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (4 << 21) | spr_fields | (467 << 1),
+        );
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_HV;
+        cpu.set_hypervisor_decrementer(0x1234_5678);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[3], 0x1234_5678);
+        cpu.state.gpr[4] = 0x7654_3210;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.hypervisor_decrementer, 0x7654_3210);
+    }
+
+    #[test]
+    fn maintenance_and_thermal_interrupts_use_xenon_vectors() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut maintenance_cpu = PpcInterpreter::default();
+        maintenance_cpu.state.pc = 0x1000;
+        maintenance_cpu.state.msr |= PPC_MSR_EE;
+        maintenance_cpu.request_maintenance_interrupt();
+        assert!(matches!(
+            maintenance_cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Maintenance {
+                next_pc: 0x1000,
+            }))
+        ));
+        maintenance_cpu.enter_pending_exception().unwrap();
+        assert_eq!(maintenance_cpu.state.pc, PPC_MAINTENANCE_VECTOR);
+
+        let mut thermal_cpu = PpcInterpreter::default();
+        thermal_cpu.state.pc = 0x1000;
+        thermal_cpu.state.msr |= PPC_MSR_EE;
+        thermal_cpu.request_thermal_interrupt();
+        assert!(matches!(
+            thermal_cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Thermal {
+                next_pc: 0x1000,
+            }))
+        ));
+        thermal_cpu.enter_pending_exception().unwrap();
+        assert_eq!(thermal_cpu.state.pc, PPC_THERMAL_VECTOR);
     }
 
     #[test]
