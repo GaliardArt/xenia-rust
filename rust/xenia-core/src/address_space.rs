@@ -344,6 +344,71 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Decommits a page-aligned subrange of one committed reservation
+    /// fragment. Unaffected pages retain their contents and permissions.
+    /// All replacement backings are prepared before the original is removed.
+    pub fn decommit_reserved(
+        &mut self,
+        base: GuestAddress,
+        size: usize,
+    ) -> Result<(), AddressSpaceError> {
+        if size == 0 || base.0 & 0xFFF != 0 || size & 0xFFF != 0 {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        let end = u64::from(base.0)
+            .checked_add(size as u64)
+            .ok_or(AddressSpaceError::AddressRangeOverflow)?;
+        let index = self
+            .regions
+            .iter()
+            .position(|region| {
+                region.contains(base) && end <= region.end() && region.memory.is_some()
+            })
+            .ok_or(AddressSpaceError::RegionNotFound)?;
+        let old = &self.regions[index];
+        let backing = old.memory.as_ref().ok_or(AddressSpaceError::RegionNotFound)?;
+        let left_size = (base.0 - old.base.0) as usize;
+        let right_size = (old.end() - end) as usize;
+        // Never discard the backing until all surviving pages have been
+        // copied successfully. This preserves data on allocation failure.
+        let mut survivors = Vec::<Region>::new();
+        for (address, length) in [
+            (old.base, left_size),
+            (GuestAddress(end as u32), right_size),
+        ] {
+            if length == 0 {
+                continue;
+            }
+            let bytes = backing.read_bytes(address, length)?;
+            let mut memory = GuestMemory::try_new(address, length)?;
+            memory.write_bytes(address, &bytes)?;
+            survivors.push(Region {
+                base: address,
+                allocation_base: old.allocation_base,
+                size: length,
+                memory: Some(memory),
+                allocation_permissions: old.allocation_permissions,
+                permissions: old.permissions,
+            });
+        }
+        survivors.push(Region {
+            base,
+            allocation_base: old.allocation_base,
+            size,
+            memory: None,
+            allocation_permissions: old.allocation_permissions,
+            permissions: MemoryPermissions {
+                read: false,
+                write: false,
+                execute: false,
+            },
+        });
+        self.regions.remove(index);
+        self.regions.extend(survivors);
+        self.regions.sort_by_key(Region::start);
+        Ok(())
+    }
+
     /// Total virtual-address span of one reservation, including sparse fragments.
     pub fn reservation_size(&self, base: GuestAddress) -> Result<usize, AddressSpaceError> {
         if !self
@@ -824,6 +889,48 @@ mod tests {
         assert_eq!(
             space.write_u8(GuestAddress(0x2000), 1),
             Err(AddressSpaceError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn decommit_splits_committed_pages_and_preserves_surviving_data() {
+        let mut space = GuestAddressSpace::new();
+        space.reserve(GuestAddress(0x20000), 0x4000).unwrap();
+        space
+            .commit_reserved(
+                GuestAddress(0x20000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space.write_u32_be(GuestAddress(0x20000), 0xAABB_CCDD).unwrap();
+        space.write_u32_be(GuestAddress(0x23000), 0x1122_3344).unwrap();
+        space.decommit_reserved(GuestAddress(0x21000), 0x2000).unwrap();
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0x20000)),
+            Ok(0xAABB_CCDD)
+        );
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0x23000)),
+            Ok(0x1122_3344)
+        );
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0x21000)),
+            Err(AddressSpaceError::PermissionDenied)
+        );
+        assert_eq!(space.reservation_size(GuestAddress(0x20000)), Ok(0x4000));
+        space
+            .commit_reserved(
+                GuestAddress(0x21000),
+                0x2000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(space.read_u32_be(GuestAddress(0x21000)), Ok(0));
+        space.release_reservation(GuestAddress(0x20000)).unwrap();
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0x20000)),
+            Err(AddressSpaceError::UnmappedAddress)
         );
     }
 
