@@ -23,7 +23,9 @@ def u32_be(buf, offset, value):
     struct.pack_into(">I", buf, offset, value)
 
 def generate():
-    image = bytearray(0x2000)
+    # The Canary 0x82000000 XEX heap uses 64 KiB pages. Keep the PE payload
+    # fully backed by the single descriptor rather than claiming 8 KiB.
+    image = bytearray(0x10000)
     # Canary checks the complete DOS magic dword (0x00905A4D),
     # rather than only the MZ signature accepted by the Rust parser.
     image[0:4] = bytes((0x4D, 0x5A, 0x90, 0x00))
@@ -68,7 +70,7 @@ def generate():
     u32_be(result, 32, 0x00010100)  # XEX_HEADER_ENTRY_POINT
     u32_be(result, 36, 0x82001000)
     u32_be(result, security_offset, security_size)
-    u32_be(result, security_offset + 4, 0x2000)
+    u32_be(result, security_offset + 4, 0x10000)
     u32_be(result, security_offset + 0x108, security_size)
     u32_be(result, security_offset + 0x10C, 0x10000000)
     u32_be(result, security_offset + 0x110, 0x82000000)
