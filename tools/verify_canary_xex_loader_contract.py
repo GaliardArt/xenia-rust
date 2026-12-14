@@ -90,6 +90,14 @@ def inspect_fixture(raw, manifest, contracts, rust_trace):
          "XEX security page descriptor exceeds header")
     need(u32be(raw, security_offset + 0x180) == 1,
          "Unexpected diagnostic page descriptor count")
+    descriptor = u32be(raw, security_offset + 0x184)
+    section_type, page_count = descriptor & 0xF, descriptor >> 4
+    need(section_type == 1, "Canary requires an executable code-page descriptor")
+    need(page_count == 1, "Synthetic PE must occupy exactly one 64 KiB XEX code page")
+    need(page_count * 0x10000 <= 0xFFFFFFFF,
+         "XEX page protection size overflows uint32")
+    need(page_count * 0x10000 >= u32be(raw, security_offset + 4),
+         "XEX page descriptor does not cover the image")
     pe = raw[header_size:]
     need(len(pe) == 0x2000 and pe[:4] == b"MZ\x90\x00",
          "Embedded PE/XEX payload mismatch")
