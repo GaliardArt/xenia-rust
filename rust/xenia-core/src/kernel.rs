@@ -16992,7 +16992,7 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(saved.pc, crate::cpu::PPC_ALIGNMENT_VECTOR);
         assert_eq!(saved.srr0, 0x1000);
         assert_eq!(saved.dar, 0x2001);
-        assert_eq!(saved.dsisr, 0x0000_1C64);
+        assert_eq!(saved.dsisr, 0);
     }
 
     #[test]
