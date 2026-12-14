@@ -3,6 +3,7 @@
 
 pub mod address_space;
 pub mod cpu;
+pub mod gpu;
 pub mod imports;
 pub mod kernel;
 pub mod kernel_abi;
@@ -30,6 +31,10 @@ pub use cpu::{
     PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PPC_VPU_ASSIST_VECTOR, PPC_VPU_UNAVAILABLE_VECTOR,
     PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
     PpcProgramExceptionCause, PpcState,
+};
+pub use gpu::{
+    GpuConfigError, GpuInterruptCallback, GpuRingConfig, GpuWritebackConfig, GuestGpuSnapshot,
+    GuestGpuState,
 };
 pub use imports::{
     XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
