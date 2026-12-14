@@ -1972,6 +1972,7 @@ impl PpcInterpreter {
         }
         if let Some(
             exception @ (PpcException::InstructionStorage { .. }
+            | PpcException::DataStorage { .. }
             | PpcException::DataSegment { .. }
             | PpcException::InstructionSegment { .. }
             | PpcException::InstructionAddressBreakpoint { .. }
@@ -6490,6 +6491,25 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x2000);
         assert_eq!(cpu.state.pc, PPC_INSTRUCTION_SEGMENT_VECTOR);
+    }
+
+    #[test]
+    fn pending_data_storage_must_dispatch_before_next_instruction() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        let exception =
+            cpu.raise_data_storage_exception(0x1000, 0x2000, PpcMemoryAccess::Write);
+
+        assert_eq!(cpu.step(&mut memory), Err(PpcError::PendingException(exception)));
+        assert_eq!(cpu.state.pc, 0x1000);
+        assert_eq!(cpu.pending_exception(), Some(exception));
+        assert_eq!(cpu.enter_pending_exception(), Some(exception));
+        assert_eq!(cpu.state.pc, PPC_DATA_STORAGE_VECTOR);
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.dar, 0x2000);
+        assert_eq!(cpu.state.dsisr, PPC_DSISR_STORE);
     }
 
     #[test]
