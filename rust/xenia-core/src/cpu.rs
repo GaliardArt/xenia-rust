@@ -2417,8 +2417,8 @@ impl PpcInterpreter {
                                 }
                             }
                             // CR0: EQ means store succeeded; copy XER[SO].
-                            self.state.cr[0] =
-                                (if success { 0b0010 } else { 0 }) | ((self.state.xer >> 31) as u8 & 1);
+                            self.state.cr[0] = (if success { 0b0010 } else { 0 })
+                                | ((self.state.xer >> 31) as u8 & 1);
                         }
                     }
                     4 => {
