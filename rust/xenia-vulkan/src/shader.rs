@@ -402,9 +402,9 @@ pub fn evaluate_vector_alu_in_registers(
         return Err(RegisterAluError::Vector(VectorAluError::ScalarCoissue));
     }
     if !matches!(alu.vector_opcode, 0 | 1 | 4..=10) {
-        return Err(RegisterAluError::Vector(
-            VectorAluError::UnsupportedOpcode(alu.vector_opcode),
-        ));
+        return Err(RegisterAluError::Vector(VectorAluError::UnsupportedOpcode(
+            alu.vector_opcode,
+        )));
     }
     let values = std::array::from_fn(|index| {
         let source = alu.sources[index];
@@ -624,9 +624,9 @@ mod tests {
         alu.vector_opcode = 31;
         assert_eq!(
             evaluate_vector_alu_in_registers(&mut registers, &alu),
-            Err(RegisterAluError::Vector(
-                VectorAluError::UnsupportedOpcode(31)
-            ))
+            Err(RegisterAluError::Vector(VectorAluError::UnsupportedOpcode(
+                31
+            )))
         );
         assert_eq!(registers, before);
     }
