@@ -6136,6 +6136,85 @@ mod tests {
     }
 
     #[test]
+    fn ds_form_doubleword_load_store_and_update_preserve_guest_endianness() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        // std r3,-8(r4); ld r5,-8(r4); stdu r3,-16(r4);
+        // ldu r6,0(r4); lwa r7,4(r4).
+        let instructions = [
+            (62 << 26) | (3 << 21) | (4 << 16) | 0xFFF8,
+            (58 << 26) | (5 << 21) | (4 << 16) | 0xFFF8,
+            (62 << 26) | (3 << 21) | (4 << 16) | 0xFFF1,
+            (58 << 26) | (6 << 21) | (4 << 16) | 1,
+            (58 << 26) | (7 << 21) | (4 << 16) | 6,
+        ];
+        for (index, instruction) in instructions.iter().enumerate() {
+            put_instruction(&mut memory, 0x1000 + 4 * index as u32, *instruction);
+        }
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 0xDEAD_BEEF_1234_5678;
+        cpu.state.gpr[4] = 0x2100;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_u64_be(GuestAddress(0x20F8)).unwrap(),
+            0xDEAD_BEEF_1234_5678
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[5], 0xDEAD_BEEF_1234_5678);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[4], 0x20F0);
+        assert_eq!(
+            memory.read_u64_be(GuestAddress(0x20F0)).unwrap(),
+            0xDEAD_BEEF_1234_5678
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[6], 0xDEAD_BEEF_1234_5678);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[7], 0x1234_5678);
+        assert_eq!(cpu.state.pc, 0x1014);
+    }
+
+    #[test]
+    fn ds_form_update_fails_without_modifying_base_on_invalid_store() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
+        // stdu r3,-8(r4), target is unmapped.
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (62 << 26) | (3 << 21) | (4 << 16) | 0xFFF9,
+        );
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 0xDEAD_BEEF_1234_5678;
+        cpu.state.gpr[4] = 0x2100;
+        assert!(cpu.step(&mut memory).is_err());
+        assert_eq!(cpu.state.gpr[4], 0x2100);
+        assert_eq!(cpu.state.pc, 0x1000);
+    }
+
+    #[test]
+    fn ds_form_illegal_variants_raise_program_exception() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
+        // stdu with RA=0 is reserved, as is std with variant 2.
+        for insn in [
+            (62 << 26) | (3 << 21) | 1,
+            (62 << 26) | (3 << 21) | (4 << 16) | 2,
+            (58 << 26) | (3 << 21) | (3 << 16) | 1,
+        ] {
+            put_instruction(&mut memory, 0x1000, insn);
+            let mut cpu = PpcInterpreter::default();
+            cpu.state.pc = 0x1000;
+            assert!(matches!(
+                cpu.step(&mut memory),
+                Err(PpcError::PendingException(PpcException::Program {
+                    cause: PpcProgramExceptionCause::IllegalInstruction,
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
     fn misaligned_ldarx_enters_doubleword_alignment_exception() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         // ldarx r3,r4,r5
