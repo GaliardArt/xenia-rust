@@ -5945,6 +5945,63 @@ mod tests {
 
 
     #[test]
+    fn unaligned_lfs_only_faults_when_crossing_32_byte_boundary() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        put_instruction(&mut memory, 0x1000, (48 << 26) | (1 << 21) | (4 << 16));
+        memory
+            .write_u32_be(GuestAddress(0x1001), 0x3F80_0000)
+            .unwrap();
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_FP;
+        cpu.state.gpr[4] = 0x1001;
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.fpr[1], 1.0);
+
+        let mut crossing_memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        put_instruction(
+            &mut crossing_memory,
+            0x1000,
+            (48 << 26) | (1 << 21) | (4 << 16),
+        );
+        let mut crossing_cpu = PpcInterpreter::default();
+        crossing_cpu.state.pc = 0x1000;
+        crossing_cpu.state.msr |= PPC_MSR_FP;
+        crossing_cpu.state.gpr[4] = 0x101F;
+        assert!(matches!(
+            crossing_cpu.step(&mut crossing_memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x101F,
+                access: PpcMemoryAccess::Read,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn unaligned_fp_store_crossing_page_boundary_enters_alignment_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        put_instruction(&mut memory, 0x1000, (52 << 26) | (1 << 21) | (4 << 16));
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_FP;
+        cpu.state.gpr[4] = 0x1FFF;
+        cpu.state.fpr[1] = 1.0;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x1FFF,
+                access: PpcMemoryAccess::Write,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
     fn twi_trap_enters_program_vector_with_trap_syndrome() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         let instruction = (3 << 26) | (0x10 << 21) | (3 << 16) | 4;
