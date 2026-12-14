@@ -267,8 +267,8 @@ mod tests {
         // CF0 conditional jump skips CF1 if bool 33 is true.
         // CF1 would execute one clause, CF2 unconditionally ends.
         let jump = (11_u64 << 44) | 2 | (33_u64 << 34) | (1_u64 << 42);
-        let exec = (1_u64 << 44) | 3 | (1 << 12);
-        let end = (2_u64 << 44) | 4 | (1 << 12);
+        let exec = (1_u64 << 44) | 2 | (1 << 12);
+        let end = (2_u64 << 44) | 3 | (1 << 12);
         let mut code = pack(jump, exec).to_vec();
         code.extend_from_slice(&pack(end, 0));
         code.extend_from_slice(&[0; 6]);
@@ -284,12 +284,14 @@ mod tests {
             vec![(1, None)]
         );
 
-        // CF0 calls CF2, CF2 returns to CF1; CF1 ends.
-        let call = (9_u64 << 44) | 2 | (1 << 13);
-        let end = (2_u64 << 44) | 3 | (1 << 12);
+        // CF0 jumps to CF2, CF2 calls CF1, CF1 returns to CF3.
+        // CF3 executes the final clause and ends the shader.
+        let jump = (11_u64 << 44) | 2 | (1 << 13);
         let ret = 10_u64 << 44;
-        let mut code = pack(call, end).to_vec();
-        code.extend_from_slice(&pack(ret, 0));
+        let call = (9_u64 << 44) | 1 | (1 << 13);
+        let end = (2_u64 << 44) | 4 | (1 << 12);
+        let mut code = pack(jump, ret).to_vec();
+        code.extend_from_slice(&pack(call, end));
         code.extend_from_slice(&[0; 3]);
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
         assert_eq!(
