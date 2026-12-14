@@ -1013,6 +1013,8 @@ impl GuestThread {
         {
             return Err(KernelError::InvalidParameter);
         }
+        // Canary clamps negative priority increments to zero.
+        let priority = priority.max(0);
         let stack_top = stack_base
             .checked_add(stack_size)
             .ok_or(KernelError::InvalidParameter)?
@@ -2551,6 +2553,7 @@ impl GuestScheduler {
     }
 
     pub fn set_priority(&self, id: ThreadId, priority: i8) -> Result<i8, KernelError> {
+        let priority = priority.max(0);
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let thread = inner
             .threads
@@ -12872,6 +12875,18 @@ mod tests {
         context.gpr[3] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, lower.syscall_id);
         assert_eq!(context.gpr[3], 0);
+    }
+
+    #[test]
+    fn guest_priority_clamps_negative_base_like_canary() {
+        let scheduler = GuestScheduler::new();
+        let thread = GuestThread::new(0x5A4, 0x20000, 0x1000, 0x1000, 0, -3, 1).unwrap();
+        assert_eq!(thread.base_priority, 0);
+        assert_eq!(thread.priority, 0);
+        scheduler.register_thread(thread).unwrap();
+        assert_eq!(scheduler.set_priority(0x5A4, -10), Ok(0));
+        assert_eq!(scheduler.thread(0x5A4).unwrap().base_priority, 0);
+        assert_eq!(scheduler.thread(0x5A4).unwrap().priority, 0);
     }
 
     #[test]
