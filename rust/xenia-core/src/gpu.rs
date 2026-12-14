@@ -57,6 +57,11 @@ pub enum GpuCommandBlocker {
     InvalidShaderPayload { read_index: u32, header: u32 },
     InvalidDrawPacket { read_index: u32, header: u32 },
     DrawBackendUnavailable { read_index: u32, header: u32 },
+    DrawBackendRejected {
+        read_index: u32,
+        header: u32,
+        error: GpuDrawBackendError,
+    },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -152,6 +157,29 @@ pub fn decode_gpu_draw_packet(
         viz_query_condition,
         index_source,
     })
+}
+
+/// A successful submission must represent a fully completed draw, including
+/// its resource writes, before returning. A future asynchronous Vulkan
+/// implementation must wait for the corresponding GPU fence here; accepting
+/// an enqueued draw is not sufficient to make later guest fences visible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuDrawBackendError {
+    MissingShader,
+    UnsupportedPrimitive,
+    UnsupportedState,
+    ResourceUnavailable,
+    DeviceLost,
+}
+
+pub trait GpuDrawBackend: Send + Sync {
+    fn execute_draw(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        registers: &[u32],
+    ) -> Result<(), GpuDrawBackendError>;
 }
 
 #[derive(Default)]
@@ -251,6 +279,7 @@ pub struct GuestGpuState {
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
+    draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
 }
 
 impl GuestGpuState {
@@ -355,10 +384,16 @@ impl GuestGpuState {
             .interrupt = Some(GpuInterruptCallback { callback, argument });
     }
 
-    /// The first backend-neutral PM4 execution slice. Accept only operations
-    /// with modeled effects. Shader uploads, synchronization, DMA and rendering
-    /// commands remain blocked; this never advances RPTR past an unknown packet
-    /// or signals a fence for work that was not performed.
+    /// Register a host renderer. The backend must report completion only
+    /// after it has finished all side effects of a draw, not when work is
+    /// merely queued on the host GPU.
+    pub fn set_draw_backend(&self, backend: Option<Arc<dyn GpuDrawBackend>>) {
+        *self.draw_backend.lock().expect("GPU backend poisoned") = backend;
+    }
+
+    /// Execute only PM4 commands whose effects are known and completed.
+    /// Unsupported packets leave the read pointer at the first unfinished
+    /// operation, including draws rejected by the registered renderer.
     pub fn execute_known_pm4_prefix<R, W>(
         &self,
         write_index: u32,
@@ -374,6 +409,11 @@ impl GuestGpuState {
             return self.command_progress();
         };
         let total_dwords = ring.size_bytes / 4;
+        let backend = self
+            .draw_backend
+            .lock()
+            .expect("GPU backend poisoned")
+            .clone();
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         engine.progress.stalled = None;
         engine.progress.pending_draw = None;
@@ -551,11 +591,40 @@ impl GuestGpuState {
                     match decode_gpu_draw_packet(((header >> 8) & 0x7F) as u8, &arguments) {
                         Ok(draw) => {
                             engine.progress.pending_draw = Some(draw);
-                            engine.progress.stalled =
-                                Some(GpuCommandBlocker::DrawBackendUnavailable {
-                                    read_index: index,
-                                    header,
-                                });
+                            if let Some(renderer) = backend.as_ref() {
+                                let register_values = self
+                                    .registers
+                                    .lock()
+                                    .expect("GPU registers poisoned")
+                                    .clone();
+                                match renderer.execute_draw(
+                                    &draw,
+                                    &engine.active_vertex_shader,
+                                    &engine.active_pixel_shader,
+                                    &register_values,
+                                ) {
+                                    Ok(()) => {
+                                        // Only a completed draw is consumed.
+                                        engine.progress.pending_draw = None;
+                                    }
+                                    Err(error) => {
+                                        engine.progress.stalled =
+                                            Some(GpuCommandBlocker::DrawBackendRejected {
+                                                read_index: index,
+                                                header,
+                                                error,
+                                            });
+                                        break;
+                                    }
+                                }
+                            } else {
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::DrawBackendUnavailable {
+                                        read_index: index,
+                                        header,
+                                    });
+                                break;
+                            }
                         }
                         Err(_) => {
                             engine.progress.stalled = Some(GpuCommandBlocker::InvalidDrawPacket {
@@ -605,6 +674,103 @@ impl GuestGpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm4_renderer_receives_shaders_and_commits_only_completed_draws() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct VerifiedRenderer(AtomicUsize);
+        impl GpuDrawBackend for VerifiedRenderer {
+            fn execute_draw(
+                &self,
+                draw: &GpuDrawCommand,
+                vertex_microcode: &[u32],
+                pixel_microcode: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(draw.index_count, 3);
+                assert_eq!(draw.index_source, GpuDrawIndexSource::AutoIndex);
+                assert_eq!(vertex_microcode, [0xDEAD_BEEF]);
+                assert_eq!(pixel_microcode, [0xBEEF_1234]);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let backend = Arc::new(VerifiedRenderer(AtomicUsize::new(0)));
+        gpu.set_draw_backend(Some(backend.clone()));
+        let ring = [
+            0xC002_2B00,
+            0,
+            1,
+            0xDEAD_BEEF,
+            0xC002_2B00,
+            1,
+            1,
+            0xBEEF_1234,
+            0xC000_3600,
+            0x0003_0084,
+            0xC002_5800,
+            7,
+            0x1000,
+            1,
+        ];
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+        assert_eq!(progress.read_index, 10);
+        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(progress.pending_draw, None);
+        // EVENT_WRITE_SHD is still unsupported: no invented fence completion.
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::UnsupportedPacket {
+                read_index: 10,
+                header: 0xC002_5800,
+            })
+        );
+    }
+
+    #[test]
+    fn pm4_renderer_failure_preserves_pending_draw_and_read_pointer() {
+        struct RejectingRenderer;
+        impl GpuDrawBackend for RejectingRenderer {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Err(GpuDrawBackendError::ResourceUnavailable)
+            }
+        }
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.set_draw_backend(Some(Arc::new(RejectingRenderer)));
+        let ring = [0xC000_3600, 0x0003_0084, 0xC002_5800, 7, 0x1000, 1];
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(progress.read_index, 0);
+        assert_eq!(progress.packets_executed, 0);
+        assert!(progress.pending_draw.is_some());
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::DrawBackendRejected {
+                read_index: 0,
+                header: ring[0],
+                error: GpuDrawBackendError::ResourceUnavailable,
+            })
+        );
+    }
 
     #[test]
     fn pm4_draw_indx_2_parses_auto_index_without_consuming_draw() {
