@@ -3197,6 +3197,36 @@ impl PpcInterpreter {
                             .write_bytes(GuestAddress(address), &self.state.vr[rt_rs])
                             .map_err(Into::into)?;
                     }
+                    // Byte-reversed indexed memory accesses. XSDK uses
+                    // lwbrx in big-endian guest code for little-endian
+                    // protocol and asset-format words.
+                    534 | 790 | 662 | 918 => {
+                        let base = if ra == 0 {
+                            0
+                        } else {
+                            self.state.gpr[ra] as u32
+                        };
+                        let address = GuestAddress(base.wrapping_add(self.state.gpr[rb] as u32));
+                        match extended_opcode {
+                            534 => {
+                                self.state.gpr[rt_rs] =
+                                    memory.read_u32_be(address).map_err(Into::into)?.swap_bytes()
+                                        as u64;
+                            }
+                            790 => {
+                                self.state.gpr[rt_rs] =
+                                    memory.read_u16_be(address).map_err(Into::into)?.swap_bytes()
+                                        as u64;
+                            }
+                            662 => memory
+                                .write_u32_be(address, (self.state.gpr[rt_rs] as u32).swap_bytes())
+                                .map_err(Into::into)?,
+                            918 => memory
+                                .write_u16_be(address, (self.state.gpr[rt_rs] as u16).swap_bytes())
+                                .map_err(Into::into)?,
+                            _ => unreachable!(),
+                        }
+                    }
                     87 | 119 | 279 | 311 | 343 | 375 | 23 | 55 => {
                         let update = matches!(xo, 119 | 311 | 375 | 55);
                         if update && (ra == 0 || ra == rt_rs) {
@@ -12922,6 +12952,41 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.cr[0], 2);
         assert_eq!(cpu.state.cr[1], 7);
+    }
+
+    #[test]
+    fn xex_lwbrx_and_reversed_indexed_load_store_preserve_byte_order() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
+        // 0x7CE0242C is lwbrx r7,0,r4 at XSDK PC 0x82310FB0.
+        put_instruction(&mut memory, 0x1000, 0x7CE0_242C);
+        let encode = |reg: u32, xo: u32| {
+            (31 << 26) | (reg << 21) | (4 << 11) | (xo << 1)
+        };
+        put_instruction(&mut memory, 0x1004, encode(9, 662));
+        put_instruction(&mut memory, 0x1008, encode(10, 790));
+        put_instruction(&mut memory, 0x100C, encode(11, 918));
+        memory
+            .write_bytes(GuestAddress(0x1080), &[0x11, 0x22, 0x33, 0x44])
+            .unwrap();
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x1080;
+        cpu.state.gpr[9] = 0xA1B2_C3D4;
+        cpu.state.gpr[11] = 0x1234;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[7], 0x4433_2211);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_bytes(GuestAddress(0x1080), 4),
+            Ok(&[0xD4, 0xC3, 0xB2, 0xA1][..])
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0xC3D4);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_bytes(GuestAddress(0x1080), 4),
+            Ok(&[0x34, 0x12, 0xB2, 0xA1][..])
+        );
     }
 
     #[test]
