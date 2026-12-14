@@ -3242,6 +3242,50 @@ impl PpcInterpreter {
                             self.state.gpr[ra] = address as u64;
                         }
                     }
+                    // Doubleword shifts use RS as source and RA as
+                    // destination. The shift selector is low seven bits of
+                    // RB, with bit 6 forcing zero for logical shifts.
+                    27 | 539 | 794 => {
+                        let source = self.state.gpr[rt_rs];
+                        let shift = (right & 0x7F) as u32;
+                        let value = match extended_opcode {
+                            27 => {
+                                if shift >= 64 {
+                                    0
+                                } else {
+                                    source << shift
+                                }
+                            }
+                            539 => {
+                                if shift >= 64 {
+                                    0
+                                } else {
+                                    source >> shift
+                                }
+                            }
+                            794 => {
+                                let value = if shift >= 64 {
+                                    if (source as i64) < 0 { u64::MAX } else { 0 }
+                                } else {
+                                    ((source as i64) >> shift) as u64
+                                };
+                                let discarded = if shift >= 64 {
+                                    source != 0
+                                } else if shift == 0 {
+                                    false
+                                } else {
+                                    source & (u64::MAX >> (64 - shift)) != 0
+                                };
+                                self.set_carry((source as i64) < 0 && discarded);
+                                value
+                            }
+                            _ => unreachable!(),
+                        };
+                        self.state.gpr[ra] = value;
+                        if record {
+                            self.set_cr_field(0, (value as i64).cmp(&0));
+                        }
+                    }
                     24 | 536 | 792 | 824 => {
                         let source = left as u32 as i32;
                         let shift = if extended_opcode == 824 {
@@ -12825,6 +12869,53 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.cr[0], 2);
         assert_eq!(cpu.state.cr[1], 7);
+    }
+
+    #[test]
+    fn xex_srd_instruction_shifts_source_not_old_destination() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 24);
+        // 0x7CC84C36: srd r8,r6,r9, from the homebrew XEX.
+        put_instruction(&mut memory, 0x1000, 0x7CC8_4C36);
+        // sld r8,r6,r9
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (6 << 21) | (8 << 16) | (9 << 11) | (27 << 1),
+        );
+        // srad r8,r6,r9
+        put_instruction(
+            &mut memory,
+            0x1008,
+            (31 << 26) | (6 << 21) | (8 << 16) | (9 << 11) | (794 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[6] = 0x8000_0000_0000_0007;
+        cpu.state.gpr[8] = 0x1111_0000_1111_0000;
+        cpu.state.gpr[9] = 2;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[8], 0x2000_0000_0000_0001);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[8], 0x0000_0000_0000_001C);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[8], 0xE000_0000_0000_0001);
+        assert_ne!(cpu.state.xer & (1 << 29), 0);
+    }
+
+    #[test]
+    fn doubleword_logical_shifts_by_64_or_more_are_zero() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (31 << 26) | (6 << 21) | (8 << 16) | (9 << 11) | (539 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[6] = u64::MAX;
+        cpu.state.gpr[9] = 64;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[8], 0);
     }
 
     #[test]
