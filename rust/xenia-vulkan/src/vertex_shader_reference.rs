@@ -15,6 +15,7 @@ use crate::shader::{
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
 };
 use crate::shader_addressing::ShaderAddressRegisters;
+use crate::shader_loop::{ShaderLoopError, schedule_shader_loop_clauses};
 use crate::shader_exports::{VertexExportError, VertexExportFile};
 use crate::vertex_fetch::fetch_format;
 
@@ -44,6 +45,7 @@ pub enum VertexReferenceError {
     Export(VertexExportError),
     PredicateUninitialized,
     Pipeline(AluPipelineError),
+    Loop(ShaderLoopError),
 }
 
 /// Execute straight-line vertex fetch and vector ALU instructions in CF order.
@@ -60,14 +62,13 @@ pub fn evaluate_vertex_shader_reference(
 ) -> Result<Vec<VertexReferenceResult>, VertexReferenceError> {
     let ir = decode_shader_inspection_ir(ShaderStage::Vertex, microcode)
         .map_err(VertexReferenceError::Decode)?;
-    for cf in &ir.control_flow.instructions {
-        if !matches!(
-            cf.opcode,
-            CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::Exec | CfOpcode::ExecEnd
-        ) {
-            return Err(VertexReferenceError::UnsupportedControlFlow(cf.opcode));
-        }
-    }
+    let scheduled = schedule_shader_loop_clauses(&ir, &plan.loop_constants)
+        .map_err(|error| match error {
+            ShaderLoopError::UnsupportedControlFlow(opcode) => {
+                VertexReferenceError::UnsupportedControlFlow(opcode)
+            }
+            other => VertexReferenceError::Loop(other),
+        })?;
     let reader = PhysicalGuestReader::new(read_physical);
     let mut output = Vec::with_capacity(plan.vertex_indices.len());
     for &index in &plan.vertex_indices {
@@ -75,7 +76,9 @@ pub fn evaluate_vertex_shader_reference(
         let mut exports = VertexExportFile::default();
         let mut alu_state = ShaderAluState::default();
         registers.temporary[0][0] = index as f32;
-        for clause in &ir.clauses {
+        for &(clause_index, a_l) in &scheduled {
+            alu_state.address.a_l = a_l;
+            let clause = &ir.clauses[clause_index];
             match clause.kind {
                 ClauseInstructionKind::Alu => {
                     let alu = decode_alu_operands(clause.words);
@@ -163,6 +166,7 @@ pub fn evaluate_vertex_shader_reference(
                 unsupported => return Err(VertexReferenceError::UnsupportedClause(unsupported)),
             }
         }
+        alu_state.address.a_l = None;
         output.push(VertexReferenceResult {
             vertex_index: index,
             registers,
@@ -422,6 +426,36 @@ mod tests {
                 GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1000))
             ))
         );
+    }
+
+    #[test]
+    fn pm4_loop_constants_drive_a_l_relative_alu_destinations() {
+        let start = (7_u64 << 44) | 3;
+        let execute = (1_u64 << 44) | 2 | (1 << 12);
+        let end = (8_u64 << 44) | 1;
+        let terminate = (2_u64 << 44) | 3;
+        let mut microcode = pack(start, execute).to_vec();
+        microcode.extend_from_slice(&pack(end, terminate));
+        // ADDv r[1+aL].x = r0.x + r0.x.
+        microcode.extend_from_slice(&[
+            1 | (1 << 6) | (1 << 16),
+            0,
+            (1 << 31) | (1 << 30),
+        ]);
+        let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        gpu_registers[0x4908] = 3 | (1 << 16); // 3 iterations, start 0, step +1
+        let plan = prepare_draw_resources(
+            &draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers,
+        ).unwrap();
+        let mut memory = |_address: u32| None;
+        let output = evaluate_vertex_shader_reference(
+            &microcode, &plan, &mut memory,
+        ).unwrap();
+        for register in 1..=3 {
+            assert_eq!(output[0].registers.temporary[register][0], 2.0);
+            assert_eq!(output[1].registers.temporary[register][0], 0.0);
+        }
+        assert_eq!(output[0].address.a_l, None);
     }
 
     #[test]
