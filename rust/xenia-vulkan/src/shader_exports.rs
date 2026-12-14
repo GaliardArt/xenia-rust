@@ -173,6 +173,7 @@ mod tests {
         );
         assert_eq!(exports.slots[2], Some([1.0, 0.0, 0.0, 0.0]));
         exports.slots[2] = None;
+        alu.vector_mask = 0b1101;
         alu.scalar_mask = 0b0010;
         alu.scalar_opcode = 1; // Previous scalar: explicitly unsupported.
         assert_eq!(
