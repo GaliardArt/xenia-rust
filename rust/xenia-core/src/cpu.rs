@@ -214,12 +214,27 @@ pub const PPC_MSR_FE1: u64 = 1 << 8;
 /// MSR[FP], which enables execution of scalar floating-point instructions.
 pub const PPC_MSR_FP: u64 = 1 << 50;
 /// Effective address of the Xenon Program Exception vector.
+pub const PPC_SYSTEM_RESET_VECTOR: u32 = 0x100;
+pub const PPC_MACHINE_CHECK_VECTOR: u32 = 0x200;
 pub const PPC_DATA_STORAGE_VECTOR: u32 = 0x300;
 pub const PPC_DSISR_STORE: u32 = 1 << 25;
 pub const PPC_INSTRUCTION_STORAGE_VECTOR: u32 = 0x400;
+pub const PPC_EXTERNAL_INTERRUPT_VECTOR: u32 = 0x500;
+pub const PPC_ALIGNMENT_VECTOR: u32 = 0x600;
 pub const PPC_PROGRAM_EXCEPTION_VECTOR: u32 = 0x700;
 /// Effective address of the Xenon Floating-Point Unavailable vector.
 pub const PPC_FP_UNAVAILABLE_VECTOR: u32 = 0x800;
+pub const PPC_DECREMENTER_VECTOR: u32 = 0x900;
+pub const PPC_SYSTEM_CALL_VECTOR: u32 = 0xC00;
+pub const PPC_TRACE_VECTOR: u32 = 0xD00;
+pub const PPC_FP_ASSIST_VECTOR: u32 = 0xE00;
+pub const PPC_PERFORMANCE_MONITOR_VECTOR: u32 = 0xF00;
+pub const PPC_ALTIVEC_UNAVAILABLE_VECTOR: u32 = 0xF20;
+pub const PPC_VECTOR_ASSIST_VECTOR: u32 = 0xF30;
+/// MSR[EE] and MSR[PR] in Xenon's 64-bit register representation.
+pub const PPC_MSR_EE: u64 = 1 << 48;
+pub const PPC_MSR_PR: u64 = 1 << 49;
+pub const PPC_SPR_DECREMENTER: u16 = 22;
 /// SRR1 bit 43: the program exception was a floating-point enabled exception.
 pub const PPC_SRR1_FP_ENABLED_EXCEPTION: u64 = 1 << 20;
 /// SRR1 bit 47: SRR0 identifies a subsequent instruction, not the faulting one.
@@ -243,6 +258,8 @@ pub struct PpcState {
     pub dar: u32,
     /// Data Storage Interrupt Status Register (DSISR).
     pub dsisr: u32,
+    /// Decrementer SPR (DEC), decremented once per retired guest instruction.
+    pub decrementer: u32,
     pub lr: u64,
     pub ctr: u64,
     pub xer: u64,
@@ -263,6 +280,7 @@ impl Default for PpcState {
             srr1: 0,
             dar: 0,
             dsisr: 0,
+            decrementer: 0,
             lr: 0,
             ctr: 0,
             xer: 0,
@@ -331,6 +349,13 @@ pub enum PpcMemoryAccess {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PpcProgramExceptionCause {
+    IllegalInstruction,
+    PrivilegedInstruction,
+    Trap,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PpcFpExceptionMode {
     Disabled,
     ImpreciseNonRecoverable,
@@ -352,8 +377,20 @@ pub enum PpcException {
     },
     /// Instruction fetch failed for the current guest PC.
     InstructionStorage { instruction_pc: u32 },
+    /// A scalar memory operand violated its architectural alignment.
+    Alignment {
+        instruction_pc: u32,
+        effective_address: u32,
+        access: PpcMemoryAccess,
+    },
+    Program {
+        instruction_pc: u32,
+        cause: PpcProgramExceptionCause,
+    },
     /// An FP instruction was attempted while MSR[FP] was clear.
     FloatingPointUnavailable { instruction_pc: u32 },
+    ExternalInterrupt { next_pc: u32 },
+    DecrementerInterrupt { next_pc: u32 },
     FloatingPoint {
         instruction_pc: u32,
         causes: u32,
@@ -372,6 +409,8 @@ pub enum PpcException {
 pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
+    external_interrupt_pending: bool,
+    decrementer_interrupt_pending: bool,
 }
 
 impl PpcInterpreter {
@@ -386,6 +425,47 @@ impl PpcInterpreter {
             (true, false) => PpcFpExceptionMode::ImpreciseRecoverable,
             (true, true) => PpcFpExceptionMode::Precise,
         }
+    }
+
+    /// Requests a maskable external interrupt on this Xenon hardware thread.
+    /// The request remains latched until MSR[EE] permits architectural delivery.
+    pub fn request_external_interrupt(&mut self) {
+        self.external_interrupt_pending = true;
+    }
+
+    /// Clears a previously asserted external interrupt request.
+    pub fn clear_external_interrupt(&mut self) {
+        self.external_interrupt_pending = false;
+    }
+
+    /// Raises a precise alignment exception for a misaligned scalar operand.
+    pub fn raise_alignment_exception(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+        access: PpcMemoryAccess,
+    ) -> PpcException {
+        let exception = PpcException::Alignment {
+            instruction_pc,
+            effective_address,
+            access,
+        };
+        self.pending_exception = Some(exception);
+        exception
+    }
+
+    /// Raises a precise program exception with its architectural syndrome.
+    pub fn raise_program_exception(
+        &mut self,
+        instruction_pc: u32,
+        cause: PpcProgramExceptionCause,
+    ) -> PpcException {
+        let exception = PpcException::Program {
+            instruction_pc,
+            cause,
+        };
+        self.pending_exception = Some(exception);
+        exception
     }
 
     /// Raises a precise Data Storage exception after a guest data access fails.
@@ -456,6 +536,38 @@ impl PpcInterpreter {
                 false,
                 PPC_INSTRUCTION_STORAGE_VECTOR,
             ),
+            PpcException::Alignment {
+                instruction_pc,
+                effective_address,
+                access,
+            } => {
+                self.state.dar = effective_address;
+                self.state.dsisr = match access {
+                    PpcMemoryAccess::Read => 0,
+                    PpcMemoryAccess::Write => PPC_DSISR_STORE,
+                };
+                (instruction_pc as u64, false, false, PPC_ALIGNMENT_VECTOR)
+            }
+            PpcException::Program {
+                instruction_pc,
+                cause,
+            } => {
+                let syndrome = match cause {
+                    PpcProgramExceptionCause::IllegalInstruction => 1 << 19,
+                    PpcProgramExceptionCause::PrivilegedInstruction => 1 << 18,
+                    PpcProgramExceptionCause::Trap => 1 << 17,
+                };
+                self.state.srr1 = (self.state.msr & SRR1_MSR_MASK) | syndrome;
+                (instruction_pc as u64, false, false, PPC_PROGRAM_EXCEPTION_VECTOR)
+            }
+            PpcException::ExternalInterrupt { next_pc } => {
+                self.external_interrupt_pending = false;
+                (next_pc as u64, false, false, PPC_EXTERNAL_INTERRUPT_VECTOR)
+            }
+            PpcException::DecrementerInterrupt { next_pc } => {
+                self.decrementer_interrupt_pending = false;
+                (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
+            }
             PpcException::FloatingPointUnavailable { instruction_pc } => (
                 instruction_pc as u64,
                 false,
@@ -486,9 +598,55 @@ impl PpcInterpreter {
         };
         self.state.srr1 = (self.state.msr & SRR1_MSR_MASK) | fp_enabled_status | exception_status;
         self.state.msr = (self.state.msr & PROGRAM_ENTRY_MSR_MASK) | PROGRAM_ENTRY_MSR_BITS;
+        self.state.msr &= !PPC_MSR_EE;
         self.state.pc = vector;
 
         Some(exception)
+    }
+
+    /// Delivers a pending maskable interrupt at an instruction boundary.
+    fn queue_enabled_interrupt(&mut self) -> Option<PpcException> {
+        if self.state.msr & PPC_MSR_EE == 0 || self.pending_exception.is_some() {
+            return None;
+        }
+        let next_pc = self.state.pc;
+        let exception = if self.external_interrupt_pending {
+            PpcException::ExternalInterrupt { next_pc }
+        } else if self.decrementer_interrupt_pending {
+            PpcException::DecrementerInterrupt { next_pc }
+        } else {
+            return None;
+        };
+        self.pending_exception = Some(exception);
+        Some(exception)
+    }
+
+    fn retire_decrementer_tick(&mut self) {
+        let previous = self.state.decrementer;
+        self.state.decrementer = previous.wrapping_sub(1);
+        if previous & 0x8000_0000 == 0 && self.state.decrementer & 0x8000_0000 != 0 {
+            self.decrementer_interrupt_pending = true;
+        }
+    }
+
+    /// Checks the alignment required by a scalar load/store and queues the
+    /// architected Alignment exception instead of exposing a host memory error.
+    fn check_data_alignment(
+        &mut self,
+        instruction_pc: u32,
+        effective_address: u32,
+        alignment: u32,
+        access: PpcMemoryAccess,
+    ) -> Result<(), PpcError> {
+        if effective_address & (alignment - 1) != 0 {
+            let exception = self.raise_alignment_exception(
+                instruction_pc,
+                effective_address,
+                access,
+            );
+            return Err(PpcError::PendingException(exception));
+        }
+        Ok(())
     }
 
     /// Executes one instruction and automatically enters the Program Exception
@@ -1411,8 +1569,25 @@ impl PpcInterpreter {
         }
     }
 
-    /// Fetches and executes one big-endian 32-bit instruction.
+    /// Executes one instruction, advances DEC, then recognizes enabled
+    /// asynchronous interrupts at the completed instruction boundary.
     pub fn step<M>(&mut self, memory: &mut M) -> Result<(), PpcError>
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+    {
+        if let Some(exception) = self.queue_enabled_interrupt() {
+            return Err(PpcError::PendingException(exception));
+        }
+        self.step_inner(memory)?;
+        self.retire_decrementer_tick();
+        if let Some(exception) = self.queue_enabled_interrupt() {
+            return Err(PpcError::PendingException(exception));
+        }
+        Ok(())
+    }
+
+    fn step_inner<M>(&mut self, memory: &mut M) -> Result<(), PpcError>
     where
         M: GuestMemoryAccess,
         M::Error: Into<PpcError>,
