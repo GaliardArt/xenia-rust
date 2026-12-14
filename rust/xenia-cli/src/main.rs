@@ -102,11 +102,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .next()
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing XEX file path"))?;
             if args.next().is_some() {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "unexpected extra arguments",
-                )
-                .into());
+                return Err(
+                    io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
+                );
             }
             let bytes = fs::read(&path)?;
             if bytes.len() > 64 * 1024 * 1024 {
@@ -117,7 +115,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .into());
             }
             let image = load_xex2_image(&bytes)?;
-            println!("probe-title: XEX image decoded; {} bytes", image.image.len());
+            println!(
+                "probe-title: XEX image decoded; {} bytes",
+                image.image.len()
+            );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
             let boot = runtime
@@ -130,9 +131,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let mut interpreter = PpcInterpreter::default();
             let quantum = runtime
-                .run_guest_quantum(0, &mut interpreter, 1, |_, _| {
-                    Err(STATUS_NOT_SUPPORTED)
-                })
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
                 .map_err(|error| io::Error::other(format!("first guest quantum: {error:?}")))?
                 .ok_or_else(|| io::Error::other("first guest quantum: no scheduled thread"))?;
             if quantum.0 != boot.main_thread_id || quantum.1 != 1 {
