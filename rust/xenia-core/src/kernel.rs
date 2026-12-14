@@ -13554,10 +13554,13 @@ mod tests {
             .processes
             .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
             .unwrap();
-        assert_eq!(
-            u64::from_be_bytes(timestamp_bundle[8..16].try_into().unwrap()),
-            system_ticks as u64
-        );
+        let shared_system_ticks =
+            u64::from_be_bytes(timestamp_bundle[8..16].try_into().unwrap());
+        // The host clock tick may refresh the shared kernel timestamp
+        // concurrently after KeQuerySystemTime returns, so exact equality
+        // is not guaranteed. Both values must remain ordered and close.
+        assert!(shared_system_ticks >= system_ticks as u64);
+        assert!(shared_system_ticks - (system_ticks as u64) < 10_000_000);
         assert_eq!(&timestamp_bundle[20..24], &[0; 4]);
 
         context.gpr[3] = 0;
@@ -13567,10 +13570,9 @@ mod tests {
             .processes
             .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, 8)
             .unwrap();
-        assert_eq!(
-            first,
-            u64::from_be_bytes(interrupt_bundle.try_into().unwrap())
-        );
+        let shared_interrupt_ticks = u64::from_be_bytes(interrupt_bundle.try_into().unwrap());
+        assert!(shared_interrupt_ticks >= first);
+        assert!(shared_interrupt_ticks - first < 10_000_000);
         std::thread::sleep(Duration::from_millis(2));
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 916, interrupt_time.syscall_id);
         assert!(context.gpr[3] > first);
