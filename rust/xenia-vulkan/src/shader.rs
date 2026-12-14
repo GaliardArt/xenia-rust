@@ -274,6 +274,81 @@ pub fn decode_alu_operands(words: [u32; 3]) -> AluOperands {
     }
 }
 
+/// Pure reference evaluation of a restricted set of Xenos vector ALU ops.
+///
+/// This does not execute a guest shader: the caller supplies resolved operands.
+/// Register addressing, predication, export and scalar co-issue are deliberately
+/// outside this reference evaluator. Unsupported operations fail explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VectorAluError {
+    UnsupportedOpcode(u8),
+    ScalarCoissue,
+    ExportUnsupported,
+    PredicationUnsupported,
+}
+
+pub fn evaluate_vector_alu(
+    alu: &AluOperands,
+    source_values: [[f32; 4]; 3],
+    old_destination: [f32; 4],
+) -> Result<[f32; 4], VectorAluError> {
+    if alu.export {
+        return Err(VectorAluError::ExportUnsupported);
+    }
+    if alu.predicated {
+        return Err(VectorAluError::PredicationUnsupported);
+    }
+    if alu.scalar_mask != 0 {
+        return Err(VectorAluError::ScalarCoissue);
+    }
+    if !matches!(alu.vector_opcode, 0 | 1 | 4..=10) {
+        return Err(VectorAluError::UnsupportedOpcode(alu.vector_opcode));
+    }
+    let mut sources = [[0.0_f32; 4]; 3];
+    for i in 0..3 {
+        let src = alu.sources[i];
+        for component in 0..4 {
+            // Xenos ALU swizzles are relative to the destination component.
+            let offset = (usize::from(src.swizzle) >> (2 * component)) & 3;
+            let source_index = (offset + component) & 3;
+            let mut value = source_values[i][source_index];
+            if src.is_temporary && src.temporary_absolute {
+                value = value.abs();
+            }
+            if src.negate {
+                value = -value;
+            }
+            sources[i][component] = value;
+        }
+    }
+    let mut result = old_destination;
+    for component in 0..4 {
+        if (alu.vector_mask & (1 << component)) == 0 {
+            continue;
+        }
+        let a = sources[0][component];
+        let b = sources[1][component];
+        let value = match alu.vector_opcode {
+            0 => a + b,             // ADDv
+            1 => a * b,             // MULv
+            4 => f32::from(a == b), // SETEv
+            5 => f32::from(a > b),  // SETGTv
+            6 => f32::from(a >= b), // SETGTEv
+            7 => f32::from(a != b), // SETNEv
+            8 => a - a.floor(),     // FRACv
+            9 => a.trunc(),         // TRUNCv
+            10 => a.floor(),        // FLOORv
+            _ => unreachable!("the opcode subset was checked above"),
+        };
+        result[component] = if alu.vector_clamp {
+            value.clamp(0.0, 1.0)
+        } else {
+            value
+        };
+    }
+    Ok(result)
+}
+
 /// Xenos vertex-fetch header without resource access or format conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexFetchHeader {
@@ -416,6 +491,93 @@ mod tests {
         assert_eq!(result.instructions[0].opcode, CfOpcode::Alloc);
         assert_eq!(result.instructions[1].raw, b);
         assert_eq!(result.instructions[1].opcode, CfOpcode::ExecEnd);
+    }
+
+    fn sample_alu(opcode: u8, mask: u8) -> AluOperands {
+        let mut alu = decode_alu_operands([0, 0, 0]);
+        alu.vector_opcode = opcode;
+        alu.vector_mask = mask;
+        alu.scalar_mask = 0;
+        alu
+    }
+
+    #[test]
+    fn reference_add_and_mul_respect_masks_and_clamping() {
+        let a = [[0.25, 2.0, -3.0, 4.0], [0.5, 4.0, 5.0, 6.0], [0.0; 4]];
+        let old = [9.0; 4];
+        let mut alu = sample_alu(0, 0b0101);
+        assert_eq!(
+            evaluate_vector_alu(&alu, a, old).unwrap(),
+            [0.75, 9.0, 2.0, 9.0]
+        );
+        alu.vector_opcode = 1;
+        alu.vector_mask = 0b1111;
+        alu.vector_clamp = true;
+        assert_eq!(
+            evaluate_vector_alu(&alu, a, old).unwrap(),
+            [0.125, 1.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn relative_swizzle_negate_and_abs_are_applied_before_vector_op() {
+        let mut alu = sample_alu(0, 0b1111);
+        alu.sources[0].swizzle = 0b01_01_01_01; // Rotate components +1.
+        alu.sources[0].is_temporary = true;
+        alu.sources[0].temporary_absolute = true;
+        alu.sources[0].negate = true;
+        let sources = [[-2.0, -3.0, 4.0, -5.0], [10.0; 4], [0.0; 4]];
+        assert_eq!(
+            evaluate_vector_alu(&alu, sources, [0.0; 4]).unwrap(),
+            [7.0, 6.0, 5.0, 8.0]
+        );
+    }
+
+    #[test]
+    fn comparisons_and_fractional_operations_are_deterministic() {
+        let src = [[-1.25, 2.5, 3.0, 4.0], [0.0, 2.5, 4.0, 1.0], [0.0; 4]];
+        let old = [0.0; 4];
+        assert_eq!(
+            evaluate_vector_alu(&sample_alu(4, 15), src, old).unwrap(),
+            [0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            evaluate_vector_alu(&sample_alu(8, 15), src, old).unwrap(),
+            [0.75, 0.5, 0.0, 0.0]
+        );
+        assert_eq!(
+            evaluate_vector_alu(&sample_alu(9, 15), src, old).unwrap(),
+            [-1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn unsupported_operations_do_not_mutate_destination() {
+        let sources = [[1.0; 4]; 3];
+        let old = [17.0; 4];
+        let mut alu = sample_alu(31, 15);
+        assert_eq!(
+            evaluate_vector_alu(&alu, sources, old),
+            Err(VectorAluError::UnsupportedOpcode(31))
+        );
+        alu.vector_opcode = 0;
+        alu.scalar_mask = 1;
+        assert_eq!(
+            evaluate_vector_alu(&alu, sources, old),
+            Err(VectorAluError::ScalarCoissue)
+        );
+        alu.scalar_mask = 0;
+        alu.export = true;
+        assert_eq!(
+            evaluate_vector_alu(&alu, sources, old),
+            Err(VectorAluError::ExportUnsupported)
+        );
+        alu.export = false;
+        alu.predicated = true;
+        assert_eq!(
+            evaluate_vector_alu(&alu, sources, old),
+            Err(VectorAluError::PredicationUnsupported)
+        );
     }
 
     #[test]
