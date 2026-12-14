@@ -28,6 +28,8 @@ pub struct DrawResourcePlan {
     pub vertex_fetches: Vec<BoundVertexFetch>,
     pub vertex_clause_count: usize,
     pub pixel_clause_count: usize,
+    /// Guest-programmed Xenos SHADER_CONSTANT_LOOP_00..31 registers.
+    pub loop_constants: [u32; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +103,7 @@ pub fn prepare_draw_resources(
         vertex_fetches,
         vertex_clause_count: vertex.clauses.len(),
         pixel_clause_count: pixel.clauses.len(),
+        loop_constants: std::array::from_fn(|i| registers[0x4908 + i]),
     })
 }
 
