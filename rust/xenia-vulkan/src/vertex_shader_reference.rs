@@ -5,10 +5,10 @@
 //! Conditional flow, exports, scalar co-issue, texture fetch and unsupported
 //! ALU instructions are rejected, never silently skipped.
 
+use crate::alu_pipeline::{AluPipelineError, ShaderAluState, execute_alu_reference};
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
-use crate::alu_pipeline::{AluPipelineError, ShaderAluState, execute_alu_reference};
 use crate::scalar_alu::{ScalarAluError, ScalarPredicate};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
@@ -76,12 +76,8 @@ pub fn evaluate_vertex_shader_reference(
             match clause.kind {
                 ClauseInstructionKind::Alu => {
                     let alu = decode_alu_operands(clause.words);
-                    match execute_alu_reference(
-                        &mut registers,
-                        &mut exports,
-                        &alu,
-                        &mut alu_state,
-                    ) {
+                    match execute_alu_reference(&mut registers, &mut exports, &alu, &mut alu_state)
+                    {
                         Ok(_) => {}
                         Err(AluPipelineError::PredicateUninitialized) => {
                             return Err(VertexReferenceError::PredicateUninitialized);
@@ -261,11 +257,7 @@ mod tests {
         let cf = (2_u64 << 44) | 1 | (2 << 12);
         let mut scalar_code = pack(cf, 0).to_vec();
         scalar_code.extend_from_slice(&[(4 << 8) | (15 << 20), 0, 1 | (1 << 29)]);
-        scalar_code.extend_from_slice(&[
-            (5 << 8) | (15 << 20) | (1 << 26),
-            0,
-            1 | (1 << 29),
-        ]);
+        scalar_code.extend_from_slice(&[(5 << 8) | (15 << 20) | (1 << 26), 0, 1 | (1 << 29)]);
         let mut plan = plan();
         plan.vertex_indices = vec![0];
         let mut callback = |_address: u32| None;
@@ -343,11 +335,7 @@ mod tests {
         // A scalar ADDs is predicated but no preceding SETP defined p0.
         let cf = (2_u64 << 44) | 1 | (1 << 12);
         let mut code = pack(cf, 0).to_vec();
-        code.extend_from_slice(&[
-            (5 << 8) | (15 << 20),
-            (1 << 28) | (1 << 27),
-            1 | (1 << 29),
-        ]);
+        code.extend_from_slice(&[(5 << 8) | (15 << 20), (1 << 28) | (1 << 27), 1 | (1 << 29)]);
         let mut resource_plan = plan();
         resource_plan.vertex_indices = vec![0];
         let mut callback = |_address: u32| None;
