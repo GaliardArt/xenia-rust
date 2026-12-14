@@ -66,7 +66,7 @@ jobs:
           grep -E 'probe-title: (progress|hottrace checkpoint|hottrace pc_page|bounded continuation|blocked by unimplemented|architectural exception|diagnostic only)' homebrew-guest-probe.log | tail -90 || true
           grep 'probe-title: hottrace step=' homebrew-guest-probe.log | head -40 || true
           grep 'probe-title: hottrace step=' homebrew-guest-probe.log | tail -40 || true
-          grep -E 'probe-title: (guest log path|guest log line|gpu ring|guest requested title termination|termination lead-in)' homebrew-guest-probe.log | tail -100 || true
+          grep -E 'probe-title: (guest log path|guest log line|gpu ring|gpu pm4|guest requested title termination|termination lead-in)' homebrew-guest-probe.log | tail -100 || true
           grep -q 'probe-title: bounded continuation;' homebrew-guest-probe.log
       - name: Diagnose XSDK sbrk bootstrap reentry (guest-only experimental bypass)
         shell: bash
@@ -82,7 +82,7 @@ jobs:
           grep 'probe-title: xsdk TLS key instruction' homebrew-xsdk-bypass.log | head -25 || true
           grep 'probe-title: xsdk TLS' homebrew-xsdk-bypass.log | head -100 || true
           grep -q 'probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call' homebrew-xsdk-bypass.log
-          grep -E 'probe-title: (hottrace checkpoint|hottrace pc_page|guest log path|guest log line|gpu ring|guest requested title termination|termination lead-in)' homebrew-xsdk-bypass.log | tail -100 || true
+          grep -E 'probe-title: (hottrace checkpoint|hottrace pc_page|guest log path|guest log line|gpu ring|gpu pm4|guest requested title termination|termination lead-in)' homebrew-xsdk-bypass.log | tail -100 || true
           grep -q 'probe-title: bounded continuation;' homebrew-xsdk-bypass.log
           # The genuine XSDK fixture must create a valid TLS slot. Previously
           # broken PPC X-form 'or/mr' merged stale r9 bits into 0x82390001.
