@@ -11835,11 +11835,17 @@ mod tests {
         assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
         assert_eq!(&bytes[0x14..], &[0; 8]);
         assert_eq!(
-            kernel.processes.read_guest_bytes(process, GuestAddress(0xA01F), 1).unwrap(),
+            kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0xA01F), 1)
+                .unwrap(),
             vec![0xAA]
         );
         assert_eq!(
-            kernel.processes.read_guest_bytes(process, GuestAddress(0xA03C), 1).unwrap(),
+            kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0xA03C), 1)
+                .unwrap(),
             vec![0xAA]
         );
 
