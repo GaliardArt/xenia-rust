@@ -19,6 +19,80 @@ pub enum GpuConfigError {
     InvalidMmioRange,
 }
 
+/// Decoded packet metadata; decoding alone never executes GPU commands or
+/// signals a fence. This is shared by the diagnostic and future processor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuPm4PacketKind {
+    RegisterWrite { base_index: u16, repeated: bool },
+    TwoRegisters { first_index: u16, second_index: u16 },
+    Nop,
+    Command { opcode: u8, predicated: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuPm4Packet {
+    pub offset_dwords: usize,
+    pub header: u32,
+    pub payload_dwords: usize,
+    pub kind: GpuPm4PacketKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuPm4DecodeError {
+    TruncatedPacket {
+        offset_dwords: usize,
+        payload_dwords: usize,
+        remaining_dwords: usize,
+    },
+}
+
+/// Parse a fully submitted PM4 packet sequence with bounds checks. Both type
+/// 0 and type 3 encode payload length as count-minus-one; type 1 always has
+/// two payload dwords, while type 2 is a single-dword NOP.
+pub fn decode_pm4_packets(words: &[u32]) -> Result<Vec<GpuPm4Packet>, GpuPm4DecodeError> {
+    let mut packets = Vec::new();
+    let mut cursor = 0_usize;
+    while cursor < words.len() {
+        let header = words[cursor];
+        let kind = match header >> 30 {
+            0 => GpuPm4PacketKind::RegisterWrite {
+                base_index: (header & 0x7FFF) as u16,
+                repeated: header & 0x8000 != 0,
+            },
+            1 => GpuPm4PacketKind::TwoRegisters {
+                first_index: (header & 0x7FF) as u16,
+                second_index: ((header >> 11) & 0x7FF) as u16,
+            },
+            2 => GpuPm4PacketKind::Nop,
+            _ => GpuPm4PacketKind::Command {
+                opcode: ((header >> 8) & 0x7F) as u8,
+                predicated: header & 1 != 0,
+            },
+        };
+        let payload_dwords = match kind {
+            GpuPm4PacketKind::Nop => 0,
+            GpuPm4PacketKind::TwoRegisters { .. } => 2,
+            _ => (((header >> 16) & 0x3FFF) + 1) as usize,
+        };
+        let remaining_dwords = words.len() - cursor - 1;
+        if payload_dwords > remaining_dwords {
+            return Err(GpuPm4DecodeError::TruncatedPacket {
+                offset_dwords: cursor,
+                payload_dwords,
+                remaining_dwords,
+            });
+        }
+        packets.push(GpuPm4Packet {
+            offset_dwords: cursor,
+            header,
+            payload_dwords,
+            kind,
+        });
+        cursor += payload_dwords + 1;
+    }
+    Ok(packets)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GpuRingConfig {
     pub physical_base: u32,
@@ -164,6 +238,84 @@ impl GuestGpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pm4_decoder_identifies_real_xsdk_packets_without_executing_them() {
+        // The first packet of the real homebrew ring is an 18-word ME_INIT.
+        let mut words = vec![0xC011_4800];
+        words.extend([0_u32; 18]);
+        // A two-register type-0 write, type-2 NOP, event fence write,
+        // and the indirect buffer packet observed in XSDK.
+        words.extend([
+            0x0001_0800,
+            0x1234_5678,
+            0x9ABC_DEF0,
+            0x8000_0000,
+            0xC002_5800,
+            3,
+            0x0001_0022,
+            1,
+            0xC001_3F00,
+            0x0002_0000,
+            0x70,
+        ]);
+        let packets = decode_pm4_packets(&words).unwrap();
+        assert_eq!(packets.len(), 5);
+        assert_eq!(packets[0].payload_dwords, 18);
+        assert_eq!(
+            packets[0].kind,
+            GpuPm4PacketKind::Command {
+                opcode: 0x48,
+                predicated: false,
+            }
+        );
+        assert_eq!(packets[1].offset_dwords, 19);
+        assert_eq!(
+            packets[1].kind,
+            GpuPm4PacketKind::RegisterWrite {
+                base_index: 0x800,
+                repeated: false,
+            }
+        );
+        assert_eq!(packets[2].kind, GpuPm4PacketKind::Nop);
+        assert_eq!(
+            packets[3].kind,
+            GpuPm4PacketKind::Command {
+                opcode: 0x58,
+                predicated: false,
+            }
+        );
+        assert_eq!(packets[3].payload_dwords, 3);
+        assert_eq!(
+            packets[4].kind,
+            GpuPm4PacketKind::Command {
+                opcode: 0x3F,
+                predicated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pm4_decoder_rejects_partial_packets_without_skipping() {
+        assert_eq!(
+            decode_pm4_packets(&[0xC002_5800, 3, 0x0001_0022]),
+            Err(GpuPm4DecodeError::TruncatedPacket {
+                offset_dwords: 0,
+                payload_dwords: 3,
+                remaining_dwords: 2,
+            })
+        );
+        let packets = decode_pm4_packets(&[0x4000_0001, 11, 22]).unwrap();
+        assert_eq!(
+            packets[0].kind,
+            GpuPm4PacketKind::TwoRegisters {
+                first_index: 1,
+                second_index: 0,
+            }
+        );
+        assert_eq!(packets[0].payload_dwords, 2);
+        assert_eq!(decode_pm4_packets(&[]), Ok(Vec::new()));
+    }
 
     #[test]
     fn mmio_register_bank_is_big_endian_and_zero_initialized() {
