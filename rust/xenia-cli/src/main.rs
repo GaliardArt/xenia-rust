@@ -35,10 +35,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     match args.next().as_deref() {
         Some("probe-vulkan") => {
             if args.next().is_some() {
-                return Err(
-                    io::Error::new(ErrorKind::InvalidInput, "unexpected probe-vulkan arguments")
-                        .into(),
-                );
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unexpected probe-vulkan arguments",
+                )
+                .into());
             }
             let backend = xenia_vulkan::VulkanBackend::new()?;
             let device = backend.device_info();
@@ -49,10 +50,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ash_api_minor(device.api_version),
                 ash_api_patch(device.api_version)
             );
-            println!("  Vendor: 0x{:04X}, Device: 0x{:04X}", device.vendor_id, device.device_id);
+            println!(
+                "  Vendor: 0x{:04X}, Device: 0x{:04X}",
+                device.vendor_id, device.device_id
+            );
             println!("  Graphics queue family: {}", device.queue_family_index);
             println!("  Device initialized: {}", backend.is_device_initialized());
-            println!("  Guest rendering: NOT IMPLEMENTED (shader translator and rasterizer pending)");
+            println!(
+                "  Guest rendering: NOT IMPLEMENTED (shader translator and rasterizer pending)"
+            );
             Ok(())
         }
         Some("inspect-xex") => {
