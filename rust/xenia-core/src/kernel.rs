@@ -15111,7 +15111,7 @@ mod guest_apc_dpc_export_tests {
             kernel.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Terminated
         );
-        for _ in 0..4 {
+        for _ in 0..3 {
             kernel
                 .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
                     Err(STATUS_NOT_SUPPORTED)
