@@ -290,10 +290,7 @@ mod tests {
         // First CF: EXEC_END, clauses at group 1, count 3.
         // Slot 0 = ALU, slot 1 = serialized vertex fetch,
         // slot 2 = texture fetch.
-        let cf = (2_u64 << 44)
-            | 1
-            | (3 << 12)
-            | ((0b01_11_00_u64) << 16);
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | ((0b01_11_00_u64) << 16);
         let mut shader = pack(cf, 0).to_vec();
         shader.extend_from_slice(&[0xDEAD_BEE0, 0x1234_5678, 0xCAFE_BABE]);
         shader.extend_from_slice(&[0, 0xAA, 0xBB]);
