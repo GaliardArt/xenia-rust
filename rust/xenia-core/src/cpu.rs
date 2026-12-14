@@ -2157,8 +2157,7 @@ impl PpcInterpreter {
                     // rldicl, rldicr, rldic, rldimi: MD-form.
                     0..=7 => {
                         let kind = (instruction >> 2) & 0x7;
-                        let shift = ((instruction >> 11) & 0x1F)
-                            | (((instruction >> 1) & 1) << 5);
+                        let shift = ((instruction >> 11) & 0x1F) | (((instruction >> 1) & 1) << 5);
                         let rotated = source.rotate_left(shift);
                         let mask = match kind {
                             0 => Self::rotate_mask64(mb, 63),
@@ -12708,9 +12707,15 @@ mod tests {
         let source = 0x0123_4567_89AB_CDEF_u64;
         let stale = 0xFFFF_0000_FFFF_0000_u64;
         let cases = [
-            (md(0, 36, 40, 0), source.rotate_left(36) & 0x0000_0000_00FF_FFFF),
+            (
+                md(0, 36, 40, 0),
+                source.rotate_left(36) & 0x0000_0000_00FF_FFFF,
+            ),
             (md(1, 0, 31, 0), source & 0xFFFF_FFFF_0000_0000),
-            (md(2, 8, 48, 0), source.rotate_left(8) & PpcInterpreter::rotate_mask64(48, 55)),
+            (
+                md(2, 8, 48, 0),
+                source.rotate_left(8) & PpcInterpreter::rotate_mask64(48, 55),
+            ),
             (
                 md(3, 4, 32, 1),
                 (stale & !PpcInterpreter::rotate_mask64(32, 59))
