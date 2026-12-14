@@ -16934,11 +16934,7 @@ mod guest_apc_dpc_export_tests {
         let instruction = (32_u32 << 26) | (3 << 21) | (4 << 16) | 1;
         kernel
             .processes
-            .write_guest_bytes(
-                process_id,
-                GuestAddress(0x1000),
-                &instruction.to_be_bytes(),
-            )
+            .write_guest_bytes(process_id, GuestAddress(0x1000), &instruction.to_be_bytes())
             .unwrap();
 
         let thread_id = 0x516;
