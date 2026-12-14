@@ -17,6 +17,8 @@ MARKER = re.compile(
 )
 
 def extract(canary_log, probe, rust, revision):
+    if "BaseHeap::Protect failed due to zero size" in canary_log:
+        raise ValueError("Canary tried to protect a zero-sized XEX page region")
     if (probe.get("probe_mode") != "xex-loader"
             or probe.get("status") != "exited_zero"
             or probe.get("exit_code") != 0
