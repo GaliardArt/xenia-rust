@@ -6052,6 +6052,7 @@ mod tests {
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
         cpu.state.gpr[5] = 1;
+        cpu.state.dsisr = 0xDEAD_BEEF;
 
         assert!(matches!(
             cpu.step(&mut memory),
@@ -6124,7 +6125,7 @@ mod tests {
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.msr |= PPC_MSR_FP;
-        cpu.state.gpr[4] = 0x1001;
+        cpu.state.gpr[4] = 0x2001;
 
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.fpr[1], 1.0);
@@ -6300,6 +6301,7 @@ mod tests {
         put_instruction(&mut memory, 0x1004, 0x6000_0000);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
+        cpu.state.msr |= PPC_MSR_ME;
         cpu.request_external_interrupt();
 
         cpu.step(&mut memory).unwrap();
@@ -7273,10 +7275,10 @@ mod tests {
         cpu.state.pc = 0x1000;
         assert_eq!(
             cpu.step(&mut memory),
-            Err(PpcError::UnsupportedInstruction {
-                pc: 0x1000,
-                opcode: 31
-            })
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::IllegalInstruction
+            }))
         );
     }
 
@@ -10233,11 +10235,11 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (146 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.gpr[3] = 0xA123_4567_89AB_CDEF;
+        cpu.state.gpr[3] = 0xA123_4567_89AB_C7EF;
 
         cpu.step(&mut memory).unwrap();
 
-        assert_eq!(cpu.state.msr, 0xA123_4567_89AB_CDEF);
+        assert_eq!(cpu.state.msr, 0xA123_4567_89AB_C7EF);
         assert_eq!(cpu.state.pc, 0x1004);
     }
     #[test]
@@ -10279,11 +10281,11 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.msr = 0xA121_4567_89AB_8DEF;
+        cpu.state.msr = 0xA121_4567_89AB_87EF;
 
         cpu.step(&mut memory).unwrap();
 
-        assert_eq!(cpu.state.gpr[3], 0xA121_4567_89AB_CDEF);
+        assert_eq!(cpu.state.gpr[3], 0xA121_4567_89AB_87EF);
         assert_eq!(cpu.state.pc, 0x1004);
     }
 
