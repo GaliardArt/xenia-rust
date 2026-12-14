@@ -2611,7 +2611,9 @@ impl PpcInterpreter {
                     87 | 119 | 279 | 311 | 343 | 375 | 23 | 55 => {
                         let update = matches!(xo, 119 | 311 | 375 | 55);
                         if update && (ra == 0 || ra == rt_rs) {
-                            return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                            let exception =
+                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
                             0
@@ -2652,7 +2654,9 @@ impl PpcInterpreter {
                     215 | 247 | 407 | 439 | 151 | 183 => {
                         let update = matches!(xo, 247 | 439 | 183);
                         if update && ra == 0 {
-                            return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                            let exception =
+                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
                             0
@@ -4725,7 +4729,9 @@ impl PpcInterpreter {
             48..=51 => {
                 let update = matches!(opcode, 49 | 51);
                 if update && (ra == 0 || ra == rt_rs) {
-                    return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                    let exception =
+                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
                     0
@@ -4761,7 +4767,9 @@ impl PpcInterpreter {
             52..=55 => {
                 let update = matches!(opcode, 53 | 55);
                 if update && ra == 0 {
-                    return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                    let exception =
+                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
                     0
@@ -5694,6 +5702,46 @@ mod tests {
         assert_eq!(cpu.state.srr0, 0x1000);
         assert_eq!(cpu.state.srr1 & (1 << 17), 1 << 17);
         assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn invalid_update_form_enters_program_vector_as_illegal_instruction() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // lwzu r3,0(r0) is an invalid update-form load (RA must not be zero).
+        put_instruction(&mut memory, 0x1000, (33 << 26) | (3 << 21));
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::IllegalInstruction,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr1 & (1 << 19), 1 << 19);
+        assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn tw_register_trap_uses_signed_comparison() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        // tw TO=LT, r3, r4
+        let instruction = (31 << 26) | (1 << 21) | (3 << 16) | (4 << 11) | (4 << 1);
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = u64::MAX;
+        cpu.state.gpr[4] = 1;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                cause: PpcProgramExceptionCause::Trap,
+                ..
+            }))
+        ));
     }
 
     #[test]
