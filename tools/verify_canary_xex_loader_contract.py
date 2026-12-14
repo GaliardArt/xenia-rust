@@ -84,6 +84,8 @@ def inspect_fixture(raw, manifest, contracts, rust_trace):
     need(raw[format_offset + 4:format_offset + 8] == b"\0\0\0\0",
          "Canary requires unencrypted, uncompressed fixture")
     need(u32be(raw, security_offset + 4) == 0x10000, "Unexpected XEX image size")
+    need((u32be(raw, security_offset + 0x10C) & 0x10000000) == 0,
+         "Canary XEX heap is 64 KiB but image declares 4 KiB pages")
     need(u32be(raw, security_offset + 0x110) == IMAGE_BASE,
          "Unexpected XEX security load address")
     need(security_offset + 0x184 + 24 <= header_size,
