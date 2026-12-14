@@ -135,6 +135,41 @@ desses campos, se a fixture for efetivamente executada e os traces forem
 capturados. Não conclui a cobertura de ABI, syscalls, dispatcher, timers,
 APC/DPC, traps, loader ou equivalência completa de CPU.
 
+## Validação isolada do núcleo PPC sem dependência da interface Canary
+
+Após a prova de que o executável gráfico Canary não produz um checkpoint
+em CI (timeout no Windows e falha de inicialização no Linux), o workflow
+`canary-instrumented-differential.yml` passou a usar o executável
+**`xenia-cpu-ppc-tests` já existente no Canary** em um checkout temporário.
+Ele exercita o núcleo real de execução PPC do Canary, mas **não é o loader
+de XEX do aplicativo**.
+
+O script `tools/prepare_canary_cpu_fixture.py` extrai exatamente os
+12 bytes `li r3,42; nop; blr` da imagem PE contida na mesma fixture XEX.
+A identidade SHA-256 do XEX e o header opcional de entrypoint são
+verificados antes de criar os arquivos temporários `.bin`, `.map` e
+`.s` consumidos pelo teste existente do Canary. O endereço de entrada
+do módulo PPC de teste é fixado em `0x82001000`, igual ao XEX.
+O resultado GPR3 e o endereço de entrada são registrados **pela execução
+real da função convidada no Canary**; um código de saída diferente de zero,
+ausência de registro ou duplicidade rejeita a comparação. O Rust executa
+os dois primeiros opcodes, e o Canary executa também o `blr`; GPR3
+é o invariante comparado, e não um PC posterior divergente.
+
+Para evitar reconstruções integrais, apenas o alvo
+`xenia-cpu-ppc-tests` é compilado, e o diretório `build` é armazenado
+no cache do Actions com chave baseada em plataforma, revisão C++
+e script de instrumentação. O cache é salvo **logo após a compilação**
+mesmo que a comparação posterior falhe. Em hit de cache, o passo de
+compilação é dispensado.
+
+**Limitação essencial:** a comparação assim obtida cobre o núcleo PPC
+da fixture, não a aceitação do contêiner XEX, kernel, carregamento de
+módulos, importação, boot, gráficos ou execução de um jogo.
+O workflow gráfico `canary-executable-probe.yml` continua coletando
+evidências do aplicativo completo separadamente. A Etapa 6 não deve
+ser considerada integralmente concluída por um teste PPC verde.
+
 ## Critério de conclusão do objetivo 6
 
 O objetivo **não está completo** enquanto faltarem traces de execução real
