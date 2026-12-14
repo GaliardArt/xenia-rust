@@ -307,7 +307,7 @@ pub fn evaluate_vector_alu(
     let mut sources = [[0.0_f32; 4]; 3];
     for i in 0..3 {
         let src = alu.sources[i];
-        for component in 0..4 {
+        for (component, destination) in sources[i].iter_mut().enumerate() {
             // Xenos ALU swizzles are relative to the destination component.
             let offset = (usize::from(src.swizzle) >> (2 * component)) & 3;
             let source_index = (offset + component) & 3;
@@ -318,7 +318,7 @@ pub fn evaluate_vector_alu(
             if src.negate {
                 value = -value;
             }
-            sources[i][component] = value;
+            *destination = value;
         }
     }
     let mut result = old_destination;
