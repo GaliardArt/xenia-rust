@@ -676,11 +676,10 @@ impl GuestGpuState {
                         // Canary calls MakeCoherent when reading this
                         // register; do not pretend the cache is coherent.
                         if register_index == 0x0A31 {
-                            engine.progress.stalled =
-                                Some(GpuCommandBlocker::UnsupportedPacket {
-                                    read_index: index,
-                                    header,
-                                });
+                            engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            });
                             break;
                         }
                         self.registers
@@ -882,7 +881,8 @@ mod tests {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         let register = XENON_GPU_MMIO_BASE + 0x800 * 4;
-        gpu.write_mmio_bytes(register, &5_u32.to_be_bytes()).unwrap();
+        gpu.write_mmio_bytes(register, &5_u32.to_be_bytes())
+            .unwrap();
         let ring = [0xC004_3C00, 3, 0x800, 6, u32::MAX, 0];
         let blocked = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
@@ -897,7 +897,8 @@ mod tests {
                 header: ring[0],
             })
         );
-        gpu.write_mmio_bytes(register, &6_u32.to_be_bytes()).unwrap();
+        gpu.write_mmio_bytes(register, &6_u32.to_be_bytes())
+            .unwrap();
         let completed = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |physical| ring.get((physical / 4) as usize).copied(),
