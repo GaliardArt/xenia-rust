@@ -52,28 +52,27 @@ def main():
         return ok
 
     expected_abi = {
-        "abi.apc.size": find_number(r"XAPC[^{]*\\{.*?kSize\\s*=\\s*(\\d+)", header, "XAPC size") if False else
-            find_number(r"kSize\\s*=\\s*(\\d+)\\s*;", header, "XAPC size"),
-        "abi.semaphore.size": find_number(r"static_assert_size\\(X_KSEMAPHORE,\\s*(0x[0-9A-Fa-f]+)\\)", header, "X_KSEMAPHORE"),
-        "abi.waitblock.size": find_number(r"static_assert_size\\(X_KWAIT_BLOCK,\\s*(0x[0-9A-Fa-f]+)\\)", header, "X_KWAIT_BLOCK"),
-        "abi.mutant.size": find_number(r"static_assert_size\\(X_KMUTANT,\\s*(0x[0-9A-Fa-f]+)\\)", header, "X_KMUTANT"),
-        "abi.timer.size": find_number(r"static_assert_size\\(X_KTIMER,\\s*(0x[0-9A-Fa-f]+)\\)", header, "X_KTIMER"),
-        "abi.thread.size": find_number(r"static_assert_size\\(X_KTHREAD,\\s*(0x[0-9A-Fa-f]+)\\)", header, "X_KTHREAD"),
+        "abi.apc.size": find_number(r"kSize\s*=\s*(\d+)\s*;", header, "XAPC size"),
+        "abi.semaphore.size": find_number(r"static_assert_size\(X_KSEMAPHORE,\s*(0x[0-9A-Fa-f]+)\)", header, "X_KSEMAPHORE"),
+        "abi.waitblock.size": find_number(r"static_assert_size\(X_KWAIT_BLOCK,\s*(0x[0-9A-Fa-f]+)\)", header, "X_KWAIT_BLOCK"),
+        "abi.mutant.size": find_number(r"static_assert_size\(X_KMUTANT,\s*(0x[0-9A-Fa-f]+)\)", header, "X_KMUTANT"),
+        "abi.timer.size": find_number(r"static_assert_size\(X_KTIMER,\s*(0x[0-9A-Fa-f]+)\)", header, "X_KTIMER"),
+        "abi.thread.size": find_number(r"static_assert_size\(X_KTHREAD,\s*(0x[0-9A-Fa-f]+)\)", header, "X_KTHREAD"),
     }
     # XDPC has 2 + 1 + 1 + 8 + four 32-bit BE scalar fields.
-    require(re.search(r"struct XDPC\\s*\\{[^}]*selected_cpu_number;[^}]*desired_cpu_number;[^}]*X_LIST_ENTRY list_entry;[^}]*arg2;", header, re.S), "XDPC source layout changed")
+    require(re.search(r"struct XDPC\s*\{[^}]*selected_cpu_number;[^}]*desired_cpu_number;[^}]*X_LIST_ENTRY list_entry;[^}]*arg2;", header, re.S), "XDPC source layout changed")
     expected_abi["abi.dpc.size"] = 2 + 1 + 1 + 8 + 4 * 4
     # KPCR / KPRCB follow Canary's explicitly annotated structure offsets.
-    prcb_start = find_number(r"X_KPRCB prcb_data;\\s*//\\s*(0x[0-9A-Fa-f]+)", header, "KPCR PRCB offset")
-    prcb_end = find_number(r"TypedGuestPointer<X_KPRCB> prcb;\\s*//\\s*(0x[0-9A-Fa-f]+)", header, "KPCR PRCB end")
-    kpcr_tail = find_number(r"uint8_t unk_2AC\\[(0x[0-9A-Fa-f]+)\\];", header, "KPCR tail")
+    prcb_start = find_number(r"X_KPRCB prcb_data;\s*//\s*(0x[0-9A-Fa-f]+)", header, "KPCR PRCB offset")
+    prcb_end = find_number(r"TypedGuestPointer<X_KPRCB> prcb;\s*//\s*(0x[0-9A-Fa-f]+)", header, "KPCR PRCB end")
+    kpcr_tail = find_number(r"uint8_t unk_2AC\[(0x[0-9A-Fa-f]+)\];", header, "KPCR tail")
     expected_abi["abi.kprcb.size"] = prcb_end - prcb_start
     expected_abi["abi.kpcr.size"] = prcb_end + 4 + kpcr_tail
     for key, expected in expected_abi.items():
         check(key, expected, "src/xenia/kernel/xthread.h", "abi")
 
-    threshold = find_number(r"if\\s*\\(priority_\\s*>=\\s*(\\d+)\\)", thread, "realtime threshold")
-    cap = find_number(r"int32_t max_cap\\s*=\\s*(\\d+)", thread, "variable priority cap")
+    threshold = find_number(r"if\s*\(priority_\s*>=\s*(\d+)\)", thread, "realtime threshold")
+    cap = find_number(r"int32_t max_cap\s*=\s*(\d+)", thread, "variable priority cap")
     require("boost_amount_ + decay_steps" in thread, "Canary accumulated boost rule changed")
     require("std::max(increment, 0)" in thread, "Canary negative priority clamp changed")
     require(threshold > cap, "Canary priority bands overlap")
@@ -127,7 +126,7 @@ def main():
         "cases": report,
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(out, indent=2) + "\\n", encoding="utf-8")
+    args.report.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print(f"Canary source differential: {out['matched']} matched, {len(failures)} divergent, {out['blocked']} runtime categories blocked")
     for mismatch in failures:
         print(f"MISMATCH {mismatch['case']}: expected={mismatch['expected']}, actual={mismatch['actual']}", file=sys.stderr)
