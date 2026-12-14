@@ -1267,8 +1267,7 @@ mod tests {
             STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
         };
         use crate::kernel_abi::{
-            GUEST_APC_SIZE, GUEST_KPCR_SIZE, GuestApc, GuestKpcr, GuestListEntry,
-            GuestObjectType,
+            GUEST_APC_SIZE, GUEST_KPCR_SIZE, GuestApc, GuestKpcr, GuestListEntry, GuestObjectType,
         };
 
         let runtime = KernelRuntime::new().unwrap();
@@ -1285,11 +1284,11 @@ mod tests {
         let delta = i64::from(thunk) - i64::from(entry);
         let call = 0x4800_0001_u32 | ((delta as i32 as u32) & 0x03FF_FFFC);
         for (offset, opcode) in [
-            (0x1000, call),            // bl xboxkrnl thunk
-            (0x1004, 0x3860_002A),     // li r3,42
-            (0x1008, 0x4400_0002),     // sc LEV=0
-            (0x100C, 0x8064_0000),     // lwz r3,0(r4): data storage fault
-            (0x1040, 0x4E80_0020),     // APC rundown: blr
+            (0x1000, call),        // bl xboxkrnl thunk
+            (0x1004, 0x3860_002A), // li r3,42
+            (0x1008, 0x4400_0002), // sc LEV=0
+            (0x100C, 0x8064_0000), // lwz r3,0(r4): data storage fault
+            (0x1040, 0x4E80_0020), // APC rundown: blr
         ] {
             image.image[offset..offset + 4].copy_from_slice(&opcode.to_be_bytes());
         }
@@ -1413,7 +1412,9 @@ mod tests {
             }),
             Ok(true)
         );
-        runtime.terminate_process(process_id, STATUS_SUCCESS).unwrap();
+        runtime
+            .terminate_process(process_id, STATUS_SUCCESS)
+            .unwrap();
         assert_eq!(
             runtime.scheduler.thread(thread_id).unwrap().state,
             GuestThreadState::Ready
@@ -1447,5 +1448,4 @@ mod tests {
         assert_eq!(exited.exit_status, Some(STATUS_SUCCESS));
         assert!(exited.threads.is_empty());
     }
-
 }
