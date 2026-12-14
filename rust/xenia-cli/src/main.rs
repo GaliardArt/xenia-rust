@@ -319,9 +319,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                         quanta_completed += 1;
                         if let Some((library, ordinal)) = completed_syscall {
                             let value = interpreter.state.gpr[3] as u32;
-                            if seen_syscall_results.insert((library.clone(), ordinal)) {
+                            if seen_syscall_results.len() < 128
+                                && seen_syscall_results.insert((library.clone(), ordinal, value))
+                            {
                                 println!(
-                                    "probe-title: first syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
+                                    "probe-title: distinct syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
                                 );
                             }
                         }
