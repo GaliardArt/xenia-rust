@@ -201,6 +201,7 @@ pub struct AluOperands {
     pub vector_destination: u8,
     pub scalar_destination: u8,
     pub vector_destination_relative: bool,
+    pub abs_constants: bool,
     pub scalar_destination_relative: bool,
     pub const_address_register_relative: bool,
     pub vector_mask: u8,
@@ -267,6 +268,7 @@ pub fn decode_alu_operands(words: [u32; 3]) -> AluOperands {
         vector_destination: (w0 & 0x3F) as u8,
         scalar_destination: ((w0 >> 8) & 0x3F) as u8,
         vector_destination_relative: ((w0 >> 6) & 1) != 0,
+        abs_constants: ((w0 >> 7) & 1) != 0,
         scalar_destination_relative: ((w0 >> 14) & 1) != 0,
         const_address_register_relative: ((w1 >> 29) & 1) != 0,
         vector_mask: ((w0 >> 16) & 0xF) as u8,
@@ -318,7 +320,9 @@ pub fn evaluate_vector_alu(
             let offset = (usize::from(src.swizzle) >> (2 * component)) & 3;
             let source_index = (offset + component) & 3;
             let mut value = source_values[i][source_index];
-            if src.is_temporary && src.temporary_absolute {
+            if (src.is_temporary && src.temporary_absolute)
+                || (!src.is_temporary && alu.abs_constants)
+            {
                 value = value.abs();
             }
             if src.negate {
@@ -654,6 +658,20 @@ mod tests {
         assert_eq!(registers.temporary[5], [11.0, 100.0, 33.0, 100.0]);
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(registers.constant[7], [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn constant_absolute_mode_is_applied_before_negation() {
+        let mut alu = decode_alu_operands([15 << 16 | 1 << 7, 0, 0]);
+        alu.sources[0].is_temporary = false;
+        alu.sources[0].negate = true;
+        alu.sources[1].is_temporary = true;
+        let a = [-2.0; 4];
+        let b = [1.0; 4];
+        assert_eq!(
+            evaluate_vector_alu(&alu, [a, b, [0.0; 4]], [0.0; 4]),
+            Ok([-1.0; 4])
+        );
     }
 
     #[test]
