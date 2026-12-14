@@ -77,11 +77,7 @@ impl GuestGpuState {
         Ok((address - XENON_GPU_MMIO_BASE) as usize)
     }
 
-    pub fn read_mmio_bytes(
-        &self,
-        address: u32,
-        length: usize,
-    ) -> Result<Vec<u8>, GpuConfigError> {
+    pub fn read_mmio_bytes(&self, address: u32, length: usize) -> Result<Vec<u8>, GpuConfigError> {
         let offset = Self::check_mmio(address, length)?;
         let registers = self.registers.lock().expect("GPU registers poisoned");
         let mut bytes = Vec::with_capacity(length);
