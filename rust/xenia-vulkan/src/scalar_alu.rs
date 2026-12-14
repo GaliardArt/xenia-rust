@@ -13,6 +13,7 @@ pub enum ScalarAluError {
     RelativeAddressing,
     Predication,
     ExportRequiresDestinationFile,
+    PreviousScalarUnavailable,
 }
 
 fn scalar_source(
@@ -94,6 +95,82 @@ pub fn evaluate_scalar_alu(
     })
 }
 
+/// Previous scalar register (ps) for straight-line reference execution.
+/// The initial ps value is intentionally unknown until a supported scalar
+/// instruction defines it, rather than silently defaulting to zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PreviousScalar {
+    pub value: Option<f32>,
+}
+
+/// Execute a scalar operation using the incoming previous-scalar snapshot.
+/// The new ps value is committed only after successful operand resolution.
+/// Op 50 (RETAIN_PREV) leaves ps unchanged.
+pub fn evaluate_scalar_with_previous(
+    registers: &ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+) -> Result<f32, ScalarAluError> {
+    if alu.predicated {
+        return Err(ScalarAluError::Predication);
+    }
+    let result = match alu.scalar_opcode {
+        1 | 3 | 4 | 26 => {
+            let ps = previous.value.ok_or(ScalarAluError::PreviousScalarUnavailable)?;
+            let w = scalar_source(registers, alu, 3)?;
+            match alu.scalar_opcode {
+                1 => w + ps,
+                3 => w * ps,
+                4 => {
+                    let x = scalar_source(registers, alu, 0)?;
+                    if ps == -f32::MAX || !ps.is_finite() || !x.is_finite() || x <= 0.0 {
+                        -f32::MAX
+                    } else {
+                        w * ps
+                    }
+                }
+                26 => w - ps,
+                _ => unreachable!("previous-scalar opcode checked"),
+            }
+        }
+        50 => previous.value.ok_or(ScalarAluError::PreviousScalarUnavailable)?,
+        _ => evaluate_scalar_alu(registers, alu)?,
+    };
+    let result = if alu.scalar_clamp {
+        result.clamp(0.0, 1.0)
+    } else {
+        result
+    };
+    if alu.scalar_opcode != 50 {
+        previous.value = Some(result);
+    }
+    Ok(result)
+}
+
+/// Scalar-only temporary write with transactional ps and register changes.
+pub fn evaluate_scalar_with_previous_in_registers(
+    registers: &mut ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+) -> Result<(), ScalarAluError> {
+    if alu.export {
+        return Err(ScalarAluError::ExportRequiresDestinationFile);
+    }
+    if alu.scalar_destination_relative {
+        return Err(ScalarAluError::RelativeAddressing);
+    }
+    let value = evaluate_scalar_with_previous(registers, alu, previous)?;
+    for (component, lane) in registers.temporary[usize::from(alu.scalar_destination)]
+        .iter_mut()
+        .enumerate()
+    {
+        if (alu.scalar_mask & (1 << component)) != 0 {
+            *lane = value;
+        }
+    }
+    Ok(())
+}
+
 /// Pure scalar register destination. No co-issued vector result is supported
 /// here; export instructions must go through the separate export file.
 pub fn evaluate_scalar_alu_in_registers(
@@ -154,6 +231,47 @@ mod tests {
         let mut op = alu(11);
         op.scalar_clamp = true;
         assert_eq!(evaluate_scalar_alu(&state, &op), Ok(0.75));
+    }
+
+    #[test]
+    fn previous_scalar_chains_add_mul_sub_and_retain() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[1] = [2.0, 0.0, 0.0, 3.0];
+        let mut previous = PreviousScalar::default();
+        let initial = previous;
+        assert_eq!(
+            evaluate_scalar_with_previous(&registers, &alu(1), &mut previous),
+            Err(ScalarAluError::PreviousScalarUnavailable)
+        );
+        assert_eq!(previous, initial);
+        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(0), &mut previous), Ok(5.0));
+        assert_eq!(previous.value, Some(5.0));
+        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(1), &mut previous), Ok(8.0));
+        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(3), &mut previous), Ok(24.0));
+        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(26), &mut previous), Ok(-21.0));
+        assert_eq!(evaluate_scalar_with_previous(&registers, &alu(50), &mut previous), Ok(-21.0));
+        assert_eq!(previous.value, Some(-21.0));
+    }
+
+    #[test]
+    fn prior_scalar_and_registers_remain_intact_when_source_fails() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[3] = [8.0; 4];
+        let snapshot = registers.clone();
+        let mut previous = PreviousScalar { value: Some(7.0) };
+        let mut op = alu(1);
+        op.sources[0].temporary_relative = true;
+        assert_eq!(
+            evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous),
+            Err(ScalarAluError::RelativeAddressing)
+        );
+        assert_eq!(registers, snapshot);
+        assert_eq!(previous.value, Some(7.0));
+        op.sources[0].temporary_relative = false;
+        op.scalar_mask = 0b0101;
+        evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous).unwrap();
+        assert_eq!(registers.temporary[3], [7.0, 8.0, 7.0, 8.0]);
+        assert_eq!(previous.value, Some(7.0));
     }
 
     #[test]
