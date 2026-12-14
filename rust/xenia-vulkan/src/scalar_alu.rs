@@ -151,6 +151,95 @@ pub fn evaluate_scalar_with_previous(
     Ok(result)
 }
 
+/// Scalar predicate register p0. An unset predicate cannot be used to
+/// make conditional execution decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScalarPredicate {
+    pub value: Option<bool>,
+}
+
+/// Execute the Canary setp family (27..=34) as a stateful scalar operation.
+/// The p0 and ps updates are committed together only after all guest source
+/// operands have been read successfully. Predicated ALU execution is still
+/// unsupported by this reference function.
+pub fn evaluate_scalar_with_predicate(
+    registers: &ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+    predicate: &mut ScalarPredicate,
+) -> Result<f32, ScalarAluError> {
+    if alu.predicated {
+        return Err(ScalarAluError::Predication);
+    }
+    if !matches!(alu.scalar_opcode, 27..=34) {
+        return evaluate_scalar_with_previous(registers, alu, previous);
+    }
+    let x = if alu.scalar_opcode == 33 {
+        0.0
+    } else {
+        scalar_source(registers, alu, 3)?
+    };
+    let (value, p0) = match alu.scalar_opcode {
+        27 => (f32::from(x != 0.0), x == 0.0),
+        28 => (f32::from(x == 0.0), x != 0.0),
+        29 => (f32::from(x <= 0.0), x > 0.0),
+        30 => (f32::from(x < 0.0), x >= 0.0),
+        31 => {
+            if x == 1.0 {
+                (0.0, true)
+            } else if x == 0.0 {
+                (1.0, false)
+            } else {
+                (x, false)
+            }
+        }
+        32 => {
+            if x - 1.0 <= 0.0 {
+                (0.0, true)
+            } else {
+                (x - 1.0, false)
+            }
+        }
+        33 => (f32::MAX, false),
+        34 => (x, x == 0.0),
+        _ => unreachable!("predicate opcode checked above"),
+    };
+    let value = if alu.scalar_clamp {
+        value.clamp(0.0, 1.0)
+    } else {
+        value
+    };
+    previous.value = Some(value);
+    predicate.value = Some(p0);
+    Ok(value)
+}
+
+/// Scalar-only destination plus p0/ps updates. If a scalar source is
+/// unavailable or addressing is unsupported, no state is modified.
+pub fn evaluate_scalar_with_predicate_in_registers(
+    registers: &mut ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+    predicate: &mut ScalarPredicate,
+) -> Result<(), ScalarAluError> {
+    if alu.export {
+        return Err(ScalarAluError::ExportRequiresDestinationFile);
+    }
+    if alu.scalar_destination_relative {
+        return Err(ScalarAluError::RelativeAddressing);
+    }
+    let value = evaluate_scalar_with_predicate(registers, alu, previous, predicate)?;
+    for (component, lane) in registers.temporary[usize::from(alu.scalar_destination)]
+        .iter_mut()
+        .enumerate()
+    {
+        if (alu.scalar_mask & (1 << component)) != 0 {
+            *lane = value;
+        }
+    }
+    Ok(())
+}
+
 /// Scalar-only temporary write with transactional ps and register changes.
 pub fn evaluate_scalar_with_previous_in_registers(
     registers: &mut ShaderRegisterFile,
@@ -291,6 +380,87 @@ mod tests {
         evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous).unwrap();
         assert_eq!(registers.temporary[3], [7.0, 8.0, 7.0, 8.0]);
         assert_eq!(previous.value, Some(7.0));
+    }
+
+    #[test]
+    fn predicate_comparisons_follow_canary_zero_and_nonzero_rules() {
+        let mut registers = ShaderRegisterFile::default();
+        let mut previous = PreviousScalar::default();
+        let mut predicate = ScalarPredicate::default();
+        for (source, opcode, expected_value, expected_p0) in [
+            (0.0, 27, 0.0, true),
+            (3.0, 27, 1.0, false),
+            (3.0, 28, 0.0, true),
+            (-1.0, 29, 1.0, false),
+            (2.0, 29, 0.0, true),
+            (-1.0, 30, 1.0, false),
+            (0.0, 30, 0.0, true),
+            (0.0, 34, 0.0, true),
+            (2.0, 34, 2.0, false),
+        ] {
+            registers.temporary[1][3] = source;
+            assert_eq!(
+                evaluate_scalar_with_predicate(
+                    &registers, &alu(opcode), &mut previous, &mut predicate
+                ),
+                Ok(expected_value)
+            );
+            assert_eq!(predicate.value, Some(expected_p0));
+            assert_eq!(previous.value, Some(expected_value));
+        }
+    }
+
+    #[test]
+    fn predicate_counter_ops_and_clear_modify_state() {
+        let mut registers = ShaderRegisterFile::default();
+        let mut previous = PreviousScalar::default();
+        let mut predicate = ScalarPredicate::default();
+        for (input, opcode, result, flag) in [
+            (1.0, 31, 0.0, true),
+            (0.0, 31, 1.0, false),
+            (4.0, 31, 4.0, false),
+            (1.0, 32, 0.0, true),
+            (3.0, 32, 2.0, false),
+        ] {
+            registers.temporary[1][3] = input;
+            assert_eq!(
+                evaluate_scalar_with_predicate(
+                    &registers, &alu(opcode), &mut previous, &mut predicate
+                ),
+                Ok(result)
+            );
+            assert_eq!(predicate.value, Some(flag));
+        }
+        let mut clear = alu(33);
+        clear.sources[0].temporary_relative = true;
+        // CLEAR does not read an operand and must reset the predicate.
+        assert_eq!(
+            evaluate_scalar_with_predicate(
+                &registers, &clear, &mut previous, &mut predicate
+            ),
+            Ok(f32::MAX)
+        );
+        assert_eq!(predicate.value, Some(false));
+    }
+
+    #[test]
+    fn predicate_state_is_transactional_on_invalid_input() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[3] = [7.0; 4];
+        let baseline = registers.clone();
+        let mut previous = PreviousScalar { value: Some(9.0) };
+        let mut predicate = ScalarPredicate { value: Some(true) };
+        let mut operation = alu(27);
+        operation.sources[0].temporary_relative = true;
+        assert_eq!(
+            evaluate_scalar_with_predicate_in_registers(
+                &mut registers, &operation, &mut previous, &mut predicate
+            ),
+            Err(ScalarAluError::RelativeAddressing)
+        );
+        assert_eq!(registers, baseline);
+        assert_eq!(previous.value, Some(9.0));
+        assert_eq!(predicate.value, Some(true));
     }
 
     #[test]
