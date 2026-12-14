@@ -195,6 +195,39 @@ mod tests {
     }
 
     #[test]
+    fn vertex_reference_exports_vector_result_without_mutating_temps() {
+        let mut code = vertex_code();
+        // Increase straight-line EXEC_END clause count from two to three.
+        code[0] = (code[0] & !(7 << 12)) | (3 << 12);
+        code.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        let words = [
+            1.0_f32.to_bits(), 2.0_f32.to_bits(),
+            3.0_f32.to_bits(), 4.0_f32.to_bits(),
+            5.0_f32.to_bits(), 6.0_f32.to_bits(),
+            7.0_f32.to_bits(), 8.0_f32.to_bits(),
+        ];
+        let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let constant_reg = 0x4800 + 4 * 2;
+        gpu_registers[constant_reg] = 0x1003;
+        gpu_registers[constant_reg + 1] = (8 << 2) | 2;
+        let plan = prepare_draw_resources(
+            &draw(), &code, &pixel_code(), &[1, 0], &gpu_registers,
+        ).unwrap();
+        let mut callback = |address: u32| {
+            let offset = address.checked_sub(0x1000)?;
+            words.get((offset / 4) as usize).copied()
+        };
+        let result = evaluate_vertex_shader_reference(&code, &plan, &mut callback).unwrap();
+        assert_eq!(result[0].exports.slots[62], Some([20.0, 24.0, 28.0, 32.0]));
+        assert_eq!(result[1].exports.slots[62], Some([4.0, 8.0, 12.0, 16.0]));
+        assert_eq!(result[0].registers.temporary[3], [10.0, 12.0, 14.0, 16.0]);
+    }
+
+    #[test]
     fn missing_guest_memory_is_not_silently_zero_filled() {
         let mut callback = |_address: u32| None;
         assert_eq!(
