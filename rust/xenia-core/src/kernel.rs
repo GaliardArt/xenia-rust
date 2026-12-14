@@ -4420,6 +4420,12 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Returns a diagnostic copy of a guest-created virtual file. The VFS
+    /// rejects host paths and never accesses a host filesystem.
+    pub fn snapshot_guest_virtual_file(&self, guest_path: &str) -> Option<Vec<u8>> {
+        self.vfs.snapshot_file(guest_path)
+    }
+
     /// Updates the bytes exposed to the guest by ExLoadedCommandLine and
     /// ExLoadedImageName. Both buffers are NUL-terminated and are distinctly
     /// backed (no overlapping or dangling guest virtual addresses).
