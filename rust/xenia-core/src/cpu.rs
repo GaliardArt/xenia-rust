@@ -209,10 +209,10 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 /// PowerPC MSR floating-point exception mode bits in Xenon's 64-bit MSR.
-pub const PPC_MSR_FE0: u64 = 1 << 52;
-pub const PPC_MSR_FE1: u64 = 1 << 55;
+pub const PPC_MSR_FE0: u64 = 1 << 11;
+pub const PPC_MSR_FE1: u64 = 1 << 8;
 /// MSR[FP], which enables execution of scalar floating-point instructions.
-pub const PPC_MSR_FP: u64 = 1 << 50;
+pub const PPC_MSR_FP: u64 = 1 << 13;
 /// Effective address of the Xenon Program Exception vector.
 pub const PPC_SYSTEM_RESET_VECTOR: u32 = 0x100;
 pub const PPC_MACHINE_CHECK_VECTOR: u32 = 0x200;
@@ -238,11 +238,11 @@ pub const PPC_THERMAL_VECTOR: u32 = 0x1800;
 /// Compatibility names for the Xenon VPU exception vectors.
 pub const PPC_ALTIVEC_UNAVAILABLE_VECTOR: u32 = PPC_VPU_UNAVAILABLE_VECTOR;
 pub const PPC_VECTOR_ASSIST_VECTOR: u32 = PPC_VPU_ASSIST_VECTOR;
-pub const PPC_MSR_EE: u64 = 1 << 48;
-pub const PPC_MSR_PR: u64 = 1 << 49;
-pub const PPC_MSR_ME: u64 = 1 << 51;
-pub const PPC_MSR_SE: u64 = 1 << 53;
-pub const PPC_MSR_BE: u64 = 1 << 54;
+pub const PPC_MSR_EE: u64 = 1 << 15;
+pub const PPC_MSR_PR: u64 = 1 << 14;
+pub const PPC_MSR_ME: u64 = 1 << 12;
+pub const PPC_MSR_SE: u64 = 1 << 10;
+pub const PPC_MSR_BE: u64 = 1 << 9;
 pub const PPC_MSR_HV: u64 = 1 << 60;
 pub const PPC_MSR_SF: u64 = 1 << 63;
 pub const PPC_MSR_VP: u64 = 1 << 25;
@@ -10151,7 +10151,7 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.msr = 0xA121_4567_89AB_CDEF;
+        cpu.state.msr = 0xA121_4567_89AB_8DEF;
 
         cpu.step(&mut memory).unwrap();
 
