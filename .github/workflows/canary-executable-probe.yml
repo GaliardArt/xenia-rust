@@ -126,6 +126,7 @@ jobs:
           path: |
             canary_binary_probe.json
             canary_guest_probe.json
+            canary_guest_probe.canary.log
             rust_guest_trace.json
             synthetic-ppc-manifest.json
           if-no-files-found: warn
