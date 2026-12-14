@@ -5,7 +5,7 @@
 //! scalar_dest_rel is set, unselected components are constant zero.
 //! Mixed scalar/vector exports and predication are deliberately rejected.
 
-use crate::scalar_alu::{ScalarAluError, evaluate_scalar_alu};
+use crate::scalar_alu::{PreviousScalar, ScalarAluError, evaluate_scalar_alu, evaluate_scalar_with_previous};
 use crate::shader::{
     AluOperands, RegisterAluError, ShaderRegisterFile, evaluate_vector_alu_in_registers,
 };
@@ -38,6 +38,26 @@ pub fn evaluate_vector_export(
     input: &ShaderRegisterFile,
     exports: &mut VertexExportFile,
     alu: &AluOperands,
+) -> Result<(), VertexExportError> {
+    evaluate_vector_export_impl(input, exports, alu, None)
+}
+
+/// Execute vector/scalar exports sharing the same previous-scalar state as
+/// standalone scalar ALU operations in the reference shader executor.
+pub fn evaluate_vector_export_with_previous(
+    input: &ShaderRegisterFile,
+    exports: &mut VertexExportFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+) -> Result<(), VertexExportError> {
+    evaluate_vector_export_impl(input, exports, alu, Some(previous))
+}
+
+fn evaluate_vector_export_impl(
+    input: &ShaderRegisterFile,
+    exports: &mut VertexExportFile,
+    alu: &AluOperands,
+    previous: Option<&mut PreviousScalar>,
 ) -> Result<(), VertexExportError> {
     if !alu.export {
         return Err(VertexExportError::NotAnExport);
@@ -85,7 +105,11 @@ pub fn evaluate_vector_export(
         result = scratch.temporary[usize::from(scratch_destination)];
     }
     if scalar_mask != 0 {
-        let value = evaluate_scalar_alu(input, alu).map_err(VertexExportError::Scalar)?;
+        let value = match previous {
+            Some(previous) => evaluate_scalar_with_previous(input, alu, previous),
+            None => evaluate_scalar_alu(input, alu),
+        }
+        .map_err(VertexExportError::Scalar)?;
         for (component, lane) in result.iter_mut().enumerate() {
             if (scalar_mask & (1 << component)) != 0 {
                 *lane = value;
@@ -153,6 +177,21 @@ mod tests {
         alu.scalar_mask = 0b1110; // y and z overlap -> 1
         evaluate_vector_export(&registers, &mut exports, &alu).unwrap();
         assert_eq!(exports.slots[2], Some([4.0, 1.0, 1.0, 7.0]));
+    }
+
+    #[test]
+    fn mixed_export_consumes_and_updates_previous_scalar() {
+        let mut input = ShaderRegisterFile::default();
+        input.temporary[1] = [2.0, 0.0, 0.0, 3.0];
+        let mut exports = VertexExportFile::default();
+        let mut previous = PreviousScalar { value: Some(5.0) };
+        let mut operation = export_alu(0b1101, false);
+        operation.scalar_mask = 0b0010;
+        operation.scalar_opcode = 1;
+        evaluate_vector_export_with_previous(&input, &mut exports, &operation, &mut previous)
+            .unwrap();
+        assert_eq!(exports.slots[2], Some([4.0, 8.0, 0.0, 6.0]));
+        assert_eq!(previous.value, Some(8.0));
     }
 
     #[test]
