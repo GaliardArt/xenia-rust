@@ -215,6 +215,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
             let mut allocation_calls = 0_usize;
+            let mut trace_after_reserve = 0_usize;
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
             let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
             for _ in 1..1_000_000 {
@@ -280,6 +281,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                     interpreter.state.gpr[1],
                     interpreter.state.lr,
                 ));
+                if trace_after_reserve > 0 {
+                    let pc = interpreter.state.pc;
+                    let instruction = runtime
+                        .processes
+                        .fetch_instruction(boot.process_id, GuestAddress(pc))
+                        .ok();
+                    println!(
+                        "probe-title: post-reserve pc=0x{pc:08X} op={instruction:08X?} lr=0x{:08X} sp=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X}",
+                        interpreter.state.lr as u32,
+                        interpreter.state.gpr[1] as u32,
+                        interpreter.state.gpr[3] as u32,
+                        interpreter.state.gpr[4] as u32,
+                        interpreter.state.gpr[5] as u32
+                    );
+                    trace_after_reserve -= 1;
+                }
                 let mut completed_syscall = None;
                 let call_registers = interpreter.state.gpr;
                 match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
@@ -325,6 +342,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         &call_registers[3..8]
                                     );
                                 }
+                            }
+                            if import.ordinal == 0x00CC && allocation_calls <= 2 {
+                                trace_after_reserve = 110;
                             }
                             completed_syscall =
                                 Some((import.library_name.clone(), import.ordinal));
