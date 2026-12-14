@@ -18,6 +18,8 @@ def main():
     p.add_argument("--artifact-run-id", type=int, required=True)
     p.add_argument("--artifact-head-sha", required=True)
     p.add_argument("--target-source-revision", required=True)
+    p.add_argument("--artifact-code-tree", required=True)
+    p.add_argument("--reference-code-tree", required=True)
     p.add_argument("--timeout", type=int, default=30)
     args = p.parse_args()
     if not args.executable.is_file():
@@ -35,6 +37,14 @@ def main():
         reference_revision_matches_artifact=(
             args.artifact_head_sha == args.target_source_revision
         ),
+        # The artifact was built before the Rust/C++ branch split. Git SHAs
+        # differ, but equality of the original C++ src tree proves identical
+        # reference implementation sources for the guest runtime.
+        canary_cpp_source_tree_matches=(
+            args.artifact_code_tree == args.reference_code_tree
+        ),
+        artifact_code_tree=args.artifact_code_tree,
+        reference_code_tree=args.reference_code_tree,
         command=[args.executable.name, "--help"],
     )
     try:
@@ -56,6 +66,9 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Canary executable probe: {report['status']} (guest trace: NO)")
+    if not report["canary_cpp_source_tree_matches"]:
+        print("Canary artifact and reference C++ code trees differ!", file=sys.stderr)
+        return 1
     if report["status"] != "passed":
         print("Canary probe details: " + json.dumps(report, ensure_ascii=False)[-6000:])
     return 0 if report["status"] == "passed" else 1
