@@ -7484,6 +7484,49 @@ impl KernelRuntime {
                 .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
             guest_threads.push((handle, binding, guest_thread));
         }
+        let mut queued_guest_apcs = Vec::new();
+        for thread_id in &process.threads {
+            let thread_address = guest_threads
+                .iter()
+                .find(|(_, binding, _)| binding.thread_id == Some(*thread_id))
+                .map(|(_, binding, _)| binding.address.0);
+            for apc in self.scheduler.queued_apcs(*thread_id)? {
+                let address = GuestAddress(apc.apc_address);
+                let bytes = self.processes.read_guest_bytes(
+                    process_id,
+                    address,
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )?;
+                let mut guest_apc = GuestApc::decode(&bytes)?;
+                if guest_apc.object_type != GuestObjectType::Apc as u16
+                    || guest_apc.enqueued == 0
+                    || thread_address.is_some_and(|address| guest_apc.thread != address)
+                {
+                    return Err(KernelError::InvalidParameter);
+                }
+                guest_apc.enqueued = 0;
+                let list = apc
+                    .apc_address
+                    .checked_add(8)
+                    .ok_or(KernelError::InvalidParameter)?;
+                guest_apc.list_entry = GuestListEntry {
+                    forward: list,
+                    backward: list,
+                };
+                queued_guest_apcs.push((address, bytes, guest_apc.encode()));
+            }
+        }
+        // Validate every queued guest APC before changing any thread. Clear
+        // guest list state before the scheduler discards the corresponding
+        // host queues, rolling back prior writes if one guest write fails.
+        for (written, (address, _, cleared)) in queued_guest_apcs.iter().enumerate() {
+            if let Err(error) = self.processes.write_guest_bytes(process_id, *address, cleared) {
+                for (rollback_address, original, _) in queued_guest_apcs[..written].iter().rev() {
+                    let _ = self.processes.write_guest_bytes(process_id, *rollback_address, original);
+                }
+                return Err(error);
+            }
+        }
         for thread_id in &process.threads {
             abandon_guest_mutants_for_thread(
                 &self.objects,
