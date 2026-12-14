@@ -5,7 +5,7 @@
 //! Previous scalar (ps), address-register updates, predicate changes,
 //! pixel discard and scalar constant special forms are not implemented.
 
-use crate::shader::{AluOperands, ShaderRegisterFile};
+use crate::shader::{AluOperands, ShaderRegisterFile, legacy_shader_mul};
 use crate::shader_addressing::ShaderAddressRegisters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,16 @@ fn scalar_source(
     Ok(value)
 }
 
+/// Scalar two-component inputs use W and X, except when a co-issued
+/// vector instruction consumes src3, in which case W and Z are used.
+fn scalar_b_component(alu: &AluOperands) -> usize {
+    if alu.vector_mask != 0 && matches!(alu.vector_opcode, 11..=14 | 17) {
+        2
+    } else {
+        0
+    }
+}
+
 /// CONST-family scalar ALU uses an encoded scalar float constant and an
 /// independently packed temporary register in the same src3 fields.
 fn evaluate_scalar_constant_family(
@@ -66,7 +76,7 @@ fn evaluate_scalar_constant_family(
         b = -b;
     }
     let result = match alu.scalar_opcode {
-        42 | 43 => a * b,
+        42 | 43 => legacy_shader_mul(a, b),
         44 | 45 => a + b,
         46 | 47 => a - b,
         other => return Err(ScalarAluError::UnsupportedOpcode(other)),
@@ -96,13 +106,13 @@ pub fn evaluate_scalar_alu(
     }
     let w = scalar_source(registers, alu, 3)?;
     let x = if matches!(alu.scalar_opcode, 0 | 2 | 5 | 6 | 25) {
-        scalar_source(registers, alu, 0)?
+        scalar_source(registers, alu, scalar_b_component(alu))?
     } else {
         0.0
     };
     let value = match alu.scalar_opcode {
         0 => w + x,
-        2 => w * x,
+        2 => legacy_shader_mul(w, x),
         5 => {
             if w >= x {
                 w
@@ -194,13 +204,13 @@ pub fn evaluate_scalar_with_previous(
             let w = scalar_source(registers, alu, 3)?;
             match alu.scalar_opcode {
                 1 => w + ps,
-                3 => w * ps,
+                3 => legacy_shader_mul(w, ps),
                 4 => {
                     let x = scalar_source(registers, alu, 0)?;
                     if ps == -f32::MAX || !ps.is_finite() || !x.is_finite() || x <= 0.0 {
                         -f32::MAX
                     } else {
-                        w * ps
+                        legacy_shader_mul(w, ps)
                     }
                 }
                 26 => w - ps,
@@ -468,6 +478,17 @@ mod tests {
         let mut op = alu(11);
         op.scalar_clamp = true;
         assert_eq!(evaluate_scalar_alu(&state, &op), Ok(0.75));
+    }
+
+    #[test]
+    fn scalar_uses_w_and_z_when_vector_consumes_third_operand() {
+        let mut regs = ShaderRegisterFile::default();
+        regs.temporary[1] = [2.0, 0.0, 7.0, 3.0];
+        let mut op = alu(0);
+        assert_eq!(evaluate_scalar_alu(&regs, &op), Ok(5.0));
+        op.vector_opcode = 11;
+        op.vector_mask = 15;
+        assert_eq!(evaluate_scalar_alu(&regs, &op), Ok(10.0));
     }
 
     #[test]
