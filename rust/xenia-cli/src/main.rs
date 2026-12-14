@@ -281,6 +281,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                     interpreter.state.gpr[1],
                     interpreter.state.lr,
                 ));
+                if interpreter.state.pc == 0x8238_D600 && allocation_calls <= 2 {
+                    let format_address = interpreter.state.gpr[3] as u32;
+                    if let Ok(bytes) = runtime.processes.read_guest_bytes(
+                        boot.process_id,
+                        GuestAddress(format_address),
+                        160,
+                    ) {
+                        let terminator = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+                        println!(
+                            "probe-title: allocator logging format at 0x{format_address:08X}: {:?}",
+                            String::from_utf8_lossy(&bytes[..terminator]),
+                        );
+                    }
+                }
                 if trace_after_reserve > 0 {
                     let pc = interpreter.state.pc;
                     let instruction = runtime
