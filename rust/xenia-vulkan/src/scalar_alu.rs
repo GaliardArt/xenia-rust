@@ -314,11 +314,12 @@ pub fn evaluate_scalar_with_address(
     } else {
         a.floor()
     };
-    // Canary clamps the Xenos address register to signed 9-bit range.
+    // Canary's SPIR-V and DXBC translators clamp scalar MAXAs/MAXAsf
+    // to [0, 255]; the vector MAXAv has the signed [-256, 255] range.
     let new_a0 = if raw.is_nan() {
-        -256
+        0
     } else {
-        raw.clamp(-256.0, 255.0) as i32
+        raw.clamp(0.0, 255.0) as i32
     };
     let value = if a >= b { a } else { b };
     let value = if alu.scalar_clamp {
@@ -591,7 +592,7 @@ mod tests {
         assert_eq!(address.a0, Some(2));
         registers.temporary[1][3] = -500.0;
         evaluate_scalar_with_address(&registers, &alu(24), &mut ps, &mut p0, &mut address).unwrap();
-        assert_eq!(address.a0, Some(-256));
+        assert_eq!(address.a0, Some(0));
     }
 
     #[test]
