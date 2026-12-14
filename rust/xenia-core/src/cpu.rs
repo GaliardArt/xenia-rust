@@ -1920,6 +1920,28 @@ impl PpcInterpreter {
         Ok(())
     }
 
+    fn restore_msr_from_srr1(&self, saved: u64) -> u64 {
+        const RESTORE_MASK: u64 = 0xEFFF_FFFF_87C0_6FCF;
+        const HYPERVISOR_RESTORE_MASK: u64 = PPC_MSR_HV | PPC_MSR_ME;
+        let mut restored = saved & RESTORE_MASK;
+        if self.state.msr & PPC_MSR_HV != 0 {
+            restored |= saved & HYPERVISOR_RESTORE_MASK;
+        }
+        if saved & ((1 << 63) | (1 << 62)) != 0 {
+            restored |= 1 << 63;
+        }
+        if saved & ((1 << 15) | (1 << 14)) != 0 {
+            restored |= 1 << 15;
+        }
+        if saved & ((1 << 5) | (1 << 14)) != 0 {
+            restored |= 1 << 5;
+        }
+        if saved & ((1 << 4) | (1 << 14)) != 0 {
+            restored |= 1 << 4;
+        }
+        restored
+    }
+
     fn step_inner<M>(&mut self, memory: &mut M) -> Result<(), PpcError>
     where
         M: GuestMemoryAccess,
@@ -2146,6 +2168,19 @@ impl PpcInterpreter {
                 let bo = ((instruction >> 21) & 0x1F) as u8;
                 let bi = ((instruction >> 16) & 0x1F) as usize;
                 let extended_opcode = (instruction >> 1) & 0x3FF;
+                if extended_opcode == 274 {
+                    self.last_step_was_rfid = true;
+                    if self.state.msr & PPC_MSR_HV == 0 {
+                        let exception = self.raise_program_exception(
+                            pc,
+                            PpcProgramExceptionCause::PrivilegedInstruction,
+                        );
+                        return Err(PpcError::PendingException(exception));
+                    }
+                    self.state.msr = self.restore_msr_from_srr1(self.state.hsrr1);
+                    self.state.pc = (self.state.hsrr0 as u32) & !3;
+                    return Ok(());
+                }
                 if extended_opcode == 18 {
                     self.last_step_was_rfid = true;
                     if self.state.msr & PPC_MSR_PR != 0 {
@@ -2155,29 +2190,7 @@ impl PpcInterpreter {
                         );
                         return Err(PpcError::PendingException(exception));
                     }
-                    // rfid restores the architecturally defined MSR fields
-                    // from SRR1. Exception syndrome bits 43:47 are not MSR
-                    // state and must not leak back into the running context.
-                    const RESTORE_MASK: u64 = 0xEFFF_FFFF_87C0_6FCF;
-                    const HYPERVISOR_RESTORE_MASK: u64 = (1 << 60) | (1 << 12);
-                    let saved = self.state.srr1;
-                    let mut restored = saved & RESTORE_MASK;
-                    if self.state.msr & (1 << 60) != 0 {
-                        restored |= saved & HYPERVISOR_RESTORE_MASK;
-                    }
-                    if saved & ((1 << 63) | (1 << 62)) != 0 {
-                        restored |= 1 << 63; // MSR[0] <- SRR1[0] | SRR1[1].
-                    }
-                    if saved & ((1 << 15) | (1 << 14)) != 0 {
-                        restored |= 1 << 15; // MSR[48] <- SRR1[48] | SRR1[49].
-                    }
-                    if saved & ((1 << 5) | (1 << 14)) != 0 {
-                        restored |= 1 << 5; // MSR[58] <- SRR1[58] | SRR1[49].
-                    }
-                    if saved & ((1 << 4) | (1 << 14)) != 0 {
-                        restored |= 1 << 4; // MSR[59] <- SRR1[59] | SRR1[49].
-                    }
-                    self.state.msr = restored;
+                    self.state.msr = self.restore_msr_from_srr1(self.state.srr1);
                     self.state.pc = (self.state.srr0 as u32) & !3;
                     return Ok(());
                 }
