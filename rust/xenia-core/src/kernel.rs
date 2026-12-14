@@ -8512,6 +8512,8 @@ impl KernelRuntime {
         thread_id: ThreadId,
     ) -> Result<bool, KernelExecutionError> {
         loop {
+            // Never nest rundown inside an APC/DPC callback that was already
+            // executing when termination was requested.
             if self.has_active_callback(thread_id) {
                 return Ok(false);
             }
@@ -8526,15 +8528,9 @@ impl KernelRuntime {
                 if termination.active_rundown {
                     return Ok(false);
                 }
-                termination.rundown_apcs.pop_front()
+                termination.rundown_apcs.front().copied()
             };
             let Some(apc) = next else {
-                // A termination request must not discard an APC/DPC callback
-                // whose guest frame is still active. Let its return trampoline
-                // restore the interrupted context before final termination.
-                if self.has_active_callback(thread_id) {
-                    return Ok(false);
-                }
                 let status = self
                     .pending_terminations
                     .lock()
@@ -8564,67 +8560,66 @@ impl KernelRuntime {
                     binding.process_id == process_id && binding.thread_id == Some(thread_id)
                 })
                 .map(|binding| binding.address.0);
-            let bytes = match self.processes.read_guest_bytes(
-                process_id,
-                GuestAddress(apc.apc_address),
-                crate::kernel_abi::GUEST_APC_SIZE,
-            ) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    self.pending_terminations
-                        .lock()
-                        .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                        .get_mut(&thread_id)
-                        .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                        .rundown_apcs
-                        .push_front(apc);
-                    return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
-                }
-            };
+            let bytes = self
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
             let mut guest_apc = GuestApc::decode(&bytes)
                 .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
             if guest_apc.object_type != GuestObjectType::Apc as u16
                 || guest_apc.enqueued == 0
                 || thread_address.is_some_and(|address| guest_apc.thread != address)
             {
-                self.pending_terminations
-                    .lock()
-                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                    .get_mut(&thread_id)
-                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                    .rundown_apcs
-                    .push_front(apc);
                 return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
             }
-            self.scheduler
-                .remove_apc(thread_id, apc.apc_address)
-                .map_err(KernelExecutionError::Kernel)?;
-            guest_apc.enqueued = 0;
             let list = apc
                 .apc_address
                 .checked_add(8)
                 .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+            guest_apc.enqueued = 0;
             guest_apc.list_entry = GuestListEntry {
                 forward: list,
                 backward: list,
             };
-            if self
-                .processes
+
+            // Commit guest linkage, host queue removal, and pending-rundown
+            // dequeue as one recoverable transition. A failed operation leaves
+            // the APC pending and eligible for a later retry.
+            self.processes
                 .write_guest_bytes(
                     process_id,
                     GuestAddress(apc.apc_address),
                     &guest_apc.encode(),
                 )
-                .is_err()
-            {
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+            match self.scheduler.remove_apc(thread_id, apc.apc_address) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    let _ = self.processes.write_guest_bytes(
+                        process_id,
+                        GuestAddress(apc.apc_address),
+                        &bytes,
+                    );
+                    return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
+                }
+            }
+            let removed = self
+                .pending_terminations
+                .lock()
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                .get_mut(&thread_id)
+                .and_then(|termination| termination.rundown_apcs.pop_front());
+            if removed != Some(apc) {
                 let _ = self.scheduler.insert_apc(apc);
-                self.pending_terminations
-                    .lock()
-                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                    .get_mut(&thread_id)
-                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                    .rundown_apcs
-                    .push_front(apc);
+                let _ = self.processes.write_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    &bytes,
+                );
                 return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
             }
 
