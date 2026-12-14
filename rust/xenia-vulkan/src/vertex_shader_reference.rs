@@ -8,12 +8,12 @@
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
-use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
     evaluate_vector_alu_in_registers,
 };
+use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexReferenceResult {
@@ -205,18 +205,21 @@ mod tests {
             (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
         ]);
         let words = [
-            1.0_f32.to_bits(), 2.0_f32.to_bits(),
-            3.0_f32.to_bits(), 4.0_f32.to_bits(),
-            5.0_f32.to_bits(), 6.0_f32.to_bits(),
-            7.0_f32.to_bits(), 8.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            3.0_f32.to_bits(),
+            4.0_f32.to_bits(),
+            5.0_f32.to_bits(),
+            6.0_f32.to_bits(),
+            7.0_f32.to_bits(),
+            8.0_f32.to_bits(),
         ];
         let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let constant_reg = 0x4800 + 4 * 2;
         gpu_registers[constant_reg] = 0x1003;
         gpu_registers[constant_reg + 1] = (8 << 2) | 2;
-        let plan = prepare_draw_resources(
-            &draw(), &code, &pixel_code(), &[1, 0], &gpu_registers,
-        ).unwrap();
+        let plan =
+            prepare_draw_resources(&draw(), &code, &pixel_code(), &[1, 0], &gpu_registers).unwrap();
         let mut callback = |address: u32| {
             let offset = address.checked_sub(0x1000)?;
             words.get((offset / 4) as usize).copied()
