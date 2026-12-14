@@ -83,7 +83,7 @@ def inspect_fixture(raw, manifest, contracts, rust_trace):
     need(u32be(raw, format_offset) == 8, "Unexpected file-format record length")
     need(raw[format_offset + 4:format_offset + 8] == b"\0\0\0\0",
          "Canary requires unencrypted, uncompressed fixture")
-    need(u32be(raw, security_offset + 4) == 0x2000, "Unexpected XEX image size")
+    need(u32be(raw, security_offset + 4) == 0x10000, "Unexpected XEX image size")
     need(u32be(raw, security_offset + 0x110) == IMAGE_BASE,
          "Unexpected XEX security load address")
     need(security_offset + 0x184 + 24 <= header_size,
@@ -99,7 +99,7 @@ def inspect_fixture(raw, manifest, contracts, rust_trace):
     need(page_count * 0x10000 >= u32be(raw, security_offset + 4),
          "XEX page descriptor does not cover the image")
     pe = raw[header_size:]
-    need(len(pe) == 0x2000 and pe[:4] == b"MZ\x90\x00",
+    need(len(pe) == 0x10000 and pe[:4] == b"MZ\x90\x00",
          "Embedded PE/XEX payload mismatch")
     need(pe[0x80:0x84] == b"PE\0\0", "Embedded PE NT signature mismatch")
     need(struct.unpack_from("<H", pe, 0x84)[0] == 0x1F2,
