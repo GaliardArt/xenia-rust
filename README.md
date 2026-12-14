@@ -65,6 +65,10 @@ The initial configuration uses Slint 1.19.x with its stable default Winit backen
 
 The FemtoVG WGPU renderer is not enabled in this foundation commit; it will be evaluated separately before becoming a required production path.
 
+## UI shell preview
+
+The current Slint shell contains the 2011–2012-inspired top navigation, reusable dashboard tabs and content tiles, local-profile placeholder, selection states, and controller-action legend. These are presentation/demo elements only; controller input and real service integration are scheduled for later stages.
+
 ## Project roadmap
 
 See [docs/DASHBOARD_ROADMAP.md](docs/DASHBOARD_ROADMAP.md) for the seven development stages and their acceptance criteria.
