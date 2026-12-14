@@ -694,12 +694,13 @@ impl ObjectTable {
                 process_id: timer_process_id,
                 ..
             } => {
+                // Validate the deadline before mutating an existing timer.
+                // An overflowing due time must leave the old arm intact.
+                let deadline = Instant::now()
+                    .checked_add(due_after)
+                    .ok_or(KernelError::InvalidParameter)?;
                 *signaled = false;
-                *due_at = Some(
-                    Instant::now()
-                        .checked_add(due_after)
-                        .ok_or(KernelError::InvalidParameter)?,
-                );
+                *due_at = Some(deadline);
                 *timer_period = period.filter(|p| !p.is_zero());
                 *timer_dpc = dpc_address;
                 *timer_guest_address = guest_timer_address;
@@ -10403,6 +10404,22 @@ mod tests {
             WaitResult::Signaled(0)
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_timer_deadline_does_not_disarm_existing_timer() {
+        let table = ObjectTable::new();
+        let timer = table.create_timer(false, None).unwrap();
+        table
+            .arm_timer(timer, Duration::from_secs(60), None)
+            .unwrap();
+        assert_eq!(
+            table.arm_timer(timer, Duration::MAX, None),
+            Err(KernelError::InvalidParameter)
+        );
+        assert_eq!(table.timer_armed(timer), Ok(true));
+        assert_eq!(table.cancel_timer(timer), Ok(true));
+        assert_eq!(table.timer_armed(timer), Ok(false));
     }
 
     #[test]
