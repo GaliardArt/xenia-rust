@@ -1631,7 +1631,7 @@ impl ProcessTable {
         }
     }
 
-    /// Commit an existing full virtual reservation without changing its base.
+    /// Commit a page-aligned subrange of a guest virtual reservation.
     pub fn commit_reserved_memory(
         &self,
         process_id: u32,
@@ -1648,6 +1648,27 @@ impl ProcessTable {
             .address_space
             .commit_reserved(base, size, permissions)
             .map_err(KernelError::AddressSpace)
+    }
+
+    pub fn release_reserved_memory(
+        &self,
+        process_id: u32,
+        base: GuestAddress,
+    ) -> Result<usize, KernelError> {
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let process = inner
+            .processes
+            .get_mut(&process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        let size = process
+            .address_space
+            .reservation_size(base)
+            .map_err(KernelError::AddressSpace)?;
+        process
+            .address_space
+            .release_reservation(base)
+            .map_err(KernelError::AddressSpace)?;
+        Ok(size)
     }
 
     pub fn query_memory(
@@ -5005,22 +5026,27 @@ impl KernelRuntime {
                 })?;
                 (address, None)
             } else {
-                // MEM_COMMIT without MEM_RESERVE commits a previously reserved
-                // complete region. Subregion commits are not modeled yet.
+                // MEM_COMMIT without MEM_RESERVE commits pages within a
+                // previously reserved region without committing other pages.
                 let address = base.ok_or(STATUS_INVALID_PARAMETER)?;
                 let region = processes
                     .query_memory(context.process_id, address)
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
-                if region.base != address || region.size != adjusted_size as usize {
+                let request_end = u64::from(address.0) + u64::from(adjusted_size);
+                let region_end = u64::from(region.base.0) + region.size as u64;
+                if request_end > region_end {
                     return Err(STATUS_NOT_SUPPORTED);
                 }
-                // A whole-region commit is atomic: allocate backing before
+                // A subregion commit is atomic: allocate backing before
                 // exposing the requested protections to guest code.
                 let committed = processes
                     .with_address_space_mut(context.process_id, |space| space.is_committed(address))
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
                 if committed {
+                    if region.base != address || region.size != adjusted_size as usize {
+                        return Err(STATUS_NOT_SUPPORTED);
+                    }
                     processes
                         .protect_memory(context.process_id, address, permissions)
                         .map_err(|_| STATUS_ACCESS_DENIED)?;
@@ -5097,15 +5123,21 @@ impl KernelRuntime {
             processes
                 .write_memory(context.process_id, base_pointer, base)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let total_size = processes
+                .with_address_space_mut(context.process_id, |space| {
+                    space.reservation_size(GuestAddress(base))
+                })
+                .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
+                .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
             if processes
-                .write_memory(context.process_id, size_pointer, region.size as u32)
+                .write_memory(context.process_id, size_pointer, total_size as u32)
                 .is_err()
             {
                 let _ = processes.write_memory(context.process_id, base_pointer, base);
                 return Err(STATUS_INVALID_PARAMETER);
             }
             if processes
-                .unmap_memory(context.process_id, GuestAddress(base))
+                .release_reserved_memory(context.process_id, GuestAddress(base))
                 .is_err()
             {
                 let _ = processes.write_memory(context.process_id, size_pointer, previous_size);
@@ -12146,6 +12178,122 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
             assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
         }
+    }
+
+    #[test]
+    fn nt_virtual_memory_commits_small_sbrk_pages_inside_large_reservation() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let pointer_base = GuestAddress(0xC000);
+        let pointer_size = GuestAddress(0xC004);
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, pointer_base, 0)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, pointer_size, 0x1F00_0000)
+            .unwrap();
+        let allocate = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
+            )
+            .unwrap();
+        let invoke = |flags: u64| {
+            kernel.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                allocate.syscall_id,
+                &[0xC000, 0xC004, flags, 4, 0],
+            )
+        };
+        assert_eq!(invoke(0x2000), Ok(0));
+        let base = kernel
+            .processes
+            .read_memory(process_id, pointer_base)
+            .unwrap();
+        assert_eq!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base))
+                .unwrap()
+                .size,
+            0x1F00_0000
+        );
+        kernel
+            .processes
+            .write_memory(process_id, pointer_size, 0x1_0000)
+            .unwrap();
+        assert_eq!(invoke(0x1000), Ok(0));
+        assert!(kernel
+            .processes
+            .query_memory(process_id, GuestAddress(base))
+            .unwrap()
+            .permissions
+            .write);
+        let next = base + 0x10000;
+        kernel
+            .processes
+            .write_memory(process_id, pointer_base, next)
+            .unwrap();
+        assert_eq!(invoke(0x1000), Ok(0));
+        assert!(kernel
+            .processes
+            .query_memory(process_id, GuestAddress(next))
+            .unwrap()
+            .permissions
+            .write);
+        assert!(!kernel
+            .processes
+            .query_memory(process_id, GuestAddress(next + 0x10000))
+            .unwrap()
+            .permissions
+            .read);
+        kernel
+            .processes
+            .write_memory(process_id, pointer_base, base)
+            .unwrap();
+        let release = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtFreeVirtualMemory".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            kernel.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                release.syscall_id,
+                &[0xC000, 0xC004, 0x8000, 0],
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            kernel
+                .processes
+                .read_memory(process_id, pointer_size)
+                .unwrap(),
+            0x1F00_0000
+        );
+        assert!(kernel
+            .processes
+            .query_memory(process_id, GuestAddress(next))
+            .is_err());
     }
 
     #[test]
