@@ -50,6 +50,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Provide a virtual display for Canary on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y xvfb
+
       - name: Exercise Canary executable and record evidence
         shell: bash
         run: |
@@ -64,7 +70,11 @@ jobs:
           fi
           test -n "$executable" && test -f "$executable"
           reference_sha="$(git -C canary-reference rev-parse HEAD)"
-          python tools/probe_canary_executable.py \
+          probe=(python)
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            probe=(xvfb-run -a python)
+          fi
+          "${probe[@]}" tools/probe_canary_executable.py \
             --executable "$executable" \
             --artifact-run-id 49163816972 \
             --artifact-head-sha 44fb1acabccd37d06c1cb865a4288b55966ea71a \
