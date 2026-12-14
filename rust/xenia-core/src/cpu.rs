@@ -6391,11 +6391,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
         // XSDK uses std r9,0(r8) on an address with low bits 0x1C.
         put_instruction(&mut memory, 0x1000, 0xF928_0000);
-        put_instruction(
-            &mut memory,
-            0x1004,
-            (58 << 26) | (10 << 21) | (8 << 16),
-        );
+        put_instruction(&mut memory, 0x1004, (58 << 26) | (10 << 21) | (8 << 16));
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[8] = 0x201C;
