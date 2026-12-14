@@ -49,6 +49,19 @@ class HeadlessCanaryCpuFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             prep.prepare(self.fixture, self.checkout, self.manifest)
 
+    def test_reject_modified_ppc_bytes_with_matching_digest(self):
+        data = bytearray(self.fixture.read_bytes())
+        start = struct.unpack_from(">I", data, 8)[0]
+        data[start + 0x1000] = 0x60  # Modify the actual PPC opcode.
+        self.fixture.write_bytes(data)
+        import hashlib
+        self.manifest.write_text(json.dumps({
+            "fixture": prep.XEX_ID,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "instruction stream"):
+            prep.prepare(self.fixture, self.checkout, self.manifest)
+
     def test_reject_wrong_entry_header(self):
         data = bytearray(self.fixture.read_bytes())
         struct.pack_into(">I", data, 36, 0x80000000)
