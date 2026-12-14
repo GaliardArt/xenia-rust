@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Ajuste rustfmt após CI (mesmo commit)
+- **Pacotes/frentes:** P19/B10, sem alteração de aceite.
+- **Alterações:** removida linha em branco extra no teste novo para satisfazer `cargo fmt --all -- --check`.
+- **Validação:** workflow anterior `Rust rewrite checks` falhou na etapa de formatação (run 49419226154); revalidação deste commit iniciada, resultado ainda não assumido.
+- **Bloqueios:** mesmo bloqueio gráfico real anterior; correção puramente de formatação.
+
 ### 2026-12-14 — Rejeitar RETURN órfão no scheduler de shader (mesmo commit)
 - **Pacotes/frentes:** P19 / B10 — permanecem **parciais**.
 - **Alterações:** `shader_loop.rs` rejeita `RETURN` sem `CALL` com `UnmatchedReturn`; adicionado teste de regressão para `RETURN` seguido de `EXEC_END`; atualizado `GPU.md`.

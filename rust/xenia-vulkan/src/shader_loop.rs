@@ -308,7 +308,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn unmatched_return_is_rejected_instead_of_falling_through_to_exec_end() {
         // A top-level RETURN is not a no-op: there is no return address.
