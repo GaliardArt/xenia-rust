@@ -35,7 +35,7 @@ def main():
     ]
     out = {
         "kind": "canary_synthetic_guest_fixture_probe",
-        "fixture_id": "synthetic-ppc-li42-nop-loop-v1",
+        "fixture_id": "synthetic-ppc-li42-nop-return-v1",
         "sha256": hashlib.sha256(payload).hexdigest(),
         "actual_canary_executable_invoked": True,
         "canary_guest_state_trace_captured": False,
