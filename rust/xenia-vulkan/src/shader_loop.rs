@@ -32,6 +32,7 @@ pub enum ShaderLoopError {
     MismatchedLoop,
     LoopDepthExceeded,
     CallDepthExceeded,
+    UnmatchedReturn,
     LoopAddressOutOfRange,
     ExecutionLimitExceeded,
 }
@@ -142,7 +143,7 @@ pub fn schedule_shader_loop_clauses_with_bools(
                 }
             }
             CfOpcode::Return => {
-                pc = calls.pop().unwrap_or(pc + 1);
+                pc = calls.pop().ok_or(ShaderLoopError::UnmatchedReturn)?;
             }
             CfOpcode::LoopStart => {
                 let id = ((cf.raw >> 16) & 0x1F) as usize;
@@ -304,6 +305,21 @@ mod tests {
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]).unwrap(),
             vec![(0, None)]
+        );
+    }
+
+
+    #[test]
+    fn unmatched_return_is_rejected_instead_of_falling_through_to_exec_end() {
+        // A top-level RETURN is not a no-op: there is no return address.
+        // The old scheduler silently advanced to EXEC_END and accepted it.
+        let ret = 10_u64 << 44;
+        let end = 2_u64 << 44;
+        let code = pack(ret, end);
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]),
+            Err(ShaderLoopError::UnmatchedReturn)
         );
     }
 

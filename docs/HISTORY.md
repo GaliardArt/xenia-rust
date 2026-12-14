@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rejeitar RETURN órfão no scheduler de shader (mesmo commit)
+- **Pacotes/frentes:** P19 / B10 — permanecem **parciais**.
+- **Alterações:** `shader_loop.rs` rejeita `RETURN` sem `CALL` com `UnmatchedReturn`; adicionado teste de regressão para `RETURN` seguido de `EXEC_END`; atualizado `GPU.md`.
+- **Validação:** código e teste submetidos; CI Windows/Linux deste commit a confirmar após publicação; nenhum teste Vulkan em GPU física executado.
+- **Bloqueios:** `PM4_DRAW_INDX_2`, RPTR 769/fence 0/sem frame permanece o último bloqueio real registrado; continuar P19/P20/P21/P24, P26–P31.
+
 ### 2026-12-14 — Limpeza dos documentos legados e adoção do histórico (este commit)
 - **Pacotes/frentes:** documentação/organização; **nenhum Pxx/Bxx encerrado**.
 - **Alterações:** removidos 13 arquivos documentais redundantes da árvore ativa; mantidas referências estáveis ao [snapshot histórico anterior](https://github.com/GaliardArt/xenia-rust/tree/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs), preservando o conteúdo integral no Git; simplificados índices e criado `HISTORY.md`.
