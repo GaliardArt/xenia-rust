@@ -44,7 +44,7 @@ def extract(log, rust, revision):
         "revision": revision,
         "events": [{"domain": "cpu", "event": "synthetic_body_gpr3",
                     "state": {"entry_pc": canary_entry, "gpr3": canary_gpr3}}],
-        "capture": {"kind": "instrumented_canary_function_return", "guest_thread": thread},
+        "capture": {"kind": "instrumented_canary_ppc_cpu_harness_return", "guest_thread": thread},
     }, {
         "schema": "xenia.kernel.trace.v1",
         "fixture": FIXTURE,
@@ -57,12 +57,20 @@ def extract(log, rust, revision):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--canary-log", type=Path, required=True)
+    p.add_argument("--probe-report", type=Path)
     p.add_argument("--rust-trace", type=Path, required=True)
     p.add_argument("--canary-revision", required=True)
     p.add_argument("--canary-out", type=Path, required=True)
     p.add_argument("--rust-out", type=Path, required=True)
     args = p.parse_args()
     try:
+        if args.probe_report is not None:
+            report = json.loads(args.probe_report.read_text(encoding="utf-8"))
+            if (report.get("probe_mode") != "cpu-test"
+                    or report.get("status") != "exited_zero"
+                    or report.get("exit_code") != 0
+                    or not report.get("actual_canary_executable_invoked")):
+                raise ValueError("Canary CPU harness did not complete successfully")
         canary, rust = extract(args.canary_log.read_text(encoding="utf-8", errors="replace"),
                                json.loads(args.rust_trace.read_text(encoding="utf-8")),
                                args.canary_revision)
