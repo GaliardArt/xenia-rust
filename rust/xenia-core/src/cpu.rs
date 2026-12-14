@@ -3311,8 +3311,13 @@ impl PpcInterpreter {
                             self.set_cr_field(0, (value as i64).cmp(&0));
                         }
                     }
+                    // PowerPC X-form shift/word-sign/leading-zero operations
+                    // use RS (bits 21..25) as the source and RA (bits 16..20)
+                    // as the destination. Reading the old RA and writing
+                    // back RS corrupts guest arithmetic and computed pointers.
                     24 | 536 | 792 | 824 => {
-                        let source = left as u32 as i32;
+                        let source_word = self.state.gpr[rt_rs] as u32;
+                        let source = source_word as i32;
                         let shift = if extended_opcode == 824 {
                             rb as u32
                         } else {
@@ -3323,14 +3328,14 @@ impl PpcInterpreter {
                                 if shift > 31 {
                                     0
                                 } else {
-                                    (left as u32).wrapping_shl(shift)
+                                    source_word.wrapping_shl(shift)
                                 }
                             }
                             536 => {
                                 if shift > 31 {
                                     0
                                 } else {
-                                    (left as u32) >> shift
+                                    source_word >> shift
                                 }
                             }
                             792 => {
@@ -3342,7 +3347,7 @@ impl PpcInterpreter {
                             }
                             824 => {
                                 if shift == 0 {
-                                    left as u32
+                                    source_word
                                 } else {
                                     (source >> shift) as u32
                                 }
@@ -3352,13 +3357,12 @@ impl PpcInterpreter {
                         if extended_opcode == 792 || extended_opcode == 824 {
                             let shifted_out = match shift {
                                 0 => false,
-                                1..=31 => ((left as u32) & ((1_u32 << shift) - 1)) != 0,
-                                _ => (left as u32) != 0,
+                                1..=31 => (source_word & ((1_u32 << shift) - 1)) != 0,
+                                _ => source_word != 0,
                             };
                             self.set_carry(source < 0 && shifted_out);
                         }
-                        self.state.gpr[rt_rs] = if extended_opcode == 792 || extended_opcode == 824
-                        {
+                        self.state.gpr[ra] = if extended_opcode == 792 || extended_opcode == 824 {
                             (value as i32 as i64) as u64
                         } else {
                             value as u64
@@ -3368,15 +3372,16 @@ impl PpcInterpreter {
                         }
                     }
                     26 | 58 | 954 | 922 | 986 => {
+                        let source = self.state.gpr[rt_rs];
                         let value = match extended_opcode {
-                            26 => (left as u32).leading_zeros() as u64,
-                            58 => left.leading_zeros() as u64,
-                            954 => (left as u8 as i8 as i64) as u64,
-                            922 => (left as u16 as i16 as i64) as u64,
-                            986 => (left as u32 as i32 as i64) as u64,
+                            26 => (source as u32).leading_zeros() as u64,
+                            58 => source.leading_zeros() as u64,
+                            954 => (source as u8 as i8 as i64) as u64,
+                            922 => (source as u16 as i16 as i64) as u64,
+                            986 => (source as u32 as i32 as i64) as u64,
                             _ => unreachable!(),
                         };
-                        self.state.gpr[rt_rs] = value;
+                        self.state.gpr[ra] = value;
                         if record {
                             self.set_cr_field(0, (value as i64).cmp(&0));
                         }
@@ -7822,24 +7827,24 @@ mod tests {
         put_instruction(
             &mut memory,
             0x1004,
-            (31 << 26) | (5 << 21) | (3 << 16) | (6 << 11) | (24 << 1),
+            (31 << 26) | (3 << 21) | (5 << 16) | (6 << 11) | (24 << 1),
         );
         // srawi r7,r8,4
         put_instruction(
             &mut memory,
             0x1008,
-            (31 << 26) | (7 << 21) | (8 << 16) | (4 << 11) | (824 << 1),
+            (31 << 26) | (8 << 21) | (7 << 16) | (4 << 11) | (824 << 1),
         );
         // extsh r9,r10; cntlzw r11,r12
         put_instruction(
             &mut memory,
             0x100C,
-            (31 << 26) | (9 << 21) | (10 << 16) | (922 << 1),
+            (31 << 26) | (10 << 21) | (9 << 16) | (922 << 1),
         );
         put_instruction(
             &mut memory,
             0x1010,
-            (31 << 26) | (11 << 21) | (12 << 16) | (26 << 1),
+            (31 << 26) | (12 << 21) | (11 << 16) | (26 << 1),
         );
 
         let mut cpu = fp_enabled_cpu();
@@ -12917,6 +12922,41 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.cr[0], 2);
         assert_eq!(cpu.state.cr[1], 7);
+    }
+
+    #[test]
+    fn xex_srawi_uses_rs_not_stale_ra_and_preserves_source() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 12);
+        // 0x7CF43E70 is srawi r20,r7,7 at XSDK PC 0x82310D24.
+        put_instruction(&mut memory, 0x1000, 0x7CF4_3E70);
+        // extsh r9,r10 and cntlzw r11,r12 independently source RS.
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (10 << 21) | (9 << 16) | (922 << 1),
+        );
+        put_instruction(
+            &mut memory,
+            0x1008,
+            (31 << 26) | (12 << 21) | (11 << 16) | (26 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[7] = 0x8000_0001;
+        cpu.state.gpr[20] = 0x8239_0000;
+        cpu.state.gpr[10] = 0x8001;
+        cpu.state.gpr[9] = 0xCAFE_0000;
+        cpu.state.gpr[12] = 1;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[20], 0xFFFF_FFFF_FF00_0000);
+        assert_eq!(cpu.state.gpr[7], 0x8000_0001);
+        assert_ne!(cpu.state.xer & (1 << 29), 0);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[9], 0xFFFF_FFFF_FFFF_8001);
+        assert_eq!(cpu.state.gpr[10], 0x8001);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[11], 31);
+        assert_eq!(cpu.state.gpr[12], 1);
     }
 
     #[test]
