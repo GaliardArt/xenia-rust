@@ -380,6 +380,32 @@ impl GuestGpuState {
                     engine.progress.micro_engine_words = engine.micro_engine_data.len();
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x21,
+                    predicated: false,
+                } if arguments.len() == 3 => {
+                    // Canary REG_RMW: bits 31/30 select AND/OR operands
+                    // from GPU registers rather than immediate constants.
+                    let rmw_info = arguments[0];
+                    let and_mask = arguments[1];
+                    let or_mask = arguments[2];
+                    let destination = (rmw_info & 0x1FFF) as usize;
+                    let mut registers = self.registers.lock().expect("GPU registers poisoned");
+                    if registers.is_empty() {
+                        registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+                    }
+                    let lhs = if rmw_info & 0x8000_0000 != 0 {
+                        registers[(and_mask & 0x1FFF) as usize]
+                    } else {
+                        and_mask
+                    };
+                    let rhs = if rmw_info & 0x4000_0000 != 0 {
+                        registers[(or_mask & 0x1FFF) as usize]
+                    } else {
+                        or_mask
+                    };
+                    registers[destination] = (registers[destination] & lhs) | rhs;
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x10,
                     predicated: false,
                 } => {
@@ -467,6 +493,41 @@ mod tests {
         );
         assert_eq!(again.read_index, 22);
         assert_eq!(again.packets_executed, 3);
+    }
+
+    #[test]
+    fn pm4_reg_rmw_uses_canary_register_and_immediate_operand_selection() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        for (index, value) in [(0x800_u32, 0xF0F0_u32), (0x801, 0x0FF0), (0x802, 0x1001)] {
+            gpu.write_mmio_bytes(
+                XENON_GPU_MMIO_BASE + index * 4,
+                &value.to_be_bytes(),
+            )
+            .unwrap();
+        }
+        let words = [
+            0xC002_2100,
+            0xC000_0800,
+            0x801,
+            0x802,
+            0xC002_2100,
+            0x800,
+            0xFFFF,
+            0x0F00,
+        ];
+        let progress = gpu.execute_known_pm4_prefix(
+            words.len() as u32,
+            |address| words.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(progress.read_index, words.len() as u32);
+        assert_eq!(progress.packets_executed, 2);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(
+            gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x800 * 4, 4),
+            Ok(0x1FF1_u32.to_be_bytes().to_vec())
+        );
     }
 
     #[test]
