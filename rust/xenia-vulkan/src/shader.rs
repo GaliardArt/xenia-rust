@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn unpack_two_control_flow_instructions_without_losing_bits() {
-        let a = (12_u64 << 44) | 0x1234_5678_ABCD;
+        let a = (12_u64 << 44) | 0x0234_5678_ABCD;
         let b = (2_u64 << 44) | 0x0000_0010_0000;
         let result = decode_control_flow(ShaderStage::Pixel, &pack(a, b)).unwrap();
         assert_eq!(result.instructions.len(), 2);
