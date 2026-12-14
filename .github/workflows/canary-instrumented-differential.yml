@@ -140,6 +140,7 @@ jobs:
           set -euo pipefail
           python tools/extract_canary_guest_checkpoint.py \
             --canary-log canary_guest_probe.canary.log \
+            --probe-report canary_guest_probe.json \
             --rust-trace rust_guest_trace.json \
             --canary-revision "$(cat canary_reference_revision.txt)" \
             --canary-out canary_guest_trace.json \
