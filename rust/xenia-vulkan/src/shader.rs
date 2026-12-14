@@ -178,6 +178,139 @@ pub fn decode_control_flow(
     Err(ShaderDecodeError::MissingUnconditionalEnd)
 }
 
+/// An operand decoded from a 96-bit Xenos ALU instruction.
+///
+/// Temporary references use the low six register bits and retain the
+/// relative and absolute-value modifiers separately. Constant references
+/// preserve all eight bits and their relative addressing mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AluOperand {
+    pub register: u8,
+    pub is_temporary: bool,
+    pub temporary_relative: bool,
+    pub temporary_absolute: bool,
+    pub constant_relative: bool,
+    pub swizzle: u8,
+    pub negate: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AluOperands {
+    pub vector_opcode: u8,
+    pub scalar_opcode: u8,
+    pub vector_destination: u8,
+    pub scalar_destination: u8,
+    pub vector_mask: u8,
+    pub scalar_mask: u8,
+    pub export: bool,
+    pub predicated: bool,
+    pub predicate_condition: bool,
+    pub vector_clamp: bool,
+    pub scalar_clamp: bool,
+    pub sources: [AluOperand; 3],
+}
+
+/// Decode the structural ALU fields defined by Canary's AluInstruction.
+/// Decoding an opcode is not equivalent to implementing its semantics.
+pub fn decode_alu_operands(words: [u32; 3]) -> AluOperands {
+    let [w0, w1, w2] = words;
+    let source_registers = [
+        ((w2 >> 16) & 0xFF) as u8,
+        ((w2 >> 8) & 0xFF) as u8,
+        (w2 & 0xFF) as u8,
+    ];
+    let temporary = [
+        ((w2 >> 31) & 1) != 0,
+        ((w2 >> 30) & 1) != 0,
+        ((w2 >> 29) & 1) != 0,
+    ];
+    let swizzles = [
+        ((w1 >> 16) & 0xFF) as u8,
+        ((w1 >> 8) & 0xFF) as u8,
+        (w1 & 0xFF) as u8,
+    ];
+    let negates = [
+        ((w1 >> 26) & 1) != 0,
+        ((w1 >> 25) & 1) != 0,
+        ((w1 >> 24) & 1) != 0,
+    ];
+    let const_relative_0 = ((w1 >> 31) & 1) != 0;
+    let const_relative_1 = ((w1 >> 30) & 1) != 0;
+    let mut previous_constants = 0;
+    let sources = std::array::from_fn(|i| {
+        let reg = source_registers[i];
+        let is_temporary = temporary[i];
+        let constant_relative = if previous_constants == 0 {
+            const_relative_0
+        } else {
+            const_relative_1
+        };
+        if !is_temporary {
+            previous_constants += 1;
+        }
+        AluOperand {
+            register: if is_temporary { reg & 0x3F } else { reg },
+            is_temporary,
+            temporary_relative: is_temporary && (reg & 0x40) != 0,
+            temporary_absolute: is_temporary && (reg & 0x80) != 0,
+            constant_relative: !is_temporary && constant_relative,
+            swizzle: swizzles[i],
+            negate: negates[i],
+        }
+    });
+    AluOperands {
+        vector_opcode: ((w2 >> 24) & 0x1F) as u8,
+        scalar_opcode: ((w0 >> 26) & 0x3F) as u8,
+        vector_destination: (w0 & 0x3F) as u8,
+        scalar_destination: ((w0 >> 8) & 0x3F) as u8,
+        vector_mask: ((w0 >> 16) & 0xF) as u8,
+        scalar_mask: ((w0 >> 20) & 0xF) as u8,
+        export: ((w0 >> 15) & 1) != 0,
+        predicated: ((w1 >> 28) & 1) != 0,
+        predicate_condition: ((w1 >> 27) & 1) != 0,
+        vector_clamp: ((w0 >> 24) & 1) != 0,
+        scalar_clamp: ((w0 >> 25) & 1) != 0,
+        sources,
+    }
+}
+
+/// Xenos vertex-fetch header without resource access or format conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexFetchHeader {
+    pub source_register: u8,
+    pub destination_register: u8,
+    pub source_relative: bool,
+    pub destination_relative: bool,
+    pub fetch_constant_index: u8,
+    pub destination_swizzle: u16,
+    pub source_component: u8,
+    pub stride_dwords: u8,
+    pub offset_dwords: i32,
+    pub mini_fetch: bool,
+    pub predicated: bool,
+    pub predicate_condition: bool,
+}
+
+/// Sign-extend a 23-bit packed fetch offset (Canary VertexFetchInstruction).
+pub fn decode_vertex_fetch_header(words: [u32; 3]) -> VertexFetchHeader {
+    let [w0, w1, w2] = words;
+    let raw_offset = ((w2 >> 8) & 0x7F_FFFF) as i32;
+    VertexFetchHeader {
+        source_register: ((w0 >> 5) & 0x3F) as u8,
+        destination_register: ((w0 >> 12) & 0x3F) as u8,
+        source_relative: ((w0 >> 11) & 1) != 0,
+        destination_relative: ((w0 >> 18) & 1) != 0,
+        fetch_constant_index: (((w0 >> 20) & 0x1F) * 3 + ((w0 >> 25) & 3)) as u8,
+        destination_swizzle: (w1 & 0xFFF) as u16,
+        source_component: ((w0 >> 30) & 3) as u8,
+        stride_dwords: (w2 & 0xFF) as u8,
+        offset_dwords: (raw_offset << 9) >> 9,
+        mini_fetch: ((w1 >> 30) & 1) != 0,
+        predicated: ((w1 >> 31) & 1) != 0,
+        predicate_condition: ((w2 >> 31) & 1) != 0,
+    }
+}
+
 /// Raw decoded instruction type. This is an inspection IR, not executable
 /// shader bytecode: ALU operands, fetch resources, and predication still need
 /// full semantic decoding before SPIR-V generation can be enabled.
@@ -283,6 +416,53 @@ mod tests {
         assert_eq!(result.instructions[0].opcode, CfOpcode::Alloc);
         assert_eq!(result.instructions[1].raw, b);
         assert_eq!(result.instructions[1].opcode, CfOpcode::ExecEnd);
+    }
+
+    #[test]
+    fn alu_fields_match_canary_bitfield_positions() {
+        let w0 = 7 | (9 << 8) | (1 << 15) | (0b1010 << 16)
+            | (0b0101 << 20) | (1 << 24) | (15 << 26);
+        // src1 temp (r5, relative, abs), src2 constant c127,
+        // src3 temp r2; the second constant-relative bit is not used.
+        let w1 = 0x04_08_0C | (1 << 26) | (1 << 28) | (1 << 31);
+        let w2 = 0x82 | (127 << 8) | (0xC5 << 16)
+            | (3 << 24) | (1 << 29) | (1 << 31);
+        let decoded = decode_alu_operands([w0, w1, w2]);
+        assert_eq!(decoded.vector_opcode, 3);
+        assert_eq!(decoded.scalar_opcode, 15);
+        assert_eq!(decoded.vector_destination, 7);
+        assert_eq!(decoded.scalar_destination, 9);
+        assert_eq!(decoded.vector_mask, 0b1010);
+        assert_eq!(decoded.scalar_mask, 0b0101);
+        assert!(decoded.export);
+        assert!(decoded.predicated);
+        assert!(decoded.vector_clamp);
+        assert_eq!(decoded.sources[0].register, 5);
+        assert!(decoded.sources[0].temporary_relative);
+        assert!(decoded.sources[0].temporary_absolute);
+        assert!(decoded.sources[0].negate);
+        assert_eq!(decoded.sources[1].register, 127);
+        assert!(!decoded.sources[1].is_temporary);
+        assert!(decoded.sources[1].constant_relative);
+        assert_eq!(decoded.sources[2].register, 2);
+        assert!(decoded.sources[2].is_temporary);
+    }
+
+    #[test]
+    fn vertex_fetch_header_sign_extends_offset_and_preserves_fields() {
+        let w0 = 0 | (4 << 5) | (8 << 12) | (2 << 20) | (1 << 25) | (3 << 30);
+        let w1 = 0xABC | (1 << 30);
+        let w2 = 12 | (0x7F_FFFE << 8) | (1 << 31);
+        let decoded = decode_vertex_fetch_header([w0, w1, w2]);
+        assert_eq!(decoded.source_register, 4);
+        assert_eq!(decoded.destination_register, 8);
+        assert_eq!(decoded.fetch_constant_index, 7);
+        assert_eq!(decoded.destination_swizzle, 0xABC);
+        assert_eq!(decoded.source_component, 3);
+        assert_eq!(decoded.stride_dwords, 12);
+        assert_eq!(decoded.offset_dwords, -2);
+        assert!(decoded.mini_fetch);
+        assert!(decoded.predicate_condition);
     }
 
     #[test]
