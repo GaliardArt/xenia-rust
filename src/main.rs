@@ -31,11 +31,15 @@ fn run() -> Result<(), slint::PlatformError> {
         }
     };
     let gilrs = Rc::new(RefCell::new(gilrs));
-    let connected = Rc::new(RefCell::new(
-        gilrs.borrow().as_ref().is_some_and(|g| g.gamepads().any(|(_, pad)| pad.is_connected())),
-    ));
+    let connected = Rc::new(RefCell::new(gilrs.borrow().as_ref().is_some_and(|g| {
+        g.gamepads().any(|(_, pad)| pad.is_connected())
+    })));
 
-    window.set_input_status(if *connected.borrow() { "CONTROLLER CONNECTED".into() } else { "KEYBOARD / MOUSE".into() });
+    window.set_input_status(if *connected.borrow() {
+        "CONTROLLER CONNECTED".into()
+    } else {
+        "KEYBOARD / MOUSE".into()
+    });
 
     let command_window = window.as_weak();
     window.window().on_key_pressed(move |event| {
@@ -70,7 +74,8 @@ fn run() -> Result<(), slint::PlatformError> {
             match event.event {
                 EventType::Connected => *poll_connected.borrow_mut() = true,
                 EventType::Disconnected => {
-                    *poll_connected.borrow_mut() = gilrs.gamepads().any(|(_, pad)| pad.is_connected());
+                    *poll_connected.borrow_mut() =
+                        gilrs.gamepads().any(|(_, pad)| pad.is_connected());
                 }
                 _ => {
                     if let Some(command) = command_from_gamepad_event(&event.event) {
@@ -82,7 +87,11 @@ fn run() -> Result<(), slint::PlatformError> {
             }
         }
         if let Some(window) = poll_window.upgrade() {
-            let status = if *poll_connected.borrow() { "CONTROLLER CONNECTED" } else { "KEYBOARD / MOUSE" };
+            let status = if *poll_connected.borrow() {
+                "CONTROLLER CONNECTED"
+            } else {
+                "KEYBOARD / MOUSE"
+            };
             window.set_input_status(status.into());
         }
         *poll_gilrs.borrow_mut() = Some(gilrs);
@@ -101,10 +110,20 @@ fn dispatch_command(window: &MainWindow, command: InputCommand) {
         InputCommand::Left => window.set_active_section((section + 5) % 6),
         InputCommand::Right => window.set_active_section((section + 1) % 6),
         InputCommand::Up => {
-            window.set_selected_tile(match tile { 0 => 0, 1 | 2 => 0, 3 | 4 => 1, _ => 0 });
+            window.set_selected_tile(match tile {
+                0 => 0,
+                1 | 2 => 0,
+                3 | 4 => 1,
+                _ => 0,
+            });
         }
         InputCommand::Down => {
-            window.set_selected_tile(match tile { 0 => 1, 1 => 3, 2 => 4, _ => tile });
+            window.set_selected_tile(match tile {
+                0 => 1,
+                1 => 3,
+                2 => 4,
+                _ => tile,
+            });
         }
         InputCommand::Confirm => log::info!("Confirm selected section={} tile={}", section, tile),
         InputCommand::Back => {
