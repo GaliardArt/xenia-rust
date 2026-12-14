@@ -119,6 +119,7 @@ jobs:
           "${probe[@]}" tools/probe_canary_guest_fixture.py \
             --executable "$CANARY_EXE" \
             --fixture synthetic-ppc.xex \
+            --timeout 30 \
             --report canary_guest_probe.json
 
       - name: Upload binary-process evidence even if probe fails
