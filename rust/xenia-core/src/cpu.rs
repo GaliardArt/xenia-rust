@@ -6177,9 +6177,9 @@ mod tests {
         cpu.state.pc = 0x1004;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::ExternalInterrupt {
-                next_pc: 0x1004,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::ExternalInterrupt { next_pc: 0x1004 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         cpu.clear_external_interrupt();
