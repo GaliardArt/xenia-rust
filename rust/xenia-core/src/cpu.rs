@@ -5949,7 +5949,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
         put_instruction(&mut memory, 0x1000, (48 << 26) | (1 << 21) | (4 << 16));
         memory
-            .write_u32_be(GuestAddress(0x1001), 0x3F80_0000)
+            .write_u32_be(GuestAddress(0x2001), 0x3F80_0000)
             .unwrap();
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
@@ -5968,11 +5968,11 @@ mod tests {
         let mut crossing_cpu = PpcInterpreter::default();
         crossing_cpu.state.pc = 0x1000;
         crossing_cpu.state.msr |= PPC_MSR_FP;
-        crossing_cpu.state.gpr[4] = 0x101F;
+        crossing_cpu.state.gpr[4] = 0x201F;
         assert!(matches!(
             crossing_cpu.step(&mut crossing_memory),
             Err(PpcError::PendingException(PpcException::Alignment {
-                effective_address: 0x101F,
+                effective_address: 0x201F,
                 access: PpcMemoryAccess::Read,
                 ..
             }))
