@@ -140,3 +140,49 @@ frente como concluída exige evidência reproduzível no código, testes e CI.
   criação do processo/thread e execução PPC no entry point através de um
   quantum. Ainda não há suíte diferencial comportamental executada contra
   Xenia Canary nem evidência reproduzível de inicialização de títulos reais.
+
+
+## Objetivo 7 — evidências novas de integração (14/12/2026)
+
+O workflow independente
+[`synthetic-title-integration.yml`](../.github/workflows/synthetic-title-integration.yml)
+executa em **Windows e Linux**, falhando quando qualquer um dos testes abaixo
+não passa, e publica manifest, trace real da CLI Rust e relatório reproduzível
+por plataforma.
+
+- **Bootstrap XEX / trap / exceção / encerramento no mesmo processo:** o teste
+  `integrated_synthetic_xex_boot_syscall_exception_and_shutdown` lê os bytes
+  de um XEX sintético, carrega a imagem, inicializa o processo e sua thread,
+  executa `li r3,42`, encaminha uma syscall PPC LEV=0 do xboxkrnl,
+  confirma o vetor Data Storage e SRR0 após acesso inválido, e verifica
+  o encerramento de thread e processo.
+- **Imports do kernel executáveis:** o teste
+  `integrated_xex_import_thunk_branches_into_kernel_syscall` aplica o
+  patch de thunk do export `KeQueryPerformanceFrequency` na imagem de
+  teste, executa o `bl` do título para o thunk, recebe `sc` LEV=2
+  e verifica o retorno para LR e a frequência guest específica do host.
+- **Rundown de APCs:** a suíte inclui
+  `process_termination_runs_rundown_and_waits_for_active_callbacks`,
+  verificando as rotinas PPC e a limpeza de filas no encerramento,
+  mas ainda como fixture de kernel separada do XEX integrado.
+- **Traps e exceções:** o teste
+  `guest_data_load_and_store_faults_route_to_data_storage_vector`
+  cobre leitura e escrita inválidas e DAR/DSISR.
+- **Trace de execução CLI:** `tools/generate_synthetic_xex.py` produz
+  uma fixture distribuível sem conteúdo comercial.
+  `tools/verify_synthetic_title_boot.py` confere identidade SHA-256,
+  instruções PPC, schema do trace, entrypoint, contagem de quanta e
+  GPR3. A verificação rejeita evidência inexistente, adulterada ou
+  apresentada como boot comercial.
+
+**Evidência CI da primeira validação:** execução
+[`49227814494`](https://github.com/GaliardArt/xenia-rust/actions/runs/49227814494),
+aprovada em Windows e Linux.
+
+**Escopo ainda aberto:** não foi demonstrado um único título que execute
+imports, syscalls, APC/DPC, exceções e encerramento em sequência completa.
+Também **não há evidência de boot de título comercial real**, nem uma matriz
+de compatibilidade de jogos com origem, configuração e resultado repetíveis.
+As fixtures Rust e do comparador Canary são sintéticas. Portanto, este
+objetivo possui integração substancial comprovada, mas permanece **parcial**
+nos critérios de boot de título real; não deve ser rotulado como 100%.
