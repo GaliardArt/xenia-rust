@@ -9,7 +9,6 @@ use crate::alu_pipeline::{AluPipelineError, ShaderAluState, execute_alu_referenc
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
-use crate::vertex_fetch::fetch_format;
 use crate::scalar_alu::{ScalarAluError, ScalarPredicate};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
@@ -17,6 +16,7 @@ use crate::shader::{
 };
 use crate::shader_addressing::ShaderAddressRegisters;
 use crate::shader_exports::{VertexExportError, VertexExportFile};
+use crate::vertex_fetch::fetch_format;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexReferenceResult {
@@ -116,11 +116,9 @@ pub fn evaluate_vertex_shader_reference(
                     }
                     if header.source_relative {
                         let offset = alu_state.address.a_l.ok_or(
-                            VertexReferenceError::Pipeline(
-                                AluPipelineError::RelativeAddress(
-                                    crate::shader_addressing::ShaderAddressError::MissingLoopRegister
-                                )
-                            )
+                            VertexReferenceError::Pipeline(AluPipelineError::RelativeAddress(
+                                crate::shader_addressing::ShaderAddressError::MissingLoopRegister,
+                            )),
                         )?;
                         let resolved = i32::from(header.source_register) + offset;
                         if !(0..64).contains(&resolved) {
@@ -131,11 +129,9 @@ pub fn evaluate_vertex_shader_reference(
                     }
                     if header.destination_relative {
                         let offset = alu_state.address.a_l.ok_or(
-                            VertexReferenceError::Pipeline(
-                                AluPipelineError::RelativeAddress(
-                                    crate::shader_addressing::ShaderAddressError::MissingLoopRegister
-                                )
-                            )
+                            VertexReferenceError::Pipeline(AluPipelineError::RelativeAddress(
+                                crate::shader_addressing::ShaderAddressError::MissingLoopRegister,
+                            )),
                         )?;
                         let resolved = i32::from(header.destination_register) + offset;
                         if !(0..64).contains(&resolved) {
