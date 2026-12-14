@@ -640,10 +640,15 @@ impl PpcInterpreter {
     /// by the interpreter; an FE-enable transition instead saves its next PC.
     pub fn enter_pending_exception(&mut self) -> Option<PpcException> {
         const SRR1_MSR_MASK: u64 = 0xFFFF_FFFF_87C0_FFFF;
-        const PROGRAM_ENTRY_MSR_MASK: u64 = 0xFFFF_FFFF_FFFF_10C8;
-        const PROGRAM_ENTRY_MSR_BITS: u64 = 0x9000_0000_0000_0000;
+        const PROGRAM_ENTRY_MSR_BITS: u64 = PPC_MSR_SF | PPC_MSR_HV;
 
         let exception = self.pending_exception.take()?;
+        let machine_check_exception = matches!(exception, PpcException::MachineCheck { .. });
+        let saved_me = if machine_check_exception {
+            0
+        } else {
+            self.state.msr & PPC_MSR_ME
+        };
         let mut program_syndrome = 0_u64;
         let (saved_pc, subsequent_instruction, fp_enabled_exception, vector) = match exception {
             PpcException::DataStorage {
@@ -658,11 +663,24 @@ impl PpcInterpreter {
                 };
                 (instruction_pc as u64, false, false, PPC_DATA_STORAGE_VECTOR)
             }
+            PpcException::DataSegment {
+                instruction_pc,
+                effective_address,
+            } => {
+                self.state.dar = effective_address;
+                (instruction_pc as u64, false, false, PPC_DATA_SEGMENT_VECTOR)
+            }
             PpcException::InstructionStorage { instruction_pc } => (
                 instruction_pc as u64,
                 false,
                 false,
                 PPC_INSTRUCTION_STORAGE_VECTOR,
+            ),
+            PpcException::InstructionSegment { instruction_pc } => (
+                instruction_pc as u64,
+                false,
+                false,
+                PPC_INSTRUCTION_SEGMENT_VECTOR,
             ),
             PpcException::Alignment {
                 instruction_pc,
@@ -701,12 +719,21 @@ impl PpcInterpreter {
             PpcException::DecrementerInterrupt { next_pc } => {
                 (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
             }
+            PpcException::HypervisorDecrementer { next_pc } => (
+                next_pc as u64,
+                false,
+                false,
+                PPC_HYPERVISOR_DECREMENTER_VECTOR,
+            ),
             PpcException::Trace { next_pc } => (next_pc as u64, false, false, PPC_TRACE_VECTOR),
             PpcException::PerformanceMonitor { next_pc } => {
                 (next_pc as u64, false, false, PPC_PERFORMANCE_MONITOR_VECTOR)
             }
-            PpcException::FloatingPointAssist { instruction_pc } => {
-                (instruction_pc as u64, false, false, PPC_FP_ASSIST_VECTOR)
+            PpcException::Maintenance { next_pc } => {
+                (next_pc as u64, false, false, PPC_MAINTENANCE_VECTOR)
+            }
+            PpcException::Thermal { next_pc } => {
+                (next_pc as u64, false, false, PPC_THERMAL_VECTOR)
             }
             PpcException::AltivecUnavailable { instruction_pc } => (
                 instruction_pc as u64,
@@ -752,8 +779,7 @@ impl PpcInterpreter {
             | fp_enabled_status
             | exception_status
             | program_syndrome;
-        self.state.msr = (self.state.msr & PROGRAM_ENTRY_MSR_MASK) | PROGRAM_ENTRY_MSR_BITS;
-        self.state.msr &= !(PPC_MSR_EE | PPC_MSR_SE | PPC_MSR_BE);
+        self.state.msr = PROGRAM_ENTRY_MSR_BITS | saved_me;
         self.state.pc = vector;
 
         Some(exception)
