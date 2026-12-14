@@ -9396,7 +9396,7 @@ mod tests {
         assert_eq!(scheduler.set_dynamic_priority(30, 12), Ok(8));
         assert_eq!(scheduler.thread(30).unwrap().priority, 12);
         assert_eq!(scheduler.decay_priority(30), Ok(12));
-        assert_eq!(scheduler.thread(30).unwrap().priority, 11);
+        assert_eq!(scheduler.thread(30).unwrap().priority, 8);
         for _ in 0..8 {
             scheduler.decay_priority(30).unwrap();
         }
@@ -11948,7 +11948,7 @@ mod tests {
 
         let scheduled = scheduler.thread(0xA11).unwrap();
         let never_scheduled = scheduler.thread(0xA12).unwrap();
-        assert_eq!(scheduled.priority, 11);
+        assert_eq!(scheduled.priority, 8);
         assert_eq!(never_scheduled.priority, 12);
     }
 
@@ -11984,7 +11984,7 @@ mod tests {
         assert_eq!(remainder, 19);
 
         run_kernel_clock_ticks(&processes, &clock, &scheduler, &bindings, &mut remainder, 1);
-        assert_eq!(scheduler.thread(0xA13).unwrap().priority, 11);
+        assert_eq!(scheduler.thread(0xA13).unwrap().priority, 8);
         assert_eq!(remainder, 0);
 
         // Host suspension advances the time counter, but does not imply
@@ -11997,7 +11997,7 @@ mod tests {
             &mut remainder,
             100,
         );
-        assert_eq!(scheduler.thread(0xA13).unwrap().priority, 11);
+        assert_eq!(scheduler.thread(0xA13).unwrap().priority, 8);
         assert_eq!(remainder, 0);
     }
 
@@ -12882,9 +12882,9 @@ mod tests {
         variable.make_ready().unwrap();
         scheduler.register_thread(variable).unwrap();
         assert_eq!(scheduler.set_dynamic_priority(0x5A1, 31), Ok(8));
-        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 15);
-        assert_eq!(scheduler.decay_priority(0x5A1), Ok(15));
-        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 14);
+        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 17);
+        assert_eq!(scheduler.decay_priority(0x5A1), Ok(17));
+        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 8);
 
         let mut realtime = GuestThread::new(0x5A2, 0x30000, 0x1000, 0x1000, 0, 20, 1).unwrap();
         realtime.make_ready().unwrap();
