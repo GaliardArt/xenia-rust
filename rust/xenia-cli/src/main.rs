@@ -696,6 +696,67 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            // GPU diagnosis is read-only. The command processor is not
+            // implemented, so this intentionally never updates RPTR/fences.
+            let gpu = runtime.guest_gpu_state();
+            let snapshot = gpu.snapshot();
+            if let Some(ring) = snapshot.ring {
+                // Xenos register index, not an absolute byte offset.
+                const CP_RB_WPTR: u32 = 0x01C5;
+                const MMIO_BASE: u32 = 0x7FC8_0000;
+                let write_pointer = gpu
+                    .read_mmio_bytes(MMIO_BASE + CP_RB_WPTR * 4, 4)
+                    .ok()
+                    .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+                    .map(u32::from_be_bytes);
+                let read_phys_word = |physical: u32| {
+                    physical.checked_add(0xA000_0000).and_then(|address| {
+                        runtime
+                            .processes
+                            .read_memory(boot.process_id, GuestAddress(address))
+                            .ok()
+                    })
+                };
+                let read_pointer = snapshot
+                    .writeback
+                    .and_then(|writeback| read_phys_word(writeback.physical_address));
+                let fence = snapshot.writeback.and_then(|writeback| {
+                    writeback
+                        .physical_address
+                        .checked_add(0x20)
+                        .and_then(read_phys_word)
+                });
+                println!(
+                    "probe-title: gpu ring physical=0x{:08X} bytes={} write_index={write_pointer:?} read_index={read_pointer:?} fence={fence:?}",
+                    ring.physical_base,
+                    ring.size_bytes,
+                );
+                if let Some(write_index) = write_pointer {
+                    let dwords = ring.size_bytes / 4;
+                    if dwords != 0 && write_index < dwords {
+                        // Record the beginning and the tail of the actual
+                        // submitted ring without modifying guest memory.
+                        for index in 0..dwords.min(32) {
+                            let word = ring
+                                .physical_base
+                                .checked_add(index * 4)
+                                .and_then(read_phys_word);
+                            println!("probe-title: gpu ring word={index} value={word:08X?}");
+                        }
+                        let start = write_index.saturating_sub(32);
+                        for index in start..write_index {
+                            if index < 32 {
+                                continue;
+                            }
+                            let word = ring
+                                .physical_base
+                                .checked_add(index * 4)
+                                .and_then(read_phys_word);
+                            println!("probe-title: gpu ring tail word={index} value={word:08X?}");
+                        }
+                    }
+                }
+            }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
