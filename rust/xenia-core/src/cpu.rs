@@ -330,7 +330,6 @@ pub enum PpcError {
     PendingException(PpcException),
     /// A machine-check input arrived while MSR[ME] was clear (checkstop).
     MachineCheckCheckstop,
-
 }
 
 impl From<MemoryError> for PpcError {
@@ -5925,12 +5924,11 @@ mod tests {
         PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR, PPC_DSISR_STORE,
         PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR,
         PPC_HYPERVISOR_DECREMENTER_VECTOR, PPC_INSTRUCTION_ADDRESS_BREAKPOINT_VECTOR,
-        PPC_INSTRUCTION_SEGMENT_VECTOR,
-        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR, PPC_MAINTENANCE_VECTOR,
-        PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP, PPC_MSR_HV, PPC_MSR_ME,
-        PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_SF, PPC_MSR_VP, PPC_PERFORMANCE_MONITOR_VECTOR,
-        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_HYPERVISOR_SRR0,
-        PPC_SPR_HYPERVISOR_SRR1, PPC_SPR_INSTRUCTION_ADDRESS_BREAKPOINT,
+        PPC_INSTRUCTION_SEGMENT_VECTOR, PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MACHINE_CHECK_VECTOR,
+        PPC_MAINTENANCE_VECTOR, PPC_MSR_BE, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
+        PPC_MSR_HV, PPC_MSR_ME, PPC_MSR_PR, PPC_MSR_SE, PPC_MSR_SF, PPC_MSR_VP,
+        PPC_PERFORMANCE_MONITOR_VECTOR, PPC_PROGRAM_EXCEPTION_VECTOR,
+        PPC_SPR_HYPERVISOR_DECREMENTER, PPC_SPR_HYPERVISOR_SRR0, PPC_SPR_HYPERVISOR_SRR1,
         PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
         PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException,
         PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
@@ -6419,7 +6417,6 @@ mod tests {
         assert_eq!(cpu.state.pc, PPC_TRACE_VECTOR);
     }
 
-
     #[test]
     fn hypervisor_srr_sprs_are_hypervisor_only_and_round_trip() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
@@ -6545,9 +6542,9 @@ mod tests {
 
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
-                next_pc: 0x1000,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::HypervisorDecrementer { next_pc: 0x1000 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.hsrr0, 0x1000);
