@@ -5390,6 +5390,17 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("XamLoaderGetLaunchData".to_owned()),
             launch_data,
         )?;
+        // The Xbox ABI marks this export as non-returning. It is handled
+        // by the trap completion lifecycle path below, not by a callable
+        // function that could erroneously return to the guest.
+        let terminate_title: ContextualKernelCall =
+            Arc::new(|_, _| Err(STATUS_NOT_SUPPORTED));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamLoaderTerminateTitle".to_owned()),
+            terminate_title,
+        )?;
         Ok(())
     }
 
@@ -9076,6 +9087,24 @@ impl KernelRuntime {
         if terminate_id.is_some() {
             self.begin_guest_thread_termination(thread_id, context.gpr[3] as u32 as i32)?;
             context.gpr[3] = 0;
+        } else if self
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Name("XamLoaderTerminateTitle".to_owned()),
+            )
+            .is_ok_and(|export| export.syscall_id == syscall_id)
+        {
+            // Canary terminates the whole title here and never returns from
+            // XamLoaderTerminateTitle. Preserve the current PC rather than
+            // following LR, and honor APC rundown before process teardown.
+            let process_id = self
+                .processes
+                .thread_owner(thread_id)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            self.terminate_process(process_id, STATUS_SUCCESS)
+                .map_err(kernel_error_status)?;
+            return Ok(());
         } else {
             self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
         }
@@ -10256,9 +10285,12 @@ impl KernelRuntime {
                     syscall_id,
                 )
                 .map_err(KernelExecutionError::Status)?;
-                self.scheduler
-                    .save_interpreter_state(thread_id, interpreter)
-                    .map_err(KernelExecutionError::Kernel)
+                if self.scheduler.thread(thread_id).is_some() {
+                    self.scheduler
+                        .save_interpreter_state(thread_id, interpreter)
+                        .map_err(KernelExecutionError::Kernel)?;
+                }
+                Ok(())
             }
             Err(error @ PpcError::PendingException(_)) => {
                 // The interpreter has already recorded the architectural event.
@@ -15568,6 +15600,48 @@ mod tests {
                 .unwrap()
                 .signal_state,
             0
+        );
+    }
+
+    #[test]
+    fn xam_loader_terminate_title_stops_process_without_guest_return() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(981, 8, 0x3F))
+            .unwrap();
+        let export = kernel
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Ordinal(0x01A9),
+            )
+            .unwrap();
+        assert_eq!(export.name, "XamLoaderTerminateTitle");
+        assert!(export.implemented);
+        let mut context = PpcState {
+            pc: 0x8211_04B0,
+            lr: 0x8234_5970,
+            ..PpcState::default()
+        };
+        kernel
+            .complete_ppc_trap_for_thread(
+                &mut context,
+                981,
+                0x8211_04B0,
+                2,
+                export.syscall_id,
+            )
+            .unwrap();
+        assert_eq!(context.pc, 0x8211_04B0);
+        let guest_process = kernel.processes.process(process).unwrap();
+        assert_eq!(guest_process.state, GuestProcessState::Terminated);
+        assert_eq!(guest_process.exit_status, Some(STATUS_SUCCESS));
+        assert_eq!(
+            kernel.scheduler.thread(981).unwrap().state,
+            GuestThreadState::Terminated
         );
     }
 
