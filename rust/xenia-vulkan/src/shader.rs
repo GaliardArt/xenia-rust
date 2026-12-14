@@ -305,7 +305,7 @@ pub fn evaluate_vector_alu(
     if alu.scalar_mask != 0 {
         return Err(VectorAluError::ScalarCoissue);
     }
-    if !matches!(alu.vector_opcode, 0 | 1 | 4..=10) {
+    if !matches!(alu.vector_opcode, 0..=17 | 19 | 28) {
         return Err(VectorAluError::UnsupportedOpcode(alu.vector_opcode));
     }
     let mut sources = [[0.0_f32; 4]; 3];
@@ -325,6 +325,22 @@ pub fn evaluate_vector_alu(
             *destination = value;
         }
     }
+    let dot = match alu.vector_opcode {
+        15 => Some((0..4).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
+        16 => Some((0..3).map(|i| sources[0][i] * sources[1][i]).sum::<f32>()),
+        17 => Some(
+            sources[0][0] * sources[1][0]
+                + sources[0][1] * sources[1][1]
+                + sources[2][0],
+        ),
+        _ => None,
+    };
+    let max4 = if alu.vector_opcode == 19 {
+        Some(sources[0].iter().copied().reduce(|a, b| if a >= b { a } else { b })
+            .expect("four scalar components"))
+    } else {
+        None
+    };
     let mut result = old_destination;
     for component in 0..4 {
         if (alu.vector_mask & (1 << component)) == 0 {
@@ -335,6 +351,8 @@ pub fn evaluate_vector_alu(
         let value = match alu.vector_opcode {
             0 => a + b,             // ADDv
             1 => a * b,             // MULv
+            2 => if a >= b { a } else { b },
+            3 => if a < b { a } else { b },
             4 => f32::from(a == b), // SETEv
             5 => f32::from(a > b),  // SETGTv
             6 => f32::from(a >= b), // SETGTEv
@@ -342,6 +360,18 @@ pub fn evaluate_vector_alu(
             8 => a - a.floor(),     // FRACv
             9 => a.trunc(),         // TRUNCv
             10 => a.floor(),        // FLOORv
+            11 => a * b + sources[2][component],
+            12 => if a == 0.0 { b } else { sources[2][component] },
+            13 => if a >= 0.0 { b } else { sources[2][component] },
+            14 => if a > 0.0 { b } else { sources[2][component] },
+            15..=17 => dot.expect("dot product computed"),
+            19 => max4.expect("maximum computed"),
+            28 => match component {
+                0 => 1.0,
+                1 => a * b,
+                2 => a,
+                _ => b,
+            },
             _ => unreachable!("the opcode subset was checked above"),
         };
         result[component] = if alu.vector_clamp {
@@ -403,7 +433,7 @@ pub fn evaluate_vector_alu_in_registers(
     if alu.scalar_mask != 0 {
         return Err(RegisterAluError::Vector(VectorAluError::ScalarCoissue));
     }
-    if !matches!(alu.vector_opcode, 0 | 1 | 4..=10) {
+    if !matches!(alu.vector_opcode, 0..=17 | 19 | 28) {
         return Err(RegisterAluError::Vector(VectorAluError::UnsupportedOpcode(
             alu.vector_opcode,
         )));
@@ -591,6 +621,24 @@ mod tests {
         assert_eq!(registers.temporary[5], [11.0, 100.0, 33.0, 100.0]);
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(registers.constant[7], [10.0, 20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn vector_arithmetic_mad_dot_and_dst_reference() {
+        let mut alu = decode_alu_operands([15 << 16, 0, 0]);
+        let a = [1.0, 2.0, 3.0, 4.0];
+        let b = [5.0, 6.0, 7.0, 8.0];
+        let c = [2.0; 4];
+        alu.vector_opcode = 11;
+        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([7.0, 14.0, 23.0, 34.0]));
+        alu.vector_opcode = 15;
+        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([70.0; 4]));
+        alu.vector_opcode = 16;
+        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([38.0; 4]));
+        alu.vector_opcode = 17;
+        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([19.0; 4]));
+        alu.vector_opcode = 28;
+        assert_eq!(evaluate_vector_alu(&alu, [a, b, c], [0.0; 4]), Ok([1.0, 12.0, 3.0, 8.0]));
     }
 
     #[test]
