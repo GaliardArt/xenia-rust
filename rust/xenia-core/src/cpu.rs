@@ -248,6 +248,8 @@ pub const PPC_MSR_SF: u64 = 1 << 63;
 pub const PPC_MSR_VP: u64 = 1 << 25;
 pub const PPC_SPR_DECREMENTER: u16 = 22;
 pub const PPC_SPR_HYPERVISOR_DECREMENTER: u16 = 310;
+pub const PPC_SPR_HYPERVISOR_SRR0: u16 = 314;
+pub const PPC_SPR_HYPERVISOR_SRR1: u16 = 315;
 /// SRR1 bit 43: the program exception was a floating-point enabled exception.
 pub const PPC_SRR1_FP_ENABLED_EXCEPTION: u64 = 1 << 20;
 /// SRR1 bit 47: SRR0 identifies a subsequent instruction, not the faulting one.
@@ -2318,7 +2320,7 @@ impl PpcInterpreter {
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
                         if self.state.msr & PPC_MSR_PR != 0
-                            && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310 | 1010)
+                            && matches!(spr, 18 | 19 | 22 | 26 | 27 | 310 | 314 | 315 | 1010)
                         {
                             let exception = self.raise_program_exception(
                                 pc,
@@ -2326,7 +2328,7 @@ impl PpcInterpreter {
                             );
                             return Err(PpcError::PendingException(exception));
                         }
-                        if spr == 310 && self.state.msr & PPC_MSR_HV == 0 {
+                        if matches!(spr, 310 | 314 | 315) && self.state.msr & PPC_MSR_HV == 0 {
                             let exception = self.raise_program_exception(
                                 pc,
                                 PpcProgramExceptionCause::PrivilegedInstruction,
@@ -2339,6 +2341,8 @@ impl PpcInterpreter {
                             (339, 310) => {
                                 self.state.gpr[rt_rs] = self.hypervisor_decrementer as u64
                             }
+                            (339, 314) => self.state.gpr[rt_rs] = self.state.hsrr0,
+                            (339, 315) => self.state.gpr[rt_rs] = self.state.hsrr1,
                             (339, 1010) => {
                                 self.state.gpr[rt_rs] =
                                     self.instruction_address_breakpoint.unwrap_or(0) as u64
@@ -2358,6 +2362,8 @@ impl PpcInterpreter {
                             (467, 310) => {
                                 self.set_hypervisor_decrementer(self.state.gpr[rt_rs] as u32);
                             }
+                            (467, 314) => self.state.hsrr0 = self.state.gpr[rt_rs],
+                            (467, 315) => self.state.hsrr1 = self.state.gpr[rt_rs],
                             (467, 1010) => {
                                 let address = self.state.gpr[rt_rs] as u32;
                                 self.set_instruction_address_breakpoint(
@@ -6424,6 +6430,35 @@ mod tests {
                 instruction_pc: 0x1004
             })
         ));
+    }
+
+    #[test]
+    fn hypervisor_srr_sprs_are_hypervisor_only_and_round_trip() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        let srr0 = PPC_SPR_HYPERVISOR_SRR0 as u32;
+        let srr1 = PPC_SPR_HYPERVISOR_SRR1 as u32;
+        let srr0_fields = ((srr0 >> 5) << 11) | ((srr0 & 0x1F) << 16);
+        let srr1_fields = ((srr1 >> 5) << 11) | ((srr1 & 0x1F) << 16);
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (31 << 26) | (3 << 21) | srr0_fields | (339 << 1),
+        );
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (4 << 21) | srr1_fields | (467 << 1),
+        );
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_HV;
+        cpu.state.hsrr0 = 0x1234_5678;
+        cpu.state.gpr[4] = 0x8765_4321;
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[3], 0x1234_5678);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.hsrr1, 0x8765_4321);
     }
 
     #[test]
