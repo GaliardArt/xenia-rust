@@ -3166,8 +3166,7 @@ fn terminate_guest_thread_for_runtime(
     let thread_address = thread_objects
         .iter()
         .find(|(_, binding)| binding.thread_id == Some(thread_id))
-        .map(|(_, binding)| binding.address.0)
-        .ok_or(KernelError::InvalidParameter)?;
+        .map(|(_, binding)| binding.address.0);
     let queued_apcs = scheduler.queued_apcs(thread_id)?;
     let mut guest_apcs = Vec::with_capacity(queued_apcs.len());
     for apc in queued_apcs {
@@ -3177,7 +3176,7 @@ fn terminate_guest_thread_for_runtime(
         let mut guest_apc = GuestApc::decode(&bytes)?;
         if guest_apc.object_type != GuestObjectType::Apc as u16
             || guest_apc.enqueued == 0
-            || guest_apc.thread != thread_address
+            || thread_address.is_some_and(|address| guest_apc.thread != address)
         {
             return Err(KernelError::InvalidParameter);
         }
