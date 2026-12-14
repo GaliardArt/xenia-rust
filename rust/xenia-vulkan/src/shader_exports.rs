@@ -64,11 +64,19 @@ pub fn evaluate_vector_export(
     let mut scratch = input.clone();
     let mut operation = *alu;
     operation.export = false;
-    operation.vector_destination = 63;
-    scratch.temporary[63] = initial;
+    let scratch_destination = (0_u8..64)
+        .find(|index| {
+            !operation
+                .sources
+                .iter()
+                .any(|source| source.is_temporary && source.register == *index)
+        })
+        .expect("three operands cannot occupy every temporary register");
+    operation.vector_destination = scratch_destination;
+    scratch.temporary[usize::from(scratch_destination)] = initial;
     evaluate_vector_alu_in_registers(&mut scratch, &operation)
         .map_err(VertexExportError::Alu)?;
-    exports.slots[destination] = Some(scratch.temporary[63]);
+    exports.slots[destination] = Some(scratch.temporary[usize::from(scratch_destination)]);
     Ok(())
 }
 
