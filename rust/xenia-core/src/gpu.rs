@@ -1331,11 +1331,7 @@ mod tests {
         ring[0] = 7;
         ring[1] = 0x1000;
         ring[2] = 0x1234_5678;
-        gpu.command_engine
-            .lock()
-            .unwrap()
-            .progress
-            .read_index = (ring_dwords - 1) as u32;
+        gpu.command_engine.lock().unwrap().progress.read_index = (ring_dwords - 1) as u32;
         let writes = std::cell::RefCell::new(Vec::new());
         let progress = gpu.execute_known_pm4_prefix(
             3,
@@ -1349,10 +1345,7 @@ mod tests {
         assert_eq!(progress.packets_executed, 1);
         assert_eq!(progress.event_writes, 1);
         assert_eq!(progress.stalled, None);
-        assert_eq!(
-            *writes.borrow(),
-            vec![(0x1000, 0x7856_3412), (0x10000, 3)]
-        );
+        assert_eq!(*writes.borrow(), vec![(0x1000, 0x7856_3412), (0x10000, 3)]);
     }
 
     #[test]
@@ -1363,11 +1356,7 @@ mod tests {
         let mut ring = vec![0_u32; ring_dwords];
         ring[ring_dwords - 1] = 0xC002_5800;
         ring[0] = 7;
-        gpu.command_engine
-            .lock()
-            .unwrap()
-            .progress
-            .read_index = (ring_dwords - 1) as u32;
+        gpu.command_engine.lock().unwrap().progress.read_index = (ring_dwords - 1) as u32;
         let progress = gpu.execute_known_pm4_prefix(
             1,
             |address| ring.get((address / 4) as usize).copied(),
