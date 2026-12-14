@@ -9038,6 +9038,30 @@ impl XenonExecutionLoop {
         Ok(())
     }
 
+    pub fn request_system_reset(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_system_reset();
+        Ok(())
+    }
+
+    pub fn request_machine_check(&mut self, hardware_thread: u8) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_machine_check();
+        Ok(())
+    }
+
+    pub fn request_performance_monitor_interrupt(
+        &mut self,
+        hardware_thread: u8,
+    ) -> Result<(), KernelError> {
+        self.interpreter_mut(hardware_thread)
+            .ok_or(KernelError::InvalidParameter)?
+            .request_performance_monitor_interrupt();
+        Ok(())
+    }
+
     /// Advances a hardware thread's DEC register by elapsed time-base ticks.
     pub fn advance_decrementer(
         &mut self,
