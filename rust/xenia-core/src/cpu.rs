@@ -6120,8 +6120,9 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(displacement);
-                let width = if variant == 2 { 4 } else { 8 };
-                self.check_data_alignment(pc, address, width, PpcMemoryAccess::Read)?;
+                // Ordinary LD/LWA may read unaligned guest addresses on
+                // Xenon's title-memory path. The Canary translator uses a
+                // normal big-endian memory read here, unlike ldarx.
                 let value = if variant == 2 {
                     (memory
                         .read_u32_be(GuestAddress(address))
@@ -6153,7 +6154,10 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(displacement);
-                self.check_data_alignment(pc, address, 8, PpcMemoryAccess::Write)?;
+                // The reference interpreter permits ordinary 'std' on an
+                // unaligned address. In the released XSDK executable this is
+                // an intentional store at 0x8239A01C; only reservation forms
+                // require strict doubleword alignment here.
                 memory
                     .write_u64_be(GuestAddress(address), self.state.gpr[rt_rs])
                     .map_err(Into::into)?;
@@ -6380,6 +6384,29 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
+    fn ordinary_unaligned_doubleword_store_and_load_match_canary() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
+        // XSDK uses std r9,0(r8) on an address with low bits 0x1C.
+        put_instruction(&mut memory, 0x1000, 0xF928_0000);
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (58 << 26) | (10 << 21) | (8 << 16),
+        );
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[8] = 0x201C;
+        cpu.state.gpr[9] = 0x0123_4567_89AB_CDEF;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_u64_be(GuestAddress(0x201C)),
+            Ok(0x0123_4567_89AB_CDEF)
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0x0123_4567_89AB_CDEF);
     }
 
     #[test]
