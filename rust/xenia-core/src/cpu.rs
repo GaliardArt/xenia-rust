@@ -2318,7 +2318,8 @@ impl PpcInterpreter {
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
                             (467, 22) => {
                                 self.decrementer = self.state.gpr[rt_rs] as u32;
-                                self.decrementer_interrupt_pending = false;
+                                self.decrementer_interrupt_pending =
+                                    self.decrementer & 0x8000_0000 != 0;
                             }
                             (467, 310) => {
                                 self.set_hypervisor_decrementer(self.state.gpr[rt_rs] as u32);
