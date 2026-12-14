@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -105,6 +105,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing XEX file path"))?;
             let mut skip_xsdk_sbrk_log = false;
             let mut trace_xsdk_reentry = false;
+            let mut trace_hot_loop = false;
             for argument in args {
                 match argument.as_str() {
                     "--diagnostic-skip-xsdk-sbrk-log" if !skip_xsdk_sbrk_log => {
@@ -112,6 +113,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-trace-xsdk-reentry" if !trace_xsdk_reentry => {
                         trace_xsdk_reentry = true;
+                    }
+                    "--diagnostic-trace-hot-loop" if !trace_hot_loop => {
+                        trace_hot_loop = true;
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -254,6 +258,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut trace_after_reserve = 0_usize;
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
             let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
+            // Opt-in, side-effect-free samples for comparing long running
+            // guest control flow on Windows and Linux. Two fixed checkpoints
+            // avoid a trace biased by wall-clock or random guest behavior.
+            let mut hot_trace_remaining = 0_usize;
+            let mut hot_pc_pages = BTreeMap::<u32, u32>::new();
             // Trace specific, observed guest control-flow entries. Sampling is
             // logarithmic so a runaway recursion does not flood CI logs.
             let reentry_pcs = [
@@ -274,6 +283,39 @@ fn run() -> Result<(), Box<dyn Error>> {
                         interpreter.state.gpr[1],
                         lowest_stack_pointer,
                     );
+                }
+                if trace_hot_loop {
+                    if quanta_completed >= 250_000 && quanta_completed % 32 == 0 {
+                        *hot_pc_pages.entry(interpreter.state.pc & !0xFF).or_default() += 1;
+                    }
+                    if matches!(quanta_completed, 500_000 | 800_000) {
+                        hot_trace_remaining = 96;
+                        println!(
+                            "probe-title: hottrace checkpoint instructions={quanta_completed}; next 96 guest instructions",
+                        );
+                        for (pc, sp, lr) in &recent_steps {
+                            println!(
+                                "probe-title: hottrace lead-in pc=0x{pc:08X} sp=0x{sp:016X} lr=0x{lr:016X}",
+                            );
+                        }
+                    }
+                    if hot_trace_remaining > 0 {
+                        let pc = interpreter.state.pc;
+                        let opcode = runtime
+                            .processes
+                            .fetch_instruction(boot.process_id, GuestAddress(pc))
+                            .ok();
+                        println!(
+                            "probe-title: hottrace step={} pc=0x{pc:08X} opcode={opcode:08X?} lr=0x{:016X} ctr=0x{:016X} xer=0x{:016X} cr={:X?} gpr={:X?}",
+                            quanta_completed,
+                            interpreter.state.lr,
+                            interpreter.state.ctr,
+                            interpreter.state.xer,
+                            interpreter.state.cr,
+                            interpreter.state.gpr,
+                        );
+                        hot_trace_remaining -= 1;
+                    }
                 }
                 if (0x100..=0x1600).contains(&interpreter.state.pc)
                     && interpreter.state.pc % 0x100 == 0
@@ -554,6 +596,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                         stop_reason = "guest_execution_error";
                         break;
                     }
+                }
+            }
+            if trace_hot_loop {
+                let mut pages = hot_pc_pages.into_iter().collect::<Vec<_>>();
+                pages.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                for (pc_page, count) in pages.into_iter().take(16) {
+                    println!(
+                        "probe-title: hottrace pc_page=0x{pc_page:08X} sampled_hits={count} sample_every=32",
+                    );
                 }
             }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
