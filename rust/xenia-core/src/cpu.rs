@@ -329,7 +329,9 @@ pub enum PpcError {
     /// A machine-check input arrived while MSR[ME] was clear (checkstop).
     MachineCheckCheckstop,
     /// The debugger's IABR matched the next instruction address.
-    InstructionAddressBreakpoint { instruction_pc: u32 },
+    InstructionAddressBreakpoint {
+        instruction_pc: u32,
+    },
 }
 
 impl From<MemoryError> for PpcError {
@@ -655,8 +657,7 @@ impl PpcInterpreter {
         const SRR1_MSR_MASK: u64 = 0xFFFF_FFFF_87C0_FFFF;
         let exception = self.pending_exception.take()?;
         let machine_check_exception = matches!(exception, PpcException::MachineCheck { .. });
-        let hypervisor_exception =
-            matches!(exception, PpcException::HypervisorDecrementer { .. });
+        let hypervisor_exception = matches!(exception, PpcException::HypervisorDecrementer { .. });
         let saved_msr = self.state.msr;
         let saved_me = if machine_check_exception {
             0
@@ -786,10 +787,8 @@ impl PpcInterpreter {
         } else {
             0
         };
-        let saved_status = (saved_msr & SRR1_MSR_MASK)
-            | fp_enabled_status
-            | exception_status
-            | program_syndrome;
+        let saved_status =
+            (saved_msr & SRR1_MSR_MASK) | fp_enabled_status | exception_status | program_syndrome;
         if hypervisor_exception {
             self.state.hsrr0 = saved_pc;
             self.state.hsrr1 = saved_status;
@@ -797,11 +796,7 @@ impl PpcInterpreter {
             self.state.srr0 = saved_pc;
             self.state.srr1 = saved_status;
         }
-        let hypervisor_entry = if hypervisor_exception {
-            PPC_MSR_HV
-        } else {
-            0
-        };
+        let hypervisor_entry = if hypervisor_exception { PPC_MSR_HV } else { 0 };
         self.state.msr = PPC_MSR_SF | hypervisor_entry | saved_me;
         self.state.pc = vector;
 
@@ -6478,9 +6473,9 @@ mod tests {
         cpu.state.msr |= PPC_MSR_EE;
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::HypervisorDecrementer {
-                next_pc: 0x1004,
-            }))
+            Err(PpcError::PendingException(
+                PpcException::HypervisorDecrementer { next_pc: 0x1004 }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.hsrr0, 0x1004);
