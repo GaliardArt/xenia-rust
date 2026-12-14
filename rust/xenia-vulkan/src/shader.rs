@@ -90,7 +90,9 @@ pub struct CfInstruction {
 impl CfInstruction {
     /// Instruction address in units of three dwords, for an EXEC clause.
     pub fn clause_address(self) -> Option<usize> {
-        self.opcode.is_execution().then_some((self.raw & 0xFFF) as usize)
+        self.opcode
+            .is_execution()
+            .then_some((self.raw & 0xFFF) as usize)
     }
 
     /// Number of fetch/ALU instructions in the EXEC clause.
@@ -111,7 +113,9 @@ pub struct ShaderControlFlow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderDecodeError {
     Empty,
-    UnalignedDwordCount { count: usize },
+    UnalignedDwordCount {
+        count: usize,
+    },
     MissingUnconditionalEnd,
     ClauseOutOfBounds {
         cf_index: usize,
@@ -233,11 +237,8 @@ mod tests {
     fn conditional_end_is_not_always_terminal() {
         let conditional = 4_u64 << 44;
         let unconditional = 2_u64 << 44;
-        let decoded = decode_control_flow(
-            ShaderStage::Pixel,
-            &pack(conditional, unconditional),
-        )
-        .unwrap();
+        let decoded =
+            decode_control_flow(ShaderStage::Pixel, &pack(conditional, unconditional)).unwrap();
         assert_eq!(decoded.instructions.len(), 2);
         assert!(decoded.instructions[0].opcode.conditionally_ends_shader());
         assert!(!decoded.instructions[0].opcode.unconditionally_ends_shader());
