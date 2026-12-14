@@ -258,8 +258,11 @@ pub struct PpcState {
     pub dar: u32,
     /// Data Storage Interrupt Status Register (DSISR).
     pub dsisr: u32,
-    /// Decrementer SPR (DEC), decremented once per retired guest instruction.
+    /// Decrementer SPR (DEC).
     pub decrementer: u32,
+    /// Latched asynchronous interrupt requests, persisted with the guest context.
+    pub external_interrupt_pending: bool,
+    pub decrementer_interrupt_pending: bool,
     pub lr: u64,
     pub ctr: u64,
     pub xer: u64,
@@ -281,6 +284,8 @@ impl Default for PpcState {
             dar: 0,
             dsisr: 0,
             decrementer: 0,
+            external_interrupt_pending: false,
+            decrementer_interrupt_pending: false,
             lr: 0,
             ctr: 0,
             xer: 0,
@@ -417,8 +422,6 @@ pub enum PpcException {
 pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
-    external_interrupt_pending: bool,
-    decrementer_interrupt_pending: bool,
 }
 
 impl PpcInterpreter {
@@ -438,12 +441,12 @@ impl PpcInterpreter {
     /// Requests a maskable external interrupt on this Xenon hardware thread.
     /// The request remains latched until MSR[EE] permits architectural delivery.
     pub fn request_external_interrupt(&mut self) {
-        self.external_interrupt_pending = true;
+        self.state.external_interrupt_pending = true;
     }
 
     /// Clears a previously asserted external interrupt request.
     pub fn clear_external_interrupt(&mut self) {
-        self.external_interrupt_pending = false;
+        self.state.external_interrupt_pending = false;
     }
 
     /// Raises a precise alignment exception for a misaligned scalar operand.
@@ -575,11 +578,11 @@ impl PpcInterpreter {
                 )
             }
             PpcException::ExternalInterrupt { next_pc } => {
-                self.external_interrupt_pending = false;
+                self.state.external_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_EXTERNAL_INTERRUPT_VECTOR)
             }
             PpcException::DecrementerInterrupt { next_pc } => {
-                self.decrementer_interrupt_pending = false;
+                self.state.decrementer_interrupt_pending = false;
                 (next_pc as u64, false, false, PPC_DECREMENTER_VECTOR)
             }
             PpcException::FloatingPointUnavailable { instruction_pc } => (
@@ -627,9 +630,9 @@ impl PpcInterpreter {
             return None;
         }
         let next_pc = self.state.pc;
-        let exception = if self.external_interrupt_pending {
+        let exception = if self.state.external_interrupt_pending {
             PpcException::ExternalInterrupt { next_pc }
-        } else if self.decrementer_interrupt_pending {
+        } else if self.state.decrementer_interrupt_pending {
             PpcException::DecrementerInterrupt { next_pc }
         } else {
             return None;
@@ -644,14 +647,14 @@ impl PpcInterpreter {
         let previous = self.state.decrementer;
         self.state.decrementer = previous.wrapping_sub(ticks);
         if previous & 0x8000_0000 == 0 && self.state.decrementer & 0x8000_0000 != 0 {
-            self.decrementer_interrupt_pending = true;
+            self.state.decrementer_interrupt_pending = true;
         }
     }
 
     /// Requests the DEC exception independently of the current MSR[EE] state.
     /// Delivery is deferred until EE is set and an instruction boundary is reached.
     pub fn request_decrementer_interrupt(&mut self) {
-        self.decrementer_interrupt_pending = true;
+        self.state.decrementer_interrupt_pending = true;
     }
 
     /// Checks the alignment required by a scalar load/store and queues the
@@ -1978,7 +1981,7 @@ impl PpcInterpreter {
                             (467, 1) => self.state.xer = self.state.gpr[rt_rs] as u32 as u64,
                             (467, 22) => {
                                 self.state.decrementer = self.state.gpr[rt_rs] as u32;
-                                self.decrementer_interrupt_pending = false;
+                                self.state.decrementer_interrupt_pending = false;
                             }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
