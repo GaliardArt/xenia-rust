@@ -278,6 +278,7 @@ mod tests {
     fn vertex_reference_coissues_vector_and_scalar_from_same_vertex_snapshot() {
         // EXEC_END dispatches one ALU instruction for each independent vertex.
         // ADDv writes r3.x/z; ADDs writes r4.y/w. Both read pre-write r0.
+        // Only r0.x contains the vertex index; r0.z stays zero.
         let end = (2_u64 << 44) | 1 | (1 << 12);
         let mut code = pack(end, 0).to_vec();
         code.extend_from_slice(&[
@@ -290,9 +291,9 @@ mod tests {
         let mut callback = |_address: u32| None;
         let result = evaluate_vertex_shader_reference(&code, &plan, &mut callback).unwrap();
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].registers.temporary[3], [4.0, 0.0, 4.0, 0.0]);
+        assert_eq!(result[0].registers.temporary[3], [4.0, 0.0, 0.0, 0.0]);
         assert_eq!(result[0].registers.temporary[4], [0.0, 2.0, 0.0, 2.0]);
-        assert_eq!(result[1].registers.temporary[3], [10.0, 0.0, 10.0, 0.0]);
+        assert_eq!(result[1].registers.temporary[3], [10.0, 0.0, 0.0, 0.0]);
         assert_eq!(result[1].registers.temporary[4], [0.0, 5.0, 0.0, 5.0]);
     }
 

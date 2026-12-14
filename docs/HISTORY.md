@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Corrigir expectativa de lane z na regressão ALU (mesmo commit)
+- **Pacotes/frentes:** P20/P21, B10 — sem mudança de aceite.
+- **Alterações:** corrigido o valor esperado da componente `z` de ADDv: `r0.z` é zero, pois o índice guest é injetado somente em `r0.x`. Sem alteração da semântica do executor.
+- **Validação:** teste do commit `c34f3141` falhou por expectativa incorreta (`Rust rewrite checks`, run 49421011921); nova rodada neste SHA ainda não comprovada.
+- **Bloqueios:** sem mudança do bloqueio real de desenho/presentação.
+
 ### 2026-12-14 — Regressão integrada de coemissão ALU no vertex shader (mesmo commit)
 - **Pacotes/frentes:** P20/P21, B10 — permanecem parciais.
 - **Alterações:** adicionado teste de integração do interpretador de vertex shader cobrindo instrução ALU vetorial+escalar coemitida, máscaras de escrita e isolamento entre vértices; atualizado `GPU.md`.
