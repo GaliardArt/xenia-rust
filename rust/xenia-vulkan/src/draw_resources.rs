@@ -159,7 +159,8 @@ mod tests {
             &pixel_shader(),
             &[0, 2, 1],
             &registers,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(plan.vertex_indices, vec![0, 2, 1]);
         assert_eq!(plan.vertex_fetches.len(), 1);
         assert_eq!(plan.vertex_fetches[0].header.fetch_constant_index, 4);
@@ -173,13 +174,14 @@ mod tests {
         let registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         assert_eq!(
             prepare_draw_resources(
-                &draw(1), &shader_with_one_vertex_fetch(), &pixel_shader(),
-                &[0], &registers,
+                &draw(1),
+                &shader_with_one_vertex_fetch(),
+                &pixel_shader(),
+                &[0],
+                &registers,
             ),
             Err(DrawPreparationError::FetchConstant(
-                RegisteredVertexFetchError::Fetch(
-                    GuestVertexFetchError::InvalidConstantType(0)
-                )
+                RegisteredVertexFetchError::Fetch(GuestVertexFetchError::InvalidConstantType(0))
             ))
         );
     }
@@ -192,13 +194,23 @@ mod tests {
             Err(DrawPreparationError::MissingVertexShader)
         );
         assert_eq!(
-            prepare_draw_resources(&draw(2), &shader_with_one_vertex_fetch(),
-                &pixel_shader(), &[0], &registers),
+            prepare_draw_resources(
+                &draw(2),
+                &shader_with_one_vertex_fetch(),
+                &pixel_shader(),
+                &[0],
+                &registers
+            ),
             Err(DrawPreparationError::InvalidDrawIndexCount)
         );
         assert_eq!(
-            prepare_draw_resources(&draw(1), &shader_with_one_vertex_fetch(),
-                &pixel_shader(), &[0], &registers[..0x4000]),
+            prepare_draw_resources(
+                &draw(1),
+                &shader_with_one_vertex_fetch(),
+                &pixel_shader(),
+                &[0],
+                &registers[..0x4000]
+            ),
             Err(DrawPreparationError::InvalidGpuRegisterBank)
         );
     }
