@@ -1842,17 +1842,15 @@ impl ProcessTable {
                 self.gpu_mmio.execute_known_pm4_prefix(
                     write_index,
                     |physical| {
-                        physical
-                            .checked_add(0xA000_0000)
-                            .and_then(|address| self.read_memory(process_id, GuestAddress(address)).ok())
+                        physical.checked_add(0xA000_0000).and_then(|address| {
+                            self.read_memory(process_id, GuestAddress(address)).ok()
+                        })
                     },
                     |physical, value| {
-                        physical
-                            .checked_add(0xA000_0000)
-                            .is_some_and(|address| {
-                                self.write_memory(process_id, GuestAddress(address), value)
-                                    .is_ok()
-                            })
+                        physical.checked_add(0xA000_0000).is_some_and(|address| {
+                            self.write_memory(process_id, GuestAddress(address), value)
+                                .is_ok()
+                        })
                     },
                 );
             }
@@ -10768,7 +10766,9 @@ mod tests {
     #[test]
     fn guest_gpu_mmio_kick_executes_known_pm4_prefix_without_fake_fence() {
         let runtime = KernelRuntime::new().unwrap();
-        let process_id = runtime.create_process(13, 0x8200_0000, 0x8200_1000).unwrap();
+        let process_id = runtime
+            .create_process(13, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         runtime
             .processes
             .map_memory(
@@ -10823,11 +10823,15 @@ mod tests {
             })
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0xA001_0000)),
             Ok(22)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0020)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0xA001_0020)),
             Ok(0)
         );
     }
