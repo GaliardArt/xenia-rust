@@ -202,8 +202,14 @@ impl XexLoadedImage {
 
                     match record_type {
                         0 => {
-                            if export.kind != KernelExportKind::Variable {
-                                return Err(XexLoadError::InvalidImportRecordType(record_type));
+                            if export.kind == KernelExportKind::Function {
+                                // Canary's XexModule::SetupLibraryImports treats
+                                // type-0 descriptors for functions as metadata
+                                // preceding the type-1 executable thunk. The
+                                // descriptor is marked with a sentinel, not
+                                // resolved as a guest variable.
+                                staged.write_u32_be(address, 0xDEAD_C0DE)?;
+                                continue;
                             }
                             let variable_address =
                                 registry.resolve_variable_address(&library.name, ordinal)?;
@@ -810,6 +816,52 @@ mod tests {
         assert_eq!(
             load_xex2_image(&compressed),
             Err(XexLoadError::UnsupportedCompression(2))
+        );
+    }
+
+    #[test]
+    fn import_function_descriptor_precedes_thunk_and_uses_canary_sentinel() {
+        use crate::kernel::{KernelExportDescriptor, KernelModuleRegistry};
+        use crate::kernel_exports::KernelExportKind;
+        let mut loaded = load_xex2_image(&valid_xex()).unwrap();
+        loaded.image[0x100..0x104].copy_from_slice(&1_u32.to_be_bytes());
+        loaded.image[0x110..0x114].copy_from_slice(&0x0100_0001_u32.to_be_bytes());
+        loaded.imports = Some(XexImportTable {
+            libraries: vec![XexImportLibrary {
+                name: "xboxkrnl.exe".to_owned(),
+                digest: [0; 20],
+                import_id: 1,
+                version: 0,
+                minimum_version: 0,
+                records: vec![0x8200_0100, 0x8200_0110],
+            }],
+        });
+        let registry = KernelModuleRegistry::new();
+        registry.register_module("xboxkrnl.exe").unwrap();
+        registry
+            .register_export(
+                "xboxkrnl.exe",
+                KernelExportDescriptor {
+                    name: "DbgBreakPoint".to_owned(),
+                    ordinal: 1,
+                    kind: KernelExportKind::Function,
+                    syscall_id: 0x0001_0001,
+                    implemented: true,
+                },
+            )
+            .unwrap();
+        let mut memory = GuestAddressSpace::new();
+        let imports = loaded.map_and_resolve_into(&mut memory, &registry).unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].record_address, 0x8200_0110);
+        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0100)), Ok(0xDEAD_C0DE));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x8200_0110)), Ok(0x4400_0042));
+        assert_eq!(
+            memory
+                .query_region(GuestAddress(0x8200_0100))
+                .unwrap()
+                .permissions,
+            MemoryPermissions::READ_EXECUTE
         );
     }
 
