@@ -8724,16 +8724,42 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Schedules one Xenon hardware thread and runs a bounded guest PPC quantum.
-    ///
-    /// The memory provider supplies the address-space view for the selected guest
-    /// thread. The runtime owns schedule/restore/step/yield cadence and persists the
-    /// complete PPC context at each instruction boundary.
+    /// Executes a bounded quantum, preempting at an instruction boundary when
+    /// either the instruction budget or the host elapsed-time budget is reached.
+    /// The time budget is a safety ceiling, not an instruction-derived clock.
     pub fn run_next_guest_quantum<M, R, P>(
         &self,
         hardware_thread: u8,
         interpreter: &mut PpcInterpreter,
         instruction_budget: usize,
+        memory_for_thread: P,
+        resolve_syscall: R,
+    ) -> Result<Option<(ThreadId, usize)>, KernelExecutionError>
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+        R: FnMut(u32, u8) -> Result<u32, NtStatus>,
+        P: FnMut(ThreadId) -> Result<M, KernelExecutionError>,
+    {
+        self.run_next_guest_quantum_timed(
+            hardware_thread,
+            interpreter,
+            instruction_budget,
+            Duration::from_millis(10),
+            memory_for_thread,
+            resolve_syscall,
+        )
+    }
+
+    /// Runs an explicitly time-bounded quantum for scheduler/front-end integration.
+    /// A zero duration permits one instruction boundary, then yields; execution
+    /// is always capped by the instruction budget as well.
+    pub fn run_next_guest_quantum_timed<M, R, P>(
+        &self,
+        hardware_thread: u8,
+        interpreter: &mut PpcInterpreter,
+        instruction_budget: usize,
+        quantum_duration: Duration,
         mut memory_for_thread: P,
         mut resolve_syscall: R,
     ) -> Result<Option<(ThreadId, usize)>, KernelExecutionError>
@@ -8798,6 +8824,7 @@ impl KernelRuntime {
             }
         };
         let mut executed = 0;
+        let quantum_started = Instant::now();
         for _ in 0..instruction_budget {
             let Some(thread) = self.scheduler.thread(thread_id) else {
                 break;
@@ -8809,6 +8836,9 @@ impl KernelRuntime {
             }
             self.step_guest_thread(interpreter, &mut memory, thread_id, &mut resolve_syscall)?;
             executed += 1;
+            if quantum_started.elapsed() >= quantum_duration {
+                break;
+            }
         }
         if self
             .scheduler
