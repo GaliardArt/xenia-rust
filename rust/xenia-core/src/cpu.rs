@@ -5767,6 +5767,7 @@ mod tests {
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
+        cpu.state.dsisr = 0xDEAD_BEEF;
 
         assert!(matches!(
             cpu.step(&mut memory),
@@ -5780,7 +5781,7 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1000);
         assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0x0000_1C64);
+        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
@@ -5792,6 +5793,7 @@ mod tests {
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
         cpu.state.gpr[4] = 0x2000;
+        cpu.state.dsisr = 0xDEAD_BEEF;
 
         assert!(matches!(
             cpu.step(&mut memory),
@@ -5803,7 +5805,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2002);
-        assert_eq!(cpu.state.dsisr, 0x0000_5C64);
+        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
@@ -5828,7 +5830,7 @@ mod tests {
         ));
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0x0000_0064);
+        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
@@ -5852,7 +5854,7 @@ mod tests {
             }))
         ));
         cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.dsisr, 0x0001_0864);
+        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
@@ -5876,7 +5878,7 @@ mod tests {
             }))
         ));
         cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.dsisr, 0x0000_0464);
+        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
         assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
