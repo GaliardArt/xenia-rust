@@ -86,6 +86,13 @@ def instrument(root: Path) -> None:
             test_source = test_source.replace(
                 "#include <atomic>", "#include " + header + "\n#include <atomic>", 1
             )
+    # Match the synthetic XEX entrypoint in the temporary raw PPC module.
+    old_start = "constexpr uint32_t START_ADDRESS = 0x80000000;"
+    if test_source.count(old_start) != 1:
+        raise ValueError("Canary PPC test start-address definition changed")
+    test_source = test_source.replace(
+        old_start, "constexpr uint32_t START_ADDRESS = 0x82001000;", 1
+    )
     test_path.write_text(test_source, encoding="utf-8")
 
 
