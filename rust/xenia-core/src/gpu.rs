@@ -23,6 +23,7 @@ pub enum GpuConfigError {
 pub struct GpuRingConfig {
     pub physical_base: u32,
     pub size_bytes: u32,
+    /// RB_BUFSZ is log2 of the number of 64-bit (8-byte) units.
     pub size_log2: u8,
 }
 
@@ -114,7 +115,10 @@ impl GuestGpuState {
         if !(12..=24).contains(&size_log2) {
             return Err(GpuConfigError::InvalidRingSize);
         }
-        let size_bytes = 1_u32 << size_log2;
+        // Match Canary CommandProcessor::InitializeRingBuffer:
+        // primary_buffer_size_ = 1 << (size_log2 + 3). The exponent is
+        // in 8-byte units, not bytes. XSDK's log2=12 means 32 KiB.
+        let size_bytes = 1_u32 << (size_log2 + 3);
         if physical_base & (size_bytes - 1) != 0 {
             return Err(GpuConfigError::MisalignedRingBase);
         }
@@ -194,7 +198,7 @@ mod tests {
             gpu.snapshot().ring,
             Some(GpuRingConfig {
                 physical_base: 0,
-                size_bytes: 4096,
+                size_bytes: 32768,
                 size_log2: 12,
             })
         );
@@ -223,6 +227,12 @@ mod tests {
         );
         assert_eq!(
             gpu.initialize_ring(0x100, 12),
+            Err(GpuConfigError::MisalignedRingBase)
+        );
+        // Aligned under the old incorrect 4-KiB interpretation, but not
+        // under Xenon's actual 32-KiB ring for log2=12.
+        assert_eq!(
+            gpu.initialize_ring(0x2000, 12),
             Err(GpuConfigError::MisalignedRingBase)
         );
         assert!(gpu.snapshot().ring.is_none());
