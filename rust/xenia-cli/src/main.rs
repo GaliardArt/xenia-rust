@@ -205,7 +205,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             // event loop or a claim that the title reached its main menu.
             let mut quanta_completed = 1_usize;
             let mut stop_reason = "instruction_limit";
-            for _ in 1..16384 {
+            let mut seen_syscalls = BTreeSet::new();
+            for _ in 1..250_000 {
                 if (0x100..=0x1600).contains(&interpreter.state.pc)
                     && interpreter.state.pc % 0x100 == 0
                 {
@@ -217,10 +218,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(import) = boot.imports.iter().find(|import| {
                             import.record_address == pc && import.variable_address.is_none()
                         }) {
-                            println!(
-                                "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
-                                import.library_name, import.ordinal, import.implemented
-                            );
+                            if seen_syscalls
+                                .insert((import.library_name.clone(), import.ordinal))
+                            {
+                                println!(
+                                    "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
+                                    import.library_name, import.ordinal, import.implemented
+                                );
+                            }
                             if !import.implemented {
                                 println!(
                                     "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X}",
