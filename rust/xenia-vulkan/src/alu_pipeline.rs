@@ -35,7 +35,12 @@ pub enum AluPipelineError {
     UnsupportedVertexSideEffect(u8),
 }
 
-fn read_component(registers: &ShaderRegisterFile, operand: AluOperand, component: usize, abs_constants: bool) -> f32 {
+fn read_component(
+    registers: &ShaderRegisterFile,
+    operand: AluOperand,
+    component: usize,
+    abs_constants: bool,
+) -> f32 {
     let values = if operand.is_temporary {
         registers.temporary[usize::from(operand.register)]
     } else {
