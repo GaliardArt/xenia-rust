@@ -17031,6 +17031,48 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn integrated_quantum_delivers_decrementer_interrupt_from_time_base() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0x1000),
+                &0x6000_0000_u32.to_be_bytes(),
+            )
+            .unwrap();
+
+        let thread_id = 0x518;
+        let mut thread = GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
+        thread.context.msr |= crate::cpu::PPC_MSR_EE;
+        kernel.create_thread(process_id, thread).unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.advance_decrementer(1);
+        assert_eq!(
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap(),
+            Some((thread_id, 1))
+        );
+        let saved = kernel.scheduler.load_context(thread_id).unwrap();
+        assert_eq!(saved.pc, crate::cpu::PPC_DECREMENTER_VECTOR);
+        assert_eq!(saved.srr0, 0x1000);
+        assert_eq!(saved.msr & crate::cpu::PPC_MSR_EE, 0);
+    }
+
+    #[test]
     fn integrated_quantum_routes_fp_unavailable_exception_to_guest_vector() {
         let kernel = KernelRuntime::new().unwrap();
         let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
