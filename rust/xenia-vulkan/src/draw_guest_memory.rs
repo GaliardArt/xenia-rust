@@ -153,6 +153,7 @@ mod tests {
             vertex_clause_count: 1,
             pixel_clause_count: 0,
             loop_constants: [0; 32],
+            vertex_constant_bits: [[0; 4]; 256],
         }
     }
 
