@@ -235,3 +235,50 @@ backed, prosseguir no loop de emulação executando seu código convidado
 e registrar saída/estado reproduzíveis nos dois hosts. Enquanto essas
 condições não estiverem atendidas, o item 7 segue **parcial** quanto
 a boot de título real; a integração sintética completa está aprovada.
+
+
+## Objetivo 7 — backings guest reais e execução de homebrew (14/12/2026)
+
+Esta evidência **substitui o bloqueio de `ExportNotFound` acima**.
+
+- `ExThreadObjectType` (`0x001B`) agora tem um `X_OBJECT_TYPE`
+  guest big-endian de 0x1C bytes, com `pool_tag=0x65726854` e
+  região acessível pelas tabelas de processos. O registro não usa
+  endereços fixos inventados: o endereço é retornado pela alocação
+  da memória compartilhada do kernel. Os cinco ponteiros de callbacks
+  de alocação/fechamento/liberação ainda não possuem trampolines Rust,
+  permanecem nulos e **não devem ser tratados como Object Manager
+  completo**.
+- `ExLoadedCommandLine` (`0x01AE`) e `ExLoadedImageName`
+  (`0x01AF`) possuem buffers guest independentes, de 1024 e 256
+  bytes (tamanhos obtidos do Canary C++), com conteúdo real,
+  terminado em NUL e atualizado antes do processamento dos imports.
+  Testes verificam mapeamento compartilhado acessível pelo título,
+  conteúdo, independência dos endereços e proteção contra entradas
+  malformadas.
+- O diagnóstico `probe-title` agora percorre até **128 instruções PPC**
+  e resolve imports LEV=2 usando as informações de importação
+  efetivamente patchadas na memória guest. O interpretador também
+  passou a executar as instruções PowerPC DS-form
+  `ld/ldu/lwa/std/stdu`, exigidas pelo código do homebrew.
+  Testes cobrem big-endian, deslocamentos assinados, endereço atualizado
+  após escrita, variantes ilegais e endereços inválidos.
+- Evidência de execução do release público `homebrew_app_store.xex`
+  nos **dois hosts**:
+  [`#49234356671`](https://github.com/GaliardArt/xenia-rust/actions/runs/49234356671).
+  Ambos resolveram todos os imports (96 entradas, 0 exports
+  desconhecidos e 0 variáveis sem backing), criaram processo real guest,
+  executaram 128 instruções e alcançaram PC `0x82343CE0`,
+  `reason=instruction_limit`. O teste de CPU/ABI e a matriz sintética
+  seguem aprovados no
+  [`#49234356609`](https://github.com/GaliardArt/xenia-rust/actions/runs/49234356609)
+  e
+  [`#49234356611`](https://github.com/GaliardArt/xenia-rust/actions/runs/49234356611).
+- **Próximos bloqueios conhecidos:** a função `RtlInitializeCriticalSection`
+  (`xboxkrnl.exe`, ordinal `0x012E`) é invocada pelo título real,
+  mas aparece como `implemented=false`. Também é acionado
+  `KeTlsAlloc` (`0x0152`, `implemented=true`).
+  A execução de 128 instruções é apenas um probe limitado; **não
+  demonstra a inicialização completa da homebrew, menu ou game loop**.
+
+O item 7 permanece **parcial para boot de um título real**.
