@@ -5059,6 +5059,35 @@ impl KernelRuntime {
 
         let processes = self.processes.clone();
         let allocations = self.physical_allocations.clone();
+        let get_physical_address: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if !(0xA000_0000..0xB000_0000).contains(&address) {
+                return Ok(0);
+            }
+            let Ok(region) = processes.query_memory(context.process_id, GuestAddress(address))
+            else {
+                return Ok(0);
+            };
+            if !allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .contains_key(&(context.process_id, region.base.0))
+            {
+                return Ok(0);
+            }
+            // Xenia's PhysicalHeap maps 0xA0000000 + offset to physical
+            // address 'offset'. The actual GPU-visible alias remains future work.
+            Ok(address.wrapping_sub(0xA000_0000) as u64)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmGetPhysicalAddress".to_owned()),
+            get_physical_address,
+        )?;
+
+        let processes = self.processes.clone();
+        let allocations = self.physical_allocations.clone();
         let query_size: ContextualKernelCall = Arc::new(move |context, arguments| {
             let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             if !allocations
@@ -10222,6 +10251,14 @@ mod tests {
                 &[address as u64],
             ),
             Ok(0x2000_0404)
+        );
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                resolve("MmGetPhysicalAddress"),
+                &[address as u64 + 0x200],
+            ),
+            Ok((address - 0xA000_0000 + 0x200) as u64)
         );
         assert_eq!(
             runtime.exports.dispatch_syscall_with_context(
