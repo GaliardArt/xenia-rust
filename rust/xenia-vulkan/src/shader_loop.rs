@@ -162,7 +162,11 @@ mod tests {
     fn loop_constant_decodes_signed_step() {
         assert_eq!(
             decode_shader_loop_constant(3 | (4 << 8) | (0xFE << 16)),
-            ShaderLoopConstant { count: 3, start: 4, step: -2 }
+            ShaderLoopConstant {
+                count: 3,
+                start: 4,
+                step: -2
+            }
         );
     }
 
