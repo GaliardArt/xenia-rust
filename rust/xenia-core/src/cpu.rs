@@ -209,8 +209,8 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 }
 
 /// PowerPC MSR floating-point exception mode bits in Xenon's 64-bit MSR.
-pub const PPC_MSR_FE0: u64 = 1 << 11;
-pub const PPC_MSR_FE1: u64 = 1 << 8;
+pub const PPC_MSR_FE0: u64 = 1 << 52;
+pub const PPC_MSR_FE1: u64 = 1 << 55;
 /// MSR[FP], which enables execution of scalar floating-point instructions.
 pub const PPC_MSR_FP: u64 = 1 << 50;
 /// Effective address of the Xenon Program Exception vector.
@@ -386,7 +386,6 @@ pub enum PpcException {
         instruction_pc: u32,
         effective_address: u32,
         access: PpcMemoryAccess,
-        instruction: u32,
     },
     Program {
         instruction_pc: u32,
@@ -446,7 +445,6 @@ pub struct PpcInterpreter {
     machine_check_pending: bool,
     external_interrupt_pending: bool,
     decrementer_interrupt_pending: bool,
-    current_instruction: u32,
     trace_pending: bool,
     performance_monitor_pending: bool,
     last_step_was_branch: bool,
@@ -527,7 +525,6 @@ impl PpcInterpreter {
             instruction_pc,
             effective_address,
             access,
-            instruction: self.current_instruction,
         };
         self.pending_exception = Some(exception);
         exception
@@ -619,11 +616,9 @@ impl PpcInterpreter {
             PpcException::Alignment {
                 instruction_pc,
                 effective_address,
-                instruction,
                 ..
             } => {
                 self.state.dar = effective_address;
-                self.state.dsisr = Self::alignment_dsisr(instruction);
                 (instruction_pc as u64, false, false, PPC_ALIGNMENT_VECTOR)
             }
             PpcException::Program {
@@ -784,17 +779,6 @@ impl PpcInterpreter {
             || (to & 0x01 != 0 && signed_lhs < signed_rhs)
     }
 
-    fn alignment_dsisr(instruction: u32) -> u32 {
-        let opcode = instruction >> 26;
-        let addressing_syndrome = if opcode == 31 {
-            (((instruction >> 1) & 0x3) << 15)
-                | (((instruction >> 6) & 0x1) << 14)
-                | (((instruction >> 7) & 0xF) << 10)
-        } else {
-            (((instruction >> 26) & 0x1) << 14) | (((instruction >> 27) & 0xF) << 10)
-        };
-        addressing_syndrome | (((instruction >> 21) & 0x1F) << 5) | ((instruction >> 16) & 0x1F)
-    }
 
     fn check_fp_single_load_alignment(
         &mut self,
@@ -1832,7 +1816,6 @@ impl PpcInterpreter {
                 return Err(error);
             }
         };
-        self.current_instruction = instruction;
         let opcode = instruction >> 26;
         if Self::is_fpu_instruction(opcode, instruction) && self.state.msr & PPC_MSR_FP == 0 {
             let exception = PpcException::FloatingPointUnavailable { instruction_pc: pc };
