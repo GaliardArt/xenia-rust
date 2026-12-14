@@ -107,9 +107,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 None => false,
                 Some("--diagnostic-skip-xsdk-sbrk-log") => true,
                 _ => {
-                    return Err(
-                        io::Error::new(ErrorKind::InvalidInput, "unexpected extra arguments").into(),
-                    );
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "unexpected extra arguments",
+                    )
+                    .into());
                 }
             };
             if args.next().is_some() {
