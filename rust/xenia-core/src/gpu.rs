@@ -585,9 +585,8 @@ impl GuestGpuState {
                     opcode: 0x22 | 0x36,
                     predicated: false,
                 } => {
-                    // A successful parse is not a rendered draw. Preserve
-                    // the complete descriptor, but do not consume its PM4
-                    // packet until a real draw backend can accept it.
+                    // Decoding alone never retires a draw. Only a renderer
+                    // reporting completed work may advance past this packet.
                     match decode_gpu_draw_packet(((header >> 8) & 0x7F) as u8, &arguments) {
                         Ok(draw) => {
                             engine.progress.pending_draw = Some(draw);
@@ -631,9 +630,9 @@ impl GuestGpuState {
                                 read_index: index,
                                 header,
                             });
+                            break;
                         }
                     }
-                    break;
                 }
                 _ => {
                     engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
