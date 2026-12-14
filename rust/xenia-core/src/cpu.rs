@@ -791,12 +791,9 @@ impl PpcInterpreter {
                 | (((instruction >> 6) & 0x1) << 14)
                 | (((instruction >> 7) & 0xF) << 10)
         } else {
-            (((instruction >> 26) & 0x1) << 14)
-                | (((instruction >> 27) & 0xF) << 10)
+            (((instruction >> 26) & 0x1) << 14) | (((instruction >> 27) & 0xF) << 10)
         };
-        addressing_syndrome
-            | (((instruction >> 21) & 0x1F) << 5)
-            | ((instruction >> 16) & 0x1F)
+        addressing_syndrome | (((instruction >> 21) & 0x1F) << 5) | ((instruction >> 16) & 0x1F)
     }
 
     fn check_data_alignment(
@@ -6171,7 +6168,9 @@ mod tests {
 
         assert!(matches!(
             cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::ExternalInterrupt { .. }))
+            Err(PpcError::PendingException(
+                PpcException::ExternalInterrupt { .. }
+            ))
         ));
         cpu.enter_pending_exception().unwrap();
         cpu.state.msr |= PPC_MSR_EE;
