@@ -211,15 +211,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                     && interpreter.state.pc % 0x100 == 0
                 {
                     println!(
-                        "probe-title: architectural exception pc=0x{:08X}, srr0=0x{:08X}, srr1=0x{:016X}, dar=0x{:08X}, dsisr=0x{:08X}, gpr3=0x{:016X}, gpr4=0x{:016X}",
+                        "probe-title: architectural exception pc=0x{:08X}, srr0=0x{:08X}, srr1=0x{:016X}, dar=0x{:08X}, dsisr=0x{:08X}, sp=0x{:016X}, gpr3=0x{:016X}, gpr4=0x{:016X}",
                         interpreter.state.pc,
                         interpreter.state.srr0,
                         interpreter.state.srr1,
                         interpreter.state.dar,
                         interpreter.state.dsisr,
+                        interpreter.state.gpr[1],
                         interpreter.state.gpr[3],
                         interpreter.state.gpr[4],
                     );
+                    if let Some(offset) = interpreter
+                        .state
+                        .srr0
+                        .checked_sub(image.layout.load_base)
+                        .map(|offset| offset as usize)
+                    {
+                        if let Some(word) = image.image.get(offset..offset.saturating_add(4)) {
+                            if word.len() == 4 {
+                                println!(
+                                    "probe-title: faulting guest opcode=0x{:08X}",
+                                    u32::from_be_bytes(word.try_into().unwrap())
+                                );
+                            }
+                        }
+                    }
                     stop_reason = "architectural_exception";
                     break;
                 }
