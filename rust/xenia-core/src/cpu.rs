@@ -2553,9 +2553,7 @@ impl PpcInterpreter {
                             // mftb (XO=371) and mfspr TB/TBU (XO=339)
                             // access the same architectural time base.
                             (339 | 371, 268) => self.state.gpr[rt_rs] = self.time_base,
-                            (339 | 371, 269) => {
-                                self.state.gpr[rt_rs] = self.time_base >> 32
-                            }
+                            (339 | 371, 269) => self.state.gpr[rt_rs] = self.time_base >> 32,
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
                             (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
                             (339, 310) => {
@@ -12910,11 +12908,7 @@ mod tests {
     fn xenon_timebase_reads_tb_and_tbu_consistently() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 16);
         let mfspr = |rt: u32, spr: u32, xo: u32| {
-            (31 << 26)
-                | (rt << 21)
-                | ((spr & 0x1F) << 16)
-                | (((spr >> 5) & 0x1F) << 11)
-                | (xo << 1)
+            (31 << 26) | (rt << 21) | ((spr & 0x1F) << 16) | (((spr >> 5) & 0x1F) << 11) | (xo << 1)
         };
         // This is the actual XSDK mfspr r9,TBU at 0x823454F8.
         put_instruction(&mut memory, 0x1000, 0x7D2D_42A6);
