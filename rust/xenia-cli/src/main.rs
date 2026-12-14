@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -214,6 +214,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
+            let mut recent_steps = VecDeque::with_capacity(32);
             for _ in 1..1_000_000 {
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed % 100_000 == 0 {
@@ -254,9 +255,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                             }
                         }
                     }
+                    for (pc, sp, lr) in recent_steps.iter() {
+                        let opcode = pc
+                            .checked_sub(image.layout.load_base)
+                            .and_then(|offset| image.image.get(offset as usize..offset as usize + 4))
+                            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                            .unwrap_or(0);
+                        println!(
+                            "probe-title: preceding pc=0x{pc:08X}, opcode=0x{opcode:08X}, sp=0x{sp:016X}, lr=0x{lr:016X}"
+                        );
+                    }
                     stop_reason = "architectural_exception";
                     break;
                 }
+                if recent_steps.len() == 32 {
+                    recent_steps.pop_front();
+                }
+                recent_steps.push_back((
+                    interpreter.state.pc,
+                    interpreter.state.gpr[1],
+                    interpreter.state.lr,
+                ));
                 match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
