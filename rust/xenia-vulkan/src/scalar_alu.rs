@@ -182,8 +182,8 @@ pub fn evaluate_scalar_with_predicate(
     let (value, p0) = match alu.scalar_opcode {
         27 => (f32::from(x != 0.0), x == 0.0),
         28 => (f32::from(x == 0.0), x != 0.0),
-        29 => (f32::from(x <= 0.0), x > 0.0),
-        30 => (f32::from(x < 0.0), x >= 0.0),
+        29 => (f32::from(!(x > 0.0)), x > 0.0),
+        30 => (f32::from(!(x >= 0.0)), x >= 0.0),
         31 => {
             if x == 1.0 {
                 (0.0, true)
