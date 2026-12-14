@@ -492,9 +492,10 @@ fn decode_basic_compression(
         destination_offset = destination_end;
     }
 
-    if destination_offset != output_size {
-        return Err(XexLoadError::InvalidPageLayout);
-    }
+    // Canary allocates the complete page table and initializes it to zero,
+    // but does NOT require the basic-compression blocks to span every byte.
+    // The remaining bytes stay zero-filled; each block is still checked
+    // against output_size above to reject overflows and invalid ranges.
     if output.len() < security.image_size as usize {
         return Err(XexLoadError::ImageSmallerThanDeclared);
     }
@@ -648,6 +649,34 @@ mod tests {
         );
         bytes[header_size..header_size + payload.len()].copy_from_slice(&payload);
         bytes
+    }
+
+    #[test]
+    fn basic_compression_preserves_zero_filled_page_tail_like_canary() {
+        let mut xex = basic_fixture();
+        let format_offset = 0x40 + 0x184 + 0x18;
+        let zero_size_offset = format_offset + 12;
+        let old_zero_size = u32::from_be_bytes(
+            xex[zero_size_offset..zero_size_offset + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(old_zero_size > 0x100);
+        put_u32_be(&mut xex, zero_size_offset, old_zero_size - 0x100);
+        let loaded = load_xex2_image(&xex).unwrap();
+        assert_eq!(loaded.image.len(), 0x2000);
+        assert!(loaded.image[0x1F00..0x2000].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn basic_compression_rejects_block_overflow_past_page_table() {
+        let mut xex = basic_fixture();
+        let format_offset = 0x40 + 0x184 + 0x18;
+        put_u32_be(&mut xex, format_offset + 12, 0xFFFF_FFFF);
+        assert_eq!(
+            load_xex2_image(&xex),
+            Err(XexLoadError::InvalidPageLayout)
+        );
     }
 
     #[test]
