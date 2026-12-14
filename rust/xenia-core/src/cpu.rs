@@ -448,6 +448,7 @@ pub struct PpcInterpreter {
     trace_pending: bool,
     performance_monitor_pending: bool,
     last_step_was_branch: bool,
+    last_step_was_rfid: bool,
 }
 
 impl PpcInterpreter {
@@ -1732,8 +1733,9 @@ impl PpcInterpreter {
             return Err(PpcError::PendingException(exception));
         }
         self.last_step_was_branch = false;
+        self.last_step_was_rfid = false;
         self.step_inner(memory)?;
-        if (self.state.msr & PPC_MSR_SE != 0)
+        if (self.state.msr & PPC_MSR_SE != 0 && !self.last_step_was_rfid)
             || (self.state.msr & PPC_MSR_BE != 0 && self.last_step_was_branch)
         {
             self.trace_pending = true;
@@ -1934,6 +1936,7 @@ impl PpcInterpreter {
             }
             // bc BO,BI,BD,AA,LK — CR and CTR condition handling.
             16 => {
+                self.last_step_was_branch = true;
                 let bo = ((instruction >> 21) & 0x1F) as u8;
                 let bi = ((instruction >> 16) & 0x1F) as usize;
                 let displacement = ((((instruction >> 2) & 0x3FFF) << 2) as u16 as i16) as i32;
@@ -1959,6 +1962,7 @@ impl PpcInterpreter {
                 let bi = ((instruction >> 16) & 0x1F) as usize;
                 let extended_opcode = (instruction >> 1) & 0x3FF;
                 if extended_opcode == 18 {
+                    self.last_step_was_rfid = true;
                     // rfid restores the architecturally defined MSR fields
                     // from SRR1. Exception syndrome bits 43:47 are not MSR
                     // state and must not leak back into the running context.
@@ -2026,6 +2030,7 @@ impl PpcInterpreter {
                     self.state.pc = next_pc;
                     return Ok(());
                 }
+                self.last_step_was_branch = true;
                 let target = match extended_opcode {
                     16 => self.state.lr as u32 & !3,
                     528 => {
@@ -5701,6 +5706,7 @@ impl PpcInterpreter {
             }
             // b LI,AA,LK
             18 => {
+                self.last_step_was_branch = true;
                 let displacement = (((instruction >> 2) & 0x00FF_FFFF) << 2) as i32;
                 let displacement = (displacement << 6 >> 6) as i64;
                 let absolute = instruction & 0x2 != 0;
