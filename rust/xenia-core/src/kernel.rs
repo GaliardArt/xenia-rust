@@ -12070,9 +12070,10 @@ mod tests {
         assert_eq!(&bytes[0x18..0x1C], &0x9000_u32.to_be_bytes());
         assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000), 0);
         assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000), 0);
-        let bytes = kernel.processes.read_guest_bytes(
-            process, GuestAddress(0xA000), 0x1C,
-        ).unwrap();
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 0x1C)
+            .unwrap();
         assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
         assert_eq!(&bytes[0x18..0x1C], &[0; 4]);
         assert_eq!(
