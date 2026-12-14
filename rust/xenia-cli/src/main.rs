@@ -212,9 +212,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     stop_reason = "architectural_exception";
                     break;
                 }
-                match runtime
-                    .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
-                {
+                match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
+                    if level == 2 {
+                        if let Some(import) = boot.imports.iter().find(|import| {
+                            import.record_address == pc && import.variable_address.is_none()
+                        }) {
+                            println!(
+                                "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
+                                import.library_name, import.ordinal, import.implemented
+                            );
+                            return Ok(import.syscall_id);
+                        }
+                    }
+                    println!("probe-title: unresolved syscall at pc=0x{pc:08X}, level={level}");
+                    Err(STATUS_NOT_SUPPORTED)
+                }) {
                     Ok(Some((thread_id, executed)))
                         if thread_id == boot.main_thread_id && executed == 1 =>
                     {
