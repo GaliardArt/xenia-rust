@@ -741,6 +741,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                     progress.pixel_shader_dwords,
                     progress.stalled,
                 );
+                if let Some(draw) = progress.pending_draw {
+                    println!(
+                        "probe-title: gpu pending draw type={} index_count={} index_size_bytes={} source={:?} major_mode_explicit={} viz_token={:?}",
+                        draw.primitive_type,
+                        draw.index_count,
+                        draw.index_size_bytes,
+                        draw.index_source,
+                        draw.major_mode_explicit,
+                        draw.viz_query_condition,
+                    );
+                }
                 if let Some(write_index) = write_pointer {
                     let dwords = ring.size_bytes / 4;
                     if dwords != 0 && write_index < dwords {
