@@ -10793,7 +10793,7 @@ mod tests {
         let mut words = vec![0xC011_4800];
         words.extend([0_u32; 18]);
         words.extend([0x0000_0800, 0x1234_5678, 0x8000_0000]);
-        words.extend([0xC000_3B00, 0]);
+        words.extend([0xC000_3B00, 0, 0xC000_2B00, 0]);
         for (i, value) in words.iter().copied().enumerate() {
             runtime
                 .processes
@@ -10813,20 +10813,21 @@ mod tests {
             )
             .unwrap();
         let progress = gpu.command_progress();
-        assert_eq!(progress.read_index, 22);
-        assert_eq!(progress.packets_executed, 3);
+        assert_eq!(progress.read_index, 24);
+        assert_eq!(progress.packets_executed, 4);
+        assert_eq!(progress.last_invalidation_mask, Some(0));
         assert_eq!(
             progress.stalled,
             Some(crate::gpu::GpuCommandBlocker::UnsupportedPacket {
-                read_index: 22,
-                header: 0xC000_3B00,
+                read_index: 24,
+                header: 0xC000_2B00,
             })
         );
         assert_eq!(
             runtime
                 .processes
                 .read_memory(process_id, GuestAddress(0xA001_0000)),
-            Ok(22)
+            Ok(24)
         );
         assert_eq!(
             runtime
