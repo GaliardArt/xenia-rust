@@ -93,9 +93,11 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
         37 => 2,
         57 => 3,
         38 => 4,
-        other => return Err(GuestVertexFetchError::UnsupportedFetch(
-            VertexFetchError::UnsupportedFormat(other),
-        )),
+        other => {
+            return Err(GuestVertexFetchError::UnsupportedFetch(
+                VertexFetchError::UnsupportedFormat(other),
+            ));
+        }
     };
     let effective_dwords = u64::from(vertex_index)
         .checked_mul(u64::from(header.stride_dwords))
@@ -115,8 +117,8 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
     let address = u64::from(constant.base_address)
         .checked_add(offset_bytes)
         .ok_or(GuestVertexFetchError::AddressOverflow)?;
-    let byte_count = usize::try_from(count * 4)
-        .map_err(|_| GuestVertexFetchError::AddressOverflow)?;
+    let byte_count =
+        usize::try_from(count * 4).map_err(|_| GuestVertexFetchError::AddressOverflow)?;
     if address
         .checked_add(u64::try_from(byte_count).map_err(|_| GuestVertexFetchError::AddressOverflow)?)
         .is_none_or(|end_address| end_address > u64::from(u32::MAX) + 1)
@@ -131,15 +133,8 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
     let mut local_header = *header;
     local_header.offset_dwords = 0;
     local_header.stride_dwords = 0;
-    fetch_float_vertex_into_registers(
-        registers,
-        &local_header,
-        instruction,
-        0,
-        &bytes,
-        order,
-    )
-    .map_err(GuestVertexFetchError::UnsupportedFetch)
+    fetch_float_vertex_into_registers(registers, &local_header, instruction, 0, &bytes, order)
+        .map_err(GuestVertexFetchError::UnsupportedFetch)
 }
 
 #[cfg(test)]
@@ -187,12 +182,18 @@ mod tests {
     fn fetches_exact_guest_bytes_from_second_vertex() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
         for (index, value) in [1.0_f32, 2.0, 3.0, 4.0].iter().enumerate() {
-            memory.write_u32_be(GuestAddress(0x1010 + (index as u32) * 4), value.to_bits()).unwrap();
+            memory
+                .write_u32_be(GuestAddress(0x1010 + (index as u32) * 4), value.to_bits())
+                .unwrap();
         }
         let mut registers = ShaderRegisterFile::default();
         fetch_float_vertex_from_guest(
-            &memory, &mut registers, constant(0x1000, 8, 2),
-            &header(), [0, 38 << 16, 0], 1,
+            &memory,
+            &mut registers,
+            constant(0x1000, 8, 2),
+            &header(),
+            [0, 38 << 16, 0],
+            1,
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
@@ -206,16 +207,24 @@ mod tests {
         let original = registers.clone();
         assert_eq!(
             fetch_float_vertex_from_guest(
-                &memory, &mut registers, constant(0x1000, 4, 2),
-                &header(), [0, 38 << 16, 0], 1,
+                &memory,
+                &mut registers,
+                constant(0x1000, 4, 2),
+                &header(),
+                [0, 38 << 16, 0],
+                1,
             ),
             Err(GuestVertexFetchError::ResourceOutOfBounds)
         );
         assert_eq!(registers, original);
         assert!(matches!(
             fetch_float_vertex_from_guest(
-                &memory, &mut registers, constant(0x1000, 8, 2),
-                &header(), [0, 38 << 16, 0], 1,
+                &memory,
+                &mut registers,
+                constant(0x1000, 8, 2),
+                &header(),
+                [0, 38 << 16, 0],
+                1,
             ),
             Err(GuestVertexFetchError::GuestMemory(_))
         ));
@@ -228,15 +237,23 @@ mod tests {
         let mut registers = ShaderRegisterFile::default();
         assert_eq!(
             fetch_float_vertex_from_guest(
-                &memory, &mut registers, constant(0x1000, 8, 1),
-                &header(), [0, 38 << 16, 0], 0,
+                &memory,
+                &mut registers,
+                constant(0x1000, 8, 1),
+                &header(),
+                [0, 38 << 16, 0],
+                0,
             ),
             Err(GuestVertexFetchError::UnsupportedEndian(1))
         );
         assert_eq!(
             fetch_float_vertex_from_guest(
-                &memory, &mut registers, constant(0x1000, 8, 2),
-                &header(), [0, 6 << 16, 0], 0,
+                &memory,
+                &mut registers,
+                constant(0x1000, 8, 2),
+                &header(),
+                [0, 6 << 16, 0],
+                0,
             ),
             Err(GuestVertexFetchError::UnsupportedFetch(
                 VertexFetchError::UnsupportedFormat(6)
