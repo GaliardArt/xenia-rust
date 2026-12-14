@@ -11,7 +11,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use ash::{vk, Device, Entry, Instance};
+use ash::{Device, Entry, Instance, vk};
 use std::fmt;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 
@@ -114,7 +114,9 @@ impl VulkanBackend {
         for physical_device in devices {
             // SAFETY: The physical device was returned by this live instance.
             let properties = unsafe {
-                backend.instance.get_physical_device_properties(physical_device)
+                backend
+                    .instance
+                    .get_physical_device_properties(physical_device)
             };
             // SAFETY: Queue properties are queried from the same live instance.
             let families = unsafe {
@@ -234,10 +236,14 @@ mod tests {
 
     #[test]
     fn hardware_device_selection_prefers_dedicated_graphics() {
-        assert!(device_rank(vk::PhysicalDeviceType::DISCRETE_GPU)
-            < device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU));
-        assert!(device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU)
-            < device_rank(vk::PhysicalDeviceType::CPU));
+        assert!(
+            device_rank(vk::PhysicalDeviceType::DISCRETE_GPU)
+                < device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU)
+        );
+        assert!(
+            device_rank(vk::PhysicalDeviceType::INTEGRATED_GPU)
+                < device_rank(vk::PhysicalDeviceType::CPU)
+        );
     }
 
     #[test]
