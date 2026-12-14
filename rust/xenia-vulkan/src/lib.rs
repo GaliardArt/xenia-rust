@@ -482,7 +482,6 @@ impl VulkanBackend {
         recording
     }
 
-
     /// Reads the real offscreen Vulkan image into tightly packed RGBA8 bytes.
     ///
     /// The caller must have initialized the image (for example by executing
@@ -650,17 +649,12 @@ impl VulkanBackend {
                 .map_err(VulkanInitError::QueueWait)?;
             // SAFETY: the transfer has completed; memory is HOST_VISIBLE
             // and HOST_COHERENT. The mapped pointer is valid for bytes.
-            let pointer = unsafe {
-                device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
-            }
-            .map_err(VulkanInitError::ReadbackMemoryMapping)?;
+            let pointer =
+                unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) }
+                    .map_err(VulkanInitError::ReadbackMemoryMapping)?;
             let mut rgba = vec![0_u8; length];
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pointer.cast::<u8>(),
-                    rgba.as_mut_ptr(),
-                    length,
-                );
+                std::ptr::copy_nonoverlapping(pointer.cast::<u8>(), rgba.as_mut_ptr(), length);
                 device.unmap_memory(memory);
             }
             Ok(rgba)
