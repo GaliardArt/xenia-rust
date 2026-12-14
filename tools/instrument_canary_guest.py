@@ -62,9 +62,36 @@ def instrument(root: Path) -> None:
         )
     null_path.write_text(null_source, encoding="utf-8")
 
+    # The existing CPU PPC test executable runs guest instructions without the
+    # window, Vulkan, audio or Xbox kernel. Its Function::Call path does NOT
+    # pass through Processor::Execute, so capture this boundary explicitly.
+    test_path = root / "src/xenia/cpu/ppc/testing/ppc_testing_main.cc"
+    test_source = test_path.read_text(encoding="utf-8")
+    call_site = '    fn->Call(thread_state_.get(), uint32_t(ctx->lr));'
+    if test_source.count(call_site) != 1 or "XENIA_GUEST_RETURN" in test_source:
+        raise ValueError("Canary CPU test call site changed or already instrumented")
+    marker = """
+    if (std::getenv("XENIA_DIFFERENTIAL_TRACE") != nullptr) {
+      std::fprintf(stdout,
+                   "XENIA_GUEST_RETURN entry_pc=%08X gpr3=%016llX thread=%u\\n",
+                   test_case.address,
+                   static_cast<unsigned long long>(ctx->r[3]),
+                   static_cast<unsigned>(ctx->thread_id));
+      std::fflush(stdout);
+    }
+"""
+    test_source = test_source.replace(call_site, call_site + "\n" + marker, 1)
+    for header in ("<cstdio>", "<cstdlib>"):
+        if "#include " + header not in test_source:
+            test_source = test_source.replace(
+                "#include <atomic>", "#include " + header + "\n#include <atomic>", 1
+            )
+    test_path.write_text(test_source, encoding="utf-8")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkout", type=Path, required=True)
     args = parser.parse_args()
     instrument(args.checkout)
-    print("Instrumented disposable Canary guest-return checkpoint and null GPU diagnostic override")
+    print("Instrumented disposable Canary guest-return checkpoints (application and CPU harness)")
