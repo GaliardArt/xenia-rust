@@ -5605,7 +5605,49 @@ impl KernelRuntime {
             }
             let free_type = arguments[2] as u32;
             if free_type == MEM_DECOMMIT {
-                return Err(STATUS_NOT_SUPPORTED);
+                let requested_size = processes
+                    .read_memory(context.process_id, size_pointer)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let adjusted_base = base & !0xFFF;
+                let region = processes
+                    .query_memory(context.process_id, GuestAddress(adjusted_base))
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+                let size = if requested_size == 0 {
+                    (u64::from(region.base.0) + region.size as u64)
+                        .checked_sub(u64::from(adjusted_base))
+                        .ok_or(STATUS_INVALID_PARAMETER)?
+                } else {
+                    u64::from(requested_size) + u64::from(base - adjusted_base)
+                };
+                let adjusted_size = size
+                    .checked_add(0xFFF)
+                    .map(|value| value & !0xFFF)
+                    .filter(|size| *size > 0 && *size <= u32::MAX as u64)
+                    .ok_or(STATUS_INVALID_PARAMETER)?;
+                // Verify that both guest output pointers are writable before
+                // decommitting, so a failed writeback cannot silently free RAM.
+                processes
+                    .write_memory(context.process_id, base_pointer, base)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .write_memory(context.process_id, size_pointer, requested_size)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .with_address_space_mut(context.process_id, |space| {
+                        space.decommit_reserved(
+                            GuestAddress(adjusted_base),
+                            adjusted_size as usize,
+                        )
+                    })
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
+                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+                processes
+                    .write_memory(context.process_id, base_pointer, adjusted_base)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                processes
+                    .write_memory(context.process_id, size_pointer, adjusted_size as u32)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                return Ok(STATUS_SUCCESS as u32 as u64);
             }
             if free_type != MEM_RELEASE {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -10206,6 +10248,93 @@ impl XenonExecutionLoop {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn nt_free_virtual_memory_decommits_partial_range_without_losing_neighbors() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(7, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x10000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .processes
+            .reserve_memory(process_id, Some(GuestAddress(0x20000)), 0x4000, 0x1000)
+            .unwrap();
+        runtime
+            .processes
+            .commit_reserved_memory(
+                process_id,
+                GuestAddress(0x20000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x20000), 0xDEAD_BEEF)
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x23000), 0xAABB_CCDD)
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x10000), 0x21000)
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x10004), 0x2000)
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtFreeVirtualMemory".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0,
+                },
+                export.syscall_id,
+                &[0x10000, 0x10004, 0x4000, 0],
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x20000)),
+            Ok(0xDEAD_BEEF)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x23000)),
+            Ok(0xAABB_CCDD)
+        );
+        assert!(runtime
+            .processes
+            .read_memory(process_id, GuestAddress(0x21000))
+            .is_err());
+        runtime
+            .processes
+            .commit_reserved_memory(
+                process_id,
+                GuestAddress(0x21000),
+                0x2000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0x21000)),
+            Ok(0)
+        );
+    }
 
     #[test]
     fn physical_memory_allocates_64k_guest_region_and_can_release() {
