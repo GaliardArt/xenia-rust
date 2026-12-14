@@ -94,6 +94,7 @@ jobs:
           test -n "$executable" && test -f "$executable"
           echo "CANARY_EXE=$executable" >> "$GITHUB_ENV"
           reference_sha="$(git -C canary-reference rev-parse HEAD)"
+          reference_src_tree="$(git -C canary-reference rev-parse HEAD:src)"
           probe=(python)
           if [ "${{ runner.os }}" = "Linux" ]; then
             probe=(xvfb-run -a python)
@@ -103,6 +104,8 @@ jobs:
             --artifact-run-id 49163816972 \
             --artifact-head-sha 44fb1acabccd37d06c1cb865a4288b55966ea71a \
             --target-source-revision "$reference_sha" \
+            --artifact-code-tree 356f4012d89536fea9b1bcb1416dceff52b7ef4e \
+            --reference-code-tree "$reference_src_tree" \
             --report canary_binary_probe.json
 
       - name: Attempt the same synthetic XEX in Canary
