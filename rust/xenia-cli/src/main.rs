@@ -189,6 +189,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 boot.imports.len(),
                 image.layout.entry_point
             );
+            println!(
+                "probe-title: XEX requested stack=0x{:X}",
+                image
+                    .header
+                    .optional_header_value(0x0002_0200)
+                    .unwrap_or(0x1_0000)
+            );
             let mut interpreter = PpcInterpreter::default();
             let quantum = runtime
                 .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
@@ -206,7 +213,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut quanta_completed = 1_usize;
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
-            for _ in 1..250_000 {
+            let mut lowest_stack_pointer = interpreter.state.gpr[1];
+            for _ in 1..1_000_000 {
+                lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
+                if quanta_completed % 100_000 == 0 {
+                    println!(
+                        "probe-title: progress instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}",
+                        quanta_completed,
+                        interpreter.state.pc,
+                        interpreter.state.gpr[1],
+                        lowest_stack_pointer,
+                    );
+                }
                 if (0x100..=0x1600).contains(&interpreter.state.pc)
                     && interpreter.state.pc % 0x100 == 0
                 {
@@ -282,8 +300,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!(
-                "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, reason={}",
-                quanta_completed, interpreter.state.pc, stop_reason
+                "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
+                quanta_completed, interpreter.state.pc, interpreter.state.gpr[1], lowest_stack_pointer, stop_reason
             );
             println!("probe-title: diagnostic only; title boot was not demonstrated");
             Ok(())
