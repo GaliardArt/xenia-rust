@@ -4,7 +4,8 @@ use std::time::Duration;
 use xenia_core::{
     GUEST_APC_SIZE, GUEST_DPC_SIZE, GUEST_KMUTANT_SIZE, GUEST_KPCR_SIZE, GUEST_KPRCB_SIZE,
     GUEST_KSEMAPHORE_SIZE, GUEST_KTHREAD_SIZE, GUEST_KTIMER_SIZE, GUEST_KWAIT_BLOCK_SIZE,
-    GuestScheduler, GuestThread, KernelDpc, ObjectTable, WaitResult,
+    GuestScheduler, GuestThread, KernelDpc, KernelImportSymbol, KernelRuntime, ObjectTable,
+    PpcState, WaitResult,
 };
 
 fn observation(name: &str, value: impl std::fmt::Display) {
@@ -78,6 +79,43 @@ fn main() {
         "timer.disarmed",
         (!objects.timer_armed(timer).unwrap()) as u8,
     );
+
+    let kernel = KernelRuntime::with_tick_frequency(1_000_000_000).unwrap();
+    let process = kernel
+        .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+        .unwrap();
+    let thread_id = 0xA11;
+    kernel
+        .create_thread(
+            process,
+            GuestThread::new(thread_id, 0x70000, 0x1000, 0x1000, 0, 8, 1).unwrap(),
+        )
+        .unwrap();
+    let lookup = |name: &str| {
+        kernel
+            .modules
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+            .unwrap()
+            .syscall_id
+    };
+    let mut ppc = PpcState::default();
+    kernel.dispatch_ppc_syscall_for_thread(
+        &mut ppc,
+        thread_id,
+        lookup("KeQueryPerformanceFrequency"),
+    );
+    observation("syscalls.performance_frequency", ppc.gpr[3]);
+    ppc.gpr[3] = 2;
+    kernel.dispatch_ppc_syscall_for_thread(&mut ppc, thread_id, lookup("KfRaiseIrql"));
+    observation("syscalls.raise.previous", ppc.gpr[3]);
+    observation("syscalls.raise.current", kernel.current_irql(thread_id));
+    ppc.gpr[3] = 1;
+    kernel.dispatch_ppc_syscall_for_thread(&mut ppc, thread_id, lookup("KfRaiseIrql"));
+    observation("syscalls.inverted_raise.previous", ppc.gpr[3]);
+    observation("syscalls.inverted_raise.current", kernel.current_irql(thread_id));
+    ppc.gpr[3] = 0;
+    kernel.dispatch_ppc_syscall_for_thread(&mut ppc, thread_id, lookup("KfLowerIrql"));
+    observation("syscalls.lower.current", kernel.current_irql(thread_id));
 
     let dpc = |address, importance| KernelDpc {
         dpc_address: address,
