@@ -280,6 +280,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     interpreter.state.lr,
                 ));
                 let mut completed_syscall = None;
+                let call_registers = interpreter.state.gpr;
                 match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
@@ -291,6 +292,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 println!(
                                     "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
                                     import.library_name, import.ordinal, import.implemented
+                                );
+                                println!(
+                                    "probe-title: first call guest r3-r10={:X?}",
+                                    &call_registers[3..11]
                                 );
                             }
                             completed_syscall =
