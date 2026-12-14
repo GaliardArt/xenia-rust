@@ -17,6 +17,7 @@ def main():
     p.add_argument("--fixture", type=Path, required=True)
     p.add_argument("--report", type=Path, required=True)
     p.add_argument("--timeout", type=int, default=12)
+    p.add_argument("--mode", choices=("app", "cpu-test"), default="app")
     args = p.parse_args()
     fixture = args.fixture.resolve()
     executable = args.executable.resolve()
@@ -24,16 +25,26 @@ def main():
     env = os.environ.copy()
     env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     log_path = args.report.resolve().with_suffix(".canary.log")
-    cmd = [
-        str(executable),
-        "--target=" + str(fixture),
-        "--gpu=null",
-        "--discord=false",
-        "--apu=nop",
-        "--hid=nop",
-        "--log_level=2",
-        "--log_file=" + str(log_path),
-    ]
+    if log_path.exists():
+        log_path.unlink()  # No stale evidence from a previous test.
+    if args.mode == "cpu-test":
+        cmd = [
+            str(executable),
+            "--test_name=instr_synthetic_canary",
+            "--log_level=2",
+            "--log_file=" + str(log_path),
+        ]
+    else:
+        cmd = [
+            str(executable),
+            "--target=" + str(fixture),
+            "--gpu=null",
+            "--discord=false",
+            "--apu=nop",
+            "--hid=nop",
+            "--log_level=2",
+            "--log_file=" + str(log_path),
+        ]
     out = {
         "kind": "canary_synthetic_guest_fixture_probe",
         "fixture_id": "synthetic-ppc-li42-nop-return-v1",
@@ -41,7 +52,9 @@ def main():
         "actual_canary_executable_invoked": True,
         "canary_guest_state_trace_captured": False,
         "fixture_was_accepted": None,
-        "command_options": ["--target", "--gpu=null", "--discord=false", "--apu=nop", "--hid=nop"],
+        "probe_mode": args.mode,
+        "direct_xex_loader_exercised": args.mode == "app",
+        "command_options": [a.split("=")[0] for a in cmd[1:]],
     }
     try:
         result = subprocess.run(
@@ -63,6 +76,13 @@ def main():
     except OSError as exc:
         out["status"] = "launch_error"
         out["error"] = str(exc)
+    if args.mode == "cpu-test":
+        # The genuine PPC test prints its checkpoint to stdout. Preserve the
+        # raw subprocess bytes as evidence; do not synthesize an event.
+        # The harness may also write ordinary diagnostics into the log file.
+        with log_path.open("a", encoding="utf-8") as raw:
+            raw.write("\n" + out.get("stdout_tail", "") +
+                      "\n" + out.get("stderr_tail", ""))
     if log_path.is_file():
         # Prevent an infinite guest loop from exhausting CI artifact space.
         with log_path.open("rb") as fp:
