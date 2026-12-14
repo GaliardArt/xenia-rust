@@ -236,6 +236,7 @@ mod tests {
         let mut shader = pack(first, second).to_vec();
         shader.extend_from_slice(&[0, 0, 0]);
         shader.extend_from_slice(&[0, 0, 0]);
+        shader.extend_from_slice(&[0, 0, 0]);
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
         let mut bools = [0; 8];
         assert_eq!(
@@ -249,7 +250,13 @@ mod tests {
         );
 
         let early_end = (4_u64 << 44) | 2 | (1 << 12) | (37_u64 << 34) | (1_u64 << 42);
-        let shader = [pack(early_end, second).as_slice(), &[0, 0, 0], &[0, 0, 0]].concat();
+        let shader = [
+            pack(early_end, second).as_slice(),
+            &[0, 0, 0],
+            &[0, 0, 0],
+            &[0, 0, 0],
+        ]
+        .concat();
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &shader).unwrap();
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &bools).unwrap(),
@@ -292,7 +299,7 @@ mod tests {
         let end = (2_u64 << 44) | 4 | (1 << 12);
         let mut code = pack(jump, ret).to_vec();
         code.extend_from_slice(&pack(call, end));
-        code.extend_from_slice(&[0; 3]);
+        code.extend_from_slice(&[0; 9]);
         let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]).unwrap(),
