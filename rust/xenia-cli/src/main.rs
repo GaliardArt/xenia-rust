@@ -123,6 +123,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            // Populate the backed xboxkrnl title globals before import patching.
+            runtime
+                .set_loaded_title_identity(&path)
+                .map_err(|error| io::Error::other(format!("title identity: {error:?}")))?;
             let mut missing_exports = BTreeSet::new();
             let mut missing_variable_backings = BTreeSet::new();
             if let Some(imports) = &image.imports {
