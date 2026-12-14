@@ -653,10 +653,11 @@ impl PpcInterpreter {
     /// by the interpreter; an FE-enable transition instead saves its next PC.
     pub fn enter_pending_exception(&mut self) -> Option<PpcException> {
         const SRR1_MSR_MASK: u64 = 0xFFFF_FFFF_87C0_FFFF;
-        const PROGRAM_ENTRY_MSR_BITS: u64 = PPC_MSR_SF | PPC_MSR_HV;
-
         let exception = self.pending_exception.take()?;
         let machine_check_exception = matches!(exception, PpcException::MachineCheck { .. });
+        let hypervisor_exception =
+            matches!(exception, PpcException::HypervisorDecrementer { .. });
+        let saved_msr = self.state.msr;
         let saved_me = if machine_check_exception {
             0
         } else {
@@ -775,7 +776,6 @@ impl PpcInterpreter {
             }
         };
 
-        self.state.srr0 = saved_pc;
         let exception_status = if subsequent_instruction {
             PPC_SRR1_IMPRECISE
         } else {
@@ -786,11 +786,23 @@ impl PpcInterpreter {
         } else {
             0
         };
-        self.state.srr1 = (self.state.msr & SRR1_MSR_MASK)
+        let saved_status = (saved_msr & SRR1_MSR_MASK)
             | fp_enabled_status
             | exception_status
             | program_syndrome;
-        self.state.msr = PROGRAM_ENTRY_MSR_BITS | saved_me;
+        if hypervisor_exception {
+            self.state.hsrr0 = saved_pc;
+            self.state.hsrr1 = saved_status;
+        } else {
+            self.state.srr0 = saved_pc;
+            self.state.srr1 = saved_status;
+        }
+        let hypervisor_entry = if hypervisor_exception {
+            PPC_MSR_HV
+        } else {
+            0
+        };
+        self.state.msr = PPC_MSR_SF | hypervisor_entry | saved_me;
         self.state.pc = vector;
 
         Some(exception)
