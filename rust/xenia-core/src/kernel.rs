@@ -4390,7 +4390,6 @@ impl KernelRuntime {
                 .contains_key(&context.thread_id);
             if already_pending || callback_active || queued_rundown {
                 if !already_pending {
-                    let thread_address = Some(binding.address.0);
                     for apc in &queued_apcs {
                         let bytes = processes
                             .read_guest_bytes(
@@ -4403,7 +4402,7 @@ impl KernelRuntime {
                             GuestApc::decode(&bytes).map_err(|_| STATUS_INVALID_PARAMETER)?;
                         if guest_apc.object_type != GuestObjectType::Apc as u16
                             || guest_apc.enqueued == 0
-                            || guest_apc.thread != thread_address.expect("binding is present")
+                            || guest_apc.thread != binding.address.0
                         {
                             return Err(STATUS_INVALID_PARAMETER);
                         }
