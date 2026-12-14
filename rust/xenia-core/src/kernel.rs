@@ -7109,6 +7109,14 @@ impl KernelRuntime {
     }
 
     pub fn create_thread(&self, process_id: u32, thread: GuestThread) -> Result<(), KernelError> {
+        if self
+            .pending_process_terminations
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .contains_key(&process_id)
+        {
+            return Err(KernelError::InvalidParameter);
+        }
         let thread_id = thread.id;
         self.processes.attach_thread(process_id, thread_id)?;
         if let Err(error) = self.scheduler.register_thread(thread) {
