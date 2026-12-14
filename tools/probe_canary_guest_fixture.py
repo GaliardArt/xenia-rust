@@ -23,12 +23,15 @@ def main():
     payload = fixture.read_bytes()
     env = os.environ.copy()
     env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+    log_path = args.report.resolve().with_suffix(".canary.log")
     cmd = [
         str(executable),
         "--target=" + str(fixture),
         "--gpu=null",
         "--apu=null",
         "--hid=nop",
+        "--log_level=3",
+        "--log_file=" + str(log_path),
     ]
     out = {
         "kind": "canary_synthetic_guest_fixture_probe",
@@ -55,8 +58,19 @@ def main():
     except OSError as exc:
         out["status"] = "launch_error"
         out["error"] = str(exc)
+    if log_path.is_file():
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        out["log_path"] = log_path.name
+        out["log_size"] = len(log)
+        out["log_excerpt"] = log[-20000:]
+        out["log_markers"] = [
+            line[-500:] for line in log.splitlines()
+            if any(word in line.lower() for word in
+                   ("xex", "launch", "load", "failed", "error", "thread", "module"))
+        ][-60:]
     args.report.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     print("Canary synthetic fixture probe: " + out["status"])
+    print("Canary guest log markers: " + json.dumps(out.get("log_markers", []))[-4500:])
     # This is an evidence-gathering job. A timeout does not prove acceptance,
     # and a zero exit does not prove executed guest PPC instructions.
     return 0
