@@ -137,6 +137,89 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
         .map_err(GuestVertexFetchError::UnsupportedFetch)
 }
 
+/// First Xenos fetch-constant dword register, per Canary register_table.inc.
+/// Three vertex constants share each six-dword fetch group.
+pub const SHADER_CONSTANT_FETCH_BASE: usize = 0x4800;
+pub const SHADER_VERTEX_FETCH_CONSTANT_COUNT: usize = 96;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisteredVertexFetchError<E> {
+    RegisterBankTooSmall,
+    InvalidFetchIndex(u8),
+    InvalidVertexIndex,
+    Fetch(GuestVertexFetchError<E>),
+}
+
+/// Read the pair of PM4-programmed fetch-constant registers verbatim.
+pub fn read_vertex_fetch_constant_from_registers(
+    gpu_registers: &[u32],
+    fetch_index: u8,
+) -> Result<GuestVertexFetchConstant, RegisteredVertexFetchError<()>> {
+    if usize::from(fetch_index) >= SHADER_VERTEX_FETCH_CONSTANT_COUNT {
+        return Err(RegisteredVertexFetchError::InvalidFetchIndex(fetch_index));
+    }
+    let register = SHADER_CONSTANT_FETCH_BASE + usize::from(fetch_index) * 2;
+    let words = gpu_registers
+        .get(register..register + 2)
+        .ok_or(RegisteredVertexFetchError::RegisterBankTooSmall)?;
+    decode_guest_vertex_fetch_constant([words[0], words[1]])
+        .map_err(RegisteredVertexFetchError::Fetch)
+}
+
+/// Resolve source register's floating-point vertex index and rounding
+/// exactly once, then read the vertex through the guest-memory interface.
+/// No guest draw is submitted or retired by this diagnostic reference path.
+pub fn fetch_float_vertex_from_gpu_registers<M: GuestMemoryAccess>(
+    memory: &M,
+    registers: &mut ShaderRegisterFile,
+    gpu_registers: &[u32],
+    header: &VertexFetchHeader,
+    instruction: [u32; 3],
+) -> Result<(), RegisteredVertexFetchError<M::Error>> {
+    let index = usize::from(header.fetch_constant_index);
+    if index >= SHADER_VERTEX_FETCH_CONSTANT_COUNT {
+        return Err(RegisteredVertexFetchError::InvalidFetchIndex(
+            header.fetch_constant_index,
+        ));
+    }
+    let word = SHADER_CONSTANT_FETCH_BASE + index * 2;
+    let pair = gpu_registers
+        .get(word..word + 2)
+        .ok_or(RegisteredVertexFetchError::RegisterBankTooSmall)?;
+    let constant = decode_guest_vertex_fetch_constant([pair[0], pair[1]])
+        .map_err(RegisteredVertexFetchError::Fetch)?;
+    if header.source_relative {
+        return Err(RegisteredVertexFetchError::Fetch(
+            GuestVertexFetchError::UnsupportedFetch(
+                VertexFetchError::UnsupportedRelativeAddressing,
+            ),
+        ));
+    }
+    let source = registers.temporary[usize::from(header.source_register)]
+        [usize::from(header.source_component)];
+    if !source.is_finite() || source < 0.0 {
+        return Err(RegisteredVertexFetchError::InvalidVertexIndex);
+    }
+    let (_, _, round) = fetch_format(instruction);
+    let value = if round {
+        (f64::from(source) + 0.5).floor()
+    } else {
+        f64::from(source).floor()
+    };
+    if value > f64::from(u32::MAX) {
+        return Err(RegisteredVertexFetchError::InvalidVertexIndex);
+    }
+    fetch_float_vertex_from_guest(
+        memory,
+        registers,
+        constant,
+        header,
+        instruction,
+        value as u32,
+    )
+    .map_err(RegisteredVertexFetchError::Fetch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +248,68 @@ mod tests {
             (size_dwords << 2) | u32::from(endian),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn resolves_pm4_fetch_registers_beyond_mmio_aperture() {
+        let mut gpu_registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        let pair = SHADER_CONSTANT_FETCH_BASE + 4 * 2;
+        gpu_registers[pair] = 0x1003;
+        gpu_registers[pair + 1] = (8 << 2) | 2;
+        assert_eq!(
+            read_vertex_fetch_constant_from_registers(&gpu_registers, 4).unwrap(),
+            constant(0x1000, 8, 2)
+        );
+        assert_eq!(
+            read_vertex_fetch_constant_from_registers(&gpu_registers[..0x4000], 4),
+            Err(RegisteredVertexFetchError::RegisterBankTooSmall)
+        );
+        assert_eq!(
+            read_vertex_fetch_constant_from_registers(&gpu_registers, 96),
+            Err(RegisteredVertexFetchError::InvalidFetchIndex(96))
+        );
+    }
+
+    #[test]
+    fn resolves_float_index_and_fetch_constant_from_pm4_bank() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        for (i, value) in [1.0_f32, 2.0, 3.0, 4.0].iter().enumerate() {
+            memory.write_u32_be(
+                GuestAddress(0x1010 + (i as u32) * 4),
+                value.to_bits(),
+            ).unwrap();
+        }
+        let mut gpu_registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        let pair = SHADER_CONSTANT_FETCH_BASE + 4 * 2;
+        gpu_registers[pair] = 0x1003;
+        gpu_registers[pair + 1] = (8 << 2) | 2;
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[1][0] = 0.75;
+        fetch_float_vertex_from_gpu_registers(
+            &memory, &mut registers, &gpu_registers,
+            &header(), [0, (38 << 16) | (1 << 15), 0],
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn rejects_missing_pm4_state_without_modifying_registers() {
+        let memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[1][0] = -1.0;
+        registers.temporary[2] = [9.0; 4];
+        let original = registers.clone();
+        let gpu_registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        assert_eq!(
+            fetch_float_vertex_from_gpu_registers(
+                &memory, &mut registers, &gpu_registers,
+                &header(), [0, 38 << 16, 0],
+            ),
+            Err(RegisteredVertexFetchError::Fetch(
+                GuestVertexFetchError::InvalidConstantType(0)
+            ))
+        );
+        assert_eq!(registers, original);
     }
 
     #[test]
