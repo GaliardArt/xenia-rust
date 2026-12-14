@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED,
+    GuestAddress, KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED,
     XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
     parse_xex2_security_info,
 };
@@ -304,8 +304,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                             {
                                 allocation_calls += 1;
                                 if allocation_calls <= 10 || allocation_calls % 1000 == 0 {
+                                    let base = runtime
+                                        .processes
+                                        .read_memory(
+                                            boot.process_id,
+                                            GuestAddress(call_registers[3] as u32),
+                                        )
+                                        .ok();
+                                    let size = runtime
+                                        .processes
+                                        .read_memory(
+                                            boot.process_id,
+                                            GuestAddress(call_registers[4] as u32),
+                                        )
+                                        .ok();
                                     println!(
-                                        "probe-title: virtual allocation call #{}, pc=0x{:08X}, args={:X?}",
+                                        "probe-title: virtual allocation call #{}, pc=0x{:08X}, args={:X?}, requested_base={base:?}, requested_size={size:?}",
                                         allocation_calls,
                                         pc,
                                         &call_registers[3..8]
