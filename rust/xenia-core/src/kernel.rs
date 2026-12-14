@@ -980,6 +980,8 @@ pub struct GuestThread {
     pub state: GuestThreadState,
     pub priority: i8,
     pub base_priority: i8,
+    /// Unconsumed dynamic boost that is drained on the first quantum decay.
+    pub boost_amount: i8,
     pub affinity_mask: u32,
     pub active_cpu: u8,
     pub suspend_count: u8,
@@ -1028,6 +1030,7 @@ impl GuestThread {
             state: GuestThreadState::Initialized,
             priority,
             base_priority: priority,
+            boost_amount: 0,
             affinity_mask,
             active_cpu: 0,
             suspend_count: 0,
@@ -2557,6 +2560,7 @@ impl GuestScheduler {
         let previous = thread.priority;
         thread.priority = priority;
         thread.base_priority = priority;
+        thread.boost_amount = 0;
         Ok(previous)
     }
 
@@ -2567,10 +2571,15 @@ impl GuestScheduler {
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
-        // Realtime priorities (16..=31) are fixed: dynamic wait boosts and
-        // their decay belong only to the variable-priority band (0..=15).
-        if thread.base_priority < 16 {
-            thread.priority = priority.max(thread.base_priority).min(15);
+        // Xenia Canary uses the dynamic band through 17, with realtime
+        // priorities at 18 and above. Remember the extra boost so its first
+        // 20ms quantum decay can drain the accumulated increment.
+        if thread.priority < 18 {
+            let boosted = priority.max(thread.base_priority).min(17);
+            if boosted > thread.priority {
+                thread.priority = boosted;
+                thread.boost_amount = boosted.saturating_sub(thread.base_priority);
+            }
         }
         Ok(previous)
     }
@@ -2583,8 +2592,13 @@ impl GuestScheduler {
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
-        if thread.base_priority < 16 && thread.priority > thread.base_priority {
-            thread.priority -= 1;
+        if thread.priority < 18 {
+            let decrement = thread.boost_amount.saturating_add(1);
+            thread.boost_amount = 0;
+            thread.priority = thread
+                .priority
+                .saturating_sub(decrement)
+                .max(thread.base_priority);
         }
         Ok(previous)
     }
@@ -3375,15 +3389,15 @@ fn apply_guest_wait_priority_boost(
     } else {
         guest_thread.base_priority()
     };
-    // Never dynamically boost realtime threads or cross into their 16..=31
-    // priority band. A guest-specified cap may further restrict the boost.
-    if base >= 16 {
+    // Xenia Canary reserves priorities 18 and above for realtime threads.
+    // Guest maximum dynamic priority may further constrain the boost.
+    if current >= 18 || base >= 18 {
         return Ok(());
     }
     let cap = if guest_thread.max_dynamic_priority() == 0 {
-        15
+        17
     } else {
-        guest_thread.max_dynamic_priority().min(15)
+        guest_thread.max_dynamic_priority().min(17)
     };
     let boosted = base.saturating_add(increment).min(cap);
     if boosted <= current {
