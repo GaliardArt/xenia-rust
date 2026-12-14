@@ -6,6 +6,7 @@
 //! pixel discard and scalar constant special forms are not implemented.
 
 use crate::shader::{AluOperands, ShaderRegisterFile};
+use crate::shader_addressing::ShaderAddressRegisters;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarAluError {
@@ -254,6 +255,71 @@ pub fn evaluate_scalar_with_predicate(
     Ok(value)
 }
 
+/// Stateful scalar ALU reference including a0-producing MAXAs and MOVA_FLOORs.
+/// Address effects are committed only after resolving both scalar components.
+pub fn evaluate_scalar_with_address(
+    registers: &ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+    predicate: &mut ScalarPredicate,
+    address: &mut ShaderAddressRegisters,
+) -> Result<f32, ScalarAluError> {
+    if !matches!(alu.scalar_opcode, 23 | 24) {
+        return evaluate_scalar_with_predicate(registers, alu, previous, predicate);
+    }
+    if alu.predicated {
+        return Err(ScalarAluError::Predication);
+    }
+    let a = scalar_source(registers, alu, 3)?;
+    let b = scalar_source(registers, alu, 0)?;
+    let raw = if alu.scalar_opcode == 23 {
+        (a + 0.5).floor()
+    } else {
+        a.floor()
+    };
+    // Canary clamps the Xenos address register to signed 9-bit range.
+    let new_a0 = if raw.is_nan() {
+        -256
+    } else {
+        raw.clamp(-256.0, 255.0) as i32
+    };
+    let value = if a >= b { a } else { b };
+    let value = if alu.scalar_clamp {
+        value.clamp(0.0, 1.0)
+    } else {
+        value
+    };
+    previous.value = Some(value);
+    address.a0 = Some(new_a0);
+    Ok(value)
+}
+
+/// Transactional scalar destination and scalar/address-register updates.
+pub fn evaluate_scalar_with_address_in_registers(
+    registers: &mut ShaderRegisterFile,
+    alu: &AluOperands,
+    previous: &mut PreviousScalar,
+    predicate: &mut ScalarPredicate,
+    address: &mut ShaderAddressRegisters,
+) -> Result<(), ScalarAluError> {
+    if alu.export {
+        return Err(ScalarAluError::ExportRequiresDestinationFile);
+    }
+    if alu.scalar_destination_relative {
+        return Err(ScalarAluError::RelativeAddressing);
+    }
+    let value = evaluate_scalar_with_address(registers, alu, previous, predicate, address)?;
+    for (component, lane) in registers.temporary[usize::from(alu.scalar_destination)]
+        .iter_mut()
+        .enumerate()
+    {
+        if (alu.scalar_mask & (1 << component)) != 0 {
+            *lane = value;
+        }
+    }
+    Ok(())
+}
+
 /// Scalar-only destination plus p0/ps updates. If a scalar source is
 /// unavailable or addressing is unsupported, no state is modified.
 pub fn evaluate_scalar_with_predicate_in_registers(
@@ -445,6 +511,35 @@ mod tests {
         evaluate_scalar_with_previous_in_registers(&mut registers, &op, &mut previous).unwrap();
         assert_eq!(registers.temporary[3], [7.0, 8.0, 7.0, 8.0]);
         assert_eq!(previous.value, Some(7.0));
+    }
+
+    #[test]
+    fn maxas_and_flooras_produce_checked_signed_a0() {
+        let mut registers = ShaderRegisterFile::default();
+        registers.temporary[1] = [1.0, 0.0, 0.0, 2.6];
+        let mut ps = PreviousScalar::default();
+        let mut p0 = ScalarPredicate::default();
+        let mut address = ShaderAddressRegisters::default();
+        assert_eq!(
+            evaluate_scalar_with_address(
+                &registers, &alu(23), &mut ps, &mut p0, &mut address
+            ),
+            Ok(2.6)
+        );
+        assert_eq!(address.a0, Some(3));
+        assert_eq!(ps.value, Some(2.6));
+        assert_eq!(
+            evaluate_scalar_with_address(
+                &registers, &alu(24), &mut ps, &mut p0, &mut address
+            ),
+            Ok(2.6)
+        );
+        assert_eq!(address.a0, Some(2));
+        registers.temporary[1][3] = -500.0;
+        evaluate_scalar_with_address(
+            &registers, &alu(24), &mut ps, &mut p0, &mut address
+        ).unwrap();
+        assert_eq!(address.a0, Some(-256));
     }
 
     #[test]
