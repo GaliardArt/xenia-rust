@@ -214,6 +214,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
+            let mut allocation_calls = 0_usize;
             let mut lowest_stack_pointer = interpreter.state.gpr[1];
             let mut recent_steps = VecDeque::<(u32, u64, u64)>::with_capacity(32);
             for _ in 1..1_000_000 {
@@ -298,6 +299,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     &call_registers[3..11]
                                 );
                             }
+                            if import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
+                                && import.ordinal == 0x00CC
+                            {
+                                allocation_calls += 1;
+                                if allocation_calls <= 10 || allocation_calls % 1000 == 0 {
+                                    println!(
+                                        "probe-title: virtual allocation call #{}, pc=0x{:08X}, args={:X?}",
+                                        allocation_calls,
+                                        pc,
+                                        &call_registers[3..8]
+                                    );
+                                }
+                            }
                             completed_syscall =
                                 Some((import.library_name.clone(), import.ordinal));
                             if !import.implemented {
@@ -339,6 +353,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            println!("probe-title: total virtual allocation calls={allocation_calls}");
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,
