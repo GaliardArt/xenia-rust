@@ -1045,6 +1045,24 @@ impl PpcInterpreter {
         condition_ok && count_ok
     }
 
+    fn packed_cr(&self) -> u32 {
+        self.state
+            .cr
+            .iter()
+            .enumerate()
+            .fold(0_u32, |bits, (field, nibble)| {
+                bits | (u32::from(*nibble & 0x0F) << (28 - 4 * field))
+            })
+    }
+
+    fn store_cr_fields(&mut self, bits: u32, fxm: u8) {
+        for field in 0..8 {
+            if fxm & (0x80 >> field) != 0 {
+                self.state.cr[field] = ((bits >> (28 - 4 * field)) & 0xF) as u8;
+            }
+        }
+    }
+
     fn set_cr_field(&mut self, field: usize, ordering: Ordering) {
         let result = match ordering {
             Ordering::Less => 0b1000,
@@ -2428,6 +2446,56 @@ impl PpcInterpreter {
                                 self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
                             return Err(PpcError::PendingException(exception));
                         }
+                    }
+                    19 => {
+                        // mfcr/mfocrf RT,FXM: register-form moves use the
+                        // original CR field bit positions. In the XSDK
+                        // bootstrap, 0x7D180026 reads CR0 (FXM=0x80).
+                        if record {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                        let one_field = instruction & (1 << 20) != 0;
+                        let fxm = ((instruction >> 12) & 0xFF) as u8;
+                        let value = if one_field {
+                            if fxm.count_ones() != 1 {
+                                let exception = self.raise_program_exception(
+                                    pc,
+                                    PpcProgramExceptionCause::IllegalInstruction,
+                                );
+                                return Err(PpcError::PendingException(exception));
+                            }
+                            // Preserve only the selected field in the
+                            // architectural CR bit position.
+                            self.packed_cr() & (0xF000_0000 >> (fxm.leading_zeros() - 24) * 4)
+                        } else {
+                            self.packed_cr()
+                        };
+                        self.state.gpr[rt_rs] = value as u64;
+                    }
+                    144 => {
+                        // mtcrf/mtocrf FXM,RS. Each selected field is written
+                        // from the corresponding nibble in the low 32 bits.
+                        if record {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                        let fxm = ((instruction >> 12) & 0xFF) as u8;
+                        let one_field = instruction & (1 << 20) != 0;
+                        if one_field && fxm.count_ones() != 1 {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                        self.store_cr_fields(self.state.gpr[rt_rs] as u32, fxm);
                     }
                     83 => {
                         // mfmsr is privileged on Xenon.
@@ -12730,6 +12798,33 @@ mod tests {
         assert_eq!(PpcInterpreter::rotate_mask64(0, 31), 0xFFFF_FFFF_0000_0000);
         assert_eq!(PpcInterpreter::rotate_mask64(32, 63), 0x0000_0000_FFFF_FFFF);
         assert_eq!(PpcInterpreter::rotate_mask64(63, 0), 0x8000_0000_0000_0001);
+    }
+
+    #[test]
+    fn mfocrf_reads_selected_cr0_field_for_homebrew_atomic_sequence() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 16);
+        // 0x7D180026: mfocrf r8,0x80 (CR0).
+        put_instruction(&mut memory, 0x1000, 0x7D18_0026);
+        // mfcr r9.
+        put_instruction(&mut memory, 0x1004, (31 << 26) | (9 << 21) | (19 << 1));
+        // mtcrf 0x80,r10 (CR0 only).
+        put_instruction(
+            &mut memory,
+            0x1008,
+            (31 << 26) | (10 << 21) | (0x80 << 12) | (144 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.cr[0] = 0xB;
+        cpu.state.cr[1] = 0x7;
+        cpu.state.gpr[10] = 0x2000_0000;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[8], 0xB000_0000);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[9], 0xB700_0000);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.cr[0], 2);
+        assert_eq!(cpu.state.cr[1], 7);
     }
 
     #[test]
