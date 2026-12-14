@@ -11,6 +11,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod draw_resources;
 pub mod guest_vertex_fetch;
 pub mod shader;
 pub mod vertex_fetch;
@@ -703,15 +704,35 @@ impl VulkanBackend {
 impl GpuDrawBackend for VulkanBackend {
     fn execute_draw(
         &self,
-        _draw: &GpuDrawCommand,
-        _vertex_microcode: &[u32],
-        _pixel_microcode: &[u32],
-        _indices: &[u32],
-        _registers: &[u32],
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
     ) -> Result<(), GpuDrawBackendError> {
-        // No shader translation / resource cache / graphics pipeline yet.
-        // This must remain a hard refusal, never a successful no-op.
-        Err(GpuDrawBackendError::UnsupportedState)
+        use draw_resources::{DrawPreparationError, prepare_draw_resources};
+        let preparation = prepare_draw_resources(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+        );
+        match preparation {
+            Err(DrawPreparationError::MissingVertexShader | DrawPreparationError::MissingPixelShader) => {
+                Err(GpuDrawBackendError::MissingShader)
+            }
+            Err(DrawPreparationError::FetchConstant(_)) => {
+                Err(GpuDrawBackendError::ResourceUnavailable)
+            }
+            Err(_) | Ok(_) => {
+                // A resource plan is not a rasterized draw. The vertex data
+                // still requires guest memory access, shader translation,
+                // Vulkan pipeline execution and completion synchronization.
+                // Never falsely retire PM4 or signal a guest fence.
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+        }
     }
 }
 
