@@ -16389,6 +16389,238 @@ mod guest_apc_dpc_export_tests {
                     kernel.scheduler.thread(thread_id).unwrap().state,
                     GuestThreadState::Ready
                 );
+                // A guest exception/error inside the rundown routine must
+                // preserve the active frame so execution can resume later.
+                kernel
+                    .processes
+                    .write_guest_bytes(process_id, GuestAddress(0x800), &0_u32.to_be_bytes())
+                    .unwrap();
+                assert!(matches!(
+                    kernel.run_guest_quantum(0, &mut interpreter, 1, |_, _| {
+                        Err(STATUS_NOT_SUPPORTED)
+                    }),
+                    Err(KernelExecutionError::Cpu(PpcError::UnsupportedInstruction { .. }))
+                ));
+                assert!(
+                    kernel
+                        .callback_frames
+                        .lock()
+                        .unwrap()
+                        .contains_key(&thread_id)
+                );
+                assert!(
+                    kernel
+                        .pending_terminations
+                        .lock()
+                        .unwrap()
+                        .get(&thread_id)
+                        .is_some_and(|termination| termination.active_rundown)
+                );
+                kernel
+                    .processes
+                    .write_guest_bytes(
+                        process_id,
+                        GuestAddress(0x800),
+                        &0x4E80_0020_u32.to_be_bytes(),
+                    )
+                    .unwrap();
+            }
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap();
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap();
+        }
+        kernel
+            .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+            .unwrap();
+
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().exit_status,
+            Some(0x55)
+        );
+        assert_eq!(kernel.scheduler.pending_apc_count(thread_id), Ok(0));
+        assert!(
+            !kernel
+                .processes
+                .process(process_id)
+                .unwrap()
+                .threads
+                .contains(&thread_id)
+        );
+        for apc_address in apc_addresses {
+            let bytes = kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .unwrap();
+            let cleared = GuestApc::decode(&bytes).unwrap();
+            let apc_list = apc_address + 8;
+            assert_eq!(cleared.enqueued, 0);
+            assert_eq!(cleared.list_entry.forward, apc_list);
+            assert_eq!(cleared.list_entry.backward, apc_list);
+        }
+    }
+
+
+    #[test]
+    fn contextual_ex_terminate_thread_runs_apc_rundown_before_exit() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x800),
+                0x100,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xA000),
+                crate::kernel_abi::GUEST_APC_SIZE * 2,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        for routine in [0x800, 0x804] {
+            kernel
+                .processes
+                .write_guest_bytes(
+                    process_id,
+                    GuestAddress(routine),
+                    &0x4E80_0020_u32.to_be_bytes(),
+                )
+                .unwrap();
+        }
+
+        let thread_id = 0x616;
+        kernel
+            .create_thread_at(
+                process_id,
+                GuestAddress(0x9000),
+                GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap(),
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+
+        let apc_addresses = [0xA000, 0xA000 + crate::kernel_abi::GUEST_APC_SIZE as u32];
+        for (apc_address, rundown_routine) in apc_addresses.into_iter().zip([0x800, 0x804]) {
+            let apc_list = apc_address + 8;
+            let guest_apc = GuestApc {
+                object_type: GuestObjectType::Apc as u16,
+                processor_mode: 1,
+                enqueued: 1,
+                thread: 0x9000,
+                list_entry: GuestListEntry {
+                    forward: apc_list,
+                    backward: apc_list,
+                },
+                kernel_routine: 0,
+                rundown_routine,
+                normal_routine: 0,
+                normal_context: 0,
+                argument1: 0,
+                argument2: 0,
+            };
+            kernel
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())
+                .unwrap();
+            assert_eq!(
+                kernel.scheduler.insert_apc(KernelApc {
+                    apc_address,
+                    thread_id,
+                    kernel_routine: 0,
+                    rundown_routine,
+                    normal_routine: 0,
+                    normal_context: 0,
+                    argument1: 0,
+                    argument2: 0,
+                    processor_mode: 1,
+                }),
+                Ok(true)
+            );
+        }
+
+        assert_eq!(kernel.scheduler.schedule_next(0), Ok(Some(thread_id)));
+        assert_eq!(
+            call_export(&kernel, process_id, thread_id, "ExTerminateThread", &[0x55]),
+            0
+        );
+        assert_eq!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Running
+        );
+
+        let mut interpreter = PpcInterpreter::default();
+        for expected_routine in [0x800, 0x804] {
+            kernel
+                .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
+                .unwrap();
+            assert_eq!(interpreter.state.pc, expected_routine);
+            if expected_routine == 0x800 {
+                // A repeated termination request while the rundown callback is
+                // active must not drop its frame or terminate the thread early.
+                kernel.terminate_thread(thread_id, 0x55).unwrap();
+                assert_eq!(
+                    kernel.scheduler.thread(thread_id).unwrap().state,
+                    GuestThreadState::Ready
+                );
+                // A guest exception/error inside the rundown routine must
+                // preserve the active frame so execution can resume later.
+                kernel
+                    .processes
+                    .write_guest_bytes(process_id, GuestAddress(0x800), &0_u32.to_be_bytes())
+                    .unwrap();
+                assert!(matches!(
+                    kernel.run_guest_quantum(0, &mut interpreter, 1, |_, _| {
+                        Err(STATUS_NOT_SUPPORTED)
+                    }),
+                    Err(KernelExecutionError::Cpu(PpcError::UnsupportedInstruction { .. }))
+                ));
+                assert!(
+                    kernel
+                        .callback_frames
+                        .lock()
+                        .unwrap()
+                        .contains_key(&thread_id)
+                );
+                assert!(
+                    kernel
+                        .pending_terminations
+                        .lock()
+                        .unwrap()
+                        .get(&thread_id)
+                        .is_some_and(|termination| termination.active_rundown)
+                );
+                kernel
+                    .processes
+                    .write_guest_bytes(
+                        process_id,
+                        GuestAddress(0x800),
+                        &0x4E80_0020_u32.to_be_bytes(),
+                    )
+                    .unwrap();
             }
             kernel
                 .run_guest_quantum(0, &mut interpreter, 1, |_, _| Err(STATUS_NOT_SUPPORTED))
