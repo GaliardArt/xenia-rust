@@ -6,12 +6,12 @@
 //! ALU instructions are rejected, never silently skipped.
 
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
-use crate::draw_resources::{DrawResourcePlan, BoundVertexFetch};
+use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
 use crate::shader::{
-    CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError,
-    ShaderRegisterFile, ShaderStage, decode_alu_operands,
-    decode_shader_inspection_ir, evaluate_vector_alu_in_registers,
+    CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
+    ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
+    evaluate_vector_alu_in_registers,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,7 +47,10 @@ pub fn evaluate_vertex_shader_reference(
     let ir = decode_shader_inspection_ir(ShaderStage::Vertex, microcode)
         .map_err(VertexReferenceError::Decode)?;
     for cf in &ir.control_flow.instructions {
-        if !matches!(cf.opcode, CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::Exec | CfOpcode::ExecEnd) {
+        if !matches!(
+            cf.opcode,
+            CfOpcode::Nop | CfOpcode::Alloc | CfOpcode::Exec | CfOpcode::ExecEnd
+        ) {
             return Err(VertexReferenceError::UnsupportedControlFlow(cf.opcode));
         }
     }
@@ -82,7 +85,10 @@ pub fn evaluate_vertex_shader_reference(
                 unsupported => return Err(VertexReferenceError::UnsupportedClause(unsupported)),
             }
         }
-        output.push(VertexReferenceResult { vertex_index: index, registers });
+        output.push(VertexReferenceResult {
+            vertex_index: index,
+            registers,
+        });
     }
     Ok(output)
 }
@@ -144,24 +150,33 @@ mod tests {
         gpu_registers[reg] = 0x1003;
         gpu_registers[reg + 1] = (8 << 2) | 2;
         prepare_draw_resources(
-            &draw(), &vertex_code(), &pixel_code(), &[1, 0], &gpu_registers
-        ).unwrap()
+            &draw(),
+            &vertex_code(),
+            &pixel_code(),
+            &[1, 0],
+            &gpu_registers,
+        )
+        .unwrap()
     }
 
     #[test]
     fn ordered_fetch_then_alu_reads_real_guest_words_per_vertex() {
         let words: [u32; 8] = [
-            1.0_f32.to_bits(), 2.0_f32.to_bits(),
-            3.0_f32.to_bits(), 4.0_f32.to_bits(),
-            5.0_f32.to_bits(), 6.0_f32.to_bits(),
-            7.0_f32.to_bits(), 8.0_f32.to_bits(),
+            1.0_f32.to_bits(),
+            2.0_f32.to_bits(),
+            3.0_f32.to_bits(),
+            4.0_f32.to_bits(),
+            5.0_f32.to_bits(),
+            6.0_f32.to_bits(),
+            7.0_f32.to_bits(),
+            8.0_f32.to_bits(),
         ];
         let mut callback = |address: u32| {
             let offset = address.checked_sub(0x1000)?;
             words.get((offset / 4) as usize).copied()
         };
-        let result = evaluate_vertex_shader_reference(&vertex_code(), &plan(), &mut callback)
-            .unwrap();
+        let result =
+            evaluate_vertex_shader_reference(&vertex_code(), &plan(), &mut callback).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].vertex_index, 1);
         assert_eq!(result[0].registers.temporary[2], [5.0, 6.0, 7.0, 8.0]);
@@ -174,9 +189,9 @@ mod tests {
         let mut callback = |_address: u32| None;
         assert_eq!(
             evaluate_vertex_shader_reference(&vertex_code(), &plan(), &mut callback),
-            Err(VertexReferenceError::Fetch(GuestVertexFetchError::GuestMemory(
-                PhysicalReadError::Unmapped(0x1010)
-            )))
+            Err(VertexReferenceError::Fetch(
+                GuestVertexFetchError::GuestMemory(PhysicalReadError::Unmapped(0x1010))
+            ))
         );
     }
 
@@ -187,8 +202,9 @@ mod tests {
         let mut callback = |_address: u32| None;
         assert!(matches!(
             evaluate_vertex_shader_reference(&conditional, &plan(), &mut callback),
-            Err(VertexReferenceError::UnsupportedControlFlow(CfOpcode::CondExec))
-                | Err(VertexReferenceError::Decode(_))
+            Err(VertexReferenceError::UnsupportedControlFlow(
+                CfOpcode::CondExec
+            )) | Err(VertexReferenceError::Decode(_))
         ));
         let mut unsupported = vertex_code();
         // ALU vector opcode 31, retain source temporary register selection.
