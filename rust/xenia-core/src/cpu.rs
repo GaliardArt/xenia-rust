@@ -9372,11 +9372,11 @@ mod tests {
         put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.msr = 0xA123_4567_89AB_CDEF;
+        cpu.state.msr = 0xA121_4567_89AB_CDEF;
 
         cpu.step(&mut memory).unwrap();
 
-        assert_eq!(cpu.state.gpr[3], 0xA123_4567_89AB_CDEF);
+        assert_eq!(cpu.state.gpr[3], 0xA121_4567_89AB_CDEF);
         assert_eq!(cpu.state.pc, 0x1004);
     }
 
