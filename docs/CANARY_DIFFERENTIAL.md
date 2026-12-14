@@ -1,0 +1,95 @@
+# Etapa 5 — validação diferencial contra Xenia Canary
+
+## O que é executado
+
+A branch `rust-rewrite` não incorpora arquivos C++. O workflow
+[`canary-differential.yml`](../.github/workflows/canary-differential.yml)
+faz um **checkout temporário e esparso** da branch C++
+`canary_experimental` durante a job, em `canary-reference/`.
+Nenhuma mudança é feita na branch de referência.
+
+1. `cargo run --locked --quiet -p xenia-core --example canary_observations`
+   produz observações determinísticas do kernel Rust.
+2. `tools/canary_reference_diff.py` extrai contratos do código C++
+   efetivamente versionado na branch de referência, verifica valores e
+   grava um relatório JSON, com SHA de cada uma das duas revisões.
+3. `tools/compare_runtime_traces.py` valida dois *traces reais*, quando
+   coletados com a mesma fixture. Diferenças sem classificação explícita
+   fazem o comando falhar; justificativas intencionais exigem o caminho
+   exato da divergência. Testes automatizados exercitam o comparador.
+
+Esses são **dois níveis diferentes de evidência**: comparação com contratos
+extraídos dos fontes não equivale a rodar o emulador C++.
+
+## Cobertura de contratos extraídos dos fontes
+
+| Domínio | Evidência automatizada | Limitação |
+|---|---|---|
+| ABI | Tamanho de 9 estruturas extraído de `xthread.h` e observado no Rust | Ainda não compara todos os campos e offsets |
+| Threads | Teto dinâmico, limiar realtime, boost acumulado e base negativa | Escalonamento sob carga requer trace real |
+| Dispatcher objects | Evento auto-reset após wait bem-sucedido, `xevent.cc` | Eventos concorrentes, semáforos e mutexes exigem traces |
+| Timers | Armamento, cancelamento e seleção one-shot/periódico, `xtimer.cc` | Cadência e callbacks precisam de observações de runtime |
+| APC/DPC | Ordem de DPC caracterizada no Rust | Ainda não há trace equivalente do Canary |
+| Syscalls | Export de frequência presente no Canary | Não há comparação de resultados de chamadas dos dois emuladores |
+| Traps | Testes Rust próprios | Não há execução paralela de uma fixture no Canary |
+| Loader | Testes Rust próprios | Não há fixture XEX comum executada nos dois runtimes |
+
+O relatório JSON classifica como `matched`, `divergent`,
+`rust_characterization` ou `blocked_no_canary_runtime_trace`.
+Uma ausência de trace do Canary **não é aprovação**.
+
+## Protocolo para comparação real
+
+Os dois emuladores precisam gerar um arquivo JSON com o mesmo identificador
+de fixture e as mesmas fronteiras de eventos observáveis. Esquema:
+
+```json
+{
+  "schema": "xenia.kernel.trace.v1",
+  "fixture": "nome-inequivoco-da-fixture-xex",
+  "revision": "sha-do-emulador",
+  "events": [
+    {
+      "domain": "syscalls",
+      "event": "KeQueryPerformanceFrequency",
+      "state": {
+        "thread": 1,
+        "status": 0,
+        "return_value": 1000000000
+      }
+    }
+  ]
+}
+```
+
+Os campos do `state` devem ser normalizados pela fixture, não eliminados
+para fazer o teste passar. Para relógios, registre ticks desde uma origem
+virtual conhecida em vez de tempos de parede das máquinas de CI.
+
+Execute:
+
+```sh
+python tools/compare_runtime_traces.py \
+  --canary trace-canary.json \
+  --rust trace-rust.json \
+  --report differential-runtime.json
+```
+
+Se uma divergência for comprovadamente intencional, um arquivo de waivers
+JSON pode mapear **somente seu caminho exato** à justificativa técnica,
+e a comparação deve usar `--waivers waivers.json`. Waivers obsoletos falham
+explicitamente.
+
+## Critério de conclusão do objetivo 6
+
+O objetivo **não está completo** enquanto faltarem traces de execução real
+do Canary com fixtures equivalentes para ABI, syscalls, dispatcher objects,
+threads, timers, APC/DPC, traps e loader. Para concluir, é necessário:
+
+- definir fixtures comuns legalmente seguras, com estado inicial controlado;
+- obter instrumentação ou execução do Canary C++ para registrar resultados;
+- coletar traces Rust da mesma fixture e executá-los no comparador;
+- corrigir diferenças bloqueadoras e documentar exceções intencionais;
+- publicar relatórios e validar em Windows e Linux.
+
+Nenhum resultado é rotulado como validação de boot de jogo comercial.
