@@ -7,11 +7,16 @@
 
 use std::sync::{Arc, Mutex};
 
+pub const XENON_GPU_MMIO_BASE: u32 = 0x7FC8_0000;
+pub const XENON_GPU_MMIO_SIZE: u32 = 0x1_0000;
+const XENON_GPU_MMIO_END: u64 = XENON_GPU_MMIO_BASE as u64 + XENON_GPU_MMIO_SIZE as u64;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuConfigError {
     InvalidRingSize,
     MisalignedRingBase,
     InvalidWritebackBlock,
+    InvalidMmioRange,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,9 +48,66 @@ pub struct GuestGpuSnapshot {
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
+    // Each GPU register is 32-bit, represented in the guest's native
+    // big-endian byte ordering. This is the register-bank foundation:
+    // command processor side effects and rendering remain unimplemented.
+    registers: Arc<Mutex<Vec<u32>>>,
 }
 
 impl GuestGpuState {
+    /// Intersects the 64-KiB GPU MMIO aperture, including invalid accesses
+    /// that straddle either boundary. Callers must reject a partial access.
+    pub fn intersects_mmio(address: u32, length: usize) -> bool {
+        if length == 0 {
+            return false;
+        }
+        let start = u64::from(address);
+        let end = start.saturating_add(length as u64);
+        start < XENON_GPU_MMIO_END && end > u64::from(XENON_GPU_MMIO_BASE)
+    }
+
+    fn check_mmio(address: u32, length: usize) -> Result<usize, GpuConfigError> {
+        let start = u64::from(address);
+        let end = start
+            .checked_add(length as u64)
+            .ok_or(GpuConfigError::InvalidMmioRange)?;
+        if start < u64::from(XENON_GPU_MMIO_BASE) || end > XENON_GPU_MMIO_END {
+            return Err(GpuConfigError::InvalidMmioRange);
+        }
+        Ok((address - XENON_GPU_MMIO_BASE) as usize)
+    }
+
+    pub fn read_mmio_bytes(
+        &self,
+        address: u32,
+        length: usize,
+    ) -> Result<Vec<u8>, GpuConfigError> {
+        let offset = Self::check_mmio(address, length)?;
+        let registers = self.registers.lock().expect("GPU registers poisoned");
+        let mut bytes = Vec::with_capacity(length);
+        for relative in offset..offset + length {
+            let word = registers.get(relative / 4).copied().unwrap_or(0);
+            let shift = 8 * (3 - (relative & 3));
+            bytes.push((word >> shift) as u8);
+        }
+        Ok(bytes)
+    }
+
+    pub fn write_mmio_bytes(&self, address: u32, bytes: &[u8]) -> Result<(), GpuConfigError> {
+        let offset = Self::check_mmio(address, bytes.len())?;
+        let mut registers = self.registers.lock().expect("GPU registers poisoned");
+        if registers.is_empty() {
+            registers.resize((XENON_GPU_MMIO_SIZE / 4) as usize, 0);
+        }
+        for (index, byte) in bytes.iter().enumerate() {
+            let relative = offset + index;
+            let shift = 8 * (3 - (relative & 3));
+            let word = &mut registers[relative / 4];
+            *word = (*word & !(0xFF_u32 << shift)) | (u32::from(*byte) << shift);
+        }
+        Ok(())
+    }
+
     /// VdInitializeRingBuffer receives a *physical* byte address and an
     /// exponent. Real ring contents still require a GPU command processor.
     pub fn initialize_ring(
@@ -102,6 +164,29 @@ impl GuestGpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mmio_register_bank_is_big_endian_and_zero_initialized() {
+        let gpu = GuestGpuState::default();
+        assert!(GuestGpuState::intersects_mmio(0x7FC8_07D4, 4));
+        assert_eq!(gpu.read_mmio_bytes(0x7FC8_07D4, 4), Ok(vec![0; 4]));
+        gpu.write_mmio_bytes(0x7FC8_07D4, &[0x12, 0x34, 0x56, 0x78])
+            .unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(0x7FC8_07D4, 4),
+            Ok(vec![0x12, 0x34, 0x56, 0x78])
+        );
+        gpu.write_mmio_bytes(0x7FC8_07D5, &[0xAA, 0xBB]).unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(0x7FC8_07D4, 4),
+            Ok(vec![0x12, 0xAA, 0xBB, 0x78])
+        );
+        assert!(!GuestGpuState::intersects_mmio(0x8200_0000, 4));
+        assert_eq!(
+            gpu.read_mmio_bytes(0x7FC8_FFFF, 4),
+            Err(GpuConfigError::InvalidMmioRange)
+        );
+    }
 
     #[test]
     fn video_ring_configuration_keeps_physical_pointer_and_size() {
