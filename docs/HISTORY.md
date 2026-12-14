@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Validar retorno aninhado e impedir término com chamada pendente (mesmo commit)
+- **Pacotes/frentes:** P19 / B10 — permanecem parciais.
+- **Alterações:** `shader_loop.rs` rejeita `EXEC_END` quando há call frames sem `RETURN`, com erro `UnmatchedCall`; regressões para chamadas aninhadas LIFO e término inválido; atualizado `GPU.md` e comentário do módulo.
+- **Validação:** aguardando o resultado dos workflows Windows/Linux deste SHA; não confundir regressão sintética com draw ou boot.
+- **Bloqueios:** último bloqueio real registrado `PM4_DRAW_INDX_2` RPTR 769, fence 0 e nenhum frame; P19/P20/P24/P26–P31 pendentes.
+
 ### 2026-12-14 — Ajuste rustfmt após CI (mesmo commit)
 - **Pacotes/frentes:** P19/B10, sem alteração de aceite.
 - **Alterações:** removida linha em branco extra no teste novo para satisfazer `cargo fmt --all -- --check`.

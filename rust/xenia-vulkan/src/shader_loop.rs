@@ -1,8 +1,8 @@
-//! Bounded control-flow scheduling of nonpredicated Xenos loops.
+//! Bounded static control-flow scheduling for Xenos shader reference execution.
 //!
-//! This reference implementation expands LOOP_START/LOOP_END using the PM4
-//! SHADER_CONSTANT_LOOP register bank. It does not implement boolean-constant
-//! conditionals, per-wave predicated breaks or function calls.
+//! Supports loop constants, boolean-conditional execution, jumps and calls.
+//! ALU-produced predicate control flow remains unsupported because p0 changes
+//! dynamically while ALU clauses execute.
 
 use crate::shader::{CfOpcode, ShaderInspectionIr};
 
@@ -33,6 +33,7 @@ pub enum ShaderLoopError {
     LoopDepthExceeded,
     CallDepthExceeded,
     UnmatchedReturn,
+    UnmatchedCall,
     LoopAddressOutOfRange,
     ExecutionLimitExceeded,
 }
@@ -106,6 +107,9 @@ pub fn schedule_shader_loop_clauses_with_bools(
                 if matches!(cf.opcode, CfOpcode::ExecEnd | CfOpcode::CondExecEnd) {
                     if !frames.is_empty() {
                         return Err(ShaderLoopError::MismatchedLoop);
+                    }
+                    if !calls.is_empty() {
+                        return Err(ShaderLoopError::UnmatchedCall);
                     }
                     return Ok(sequence);
                 }
@@ -319,6 +323,38 @@ mod tests {
         assert_eq!(
             schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]),
             Err(ShaderLoopError::UnmatchedReturn)
+        );
+    }
+
+    #[test]
+    fn nested_calls_restore_return_addresses_in_last_in_first_out_order() {
+        // CF0 CALL CF2; CF1 EXEC_END; CF2 CALL CF4;
+        // CF3 RETURN; CF4 RETURN. The two return addresses must unwind.
+        let call_inner = (9_u64 << 44) | 4 | (1 << 13);
+        let call_outer = (9_u64 << 44) | 2 | (1 << 13);
+        let end = 2_u64 << 44;
+        let ret = 10_u64 << 44;
+        let mut code = pack(call_outer, end).to_vec();
+        code.extend_from_slice(&pack(call_inner, ret));
+        code.extend_from_slice(&pack(ret, 0));
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn shader_cannot_terminate_with_unreturned_call_frame() {
+        // CF0 CALL CF2; CF2 EXEC_END without RETURN.
+        let call = (9_u64 << 44) | 2 | (1 << 13);
+        let end = 2_u64 << 44;
+        let mut code = pack(call, end).to_vec();
+        code.extend_from_slice(&pack(end, 0));
+        let ir = decode_shader_inspection_ir(ShaderStage::Vertex, &code).unwrap();
+        assert_eq!(
+            schedule_shader_loop_clauses_with_bools(&ir, &[0; 32], &[0; 8]),
+            Err(ShaderLoopError::UnmatchedCall)
         );
     }
 
