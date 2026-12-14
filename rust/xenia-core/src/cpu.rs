@@ -5575,10 +5575,12 @@ impl PpcInterpreter {
 #[cfg(test)]
 mod tests {
     use super::{
-        PPC_DATA_STORAGE_VECTOR, PPC_DSISR_STORE, PPC_FP_UNAVAILABLE_VECTOR,
-        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
-        PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PpcError,
-        PpcException, PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess,
+        PPC_ALIGNMENT_VECTOR, PPC_DATA_STORAGE_VECTOR, PPC_DECREMENTER_VECTOR,
+        PPC_DSISR_STORE, PPC_EXTERNAL_INTERRUPT_VECTOR, PPC_FP_UNAVAILABLE_VECTOR,
+        PPC_INSTRUCTION_STORAGE_VECTOR, PPC_MSR_EE, PPC_MSR_FE0, PPC_MSR_FE1, PPC_MSR_FP,
+        PPC_MSR_PR, PPC_PROGRAM_EXCEPTION_VECTOR, PPC_SRR1_FP_ENABLED_EXCEPTION,
+        PPC_SRR1_IMPRECISE, PpcError, PpcException, PpcFpExceptionMode, PpcInterpreter,
+        PpcMemoryAccess, PpcProgramExceptionCause,
         decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
         f32_to_f16_bits_toward_zero,
     };
@@ -5621,6 +5623,148 @@ mod tests {
         ));
         assert_eq!(interpreter.state.srr0, 0x2000);
         assert_eq!(interpreter.state.pc, PPC_INSTRUCTION_STORAGE_VECTOR);
+    }
+
+    #[test]
+    fn misaligned_word_load_enters_alignment_vector_with_dar() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
+        put_instruction(&mut memory, 0x1000, (32 << 26) | (3 << 21) | (4 << 16) | 1);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                instruction_pc: 0x1000,
+                effective_address: 0x2001,
+                access: PpcMemoryAccess::Read,
+            }))
+        ));
+        assert!(matches!(
+            cpu.enter_pending_exception(),
+            Some(PpcException::Alignment {
+                instruction_pc: 0x1000,
+                effective_address: 0x2001,
+                access: PpcMemoryAccess::Read,
+            })
+        ));
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.dar, 0x2001);
+        assert_eq!(cpu.state.dsisr, 0);
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
+    fn misaligned_word_store_enters_alignment_vector_with_store_syndrome() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
+        put_instruction(&mut memory, 0x1000, (36 << 26) | (3 << 21) | (4 << 16) | 2);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[4] = 0x2000;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Alignment {
+                effective_address: 0x2002,
+                access: PpcMemoryAccess::Write,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.dar, 0x2002);
+        assert_eq!(cpu.state.dsisr, PPC_DSISR_STORE);
+        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
+    }
+
+    #[test]
+    fn twi_trap_enters_program_vector_with_trap_syndrome() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        let instruction = (3 << 26) | (0x10 << 21) | (3 << 16) | 4;
+        put_instruction(&mut memory, 0x1000, instruction);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 5;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                instruction_pc: 0x1000,
+                cause: PpcProgramExceptionCause::Trap,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1000);
+        assert_eq!(cpu.state.srr1 & (1 << 17), 1 << 17);
+        assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn privileged_mfmsr_enters_program_vector() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, (31 << 26) | (3 << 21) | (83 << 1));
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.msr = PPC_MSR_PR;
+
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::Program {
+                cause: PpcProgramExceptionCause::PrivilegedInstruction,
+                ..
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr1 & (1 << 18), 1 << 18);
+        assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn external_interrupt_waits_for_ee_and_saves_next_instruction() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        put_instruction(&mut memory, 0x1004, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.request_external_interrupt();
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
+        cpu.state.msr |= PPC_MSR_EE;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::ExternalInterrupt {
+                next_pc: 0x1004,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1004);
+        assert_eq!(cpu.state.pc, PPC_EXTERNAL_INTERRUPT_VECTOR);
+        assert_eq!(cpu.state.msr & PPC_MSR_EE, 0);
+    }
+
+    #[test]
+    fn decrementer_wrap_requests_interrupt_only_when_ee_is_enabled() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, 0x6000_0000);
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        cpu.state.decrementer = 1;
+        cpu.advance_decrementer(2);
+        assert_eq!(cpu.state.decrementer, u32::MAX);
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1004);
+        cpu.state.msr |= PPC_MSR_EE;
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(PpcException::DecrementerInterrupt {
+                next_pc: 0x1004,
+            }))
+        ));
+        cpu.enter_pending_exception().unwrap();
+        assert_eq!(cpu.state.srr0, 0x1004);
+        assert_eq!(cpu.state.pc, PPC_DECREMENTER_VECTOR);
     }
 
     #[test]
