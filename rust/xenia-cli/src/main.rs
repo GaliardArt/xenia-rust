@@ -224,7 +224,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(offset) = interpreter
                         .state
                         .srr0
-                        .checked_sub(image.layout.load_base)
+                        .checked_sub(u64::from(image.layout.load_base))
                         .map(|offset| offset as usize)
                     {
                         if let Some(word) = image.image.get(offset..offset.saturating_add(4)) {
