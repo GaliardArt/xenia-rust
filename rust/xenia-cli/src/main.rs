@@ -731,6 +731,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu ring physical=0x{:08X} bytes={} write_index={write_pointer:?} read_index={read_pointer:?} fence={fence:?}",
                     ring.physical_base, ring.size_bytes,
                 );
+                let progress = gpu.command_progress();
+                println!(
+                    "probe-title: gpu command read_index={} executed_packets={} me_init_words={} stalled={:?}",
+                    progress.read_index,
+                    progress.packets_executed,
+                    progress.micro_engine_words,
+                    progress.stalled,
+                );
                 if let Some(write_index) = write_pointer {
                     let dwords = ring.size_bytes / 4;
                     if dwords != 0 && write_index < dwords {
