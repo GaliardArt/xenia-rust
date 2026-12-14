@@ -7346,11 +7346,23 @@ impl KernelRuntime {
             }
         };
 
-        const MAIN_THREAD_STACK_SIZE: usize = 0x1_0000;
+        // XEX optional header 0x00020200 is the title's default stack size.
+        // Previous bootstrap forced 64 KiB for every title, causing genuine
+        // homebrew startup to overflow at the bottom of the mapped stack.
+        let requested_stack_size = loaded
+            .header
+            .optional_header_value(0x0002_0200)
+            .unwrap_or(0x1_0000);
+        let main_thread_stack_size = requested_stack_size
+            .checked_add(0xFFF)
+            .map(|size| size & !0xFFF)
+            .filter(|size| *size >= 0x1000 && *size <= 0x0100_0000)
+            .ok_or(XexLoadError::InvalidPageLayout)?
+            .max(0x1_0000) as usize;
         let stack_base = match self.processes.allocate_memory(
             process_id,
             None,
-            MAIN_THREAD_STACK_SIZE,
+            main_thread_stack_size,
             0x1000,
             MemoryPermissions::READ_WRITE,
         ) {
@@ -7382,7 +7394,7 @@ impl KernelRuntime {
         let thread = match GuestThread::new(
             thread_id,
             stack_base.0,
-            MAIN_THREAD_STACK_SIZE as u32,
+            main_thread_stack_size as u32,
             loaded.layout.entry_point,
             0,
             8,
