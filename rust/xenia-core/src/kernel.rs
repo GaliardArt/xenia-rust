@@ -5393,8 +5393,7 @@ impl KernelRuntime {
         // The Xbox ABI marks this export as non-returning. It is handled
         // by the trap completion lifecycle path below, not by a callable
         // function that could erroneously return to the guest.
-        let terminate_title: ContextualKernelCall =
-            Arc::new(|_, _| Err(STATUS_NOT_SUPPORTED));
+        let terminate_title: ContextualKernelCall = Arc::new(|_, _| Err(STATUS_NOT_SUPPORTED));
         self.exports.bind_contextual_export(
             &self.modules,
             "xam.xex",
@@ -15614,10 +15613,7 @@ mod tests {
             .unwrap();
         let export = kernel
             .modules
-            .resolve(
-                "xam.xex",
-                &KernelImportSymbol::Ordinal(0x01A9),
-            )
+            .resolve("xam.xex", &KernelImportSymbol::Ordinal(0x01A9))
             .unwrap();
         assert_eq!(export.name, "XamLoaderTerminateTitle");
         assert!(export.implemented);
@@ -15627,13 +15623,7 @@ mod tests {
             ..PpcState::default()
         };
         kernel
-            .complete_ppc_trap_for_thread(
-                &mut context,
-                981,
-                0x8211_04B0,
-                2,
-                export.syscall_id,
-            )
+            .complete_ppc_trap_for_thread(&mut context, 981, 0x8211_04B0, 2, export.syscall_id)
             .unwrap();
         assert_eq!(context.pc, 0x8211_04B0);
         let guest_process = kernel.processes.process(process).unwrap();
