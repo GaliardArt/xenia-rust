@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn vertex_fetch_header_sign_extends_offset_and_preserves_fields() {
-        let w0 = 0 | (4 << 5) | (8 << 12) | (2 << 20) | (1 << 25) | (3 << 30);
+        let w0 = (4 << 5) | (8 << 12) | (2 << 20) | (1 << 25) | (3 << 30);
         let w1 = 0xABC | (1 << 30);
         let w2 = 12 | (0x7F_FFFE << 8) | (1 << 31);
         let decoded = decode_vertex_fetch_header([w0, w1, w2]);
