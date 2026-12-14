@@ -2566,7 +2566,11 @@ impl GuestScheduler {
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
-        thread.priority = priority.max(thread.base_priority);
+        // Realtime priorities (16..=31) are fixed: dynamic wait boosts and
+        // their decay belong only to the variable-priority band (0..=15).
+        if thread.base_priority < 16 {
+            thread.priority = priority.max(thread.base_priority).min(15);
+        }
         Ok(previous)
     }
 
@@ -2578,7 +2582,7 @@ impl GuestScheduler {
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
         let previous = thread.priority;
-        if thread.priority > thread.base_priority {
+        if thread.base_priority < 16 && thread.priority > thread.base_priority {
             thread.priority -= 1;
         }
         Ok(previous)
@@ -3370,10 +3374,15 @@ fn apply_guest_wait_priority_boost(
     } else {
         guest_thread.base_priority()
     };
+    // Never dynamically boost realtime threads or cross into their 16..=31
+    // priority band. A guest-specified cap may further restrict the boost.
+    if base >= 16 {
+        return Ok(());
+    }
     let cap = if guest_thread.max_dynamic_priority() == 0 {
-        17
+        15
     } else {
-        guest_thread.max_dynamic_priority()
+        guest_thread.max_dynamic_priority().min(15)
     };
     let boosted = base.saturating_add(increment).min(cap);
     if boosted <= current {
@@ -12683,6 +12692,28 @@ mod tests {
         context.gpr[3] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 921, lower.syscall_id);
         assert_eq!(context.gpr[3], 0);
+    }
+
+    #[test]
+    fn priority_boosts_cannot_cross_into_realtime_band() {
+        let scheduler = GuestScheduler::new();
+        let mut variable = GuestThread::new(0x5A1, 0x20000, 0x1000, 0x1000, 0, 8, 1)
+            .unwrap();
+        variable.make_ready().unwrap();
+        scheduler.register_thread(variable).unwrap();
+        assert_eq!(scheduler.set_dynamic_priority(0x5A1, 31), Ok(8));
+        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 15);
+        assert_eq!(scheduler.decay_priority(0x5A1), Ok(15));
+        assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 14);
+
+        let mut realtime = GuestThread::new(0x5A2, 0x30000, 0x1000, 0x1000, 0, 20, 1)
+            .unwrap();
+        realtime.make_ready().unwrap();
+        scheduler.register_thread(realtime).unwrap();
+        assert_eq!(scheduler.set_dynamic_priority(0x5A2, 30), Ok(20));
+        assert_eq!(scheduler.thread(0x5A2).unwrap().priority, 20);
+        assert_eq!(scheduler.decay_priority(0x5A2), Ok(20));
+        assert_eq!(scheduler.thread(0x5A2).unwrap().priority, 20);
     }
 
     #[test]
