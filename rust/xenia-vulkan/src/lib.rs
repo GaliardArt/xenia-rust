@@ -12,6 +12,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod shader;
+pub mod vertex_fetch;
 
 use ash::{Device, Entry, Instance, vk};
 use std::fmt;
