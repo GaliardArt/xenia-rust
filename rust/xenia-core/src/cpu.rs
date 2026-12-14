@@ -234,6 +234,9 @@ pub const PPC_VECTOR_ASSIST_VECTOR: u32 = 0xF30;
 /// MSR[EE] and MSR[PR] in Xenon's 64-bit register representation.
 pub const PPC_MSR_EE: u64 = 1 << 48;
 pub const PPC_MSR_PR: u64 = 1 << 49;
+pub const PPC_MSR_ME: u64 = 1 << 51;
+pub const PPC_MSR_SE: u64 = 1 << 53;
+pub const PPC_MSR_BE: u64 = 1 << 54;
 pub const PPC_SPR_DECREMENTER: u16 = 22;
 /// SRR1 bit 43: the program exception was a floating-point enabled exception.
 pub const PPC_SRR1_FP_ENABLED_EXCEPTION: u64 = 1 << 20;
@@ -308,6 +311,8 @@ pub enum PpcError {
     },
     /// The caller must dispatch or explicitly consume this exception before stepping again.
     PendingException(PpcException),
+    /// A machine-check input arrived while MSR[ME] was clear (checkstop).
+    MachineCheckCheckstop,
 }
 
 impl From<MemoryError> for PpcError {
@@ -390,11 +395,32 @@ pub enum PpcException {
     FloatingPointUnavailable {
         instruction_pc: u32,
     },
+    SystemReset {
+        next_pc: u32,
+    },
+    MachineCheck {
+        next_pc: u32,
+    },
     ExternalInterrupt {
         next_pc: u32,
     },
     DecrementerInterrupt {
         next_pc: u32,
+    },
+    Trace {
+        next_pc: u32,
+    },
+    PerformanceMonitor {
+        next_pc: u32,
+    },
+    FloatingPointAssist {
+        instruction_pc: u32,
+    },
+    AltivecUnavailable {
+        instruction_pc: u32,
+    },
+    VectorAssist {
+        instruction_pc: u32,
     },
     FloatingPoint {
         instruction_pc: u32,
@@ -415,8 +441,13 @@ pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
     decrementer: u32,
+    system_reset_pending: bool,
+    machine_check_pending: bool,
     external_interrupt_pending: bool,
     decrementer_interrupt_pending: bool,
+    trace_pending: bool,
+    performance_monitor_pending: bool,
+    last_step_was_branch: bool,
 }
 
 impl PpcInterpreter {
@@ -431,6 +462,44 @@ impl PpcInterpreter {
             (true, false) => PpcFpExceptionMode::ImpreciseRecoverable,
             (true, true) => PpcFpExceptionMode::Precise,
         }
+    }
+
+    /// Requests a non-maskable system reset input.
+    pub fn request_system_reset(&mut self) {
+        self.system_reset_pending = true;
+    }
+
+    /// Requests a machine-check input. It is delivered only when MSR[ME] is set.
+    pub fn request_machine_check(&mut self) {
+        self.machine_check_pending = true;
+    }
+
+    /// Requests a performance-monitor interrupt.
+    pub fn request_performance_monitor_interrupt(&mut self) {
+        self.performance_monitor_pending = true;
+    }
+
+    /// Requests a trace exception at the next instruction boundary.
+    pub fn request_trace_exception(&mut self) {
+        self.trace_pending = true;
+    }
+
+    pub fn raise_floating_point_assist(&mut self, instruction_pc: u32) -> PpcException {
+        let exception = PpcException::FloatingPointAssist { instruction_pc };
+        self.pending_exception = Some(exception);
+        exception
+    }
+
+    pub fn raise_altivec_unavailable(&mut self, instruction_pc: u32) -> PpcException {
+        let exception = PpcException::AltivecUnavailable { instruction_pc };
+        self.pending_exception = Some(exception);
+        exception
+    }
+
+    pub fn raise_vector_assist(&mut self, instruction_pc: u32) -> PpcException {
+        let exception = PpcException::VectorAssist { instruction_pc };
+        self.pending_exception = Some(exception);
+        exception
     }
 
     /// Requests a maskable external interrupt on this Xenon hardware thread.
