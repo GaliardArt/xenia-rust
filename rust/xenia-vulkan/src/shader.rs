@@ -420,13 +420,12 @@ mod tests {
 
     #[test]
     fn alu_fields_match_canary_bitfield_positions() {
-        let w0 = 7 | (9 << 8) | (1 << 15) | (0b1010 << 16)
-            | (0b0101 << 20) | (1 << 24) | (15 << 26);
+        let w0 =
+            7 | (9 << 8) | (1 << 15) | (0b1010 << 16) | (0b0101 << 20) | (1 << 24) | (15 << 26);
         // src1 temp (r5, relative, abs), src2 constant c127,
         // src3 temp r2; the second constant-relative bit is not used.
         let w1 = 0x04_08_0C | (1 << 26) | (1 << 28) | (1 << 31);
-        let w2 = 0x82 | (127 << 8) | (0xC5 << 16)
-            | (3 << 24) | (1 << 29) | (1 << 31);
+        let w2 = 0x82 | (127 << 8) | (0xC5 << 16) | (3 << 24) | (1 << 29) | (1 << 31);
         let decoded = decode_alu_operands([w0, w1, w2]);
         assert_eq!(decoded.vector_opcode, 3);
         assert_eq!(decoded.scalar_opcode, 15);
