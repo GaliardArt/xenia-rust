@@ -4018,6 +4018,7 @@ pub struct KernelRuntime {
     _clock_worker: Arc<KernelClockWorker>,
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
+    pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4080,6 +4081,7 @@ impl KernelRuntime {
             _clock_worker: clock_worker,
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
+            pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -7500,146 +7502,92 @@ impl KernelRuntime {
         Ok(())
     }
 
+    fn finish_pending_process_termination(&self, process_id: u32) -> Result<(), KernelError> {
+        let status = self
+            .pending_process_terminations
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .get(&process_id)
+            .copied();
+        let Some(status) = status else {
+            return Ok(());
+        };
+        let process = self
+            .processes
+            .process(process_id)
+            .ok_or(KernelError::InvalidParameter)?;
+        if process.threads.is_empty() {
+            self.processes.terminate_process(process_id, status)?;
+            self.pending_process_terminations
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .remove(&process_id);
+        }
+        Ok(())
+    }
+
     pub fn terminate_process(&self, process_id: u32, status: NtStatus) -> Result<(), KernelError> {
         let process = self
             .processes
             .process(process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        let bindings = self
-            .guest_objects
-            .lock()
-            .expect("guest object bindings poisoned")
-            .iter()
-            .filter_map(|(handle, binding)| {
-                binding
-                    .thread_id
-                    .filter(|thread_id| process.threads.contains(thread_id))
-                    .map(|_| (*handle, *binding))
-            })
-            .collect::<Vec<_>>();
-        // Validate the complete scheduler/guest-memory set before mutating any
-        // thread. A stale process membership must not leave half its threads dead.
+        // Validate the complete scheduler/process ownership set before asking
+        // any thread to enter asynchronous termination.
         for thread_id in &process.threads {
             if self.scheduler.thread(*thread_id).is_none()
                 || self.processes.thread_owner(*thread_id) != Some(process_id)
             {
                 return Err(KernelError::InvalidParameter);
             }
-        }
-        let mut guest_threads = Vec::with_capacity(bindings.len());
-        for (handle, binding) in bindings {
-            let bytes = self.processes.read_guest_bytes(
-                binding.process_id,
-                binding.address,
-                GUEST_KTHREAD_SIZE,
-            )?;
-            let guest_thread = GuestKThread::decode(&bytes)?;
-            self.processes
-                .write_guest_bytes(binding.process_id, binding.address, &bytes)?;
-            guest_threads.push((handle, binding, guest_thread));
-        }
-        let mut queued_guest_apcs = Vec::new();
-        for thread_id in &process.threads {
-            let thread_address = guest_threads
-                .iter()
-                .find(|(_, binding, _)| binding.thread_id == Some(*thread_id))
-                .map(|(_, binding, _)| binding.address.0);
+            self.preflight_guest_thread_state(*thread_id)?;
+            let thread_address = self
+                .guest_objects
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .values()
+                .find(|binding| {
+                    binding.process_id == process_id && binding.thread_id == Some(*thread_id)
+                })
+                .map(|binding| binding.address.0);
             for apc in self.scheduler.queued_apcs(*thread_id)? {
-                let address = GuestAddress(apc.apc_address);
                 let bytes = self.processes.read_guest_bytes(
                     process_id,
-                    address,
+                    GuestAddress(apc.apc_address),
                     crate::kernel_abi::GUEST_APC_SIZE,
                 )?;
-                let mut guest_apc = GuestApc::decode(&bytes)?;
+                let guest_apc = GuestApc::decode(&bytes)?;
                 if guest_apc.object_type != GuestObjectType::Apc as u16
                     || guest_apc.enqueued == 0
                     || thread_address.is_some_and(|address| guest_apc.thread != address)
                 {
                     return Err(KernelError::InvalidParameter);
                 }
-                guest_apc.enqueued = 0;
-                let list = apc
-                    .apc_address
-                    .checked_add(8)
-                    .ok_or(KernelError::InvalidParameter)?;
-                guest_apc.list_entry = GuestListEntry {
-                    forward: list,
-                    backward: list,
-                };
-                queued_guest_apcs.push((address, bytes, guest_apc.encode()));
             }
         }
-        // Validate every queued guest APC before changing any thread. Clear
-        // guest list state before the scheduler discards the corresponding
-        // host queues, rolling back prior writes if one guest write fails.
-        for (written, (address, _, cleared)) in queued_guest_apcs.iter().enumerate() {
-            if let Err(error) = self
-                .processes
-                .write_guest_bytes(process_id, *address, cleared)
-            {
-                for (rollback_address, original, _) in queued_guest_apcs[..written].iter().rev() {
-                    let _ =
-                        self.processes
-                            .write_guest_bytes(process_id, *rollback_address, original);
-                }
+
+        {
+            let mut pending = self
+                .pending_process_terminations
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?;
+            if pending.contains_key(&process_id) {
+                return Err(KernelError::InvalidParameter);
+            }
+            pending.insert(process_id, status);
+        }
+
+        for thread_id in process.threads {
+            if let Err(error) = self.terminate_thread(thread_id, status) {
+                // A failure before all threads have entered termination must
+                // not leave a stale process-level completion marker.
+                self.pending_process_terminations
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)?
+                    .remove(&process_id);
                 return Err(error);
             }
         }
-        for thread_id in &process.threads {
-            abandon_guest_mutants_for_thread(
-                &self.objects,
-                &self.processes,
-                &self.guest_objects,
-                process_id,
-                *thread_id,
-            )?;
-            self.scheduler.terminate_thread(*thread_id, status)?;
-        }
-        // Serialize notification with the wait table lock so a terminating
-        // process cannot race between a wait's interrupt check and condvar sleep.
-        self.objects.notify_waiters();
-        for (handle, binding, mut guest_thread) in guest_threads {
-            if let Some(thread_id) = binding.thread_id {
-                let kpcr_address = self
-                    .kpcr_by_thread
-                    .lock()
-                    .map_err(|_| KernelError::InvalidParameter)?
-                    .get(&thread_id)
-                    .copied();
-                if let Some(kpcr_address) = kpcr_address {
-                    self.clear_thread_from_kpcr(process_id, binding.address, kpcr_address)?;
-                }
-            }
-            self.objects.terminate_thread_object(handle)?;
-            guest_thread.set_thread_state(GuestKThreadState::Terminated);
-            guest_thread.set_exit_status(status);
-            let mut header = guest_thread.dispatcher_header()?;
-            header.signal_state = 1;
-            guest_thread.set_dispatcher_header(header);
-            self.processes.write_guest_bytes(
-                binding.process_id,
-                binding.address,
-                &guest_thread.encode(),
-            )?;
-        }
-        self.processes.terminate_process(process_id, status)?;
-        let mut irqls = self
-            .irql_by_thread
-            .lock()
-            .map_err(|_| KernelError::InvalidParameter)?;
-        let mut callback_frames = self
-            .callback_frames
-            .lock()
-            .map_err(|_| KernelError::InvalidParameter)?;
-        for thread_id in process.threads {
-            callback_frames.remove(&thread_id);
-            irqls.remove(&thread_id);
-            self.kpcr_by_thread
-                .lock()
-                .map_err(|_| KernelError::InvalidParameter)?
-                .remove(&thread_id);
-        }
+        self.finish_pending_process_termination(process_id)?;
         Ok(())
     }
 
