@@ -436,21 +436,15 @@ mod tests {
         let cf = (2_u64 << 44) | 1 | (1 << 12);
         let mut microcode = pack(cf, 0).to_vec();
         // ADDv r2 = c7 + r0 (PM4 input vertex index is in r0.x).
-        microcode.extend_from_slice(&[
-            2 | (15 << 16),
-            0,
-            (7 << 16) | (1 << 30),
-        ]);
+        microcode.extend_from_slice(&[2 | (15 << 16), 0, (7 << 16) | (1 << 30)]);
         let mut gpu_registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         gpu_registers[0x4000 + 7 * 4] = 3.0_f32.to_bits();
         gpu_registers[0x4000 + 7 * 4 + 1] = 5.0_f32.to_bits();
-        let plan = prepare_draw_resources(
-            &draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers
-        ).unwrap();
+        let plan =
+            prepare_draw_resources(&draw(), &microcode, &pixel_code(), &[1, 0], &gpu_registers)
+                .unwrap();
         let mut callback = |_address: u32| None;
-        let result = evaluate_vertex_shader_reference(
-            &microcode, &plan, &mut callback
-        ).unwrap();
+        let result = evaluate_vertex_shader_reference(&microcode, &plan, &mut callback).unwrap();
         assert_eq!(result[0].registers.temporary[2], [4.0, 5.0, 0.0, 0.0]);
         assert_eq!(result[1].registers.temporary[2], [3.0, 5.0, 0.0, 0.0]);
     }
