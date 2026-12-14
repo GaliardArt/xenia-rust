@@ -460,13 +460,13 @@ mod tests {
         shader.extend_from_slice(&[4 | (1 << 16), 0, 1 << 31]);
         shader.extend_from_slice(&[5 | (1 << 16), 0, 1 << 31]);
         let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
-        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs).unwrap();
+        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1, 0], &regs).unwrap();
         let mut read = |_address: u32| None;
         let result = evaluate_vertex_shader_reference(&shader, &plan, &mut read).unwrap();
         assert_eq!(result[0].registers.temporary[4][0], 0.0);
         assert_eq!(result[0].registers.temporary[5][0], 1.0);
         regs[0x4901] = 1 << 5;
-        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1], &regs).unwrap();
+        let plan = prepare_draw_resources(&draw(), &shader, &pixel_code(), &[1, 0], &regs).unwrap();
         let result = evaluate_vertex_shader_reference(&shader, &plan, &mut read).unwrap();
         assert_eq!(result[0].registers.temporary[4][0], 1.0);
         assert_eq!(result[0].registers.temporary[5][0], 1.0);
