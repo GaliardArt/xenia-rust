@@ -8,12 +8,12 @@
 use crate::draw_guest_memory::{PhysicalGuestReader, PhysicalReadError};
 use crate::draw_resources::{BoundVertexFetch, DrawResourcePlan};
 use crate::guest_vertex_fetch::{GuestVertexFetchError, fetch_float_vertex_from_guest};
+use crate::scalar_alu::{ScalarAluError, evaluate_scalar_alu_in_registers};
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, RegisterAluError, ShaderDecodeError, ShaderRegisterFile,
     ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
     evaluate_vector_alu_in_registers,
 };
-use crate::scalar_alu::{ScalarAluError, evaluate_scalar_alu_in_registers};
 use crate::shader_exports::{VertexExportError, VertexExportFile, evaluate_vector_export};
 
 #[derive(Clone, Debug, PartialEq)]
