@@ -81,6 +81,11 @@ pub enum GpuCommandBlocker {
         read_index: u32,
         header: u32,
     },
+    InvalidDrawIndices {
+        read_index: u32,
+        header: u32,
+        error: GpuDrawIndexError,
+    },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -134,6 +139,16 @@ pub enum GpuDrawDecodeError {
     MissingDmaArguments,
 }
 
+/// Index buffers must be fully readable and correctly byte-swapped before a
+/// backend is permitted to consume the guest draw command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuDrawIndexError {
+    UnsupportedSource,
+    UnsupportedEndianMode(u8),
+    TruncatedBuffer,
+    InvalidPhysicalAddress(u32),
+}
+
 /// Decode the exact little-bit-endian Xenos initiator register layout used by
 /// Canary's ExecutePacketType3Draw. The 0x22 packet has a leading visibility
 /// token, whereas 0x36 starts immediately with the initiator register.
@@ -178,6 +193,70 @@ pub fn decode_gpu_draw_packet(
         viz_query_condition,
         index_source,
     })
+}
+
+/// Materialize the vertex index sequence visible to a Xenos draw. Canary
+/// supplies generated indices for auto-index draws and reads DMA indices
+/// through the GPU physical aperture with an endian mode from VGT_DMA_SIZE.
+/// Guest-memory callback words are big-endian, while the GPU sees the
+/// underlying bytes as little-endian before its configured swap.
+pub fn resolve_gpu_draw_indices<R>(
+    draw: &GpuDrawCommand,
+    mut read_physical: R,
+) -> Result<Vec<u32>, GpuDrawIndexError>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
+    let count = u32::from(draw.index_count);
+    match draw.index_source {
+        GpuDrawIndexSource::AutoIndex => Ok((0..count).collect()),
+        GpuDrawIndexSource::Immediate => Err(GpuDrawIndexError::UnsupportedSource),
+        GpuDrawIndexSource::Dma {
+            physical_address,
+            length_bytes,
+            endian_mode,
+        } => {
+            let width = u32::from(draw.index_size_bytes);
+            if !matches!(width, 2 | 4) {
+                return Err(GpuDrawIndexError::UnsupportedSource);
+            }
+            if width == 2 && endian_mode > 1 {
+                return Err(GpuDrawIndexError::UnsupportedEndianMode(endian_mode));
+            }
+            if endian_mode > 3 {
+                return Err(GpuDrawIndexError::UnsupportedEndianMode(endian_mode));
+            }
+            if count * width > length_bytes {
+                return Err(GpuDrawIndexError::TruncatedBuffer);
+            }
+            let base = physical_address & !(width - 1);
+            let mut result = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let byte_offset = index * width;
+                let address = base
+                    .checked_add(byte_offset)
+                    .filter(|address| *address <= 0x1FFF_FFFF)
+                    .ok_or(GpuDrawIndexError::InvalidPhysicalAddress(base))?;
+                let aligned = address & !3;
+                let guest_word = read_physical(aligned)
+                    .ok_or(GpuDrawIndexError::InvalidPhysicalAddress(aligned))?;
+                let value = if width == 4 {
+                    xenos_gpu_swap32(guest_word.swap_bytes(), u32::from(endian_mode))
+                } else {
+                    let bytes = guest_word.to_be_bytes();
+                    let offset = (address & 3) as usize;
+                    let little_endian_index = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                    if endian_mode == 1 {
+                        u32::from(little_endian_index.swap_bytes())
+                    } else {
+                        u32::from(little_endian_index)
+                    }
+                };
+                result.push(value);
+            }
+            Ok(result)
+        }
+    }
 }
 
 /// Xenos PM4 endianness transforms a 32-bit value before a host-endian
@@ -232,6 +311,7 @@ pub trait GpuDrawBackend: Send + Sync {
         draw: &GpuDrawCommand,
         vertex_microcode: &[u32],
         pixel_microcode: &[u32],
+        indices: &[u32],
         registers: &[u32],
     ) -> Result<(), GpuDrawBackendError>;
 }
@@ -735,10 +815,24 @@ impl GuestGpuState {
                                     .lock()
                                     .expect("GPU registers poisoned")
                                     .clone();
+                                let indices = match resolve_gpu_draw_indices(&draw, &mut read_physical) {
+                                    Ok(indices) => indices,
+                                    Err(error) => {
+                                        engine.progress.stalled = Some(
+                                            GpuCommandBlocker::InvalidDrawIndices {
+                                                read_index: index,
+                                                header,
+                                                error,
+                                            },
+                                        );
+                                        break;
+                                    }
+                                };
                                 match renderer.execute_draw(
                                     &draw,
                                     &engine.active_vertex_shader,
                                     &engine.active_pixel_shader,
+                                    &indices,
                                     &register_values,
                                 ) {
                                     Ok(()) => {
@@ -814,6 +908,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dma_indices_respect_xenos_16_and_32_bit_endianness() {
+        let indices16 = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: GpuDrawIndexSource::Dma {
+                physical_address: 0x1002,
+                length_bytes: 6,
+                endian_mode: 1,
+            },
+        };
+        // Guest physical bytes 0x1002..0x1007: 12 34 AB CD 00 02.
+        let words = [0xFFFF_1234, 0xABCD_0002];
+        assert_eq!(
+            resolve_gpu_draw_indices(&indices16, |address| {
+                words.get(((address - 0x1000) / 4) as usize).copied()
+            }),
+            Ok(vec![0x1234, 0xABCD, 2])
+        );
+
+        let indices32 = GpuDrawCommand {
+            index_count: 2,
+            index_size_bytes: 4,
+            index_source: GpuDrawIndexSource::Dma {
+                physical_address: 0x2000,
+                length_bytes: 8,
+                endian_mode: 2,
+            },
+            ..indices16
+        };
+        let words32 = [0x0102_0304, 0xA0B0_C0D0];
+        assert_eq!(
+            resolve_gpu_draw_indices(&indices32, |address| {
+                words32.get(((address - 0x2000) / 4) as usize).copied()
+            }),
+            Ok(vec![0x0102_0304, 0xA0B0_C0D0])
+        );
+    }
+
+    #[test]
+    fn dma_unreadable_or_short_index_buffer_never_retires_draw() {
+        struct StrictRenderer;
+        impl GpuDrawBackend for StrictRenderer {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                panic!("unreadable guest index buffer must never reach renderer");
+            }
+        }
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.set_draw_backend(Some(Arc::new(StrictRenderer)));
+        // 32-bit, DMA source, three indices; physical base 0x8000,
+        // DMA_SIZE supplies only two 32-bit index words.
+        let ring = [0xC002_3600, 0x0003_0804, 0x8000, 2];
+        let blocked = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::InvalidDrawIndices {
+                read_index: 0,
+                header: ring[0],
+                error: GpuDrawIndexError::TruncatedBuffer,
+            })
+        );
+        let ring = [0xC002_3600, 0x0003_0804, 0x8000, 3];
+        let blocked = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::InvalidDrawIndices {
+                read_index: 0,
+                header: ring[0],
+                error: GpuDrawIndexError::InvalidPhysicalAddress(0x8000),
+            })
+        );
+        assert!(blocked.pending_draw.is_some());
+    }
+
+    #[test]
     fn pm4_renderer_receives_shaders_and_commits_only_completed_draws() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -824,8 +1016,10 @@ mod tests {
                 draw: &GpuDrawCommand,
                 vertex_microcode: &[u32],
                 pixel_microcode: &[u32],
+                indices: &[u32],
                 _registers: &[u32],
             ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(indices, [0, 1, 2]);
                 assert_eq!(draw.index_count, 3);
                 assert_eq!(draw.index_source, GpuDrawIndexSource::AutoIndex);
                 assert_eq!(vertex_microcode, [0xDEAD_BEEF]);
@@ -1012,6 +1206,7 @@ mod tests {
                 _draw: &GpuDrawCommand,
                 _vertex_microcode: &[u32],
                 _pixel_microcode: &[u32],
+                _indices: &[u32],
                 _registers: &[u32],
             ) -> Result<(), GpuDrawBackendError> {
                 Err(GpuDrawBackendError::ResourceUnavailable)
