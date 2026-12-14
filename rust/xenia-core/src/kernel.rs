@@ -8824,6 +8824,7 @@ impl KernelRuntime {
             }
         };
         let mut executed = 0;
+        let mut step_error = None;
         let quantum_started = Instant::now();
         for _ in 0..instruction_budget {
             let Some(thread) = self.scheduler.thread(thread_id) else {
@@ -8834,7 +8835,12 @@ impl KernelRuntime {
             {
                 break;
             }
-            self.step_guest_thread(interpreter, &mut memory, thread_id, &mut resolve_syscall)?;
+            if let Err(error) =
+                self.step_guest_thread(interpreter, &mut memory, thread_id, &mut resolve_syscall)
+            {
+                step_error = Some(error);
+                break;
+            }
             executed += 1;
             if quantum_started.elapsed() >= quantum_duration {
                 break;
@@ -8855,6 +8861,9 @@ impl KernelRuntime {
                 thread_id,
             )
             .map_err(KernelExecutionError::Kernel)?;
+        }
+        if let Some(error) = step_error {
+            return Err(error);
         }
         Ok(Some((thread_id, executed)))
     }
@@ -12727,8 +12736,7 @@ mod tests {
     #[test]
     fn priority_boosts_cannot_cross_into_realtime_band() {
         let scheduler = GuestScheduler::new();
-        let mut variable = GuestThread::new(0x5A1, 0x20000, 0x1000, 0x1000, 0, 8, 1)
-            .unwrap();
+        let mut variable = GuestThread::new(0x5A1, 0x20000, 0x1000, 0x1000, 0, 8, 1).unwrap();
         variable.make_ready().unwrap();
         scheduler.register_thread(variable).unwrap();
         assert_eq!(scheduler.set_dynamic_priority(0x5A1, 31), Ok(8));
@@ -12736,8 +12744,7 @@ mod tests {
         assert_eq!(scheduler.decay_priority(0x5A1), Ok(15));
         assert_eq!(scheduler.thread(0x5A1).unwrap().priority, 14);
 
-        let mut realtime = GuestThread::new(0x5A2, 0x30000, 0x1000, 0x1000, 0, 20, 1)
-            .unwrap();
+        let mut realtime = GuestThread::new(0x5A2, 0x30000, 0x1000, 0x1000, 0, 20, 1).unwrap();
         realtime.make_ready().unwrap();
         scheduler.register_thread(realtime).unwrap();
         assert_eq!(scheduler.set_dynamic_priority(0x5A2, 30), Ok(20));
@@ -13826,8 +13833,10 @@ mod interpreter_context_tests {
             .unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
         let mut code = crate::memory::GuestMemory::new(GuestAddress(0x1000), 8);
-        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001).unwrap();
-        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001).unwrap();
+        code.write_u32_be(GuestAddress(0x1000), 0x3863_0001)
+            .unwrap();
+        code.write_u32_be(GuestAddress(0x1004), 0x3863_0001)
+            .unwrap();
         let mut code = Some(code);
         let mut interpreter = PpcInterpreter::default();
 
