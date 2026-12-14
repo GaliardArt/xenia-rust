@@ -4108,6 +4108,15 @@ pub struct KernelRuntime {
     next_thread_id: Arc<AtomicU32>,
 }
 
+fn critical_section_address(arguments: &[u64]) -> Result<GuestAddress, NtStatus> {
+    let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+    let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    if address == 0 || address & 3 != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(GuestAddress(address))
+}
+
 impl KernelRuntime {
     pub fn new() -> Result<Self, KernelError> {
         Self::with_tick_frequency(DEFAULT_GUEST_TICK_FREQUENCY)
@@ -4775,6 +4784,54 @@ impl KernelRuntime {
     }
 
     fn register_default_memory_shims(&self) -> Result<(), KernelError> {
+        const MM_STATS_SIZE: usize = 104;
+        let processes = self.processes.clone();
+        let query_stats: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
+            let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if address == 0 || address & 3 != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let guest = GuestAddress(address);
+            let size = processes
+                .read_guest_bytes(context.process_id, guest, 4)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if u32::from_be_bytes(size.try_into().unwrap()) != MM_STATS_SIZE as u32 {
+                return Ok(0xC000_0023); // STATUS_BUFFER_TOO_SMALL
+            }
+            // Matches the 104-byte Xenon ABI. Static capacity fields follow
+            // Canary's provisional values; accounting is not yet live.
+            let mut data = [0_u8; MM_STATS_SIZE];
+            for (offset, value) in [
+                (0, MM_STATS_SIZE as u32),
+                (4, 0x0002_0000),
+                (8, 0x0000_0300),
+                (12, 0x0001_F000),
+                (16, 0x2FFF_0000),
+                (20, 0x0016_0000),
+                (24, 0x0000_1000),
+                (28, 0x0000_0010),
+                (32, 0x0000_0100),
+                (36, 0x0000_0100),
+                (40, 0x0000_0100),
+                (44, 0x0000_0100),
+                (48, 0x0000_0100),
+                (52, 0x0000_0100),
+                (100, 0x0001_FFFF),
+            ] {
+                data[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            processes
+                .write_guest_bytes(context.process_id, guest, &data)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("MmQueryStatistics".to_owned()),
+            query_stats,
+        )?;
         const MEM_COMMIT: u32 = 0x1000;
         const MEM_RESERVE: u32 = 0x2000;
         const MEM_RELEASE: u32 = 0x8000;
@@ -5083,34 +5140,131 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Initialize the 28-byte Xbox 360 RTL_CRITICAL_SECTION in guest memory.
-    /// The first 16 bytes are a dispatcher header; the lock state follows.
-    /// Only initialization is supported here: enter/leave require separate
-    /// ownership and contention handling and remain unimplemented.
+    /// Guest RTL_CRITICAL_SECTION contains a 16-byte dispatcher header and
+    /// three 32-bit lock fields. Synchronize read/modify/write transitions
+    /// across host threads without storing host pointers in guest memory.
     fn register_default_critical_section_shims(&self) -> Result<(), KernelError> {
         let processes = self.processes.clone();
-        let initialize: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let pointer = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)?;
-            let address = u32::try_from(pointer).map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if address == 0 || address & 3 != 0 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            // XRTL_CRITICAL_SECTION: 16-byte header, signed LockCount,
-            // RecursionCount and OwningThread (all big-endian).
-            let mut bytes = [0_u8; 0x1C];
-            bytes[0] = 1; // EventSynchronizationObject (auto-reset)
-            bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
-            processes
-                .write_guest_bytes(context.process_id, GuestAddress(address), &bytes)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            Ok(STATUS_SUCCESS as u64)
-        });
+        let lock = Arc::new(Mutex::new(()));
+        let initialize: ContextualKernelCall = {
+            let processes = processes.clone();
+            let lock = lock.clone();
+            Arc::new(move |context, arguments| {
+                let address = critical_section_address(arguments)?;
+                let _guard = lock.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+                let mut bytes = [0_u8; 0x1C];
+                bytes[0] = 1; // Synchronization event.
+                bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
+                processes
+                    .write_guest_bytes(context.process_id, address, &bytes)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            })
+        };
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("RtlInitializeCriticalSection".to_owned()),
             initialize,
         )?;
+
+        let spin_initialize: ContextualKernelCall = {
+            let processes = processes.clone();
+            let lock = lock.clone();
+            Arc::new(move |context, arguments| {
+                let address = critical_section_address(arguments)?;
+                let spin = *arguments.get(1).ok_or(STATUS_INVALID_PARAMETER)?;
+                let spin = u32::try_from(spin).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let _guard = lock.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+                let mut bytes = [0_u8; 0x1C];
+                bytes[0] = 1;
+                bytes[1] = ((spin as u64 + 255) / 256).min(255) as u8;
+                bytes[0x10..0x14].copy_from_slice(&(-1_i32).to_be_bytes());
+                processes
+                    .write_guest_bytes(context.process_id, address, &bytes)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            })
+        };
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("RtlInitializeCriticalSectionAndSpinCount".to_owned()),
+            spin_initialize,
+        )?;
+
+        for (name, kind) in [
+            ("RtlEnterCriticalSection", 0_u8),
+            ("RtlTryEnterCriticalSection", 1_u8),
+            ("RtlLeaveCriticalSection", 2_u8),
+        ] {
+            let processes = processes.clone();
+            let lock = lock.clone();
+            let bindings = self.guest_objects.clone();
+            let call: ContextualKernelCall = Arc::new(move |context, arguments| {
+                let address = critical_section_address(arguments)?;
+                let _guard = lock.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+                let owner = bindings
+                    .lock()
+                    .map_err(|_| STATUS_NOT_SUPPORTED)?
+                    .values()
+                    .find(|binding| {
+                        binding.process_id == context.process_id
+                            && binding.thread_id == Some(context.thread_id)
+                    })
+                    .map(|binding| binding.address.0)
+                    .ok_or(STATUS_NOT_SUPPORTED)?;
+                let bytes = processes
+                    .read_guest_bytes(context.process_id, address, 0x1C)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if bytes[0] != 1 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let count = i32::from_be_bytes(bytes[0x10..0x14].try_into().unwrap());
+                let recursion = u32::from_be_bytes(bytes[0x14..0x18].try_into().unwrap());
+                let current_owner = u32::from_be_bytes(bytes[0x18..0x1C].try_into().unwrap());
+                let mut next = bytes;
+                if kind == 2 {
+                    if current_owner != owner || recursion == 0 || count < 0 {
+                        return Err(STATUS_MUTANT_NOT_OWNED);
+                    }
+                    let count = count.checked_sub(1).ok_or(STATUS_NOT_SUPPORTED)?;
+                    let recursion = recursion - 1;
+                    next[0x10..0x14].copy_from_slice(&count.to_be_bytes());
+                    next[0x14..0x18].copy_from_slice(&recursion.to_be_bytes());
+                    if recursion == 0 {
+                        next[0x18..0x1C].copy_from_slice(&0_u32.to_be_bytes());
+                    }
+                } else if current_owner == owner && recursion > 0 {
+                    next[0x10..0x14].copy_from_slice(
+                        &count.checked_add(1).ok_or(STATUS_NOT_SUPPORTED)?.to_be_bytes(),
+                    );
+                    next[0x14..0x18].copy_from_slice(
+                        &recursion.checked_add(1).ok_or(STATUS_NOT_SUPPORTED)?.to_be_bytes(),
+                    );
+                } else if count == -1 && current_owner == 0 && recursion == 0 {
+                    next[0x10..0x14].copy_from_slice(&0_i32.to_be_bytes());
+                    next[0x14..0x18].copy_from_slice(&1_u32.to_be_bytes());
+                    next[0x18..0x1C].copy_from_slice(&owner.to_be_bytes());
+                } else if kind == 1 {
+                    return Ok(0); // Try-enter reports contention without mutation.
+                } else {
+                    // Waiting requires a true guest scheduler suspension/resume.
+                    // Never block the host worker or claim a lock not acquired.
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                processes
+                    .write_guest_bytes(context.process_id, address, &next)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(if kind == 1 { 1 } else { 0 })
+            });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                call,
+            )?;
+        }
         Ok(())
     }
 
@@ -11854,6 +12008,60 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
             assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
         }
+    }
+
+    #[test]
+    fn rtl_critical_section_recursion_and_memory_statistics_follow_guest_abi() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel.processes.map_memory(
+            process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE, MemoryPermissions::READ_WRITE,
+        ).unwrap();
+        kernel.processes.map_memory(
+            process, GuestAddress(0xA000), 0x1000, MemoryPermissions::READ_WRITE,
+        ).unwrap();
+        kernel.create_thread_at(
+            process, GuestAddress(0x9000), scheduler_thread(919, 8, 0x3F),
+        ).unwrap();
+        let invoke = |name: &str, argument: u64| -> u64 {
+            let descriptor = kernel.modules.resolve(
+                "xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()),
+            ).unwrap();
+            assert!(descriptor.implemented);
+            let mut state = PpcState::default();
+            state.gpr[3] = argument;
+            kernel.dispatch_ppc_syscall_for_thread(&mut state, 919, descriptor.syscall_id);
+            state.gpr[3]
+        };
+        assert_eq!(invoke("RtlInitializeCriticalSection", 0xA000), 0);
+        assert_eq!(invoke("RtlTryEnterCriticalSection", 0xA000), 1);
+        assert_eq!(invoke("RtlEnterCriticalSection", 0xA000), 0);
+        let bytes = kernel.processes.read_guest_bytes(
+            process, GuestAddress(0xA000), 0x1C,
+        ).unwrap();
+        assert_eq!(&bytes[0x10..0x14], &1_i32.to_be_bytes());
+        assert_eq!(&bytes[0x14..0x18], &2_u32.to_be_bytes());
+        assert_eq!(&bytes[0x18..0x1C], &0x9000_u32.to_be_bytes());
+        assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000), 0);
+        assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000), 0);
+        let bytes = kernel.processes.read_guest_bytes(
+            process, GuestAddress(0xA000), 0x1C,
+        ).unwrap();
+        assert_eq!(&bytes[0x10..0x14], &(-1_i32).to_be_bytes());
+        assert_eq!(&bytes[0x18..0x1C], &[0; 4]);
+        assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000) as u32, STATUS_MUTANT_NOT_OWNED as u32);
+
+        kernel.processes.write_guest_bytes(
+            process, GuestAddress(0xA100), &(104_u32).to_be_bytes(),
+        ).unwrap();
+        assert_eq!(invoke("MmQueryStatistics", 0xA100), 0);
+        let stats = kernel.processes.read_guest_bytes(
+            process, GuestAddress(0xA100), 104,
+        ).unwrap();
+        assert_eq!(&stats[0..4], &104_u32.to_be_bytes());
+        assert_eq!(&stats[4..8], &0x20000_u32.to_be_bytes());
+        assert_eq!(&stats[100..104], &0x1FFFF_u32.to_be_bytes());
+        assert_eq!(invoke("MmQueryStatistics", 0), STATUS_INVALID_PARAMETER as u32 as u64);
     }
 
     #[test]
