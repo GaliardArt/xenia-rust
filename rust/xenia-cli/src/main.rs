@@ -6,8 +6,9 @@ use std::io::{self, ErrorKind};
 
 use xenia_core::{
     GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
-    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT, load_xex2_image,
-    parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
+    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
+    decode_pm4_packets, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
+    parse_xex2_security_info,
 };
 
 fn main() {
@@ -734,6 +735,51 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if let Some(write_index) = write_pointer {
                     let dwords = ring.size_bytes / 4;
                     if dwords != 0 && write_index < dwords {
+                        if let Some(base) = ring.physical_base.checked_add(0xA000_0000) {
+                            let size = write_index as usize * 4;
+                            match runtime.processes.read_guest_bytes(
+                                boot.process_id,
+                                GuestAddress(base),
+                                size,
+                            ) {
+                                Ok(bytes) => {
+                                    let words = bytes
+                                        .chunks_exact(4)
+                                        .map(|part| {
+                                            u32::from_be_bytes(
+                                                part.try_into().expect("four-byte word"),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    match decode_pm4_packets(&words) {
+                                        Ok(packets) => {
+                                            println!(
+                                                "probe-title: gpu pm4 decoded_packets={} submitted_dwords={}",
+                                                packets.len(),
+                                                write_index,
+                                            );
+                                            for packet in packets.iter().take(48) {
+                                                println!(
+                                                    "probe-title: gpu pm4 offset={} header=0x{:08X} payload={} kind={:?}",
+                                                    packet.offset_dwords,
+                                                    packet.header,
+                                                    packet.payload_dwords,
+                                                    packet.kind,
+                                                );
+                                            }
+                                        }
+                                        Err(error) => {
+                                            println!(
+                                                "probe-title: gpu pm4 decode blocked={error:?} submitted_dwords={write_index}",
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    println!("probe-title: gpu pm4 ring unreadable={error:?}");
+                                }
+                            }
+                        }
                         // Record the beginning and the tail of the actual
                         // submitted ring without modifying guest memory.
                         for index in 0..dwords.min(32) {
