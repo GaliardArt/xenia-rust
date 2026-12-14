@@ -469,10 +469,21 @@ pub enum PpcException {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LoadReservation {
+    address: u32,
+    width: u8,
+    observed: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
+    // Held across instruction quanta for the same hardware interpreter.
+    // GuestMemoryAccess is currently not a multi-core atomic reservation
+    // backend, so observable-value validation is still conservative.
+    load_reservation: Option<LoadReservation>,
     decrementer: u32,
     hypervisor_decrementer: u32,
     instruction_address_breakpoint: Option<u32>,
@@ -2343,20 +2354,72 @@ impl PpcInterpreter {
                 let right = self.state.gpr[rb];
                 match extended_opcode {
                     20 | 84 | 150 | 214 => {
-                        // Xenon inherits the 970 reservation alignment rules:
-                        // lwarx/stwcx. require word alignment; ldarx/stdcx.
-                        // require doubleword alignment.
+                        // lwarx/ldarx and stwcx./stdcx. - the reservation is
+                        // associated with the effective address and width.
+                        let is_load = matches!(extended_opcode, 20 | 84);
+                        if record == is_load {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
                         let effective_address =
                             (if ra == 0 { 0 } else { left as u32 }).wrapping_add(right as u32);
-                        let (alignment, access) = match extended_opcode {
-                            20 => (4, PpcMemoryAccess::Read),
-                            84 => (8, PpcMemoryAccess::Read),
-                            150 => (4, PpcMemoryAccess::Write),
-                            214 => (8, PpcMemoryAccess::Write),
-                            _ => unreachable!(),
+                        let width = if matches!(extended_opcode, 20 | 150) {
+                            4
+                        } else {
+                            8
                         };
-                        self.check_data_alignment(pc, effective_address, alignment, access)?;
-                        return Err(PpcError::UnsupportedInstruction { pc, opcode });
+                        let access = if is_load {
+                            PpcMemoryAccess::Read
+                        } else {
+                            PpcMemoryAccess::Write
+                        };
+                        self.check_data_alignment(pc, effective_address, width, access)?;
+                        let address = GuestAddress(effective_address);
+                        if is_load {
+                            let observed = if width == 4 {
+                                memory.read_u32_be(address).map_err(Into::into)? as u64
+                            } else {
+                                memory.read_u64_be(address).map_err(Into::into)?
+                            };
+                            self.state.gpr[rt_rs] = observed;
+                            self.load_reservation = Some(LoadReservation {
+                                address: effective_address,
+                                width: width as u8,
+                                observed,
+                            });
+                        } else {
+                            let reservation = self.load_reservation.take();
+                            let matches_reservation = reservation.is_some_and(|saved| {
+                                saved.address == effective_address && saved.width == width as u8
+                            });
+                            let success = if matches_reservation {
+                                let current = if width == 4 {
+                                    memory.read_u32_be(address).map_err(Into::into)? as u64
+                                } else {
+                                    memory.read_u64_be(address).map_err(Into::into)?
+                                };
+                                current == reservation.expect("checked reservation").observed
+                            } else {
+                                false
+                            };
+                            if success {
+                                if width == 4 {
+                                    memory
+                                        .write_u32_be(address, self.state.gpr[rt_rs] as u32)
+                                        .map_err(Into::into)?;
+                                } else {
+                                    memory
+                                        .write_u64_be(address, self.state.gpr[rt_rs])
+                                        .map_err(Into::into)?;
+                                }
+                            }
+                            // CR0: EQ means store succeeded; copy XER[SO].
+                            self.state.cr[0] =
+                                (if success { 0b0010 } else { 0 }) | ((self.state.xer >> 31) as u8 & 1);
+                        }
                     }
                     4 => {
                         let to = ((instruction >> 21) & 0x1F) as u8;
@@ -12667,6 +12730,82 @@ mod tests {
         assert_eq!(PpcInterpreter::rotate_mask64(0, 31), 0xFFFF_FFFF_0000_0000);
         assert_eq!(PpcInterpreter::rotate_mask64(32, 63), 0x0000_0000_FFFF_FFFF);
         assert_eq!(PpcInterpreter::rotate_mask64(63, 0), 0x8000_0000_0000_0001);
+    }
+
+    #[test]
+    fn xex_lwarx_opcode_loads_reserved_word_and_can_store_conditionally() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
+        // lwarx r10,0,r31 (actual XSDK opcode at 0x82343F48).
+        put_instruction(&mut memory, 0x1000, 0x7D40_F828);
+        // stwcx. r9,0,r31
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (9 << 21) | (31 << 11) | (150 << 1) | 1,
+        );
+        memory
+            .write_u32_be(GuestAddress(0x1080), 0x8239_1234)
+            .unwrap();
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[31] = 0x1080;
+        cpu.state.gpr[9] = 0xDEAD_BEEF;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0x8239_1234);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1080)), Ok(0xDEAD_BEEF));
+        assert_eq!(cpu.state.cr[0] & 0b1110, 0b0010);
+        assert_eq!(cpu.state.pc, 0x1008);
+    }
+
+    #[test]
+    fn store_conditional_fails_without_reservation_or_after_external_change() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
+        let store = (31 << 26) | (9 << 21) | (31 << 11) | (150 << 1) | 1;
+        put_instruction(&mut memory, 0x1000, 0x7D40_F828);
+        put_instruction(&mut memory, 0x1004, store);
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1004;
+        cpu.state.gpr[31] = 0x1080;
+        cpu.state.gpr[9] = 99;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.cr[0] & 0b1110, 0);
+        cpu.state.pc = 0x1000;
+        cpu.step(&mut memory).unwrap();
+        memory.write_u32_be(GuestAddress(0x1080), 77).unwrap();
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1080)), Ok(77));
+        assert_eq!(cpu.state.cr[0] & 0b1110, 0);
+    }
+
+    #[test]
+    fn doubleword_reservation_reads_and_conditional_store_updates_memory() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
+        put_instruction(
+            &mut memory,
+            0x1000,
+            (31 << 26) | (10 << 21) | (31 << 11) | (84 << 1),
+        );
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (9 << 21) | (31 << 11) | (214 << 1) | 1,
+        );
+        memory
+            .write_u64_be(GuestAddress(0x1080), 0x0123_4567_89AB_CDEF)
+            .unwrap();
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[31] = 0x1080;
+        cpu.state.gpr[9] = 0xFEDC_BA98_7654_3210;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[10], 0x0123_4567_89AB_CDEF);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            memory.read_u64_be(GuestAddress(0x1080)),
+            Ok(0xFEDC_BA98_7654_3210)
+        );
+        assert_eq!(cpu.state.cr[0] & 0b1110, 0b0010);
     }
 
     #[test]
