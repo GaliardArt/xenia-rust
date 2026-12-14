@@ -18,6 +18,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 - Validação adicional de P19: chamadas aninhadas preservam a ordem LIFO dos retornos; `EXEC_END` com chamadas pendentes retorna `UnmatchedCall` em vez de aceitar terminação incompleta. Duas regressões adicionadas.
 - Integração P20/P21: nova regressão de ALU vetorial e escalar no mesmo slot do vertex shader, com máscaras independentes e dois vértices; mede isolamento do estado por vértice e origem dos operandos antes das escritas. Não substitui execução de draw.
 - Coerência de fetch guest (P18/P26): `PhysicalGuestReader::read_bytes` captura cada dword alinhado uma única vez, inclusive em offsets desalinhados; valida o intervalo físico antes de ler e mantém o buffer inalterado se houver falha. Testes verificam quantidade de callbacks, ausência de escrita parcial e limites da aperture.
+- Fetch endian Xenos (P18/P21): os quatro modos de permutação de bytes dos fetch constants (none, 8-in-16, 8-in-32, 16-in-32) agora são executados no caminho de referência float32; testes unitários verificam os bits exatos nos buffers locais e na memória guest. **Não** implica cobertura de formatos não-float nem draw real.
 - `rust/xenia-vulkan` usa `ash` e já possui bootstrap de dispositivo/fila, command pool, clear e readback offscreen. Runners padrão de CI não comprovam execução em dispositivo Vulkan real.
 - A GPU pode ser implementada isoladamente com fixtures, desde que contratos com memória/kernel/CPU e a validação end-to-end sejam preservados.
 

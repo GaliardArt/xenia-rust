@@ -74,12 +74,13 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
         };
         return Err(GuestVertexFetchError::UnsupportedFetch(unsupported));
     }
-    // On the little-endian Xenos memory interface, no swap means LE
-    // word interpretation, and 8-in-32 reverses each 32-bit word.
-    // Other permutations are not yet modeled by the float fetch reference.
+    // The Xenos fetch constant's two endian bits select one of four
+    // dword byte permutations, applied before float32 interpretation.
     let order = match constant.endian {
         0 => VertexByteOrder::LittleEndian,
+        1 => VertexByteOrder::Swap8In16,
         2 => VertexByteOrder::BigEndian,
+        3 => VertexByteOrder::Swap16In32,
         value => return Err(GuestVertexFetchError::UnsupportedEndian(value)),
     };
     let (format, exponent, _round) = fetch_format(instruction);
@@ -386,20 +387,56 @@ mod tests {
     }
 
     #[test]
-    fn refuses_non_float_and_unsupported_endian() {
+    fn guest_fetch_applies_all_four_endian_modes_before_float_decode() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        memory
+            .write_u32_be(GuestAddress(0x1000), 0x0102_0304)
+            .unwrap();
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_111_111_000;
+        for (mode, expected_bits) in [
+            (0, 0x0403_0201_u32),
+            (1, 0x0304_0102),
+            (2, 0x0102_0304),
+            (3, 0x0201_0403),
+        ] {
+            let mut registers = ShaderRegisterFile::default();
+            fetch_float_vertex_from_guest(
+                &memory,
+                &mut registers,
+                constant(0x1000, 4, mode),
+                &h,
+                [0, 36 << 16, 0],
+                0,
+            )
+            .unwrap();
+            assert_eq!(registers.temporary[2][0].to_bits(), expected_bits);
+        }
+    }
+
+    #[test]
+    fn refuses_non_float_and_invalid_endian_without_mutating_registers() {
         let memory = GuestMemory::new(GuestAddress(0x1000), 64);
         let mut registers = ShaderRegisterFile::default();
+        registers.temporary[2] = [9.0; 4];
+        let original = registers.clone();
         assert_eq!(
             fetch_float_vertex_from_guest(
                 &memory,
                 &mut registers,
-                constant(0x1000, 8, 1),
+                GuestVertexFetchConstant {
+                    base_address: 0x1000,
+                    size_dwords: 8,
+                    endian: 4,
+                },
                 &header(),
                 [0, 38 << 16, 0],
                 0,
             ),
-            Err(GuestVertexFetchError::UnsupportedEndian(1))
+            Err(GuestVertexFetchError::UnsupportedEndian(4))
         );
+        assert_eq!(registers, original);
         assert_eq!(
             fetch_float_vertex_from_guest(
                 &memory,
@@ -413,5 +450,6 @@ mod tests {
                 VertexFetchError::UnsupportedFormat(6)
             ))
         );
+        assert_eq!(registers, original);
     }
 }

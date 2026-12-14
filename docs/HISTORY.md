@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Modos completos de endian para vertex fetch float32 (mesmo commit)
+- **Pacotes/frentes:** P18/P21 / B10 — **parciais**, sem mudança no placar.
+- **Alterações:** inclusão de `Swap8In16` e `Swap16In32` na decodificação de buffers de vértice; mapeamento integral dos quatro modos de endian do fetch constant; testes de valores binários e integração com `GuestMemory`; teste negativo preservando registradores em formato/endian inválidos; atualização de `GPU.md`.
+- **Validação:** workflows Windows/Linux deste SHA a verificar; teste sintético não é draw nem boot comprovado.
+- **Bloqueios:** sem nova evidência de frame; último bloqueio real documentado permanece `PM4_DRAW_INDX_2` em RPTR 769, fence 0.
+
 ### 2026-12-14 — Snapshot coerente de dwords físicos para fetch gráfico (mesmo commit)
 - **Pacotes/frentes:** P18/P26 / B10 — permanecem parciais.
 - **Alterações:** `PhysicalGuestReader::read_bytes` agora lê cada dword físico alinhado apenas uma vez, usa staging antes de atualizar o destino e rejeita intervalos que cruzem a janela física sem executar callbacks. Três regressões adicionadas, `GPU.md` atualizado.

@@ -8,8 +8,14 @@ use crate::shader::{ShaderRegisterFile, VertexFetchHeader};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VertexByteOrder {
+    /// Xenos endian mode 2: reverse the four bytes in each dword.
     BigEndian,
+    /// Xenos endian mode 0: leave the little-endian dword unchanged.
     LittleEndian,
+    /// Xenos endian mode 1: swap bytes within each 16-bit halfword.
+    Swap8In16,
+    /// Xenos endian mode 3: exchange the two 16-bit halfwords.
+    Swap16In32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +99,12 @@ pub fn fetch_float_vertex_into_registers(
         let bits = match order {
             VertexByteOrder::BigEndian => u32::from_be_bytes(data),
             VertexByteOrder::LittleEndian => u32::from_le_bytes(data),
+            VertexByteOrder::Swap8In16 => {
+                u32::from_le_bytes([data[1], data[0], data[3], data[2]])
+            }
+            VertexByteOrder::Swap16In32 => {
+                u32::from_le_bytes([data[2], data[3], data[0], data[1]])
+            }
         };
         values[i] = f32::from_bits(bits);
     }
@@ -179,6 +191,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [2.0, 5.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn decodes_all_xenos_dword_endian_modes_without_touching_other_lanes() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_111_111_000;
+        let bytes = [0x01_u8, 0x02, 0x03, 0x04];
+        for (mode, expected_bits) in [
+            (VertexByteOrder::LittleEndian, 0x0403_0201_u32),
+            (VertexByteOrder::Swap8In16, 0x0304_0102),
+            (VertexByteOrder::BigEndian, 0x0102_0304),
+            (VertexByteOrder::Swap16In32, 0x0201_0403),
+        ] {
+            let mut registers = ShaderRegisterFile::default();
+            registers.temporary[2] = [99.0; 4];
+            fetch_float_vertex_into_registers(
+                &mut registers,
+                &h,
+                [0, 36 << 16, 0],
+                0,
+                &bytes,
+                mode,
+            )
+            .unwrap();
+            assert_eq!(registers.temporary[2][0].to_bits(), expected_bits);
+            assert_eq!(registers.temporary[2][1..], [99.0; 3]);
+        }
     }
 
     #[test]
