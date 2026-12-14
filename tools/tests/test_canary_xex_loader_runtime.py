@@ -43,6 +43,11 @@ class CanaryXexLoaderTraceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly one"):
             mod.extract(GOOD_LOG * 2, probe(), rust(), "b" * 40)
 
+    def test_canary_zero_size_protection_error_is_blocking(self):
+        log = ("!> BaseHeap::Protect failed due to zero size\n" + GOOD_LOG)
+        with self.assertRaisesRegex(ValueError, "zero-sized"):
+            mod.extract(log, probe(), rust(), "b" * 40)
+
     def test_process_crash_cannot_be_misclassified(self):
         with self.assertRaisesRegex(ValueError, "did not complete"):
             mod.extract(GOOD_LOG, probe(status="exited_nonzero", exit_code=4),
