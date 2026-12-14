@@ -152,18 +152,32 @@ mod tests {
             bytes.extend_from_slice(&value.to_bits().to_be_bytes());
         }
         fetch_float_vertex_into_registers(
-            &mut registers, &header(), [0, 38 << 16, 0], 1,
-            &bytes, VertexByteOrder::BigEndian,
-        ).unwrap();
+            &mut registers,
+            &header(),
+            [0, 38 << 16, 0],
+            1,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
         assert_eq!(registers.temporary[2], [11.5, -2.0, 3.25, 9.0]);
         let mut h = header();
         h.stride_dwords = 2;
         h.destination_swizzle = 0b101_100_001_000;
-        let small = [2.0_f32.to_bits().to_le_bytes(), 5.0_f32.to_bits().to_le_bytes()].concat();
+        let small = [
+            2.0_f32.to_bits().to_le_bytes(),
+            5.0_f32.to_bits().to_le_bytes(),
+        ]
+        .concat();
         fetch_float_vertex_into_registers(
-            &mut registers, &h, [0, 37 << 16, 0], 0,
-            &small, VertexByteOrder::LittleEndian,
-        ).unwrap();
+            &mut registers,
+            &h,
+            [0, 37 << 16, 0],
+            0,
+            &small,
+            VertexByteOrder::LittleEndian,
+        )
+        .unwrap();
         assert_eq!(registers.temporary[2], [2.0, 5.0, 0.0, 1.0]);
     }
 
@@ -174,8 +188,12 @@ mod tests {
         let original = registers.clone();
         assert_eq!(
             fetch_float_vertex_into_registers(
-                &mut registers, &header(), [0, 38 << 16, 0], 1,
-                &[0_u8; 16], VertexByteOrder::BigEndian,
+                &mut registers,
+                &header(),
+                [0, 38 << 16, 0],
+                1,
+                &[0_u8; 16],
+                VertexByteOrder::BigEndian,
             ),
             Err(VertexFetchError::BufferOutOfBounds)
         );
@@ -184,8 +202,12 @@ mod tests {
         h.destination_swizzle = 0b110_010_001_000;
         assert_eq!(
             fetch_float_vertex_into_registers(
-                &mut registers, &h, [0, 38 << 16, 0], 0,
-                &[0_u8; 16], VertexByteOrder::BigEndian,
+                &mut registers,
+                &h,
+                [0, 38 << 16, 0],
+                0,
+                &[0_u8; 16],
+                VertexByteOrder::BigEndian,
             ),
             Err(VertexFetchError::UnsupportedDestinationSwizzle(6))
         );
@@ -194,8 +216,12 @@ mod tests {
         h.offset_dwords = -1;
         assert_eq!(
             fetch_float_vertex_into_registers(
-                &mut registers, &h, [0, 38 << 16, 0], 0,
-                &[0_u8; 16], VertexByteOrder::BigEndian,
+                &mut registers,
+                &h,
+                [0, 38 << 16, 0],
+                0,
+                &[0_u8; 16],
+                VertexByteOrder::BigEndian,
             ),
             Err(VertexFetchError::BufferOutOfBounds)
         );
@@ -209,16 +235,24 @@ mod tests {
         h.mini_fetch = true;
         assert_eq!(
             fetch_float_vertex_into_registers(
-                &mut registers, &h, [0, 38 << 16, 0], 0,
-                &[0_u8; 16], VertexByteOrder::BigEndian,
+                &mut registers,
+                &h,
+                [0, 38 << 16, 0],
+                0,
+                &[0_u8; 16],
+                VertexByteOrder::BigEndian,
             ),
             Err(VertexFetchError::UnsupportedMiniFetch)
         );
         h.mini_fetch = false;
         assert_eq!(
             fetch_float_vertex_into_registers(
-                &mut registers, &h, [0, 6 << 16, 0], 0,
-                &[0_u8; 16], VertexByteOrder::BigEndian,
+                &mut registers,
+                &h,
+                [0, 6 << 16, 0],
+                0,
+                &[0_u8; 16],
+                VertexByteOrder::BigEndian,
             ),
             Err(VertexFetchError::UnsupportedFormat(6))
         );
