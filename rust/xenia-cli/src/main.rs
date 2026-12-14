@@ -156,8 +156,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         .resolve_variable_address(&library.name, ordinal)
                                         .is_err() =>
                             {
-                                missing_variable_backings
-                                    .insert((library.name.clone(), ordinal));
+                                missing_variable_backings.insert((library.name.clone(), ordinal));
                             }
                             Ok(_) => {}
                         }
