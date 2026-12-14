@@ -12614,4 +12614,5 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.gpr[9], 1);
         assert_eq!(cpu.state.gpr[3], 1);
-    }}
+     }
+}
