@@ -3209,14 +3209,18 @@ impl PpcInterpreter {
                         let address = GuestAddress(base.wrapping_add(self.state.gpr[rb] as u32));
                         match extended_opcode {
                             534 => {
-                                self.state.gpr[rt_rs] =
-                                    memory.read_u32_be(address).map_err(Into::into)?.swap_bytes()
-                                        as u64;
+                                self.state.gpr[rt_rs] = memory
+                                    .read_u32_be(address)
+                                    .map_err(Into::into)?
+                                    .swap_bytes()
+                                    as u64;
                             }
                             790 => {
-                                self.state.gpr[rt_rs] =
-                                    memory.read_u16_be(address).map_err(Into::into)?.swap_bytes()
-                                        as u64;
+                                self.state.gpr[rt_rs] = memory
+                                    .read_u16_be(address)
+                                    .map_err(Into::into)?
+                                    .swap_bytes()
+                                    as u64;
                             }
                             662 => memory
                                 .write_u32_be(address, (self.state.gpr[rt_rs] as u32).swap_bytes())
@@ -12959,9 +12963,7 @@ mod tests {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
         // 0x7CE0242C is lwbrx r7,0,r4 at XSDK PC 0x82310FB0.
         put_instruction(&mut memory, 0x1000, 0x7CE0_242C);
-        let encode = |reg: u32, xo: u32| {
-            (31 << 26) | (reg << 21) | (4 << 11) | (xo << 1)
-        };
+        let encode = |reg: u32, xo: u32| (31 << 26) | (reg << 21) | (4 << 11) | (xo << 1);
         put_instruction(&mut memory, 0x1004, encode(9, 662));
         put_instruction(&mut memory, 0x1008, encode(10, 790));
         put_instruction(&mut memory, 0x100C, encode(11, 918));
