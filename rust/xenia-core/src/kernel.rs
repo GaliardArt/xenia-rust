@@ -15093,7 +15093,7 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
-    fn terminating_thread_discards_pending_guest_callback_frames() {
+    fn terminating_thread_finishes_active_guest_callback_before_cleanup() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
@@ -15140,6 +15140,26 @@ mod guest_apc_dpc_export_tests {
 
         kernel.terminate_thread(thread_id, STATUS_SUCCESS).unwrap();
 
+        // The active APC callback is allowed to return through its trampoline
+        // before the pending termination clears callback and IRQL state.
+        assert!(
+            kernel
+                .callback_frames
+                .lock()
+                .unwrap()
+                .contains_key(&thread_id)
+        );
+        assert_ne!(
+            kernel.scheduler.thread(thread_id).unwrap().state,
+            GuestThreadState::Terminated
+        );
+        for _ in 0..4 {
+            kernel
+                .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .unwrap();
+        }
         assert!(
             !kernel
                 .callback_frames
@@ -16339,7 +16359,7 @@ mod guest_apc_dpc_export_tests {
                 kernel.terminate_thread(thread_id, 0x55).unwrap();
                 assert_eq!(
                     kernel.scheduler.thread(thread_id).unwrap().state,
-                    GuestThreadState::Running
+                    GuestThreadState::Ready
                 );
             }
             kernel
