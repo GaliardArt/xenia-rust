@@ -21,6 +21,7 @@ use crate::vfs::GuestVfs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -4364,6 +4365,7 @@ impl KernelRuntime {
         runtime.register_default_memory_shims()?;
         runtime.register_default_physical_memory_shims()?;
         runtime.register_default_pool_shims()?;
+        runtime.register_default_crypt_shims()?;
         runtime.register_default_thread_shims()?;
         runtime.register_default_file_shims()?;
         runtime.register_default_xam_shims()?;
@@ -4861,6 +4863,52 @@ impl KernelRuntime {
             terminate_thread,
         )?;
         Ok(())
+    }
+
+    /// XeCryptRandom(PVOID buffer, DWORD size) writes opaque pseudo-random
+    /// bytes to the calling process. Canary uses a random-device-seeded
+    /// Mersenne Twister; we use a fresh host-randomized hasher instead of
+    /// exposing deterministic emulator state as a random seed. This is not
+    /// a cryptographically certified random-number generator.
+    fn register_default_crypt_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let xecrypt_random: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 2 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = arguments[0] as u32;
+            let size = arguments[1] as u32 as usize;
+            if size == 0 {
+                return Ok(0);
+            }
+            // Reject wrapping pointers and unreasonable allocations from
+            // corrupted guest arguments before allocating host memory.
+            const MAX_RANDOM_BYTES_PER_CALL: usize = 16 * 1024 * 1024;
+            if address == 0
+                || size > MAX_RANDOM_BYTES_PER_CALL
+                || address.checked_add(size as u32 - 1).is_none()
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+
+            let random_source = std::collections::hash_map::RandomState::new();
+            let mut output = vec![0_u8; size];
+            for (index, chunk) in output.chunks_mut(8).enumerate() {
+                let block = random_source.hash_one(index).to_ne_bytes();
+                chunk.copy_from_slice(&block[..chunk.len()]);
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(address), &output)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            // The export has a void return type in the Xbox kernel ABI.
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XeCryptRandom".to_owned()),
+            xecrypt_random,
+        )
     }
 
     fn register_default_pool_shims(&self) -> Result<(), KernelError> {
@@ -15523,6 +15571,73 @@ mod tests {
     }
 
     #[test]
+    fn xecrypt_random_writes_only_the_requested_guest_bytes() {
+        let kernel = KernelRuntime::new().unwrap();
+        let by_name = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("XeCryptRandom".to_owned()),
+            )
+            .unwrap();
+        let by_ordinal = kernel
+            .modules
+            .resolve("xboxkrnl.exe", &KernelImportSymbol::Ordinal(0x018A))
+            .unwrap();
+        assert!(by_name.implemented);
+        assert_eq!(by_name.syscall_id, by_ordinal.syscall_id);
+
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(980, 8, 0x3F))
+            .unwrap();
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &[0xA5; 0x100])
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA010;
+        context.gpr[4] = 0x80;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 980, by_ordinal.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        let bytes = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA000), 0x100)
+            .unwrap();
+        assert!(bytes[..0x10].iter().all(|byte| *byte == 0xA5));
+        assert!(bytes[0x90..].iter().all(|byte| *byte == 0xA5));
+        assert!(bytes[0x10..0x90].iter().any(|byte| *byte != 0xA5));
+
+        context.gpr[3] = 0;
+        context.gpr[4] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 980, by_name.syscall_id);
+        assert_eq!(context.gpr[3], 0);
+        context.gpr[3] = 0xFFFF_FFF0;
+        context.gpr[4] = 0x80;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 980, by_name.syscall_id);
+        assert_eq!(context.gpr[3], STATUS_INVALID_PARAMETER as u32 as u64);
+        assert_eq!(
+            kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0xA000), 0x100)
+                .unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
     fn kernel_runtime_binds_contextual_ke_set_and_reset_event_shims() {
         let kernel = KernelRuntime::new().unwrap();
         let set_event = kernel
@@ -15702,7 +15817,18 @@ mod tests {
         context.gpr[7] = 0;
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 906, wait.syscall_id);
         assert_eq!(context.gpr[3], STATUS_SUCCESS as u32 as u64);
-        assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
+        // The previous temporary boost decayed after the next quantum,
+        // and a nonzero PriorityDecrement prevents another event boost.
+        assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 8);
+        let guest_thread = GuestKThread::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0x8000), GUEST_KTHREAD_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(guest_thread.priority(), 8);
+        assert_eq!(guest_thread.priority_decrement(), 1);
     }
 
     #[test]
