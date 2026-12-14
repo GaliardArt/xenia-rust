@@ -4015,7 +4015,7 @@ impl KernelClockWorker {
             .spawn(move || {
                 let mut ticks_until_decay = 0;
                 let tick_period = Duration::from_millis(1);
-                let mut next_tick = Instant::now();
+                let mut next_tick = Instant::now() + tick_period;
                 while !thread_stop.load(Ordering::Acquire) {
                     let now = Instant::now();
                     if now < next_tick {
