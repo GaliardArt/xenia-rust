@@ -1842,6 +1842,18 @@ impl PpcInterpreter {
         }
     }
 
+    fn is_vpu_instruction(opcode: u32, instruction: u32) -> bool {
+        match opcode {
+            4 => true,
+            31 => matches!(
+                (instruction >> 1) & 0x3FF,
+                6 | 7 | 38 | 39 | 71 | 103 | 135 | 167 | 199 | 231 | 359 | 487 | 519 | 551
+                    | 647 | 679 | 775 | 807 | 903 | 935
+            ),
+            _ => false,
+        }
+    }
+
     /// Executes one instruction, then recognizes pending hardware exceptions
     /// at the appropriate instruction boundary. DEC advances from time-base ticks.
     pub fn step<M>(&mut self, memory: &mut M) -> Result<(), PpcError>
@@ -1920,6 +1932,10 @@ impl PpcInterpreter {
             }
         };
         let opcode = instruction >> 26;
+        if Self::is_vpu_instruction(opcode, instruction) && self.state.msr & PPC_MSR_VP == 0 {
+            let exception = self.raise_altivec_unavailable(pc);
+            return Err(PpcError::PendingException(exception));
+        }
         if Self::is_fpu_instruction(opcode, instruction) && self.state.msr & PPC_MSR_FP == 0 {
             let exception = PpcException::FloatingPointUnavailable { instruction_pc: pc };
             self.pending_exception = Some(exception);
