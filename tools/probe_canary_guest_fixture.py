@@ -53,8 +53,12 @@ def main():
         out["stderr_tail"] = result.stderr[-10000:]
     except subprocess.TimeoutExpired as exc:
         out["status"] = "timed_out"
-        out["stdout_tail"] = (exc.stdout or b"")[-10000:].decode(errors="replace")
-        out["stderr_tail"] = (exc.stderr or b"")[-10000:].decode(errors="replace")
+        def partial_text(value):
+            if isinstance(value, bytes):
+                return value[-10000:].decode(errors="replace")
+            return (value or "")[-10000:]
+        out["stdout_tail"] = partial_text(exc.stdout)
+        out["stderr_tail"] = partial_text(exc.stderr)
     except OSError as exc:
         out["status"] = "launch_error"
         out["error"] = str(exc)
