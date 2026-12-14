@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 
 use xenia_core::{
-    KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED,
+    KernelExportKind, KernelImportSymbol, KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED,
     XEX_HEADER_ENTRY_POINT, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
     parse_xex2_security_info,
 };
@@ -124,6 +124,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
             let mut missing_exports = BTreeSet::new();
+            let mut missing_variable_backings = BTreeSet::new();
             if let Some(imports) = &image.imports {
                 for library in &imports.libraries {
                     for record in &library.records {
@@ -140,12 +141,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                         let word = u32::from_be_bytes(raw.try_into().expect("four-byte slice"));
                         let ordinal = (word & 0xFFFF) as u16;
-                        if runtime
+                        match runtime
                             .modules
                             .resolve(&library.name, &KernelImportSymbol::Ordinal(ordinal))
-                            .is_err()
                         {
-                            missing_exports.insert((library.name.clone(), ordinal));
+                            Err(_) => {
+                                missing_exports.insert((library.name.clone(), ordinal));
+                            }
+                            Ok(export)
+                                if (word >> 24) == 0
+                                    && export.kind == KernelExportKind::Variable
+                                    && runtime
+                                        .modules
+                                        .resolve_variable_address(&library.name, ordinal)
+                                        .is_err() =>
+                            {
+                                missing_variable_backings
+                                    .insert((library.name.clone(), ordinal));
+                            }
+                            Ok(_) => {}
                         }
                     }
                 }
@@ -156,6 +170,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             for (library, ordinal) in missing_exports.iter().take(20) {
                 println!("probe-title: missing export {library} ordinal=0x{ordinal:04X}");
+            }
+            println!(
+                "probe-title: unbacked kernel variables={}",
+                missing_variable_backings.len()
+            );
+            for (library, ordinal) in missing_variable_backings.iter().take(20) {
+                println!("probe-title: missing variable backing {library} ordinal=0x{ordinal:04X}");
             }
             let boot = runtime
                 .load_xex_process(0xCAFE, &image)
