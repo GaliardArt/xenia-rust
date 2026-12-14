@@ -60,12 +60,11 @@ impl GuestGpuState {
         if physical_base & (size_bytes - 1) != 0 {
             return Err(GpuConfigError::MisalignedRingBase);
         }
-        self.inner.lock().expect("guest GPU state poisoned").ring =
-            Some(GpuRingConfig {
-                physical_base,
-                size_bytes,
-                size_log2: size_log2 as u8,
-            });
+        self.inner.lock().expect("guest GPU state poisoned").ring = Some(GpuRingConfig {
+            physical_base,
+            size_bytes,
+            size_log2: size_log2 as u8,
+        });
         Ok(())
     }
 
@@ -78,17 +77,21 @@ impl GuestGpuState {
         if !(1..=19).contains(&block_size_log2) {
             return Err(GpuConfigError::InvalidWritebackBlock);
         }
-        self.inner.lock().expect("guest GPU state poisoned").writeback =
-            Some(GpuWritebackConfig {
-                physical_address,
-                block_size_log2: block_size_log2 as u8,
-            });
+        self.inner
+            .lock()
+            .expect("guest GPU state poisoned")
+            .writeback = Some(GpuWritebackConfig {
+            physical_address,
+            block_size_log2: block_size_log2 as u8,
+        });
         Ok(())
     }
 
     pub fn set_interrupt_callback(&self, callback: u32, argument: u32) {
-        self.inner.lock().expect("guest GPU state poisoned").interrupt =
-            Some(GpuInterruptCallback { callback, argument });
+        self.inner
+            .lock()
+            .expect("guest GPU state poisoned")
+            .interrupt = Some(GpuInterruptCallback { callback, argument });
     }
 
     pub fn snapshot(&self) -> GuestGpuSnapshot {
