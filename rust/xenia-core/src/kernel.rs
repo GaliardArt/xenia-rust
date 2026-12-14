@@ -9391,12 +9391,12 @@ mod tests {
                 EX_LOADED_COMMAND_LINE_SIZE,
             )
             .unwrap();
-        assert!(cmd.starts_with(b"\\\"homebrew_app_store.xex\\\"\\0"));
+        assert!(cmd.starts_with(b"\"homebrew_app_store.xex\"\0"));
         let name = runtime
             .processes
             .read_guest_bytes(process_id, GuestAddress(image), EX_LOADED_IMAGE_NAME_SIZE)
             .unwrap();
-        assert!(name.starts_with(b"hdd1:/apps/hbstore/homebrew_app_store.xex\\0"));
+        assert!(name.starts_with(b"hdd1:/apps/hbstore/homebrew_app_store.xex\0"));
         assert_eq!(cmd[EX_LOADED_COMMAND_LINE_SIZE - 1], 0);
         assert_eq!(name[EX_LOADED_IMAGE_NAME_SIZE - 1], 0);
     }
@@ -9417,7 +9417,7 @@ mod tests {
             Err(KernelError::InvalidParameter)
         );
         assert_eq!(
-            runtime.set_loaded_title_identity("bad\\0path"),
+            runtime.set_loaded_title_identity("bad\0path"),
             Err(KernelError::InvalidParameter)
         );
         assert_eq!(
