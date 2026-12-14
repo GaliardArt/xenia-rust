@@ -5864,6 +5864,57 @@ impl PpcInterpreter {
                 self.state.gpr[ra] = address as u64;
                 self.state.pc = next_pc;
             }
+            // DS-form 64-bit loads: ld / ldu, and sign-extending lwa.
+            // The low two instruction bits select the DS variant; the
+            // signed displacement itself is always a multiple of four.
+            58 => {
+                let variant = instruction & 0x3;
+                if variant == 3 || (variant == 1 && (ra == 0 || ra == rt_rs)) {
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    return Err(PpcError::PendingException(exception));
+                }
+                let displacement = ((instruction & 0xFFFC) as i16 as i64) as u32;
+                let base = if ra == 0 { 0 } else { self.state.gpr[ra] as u32 };
+                let address = base.wrapping_add(displacement);
+                let width = if variant == 2 { 4 } else { 8 };
+                self.check_data_alignment(pc, address, width, PpcMemoryAccess::Read)?;
+                let value = if variant == 2 {
+                    (memory
+                        .read_u32_be(GuestAddress(address))
+                        .map_err(Into::into)? as i32 as i64) as u64
+                } else {
+                    memory
+                        .read_u64_be(GuestAddress(address))
+                        .map_err(Into::into)?
+                };
+                self.state.gpr[rt_rs] = value;
+                if variant == 1 {
+                    self.state.gpr[ra] = address as u64;
+                }
+                self.state.pc = next_pc;
+            }
+            // DS-form 64-bit stores: std / stdu. The updated RA becomes
+            // visible only after the memory write succeeds.
+            62 => {
+                let variant = instruction & 0x3;
+                if variant > 1 || (variant == 1 && ra == 0) {
+                    let exception = self
+                        .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    return Err(PpcError::PendingException(exception));
+                }
+                let displacement = ((instruction & 0xFFFC) as i16 as i64) as u32;
+                let base = if ra == 0 { 0 } else { self.state.gpr[ra] as u32 };
+                let address = base.wrapping_add(displacement);
+                self.check_data_alignment(pc, address, 8, PpcMemoryAccess::Write)?;
+                memory
+                    .write_u64_be(GuestAddress(address), self.state.gpr[rt_rs])
+                    .map_err(Into::into)?;
+                if variant == 1 {
+                    self.state.gpr[ra] = address as u64;
+                }
+                self.state.pc = next_pc;
+            }
             // stw RS,D(RA) — store the low 32 bits of RS.
             36 => {
                 let base = if ra == 0 {
