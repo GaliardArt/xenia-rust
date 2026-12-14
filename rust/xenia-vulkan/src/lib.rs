@@ -16,6 +16,7 @@ pub mod draw_resources;
 pub mod guest_vertex_fetch;
 pub mod scalar_alu;
 pub mod shader;
+pub mod shader_addressing;
 pub mod shader_exports;
 pub mod vertex_fetch;
 pub mod vertex_shader_reference;
