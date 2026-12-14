@@ -1903,8 +1903,10 @@ impl PpcInterpreter {
                     16 => self.state.lr as u32 & !3,
                     528 => {
                         if bo & 0x04 == 0 {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         self.state.ctr as u32 & !3
@@ -1939,8 +1941,10 @@ impl PpcInterpreter {
                     83 => {
                         // mfmsr is privileged on Xenon.
                         if record || instruction & 0x001F_0000 != 0 {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         if self.state.msr & PPC_MSR_PR != 0 {
@@ -1956,8 +1960,10 @@ impl PpcInterpreter {
                         // mfspr / mtspr. The SPR field is split across the
                         // instruction and its two five-bit halves are swapped.
                         if record {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         let spr =
@@ -2021,8 +2027,10 @@ impl PpcInterpreter {
                         let value = if extended_opcode == 146 {
                             // mtmsr's L=1 form is reserved in this encoding.
                             if instruction & 0x001F_0000 != 0 {
-                                let exception =
-                                    self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                                let exception = self.raise_program_exception(
+                                    pc,
+                                    PpcProgramExceptionCause::IllegalInstruction,
+                                );
                                 return Err(PpcError::PendingException(exception));
                             }
                             source
@@ -2030,8 +2038,10 @@ impl PpcInterpreter {
                             // mtmsrd permits L=0 (full write with architectural
                             // aliases) and L=1 (update only EE and RI).
                             if instruction & 0x001E_0000 != 0 {
-                                let exception =
-                                    self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                                let exception = self.raise_program_exception(
+                                    pc,
+                                    PpcProgramExceptionCause::IllegalInstruction,
+                                );
                                 return Err(PpcError::PendingException(exception));
                             }
                             if instruction & (1 << 16) != 0 {
@@ -2307,8 +2317,10 @@ impl PpcInterpreter {
                     535 | 567 | 599 | 631 => {
                         let update = matches!(extended_opcode, 567 | 631);
                         if update && (ra == 0 || ra == rt_rs) {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
@@ -2348,8 +2360,10 @@ impl PpcInterpreter {
                     663 | 695 | 727 | 759 => {
                         let update = matches!(extended_opcode, 695 | 759);
                         if update && ra == 0 {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
@@ -2611,8 +2625,10 @@ impl PpcInterpreter {
                     87 | 119 | 279 | 311 | 343 | 375 | 23 | 55 => {
                         let update = matches!(xo, 119 | 311 | 375 | 55);
                         if update && (ra == 0 || ra == rt_rs) {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
@@ -2654,8 +2670,10 @@ impl PpcInterpreter {
                     215 | 247 | 407 | 439 | 151 | 183 => {
                         let update = matches!(xo, 247 | 439 | 183);
                         if update && ra == 0 {
-                            let exception =
-                                self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
                             return Err(PpcError::PendingException(exception));
                         }
                         let base = if ra == 0 {
@@ -4729,8 +4747,10 @@ impl PpcInterpreter {
             48..=51 => {
                 let update = matches!(opcode, 49 | 51);
                 if update && (ra == 0 || ra == rt_rs) {
-                    let exception =
-                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    let exception = self.raise_program_exception(
+                        pc,
+                        PpcProgramExceptionCause::IllegalInstruction,
+                    );
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
@@ -4767,8 +4787,10 @@ impl PpcInterpreter {
             52..=55 => {
                 let update = matches!(opcode, 53 | 55);
                 if update && ra == 0 {
-                    let exception =
-                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    let exception = self.raise_program_exception(
+                        pc,
+                        PpcProgramExceptionCause::IllegalInstruction,
+                    );
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (if ra == 0 {
@@ -5450,8 +5472,10 @@ impl PpcInterpreter {
             // Update-form D loads: effective address is written back to RA.
             33 | 35 | 41 | 43 => {
                 if ra == 0 || ra == rt_rs {
-                    let exception =
-                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    let exception = self.raise_program_exception(
+                        pc,
+                        PpcProgramExceptionCause::IllegalInstruction,
+                    );
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
@@ -5498,8 +5522,10 @@ impl PpcInterpreter {
             // Update-form D stores.
             37 | 39 | 45 => {
                 if ra == 0 {
-                    let exception =
-                        self.raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
+                    let exception = self.raise_program_exception(
+                        pc,
+                        PpcProgramExceptionCause::IllegalInstruction,
+                    );
                     return Err(PpcError::PendingException(exception));
                 }
                 let address = (self.state.gpr[ra] as u32).wrapping_add(immediate as u32);
