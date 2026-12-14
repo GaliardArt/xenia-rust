@@ -53,6 +53,25 @@ jobs:
             --executable "$exe" \
             --xex-out upstream-homebrew.xex \
             --report homebrew-xex-compatibility.json
+      - name: Probe genuine guest instructions and report next kernel gap
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            exe="target/release/xenia-rust.exe"
+          else
+            exe="target/release/xenia-rust"
+          fi
+          "$exe" probe-title upstream-homebrew.xex > homebrew-guest-probe.log 2>&1
+          cat homebrew-guest-probe.log
+          grep -q 'probe-title: bounded continuation;' homebrew-guest-probe.log
+      - name: Publish guest execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-homebrew-guest-probe-${{ runner.os }}
+          path: homebrew-guest-probe.log
+          if-no-files-found: warn
       - name: Publish evidence without redistributing the third-party executable
         if: always()
         uses: actions/upload-artifact@v4

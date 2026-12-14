@@ -205,7 +205,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // event loop or a claim that the title reached its main menu.
             let mut quanta_completed = 1_usize;
             let mut stop_reason = "instruction_limit";
-            for _ in 1..128 {
+            for _ in 1..1024 {
                 if (0x100..=0x1600).contains(&interpreter.state.pc)
                     && interpreter.state.pc % 0x100 == 0
                 {
