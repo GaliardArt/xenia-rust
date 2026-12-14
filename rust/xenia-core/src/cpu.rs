@@ -774,19 +774,30 @@ impl PpcInterpreter {
             }
             self.machine_check_pending = false;
             PpcException::MachineCheck { next_pc }
+        } else if self.trace_pending {
+            self.trace_pending = false;
+            PpcException::Trace { next_pc }
+        } else if self.maintenance_pending && self.state.msr & PPC_MSR_EE != 0 {
+            self.maintenance_pending = false;
+            PpcException::Maintenance { next_pc }
         } else if self.external_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
             // The external input is level-sensitive and remains asserted until
             // the device/controller explicitly deasserts it.
             PpcException::ExternalInterrupt { next_pc }
-        } else if self.decrementer_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
-            self.decrementer_interrupt_pending = false;
-            PpcException::DecrementerInterrupt { next_pc }
-        } else if self.trace_pending {
-            self.trace_pending = false;
-            PpcException::Trace { next_pc }
         } else if self.performance_monitor_pending && self.state.msr & PPC_MSR_EE != 0 {
             self.performance_monitor_pending = false;
             PpcException::PerformanceMonitor { next_pc }
+        } else if self.decrementer_interrupt_pending && self.state.msr & PPC_MSR_EE != 0 {
+            // DEC is level-sensitive; its handler must write a non-negative
+            // value before the exception can stop being recognized.
+            PpcException::DecrementerInterrupt { next_pc }
+        } else if self.hypervisor_decrementer & 0x8000_0000 != 0
+            && (self.state.msr & PPC_MSR_EE != 0 || self.state.msr & PPC_MSR_HV == 0)
+        {
+            PpcException::HypervisorDecrementer { next_pc }
+        } else if self.thermal_pending && self.state.msr & PPC_MSR_EE != 0 {
+            // Thermal input remains asserted until the thermal source clears.
+            PpcException::Thermal { next_pc }
         } else {
             return Ok(None);
         };
@@ -807,7 +818,18 @@ impl PpcInterpreter {
     /// Requests the DEC exception independently of the current MSR[EE] state.
     /// Delivery is deferred until EE is set and an instruction boundary is reached.
     pub fn request_decrementer_interrupt(&mut self) {
+        self.decrementer |= 0x8000_0000;
         self.decrementer_interrupt_pending = true;
+    }
+
+    /// Advances HDEC using elapsed time-base ticks. HDEC is a level-sensitive
+    /// interrupt source and remains pending while its sign bit is set.
+    pub fn advance_hypervisor_decrementer(&mut self, ticks: u32) {
+        self.hypervisor_decrementer = self.hypervisor_decrementer.wrapping_sub(ticks);
+    }
+
+    pub fn set_hypervisor_decrementer(&mut self, value: u32) {
+        self.hypervisor_decrementer = value;
     }
 
     /// Checks the alignment required by a scalar load/store and queues the
