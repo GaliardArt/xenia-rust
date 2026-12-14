@@ -109,10 +109,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             let bytes = fs::read(&path)?;
             let header = parse_xex2_header(&bytes)?;
             if header.module_flags & 0x0000_0001 == 0 {
-                return Err(
-                    io::Error::new(ErrorKind::InvalidInput, "diagnostic XEX is not a title")
-                        .into(),
-                );
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "diagnostic XEX is not a title",
+                )
+                .into());
             }
             let revision = env::var("XENIA_RUST_REVISION")
                 .ok()
