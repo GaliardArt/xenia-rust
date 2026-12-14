@@ -19,6 +19,7 @@ pub mod scalar_alu;
 pub mod shader;
 pub mod shader_addressing;
 pub mod shader_exports;
+pub mod shader_loop;
 pub mod vertex_fetch;
 pub mod vertex_shader_reference;
 
