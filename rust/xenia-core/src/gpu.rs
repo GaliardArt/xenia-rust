@@ -70,14 +70,8 @@ struct GpuCommandEngine {
     micro_engine_data: Vec<u32>,
 }
 
-/// Parse a fully submitted PM4 packet sequence with bounds checks. Both type
-/// 0 and type 3 encode payload length as count-minus-one; type 1 always has
-/// two payload dwords, while type 2 is a single-dword NOP.
-pub fn decode_pm4_packets(words: &[u32]) -> Result<Vec<GpuPm4Packet>, GpuPm4DecodeError> {
-    let mut packets = Vec::new();
-    let mut cursor = 0_usize;
-    while cursor < words.len() {
-        let header = words[cursor];
+impl GpuPm4Packet {
+    fn from_header(header: u32, offset_dwords: usize) -> Self {
         let kind = match header >> 30 {
             0 => GpuPm4PacketKind::RegisterWrite {
                 base_index: (header & 0x7FFF) as u16,
@@ -98,6 +92,24 @@ pub fn decode_pm4_packets(words: &[u32]) -> Result<Vec<GpuPm4Packet>, GpuPm4Deco
             GpuPm4PacketKind::TwoRegisters { .. } => 2,
             _ => (((header >> 16) & 0x3FFF) + 1) as usize,
         };
+        Self {
+            offset_dwords,
+            header,
+            payload_dwords,
+            kind,
+        }
+    }
+}
+
+/// Parse a fully submitted PM4 packet sequence with bounds checks. Both type
+/// 0 and type 3 encode payload length as count-minus-one; type 1 always has
+/// two payload dwords, while type 2 is a single-dword NOP.
+pub fn decode_pm4_packets(words: &[u32]) -> Result<Vec<GpuPm4Packet>, GpuPm4DecodeError> {
+    let mut packets = Vec::new();
+    let mut cursor = 0_usize;
+    while cursor < words.len() {
+        let packet = GpuPm4Packet::from_header(words[cursor], cursor);
+        let payload_dwords = packet.payload_dwords;
         let remaining_dwords = words.len() - cursor - 1;
         if payload_dwords > remaining_dwords {
             return Err(GpuPm4DecodeError::TruncatedPacket {
@@ -106,12 +118,7 @@ pub fn decode_pm4_packets(words: &[u32]) -> Result<Vec<GpuPm4Packet>, GpuPm4Deco
                 remaining_dwords,
             });
         }
-        packets.push(GpuPm4Packet {
-            offset_dwords: cursor,
-            header,
-            payload_dwords,
-            kind,
-        });
+        packets.push(packet);
         cursor += payload_dwords + 1;
     }
     Ok(packets)
