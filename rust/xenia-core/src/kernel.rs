@@ -3163,33 +3163,62 @@ fn terminate_guest_thread_for_runtime(
         let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
         processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
     }
+    let thread_address = thread_objects
+        .iter()
+        .find(|(_, binding)| binding.thread_id == Some(thread_id))
+        .map(|(_, binding)| binding.address.0)
+        .ok_or(KernelError::InvalidParameter)?;
     let queued_apcs = scheduler.queued_apcs(thread_id)?;
     let mut guest_apcs = Vec::with_capacity(queued_apcs.len());
     for apc in queued_apcs {
+        let address = GuestAddress(apc.apc_address);
         let bytes = processes.read_guest_bytes(
             process_id,
-            GuestAddress(apc.apc_address),
+            address,
             crate::kernel_abi::GUEST_APC_SIZE,
         )?;
-        let guest_apc = GuestApc::decode(&bytes)?;
-        if guest_apc.object_type != GuestObjectType::Apc as u16 || guest_apc.enqueued == 0 {
+        let mut guest_apc = GuestApc::decode(&bytes)?;
+        if guest_apc.object_type != GuestObjectType::Apc as u16
+            || guest_apc.enqueued == 0
+            || guest_apc.thread != thread_address
+        {
             return Err(KernelError::InvalidParameter);
         }
-        processes.write_guest_bytes(process_id, GuestAddress(apc.apc_address), &bytes)?;
-        guest_apcs.push((apc.apc_address, guest_apc));
-    }
-    abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id)?;
-    scheduler.terminate_thread(thread_id, status)?;
-    for (apc_address, mut guest_apc) in guest_apcs {
         guest_apc.enqueued = 0;
-        let list = apc_address
+        let list = apc
+            .apc_address
             .checked_add(8)
             .ok_or(KernelError::InvalidParameter)?;
         guest_apc.list_entry = GuestListEntry {
             forward: list,
             backward: list,
         };
-        processes.write_guest_bytes(process_id, GuestAddress(apc_address), &guest_apc.encode())?;
+        guest_apcs.push((address, bytes, guest_apc.encode()));
+    }
+    // Clear guest APC linkage before the scheduler drops its host queue. If a
+    // guest write fails, restore every earlier record and leave the thread live.
+    let mut written = 0;
+    for (address, original, cleared) in &guest_apcs {
+        if let Err(error) = processes.write_guest_bytes(process_id, *address, cleared) {
+            for (rollback_address, rollback_bytes, _) in guest_apcs[..written].iter().rev() {
+                let _ = processes.write_guest_bytes(process_id, *rollback_address, rollback_bytes);
+            }
+            return Err(error.into());
+        }
+        written += 1;
+        let _ = original;
+    }
+    if let Err(error) = abandon_guest_mutants_for_thread(objects, processes, bindings, process_id, thread_id) {
+        for (address, original, _) in guest_apcs.iter().rev() {
+            let _ = processes.write_guest_bytes(process_id, *address, original);
+        }
+        return Err(error);
+    }
+    if let Err(error) = scheduler.terminate_thread(thread_id, status) {
+        for (address, original, _) in guest_apcs.iter().rev() {
+            let _ = processes.write_guest_bytes(process_id, *address, original);
+        }
+        return Err(error);
     }
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
