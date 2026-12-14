@@ -54,6 +54,7 @@ pub enum GpuCommandBlocker {
     IncompletePacket { read_index: u32, header: u32 },
     InvalidRegister(u32),
     UnsupportedPacket { read_index: u32, header: u32 },
+    InvalidShaderPayload { read_index: u32, header: u32 },
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -63,12 +64,16 @@ pub struct GpuCommandProgress {
     pub stalled: Option<GpuCommandBlocker>,
     pub micro_engine_words: usize,
     pub last_invalidation_mask: Option<u32>,
+    pub vertex_shader_dwords: usize,
+    pub pixel_shader_dwords: usize,
 }
 
 #[derive(Default)]
 struct GpuCommandEngine {
     progress: GpuCommandProgress,
     micro_engine_data: Vec<u32>,
+    active_vertex_shader: Vec<u32>,
+    active_pixel_shader: Vec<u32>,
 }
 
 impl GpuPm4Packet {
@@ -407,6 +412,39 @@ impl GuestGpuState {
                     registers[destination] = (registers[destination] & lhs) | rhs;
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x2B,
+                    predicated: false,
+                } if arguments.len() >= 2 => {
+                    // Match Canary's IM_LOAD_IMMEDIATE: the first payload
+                    // dword selects vertex (0) or pixel (1), the second
+                    // contains start in its high half and instruction count
+                    // in its low half. Retain raw microcode; the shader
+                    // translator and rasterizer are separate future stages.
+                    let shader_type = arguments[0];
+                    let start = arguments[1] >> 16;
+                    let size = (arguments[1] & 0xFFFF) as usize;
+                    if start != 0
+                        || size == 0
+                        || size != arguments.len() - 2
+                        || shader_type > 1
+                    {
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::InvalidShaderPayload {
+                                read_index: index,
+                                header,
+                            });
+                        break;
+                    }
+                    let code = arguments[2..].to_vec();
+                    if shader_type == 0 {
+                        engine.active_vertex_shader = code;
+                        engine.progress.vertex_shader_dwords = size;
+                    } else {
+                        engine.active_pixel_shader = code;
+                        engine.progress.pixel_shader_dwords = size;
+                    }
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x3B,
                     predicated: false,
                 } if arguments.len() == 1 => {
@@ -504,6 +542,59 @@ mod tests {
         );
         assert_eq!(again.read_index, 24);
         assert_eq!(again.packets_executed, 4);
+    }
+
+    #[test]
+    fn pm4_im_load_immediate_keeps_real_microcode_without_rendering() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let words = [
+            0xC003_2B00,
+            0,
+            2,
+            0xDEAD_BEEF,
+            0xABCD_0123,
+            0xC002_2B00,
+            1,
+            1,
+            0x1020_3040,
+        ];
+        let progress = gpu.execute_known_pm4_prefix(
+            words.len() as u32,
+            |address| words.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(progress.read_index, words.len() as u32);
+        assert_eq!(progress.packets_executed, 2);
+        assert_eq!(progress.vertex_shader_dwords, 2);
+        assert_eq!(progress.pixel_shader_dwords, 1);
+        assert_eq!(progress.stalled, None);
+        let state = gpu.command_engine.lock().unwrap();
+        assert_eq!(state.active_vertex_shader, [0xDEAD_BEEF, 0xABCD_0123]);
+        assert_eq!(state.active_pixel_shader, [0x1020_3040]);
+    }
+
+    #[test]
+    fn pm4_rejects_invalid_shader_upload_without_advancing() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let words = [0xC002_2B00, 2, 1, 0xABCD_0123];
+        let progress = gpu.execute_known_pm4_prefix(
+            words.len() as u32,
+            |address| words.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(progress.read_index, 0);
+        assert_eq!(progress.packets_executed, 0);
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::InvalidShaderPayload {
+                read_index: 0,
+                header: words[0],
+            })
+        );
+        assert_eq!(progress.vertex_shader_dwords, 0);
+        assert_eq!(progress.pixel_shader_dwords, 0);
     }
 
     #[test]
