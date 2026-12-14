@@ -68,7 +68,9 @@ impl GuestVfs {
         };
         if canonical.len() > 1024
             || canonical.contains('\0')
-            || canonical.split('\\').any(|part| part == ".." || part == ".")
+            || canonical
+                .split('\\')
+                .any(|part| part == ".." || part == ".")
         {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
@@ -108,7 +110,10 @@ impl GuestVfs {
         let handle = 0xF100_0000u32
             .checked_add(state.next_handle)
             .ok_or(STATUS_INVALID_PARAMETER)?;
-        state.next_handle = state.next_handle.checked_add(1).ok_or(STATUS_INVALID_PARAMETER)?;
+        state.next_handle = state
+            .next_handle
+            .checked_add(1)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
         state.handles.insert(
             handle,
             OpenHandle {
@@ -126,7 +131,11 @@ impl GuestVfs {
 
     pub(crate) fn close(&self, process_id: u32, handle: u32) -> Result<(), NtStatus> {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
-        if state.handles.get(&handle).is_none_or(|open| open.process_id != process_id) {
+        if state
+            .handles
+            .get(&handle)
+            .is_none_or(|open| open.process_id != process_id)
+        {
             return Err(STATUS_INVALID_HANDLE);
         }
         state.handles.remove(&handle);
@@ -157,7 +166,11 @@ impl GuestVfs {
             return Err(STATUS_END_OF_FILE);
         }
         let bytes = data[offset..data.len().min(offset.saturating_add(count))].to_vec();
-        state.handles.get_mut(&handle).ok_or(STATUS_INVALID_HANDLE)?.offset += bytes.len();
+        state
+            .handles
+            .get_mut(&handle)
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .offset += bytes.len();
         Ok(bytes)
     }
 
@@ -176,14 +189,23 @@ impl GuestVfs {
             return Err(STATUS_ACCESS_DENIED);
         }
         let (path, offset) = (open.path.clone(), open.offset);
-        let end = offset.checked_add(bytes.len()).ok_or(STATUS_INVALID_PARAMETER)?;
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(STATUS_INVALID_PARAMETER)?;
         if end > MAX_VFS_FILE_SIZE {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let file = state.files.get_mut(&path).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+        let file = state
+            .files
+            .get_mut(&path)
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         file.resize(file.len().max(end), 0);
         file[offset..end].copy_from_slice(bytes);
-        state.handles.get_mut(&handle).ok_or(STATUS_INVALID_HANDLE)?.offset = end;
+        state
+            .handles
+            .get_mut(&handle)
+            .ok_or(STATUS_INVALID_HANDLE)?
+            .offset = end;
         Ok(bytes.len())
     }
 }
@@ -227,7 +249,12 @@ mod tests {
     #[test]
     fn traversal_and_host_paths_are_not_mapped() {
         let vfs = GuestVfs::default();
-        for name in ["../../etc/passwd", "game:\\..\\etc", "C:\\windows\\system32", "game:\\a\\.\\b"] {
+        for name in [
+            "../../etc/passwd",
+            "game:\\..\\etc",
+            "C:\\windows\\system32",
+            "game:\\a\\.\\b",
+        ] {
             assert!(vfs.open(1, name, GENERIC_WRITE, FILE_CREATE).is_err());
         }
     }
