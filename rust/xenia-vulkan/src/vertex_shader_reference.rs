@@ -198,7 +198,8 @@ mod tests {
     #[test]
     fn rejects_conditional_execution_and_unsupported_alu() {
         let mut conditional = vertex_code();
-        conditional[1] = (conditional[1] & 0xFFFF) | (3 << 28);
+        // First packed CF opcode occupies bits 12..15 of dword 1.
+        conditional[1] = (conditional[1] & !(0xF << 12)) | (3 << 12);
         let mut callback = |_address: u32| None;
         assert!(matches!(
             evaluate_vertex_shader_reference(&conditional, &plan(), &mut callback),
