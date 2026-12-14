@@ -3,8 +3,6 @@ import { DashboardTheme } from "theme.slint";
 
 export component MainWindow inherits Window {
     title: "Xenia Dashboard";
-    min-width: 960px;
-    min-height: 600px;
     width: 1280px;
     height: 720px;
     background: DashboardTheme.background;
@@ -80,7 +78,7 @@ export component MainWindow inherits Window {
                 subtitle: root.active-section == 1 ? "Browse your collection" : "Continue where you left off";
                 accent: DashboardTheme.accent;
                 selected: root.selected-tile == 0;
-                width: 2*1fr;
+                horizontal-stretch: 2;
                 height: 330px;
                 activated => { root.selected-tile = 0; }
             }
