@@ -286,7 +286,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 if trace_hot_loop {
                     if quanta_completed >= 250_000 && quanta_completed % 32 == 0 {
-                        *hot_pc_pages.entry(interpreter.state.pc & !0xFF).or_default() += 1;
+                        *hot_pc_pages
+                            .entry(interpreter.state.pc & !0xFF)
+                            .or_default() += 1;
                     }
                     if matches!(quanta_completed, 500_000 | 800_000) {
                         hot_trace_remaining = 96;
