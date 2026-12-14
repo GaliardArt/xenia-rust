@@ -6694,6 +6694,10 @@ mod tests {
         cpu.enter_pending_exception().unwrap();
         assert_eq!(cpu.state.srr0, 0x1004);
         assert_eq!(cpu.state.pc, PPC_DECREMENTER_VECTOR);
+        assert!(cpu.decrementer_interrupt_pending);
+        cpu.advance_decrementer(0x8000_0000);
+        assert_eq!(cpu.decrementer, 0x7FFF_FFFF);
+        assert!(!cpu.decrementer_interrupt_pending);
     }
 
     #[test]
