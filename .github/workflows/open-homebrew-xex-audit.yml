@@ -75,7 +75,7 @@ jobs:
             exe="target/release/xenia-rust"
           fi
           "$exe" probe-title upstream-homebrew.xex --diagnostic-skip-xsdk-sbrk-log > homebrew-xsdk-bypass.log 2>&1
-          grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|architectural exception|blocked by unimplemented guest export|total virtual allocation calls)' homebrew-xsdk-bypass.log || true
+          grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|architectural exception|blocked by unimplemented guest export|total virtual allocation calls|syscall LEV2|distinct syscall result|preceding pc)' homebrew-xsdk-bypass.log | tail -100 || true
           grep -q 'probe-title: DIAGNOSTIC ONLY skipped xsdk sbrk bootstrap logging call' homebrew-xsdk-bypass.log
           grep -q 'probe-title: bounded continuation;' homebrew-xsdk-bypass.log
       - name: Publish experimental guest diagnostics
