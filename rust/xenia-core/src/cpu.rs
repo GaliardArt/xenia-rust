@@ -376,7 +376,9 @@ pub enum PpcException {
         access: PpcMemoryAccess,
     },
     /// Instruction fetch failed for the current guest PC.
-    InstructionStorage { instruction_pc: u32 },
+    InstructionStorage {
+        instruction_pc: u32,
+    },
     /// A scalar memory operand violated its architectural alignment.
     Alignment {
         instruction_pc: u32,
@@ -388,9 +390,15 @@ pub enum PpcException {
         cause: PpcProgramExceptionCause,
     },
     /// An FP instruction was attempted while MSR[FP] was clear.
-    FloatingPointUnavailable { instruction_pc: u32 },
-    ExternalInterrupt { next_pc: u32 },
-    DecrementerInterrupt { next_pc: u32 },
+    FloatingPointUnavailable {
+        instruction_pc: u32,
+    },
+    ExternalInterrupt {
+        next_pc: u32,
+    },
+    DecrementerInterrupt {
+        next_pc: u32,
+    },
     FloatingPoint {
         instruction_pc: u32,
         causes: u32,
@@ -559,7 +567,12 @@ impl PpcInterpreter {
                     PpcProgramExceptionCause::Trap => 1 << 17,
                 };
                 program_syndrome = syndrome;
-                (instruction_pc as u64, false, false, PPC_PROGRAM_EXCEPTION_VECTOR)
+                (
+                    instruction_pc as u64,
+                    false,
+                    false,
+                    PPC_PROGRAM_EXCEPTION_VECTOR,
+                )
             }
             PpcException::ExternalInterrupt { next_pc } => {
                 self.external_interrupt_pending = false;
@@ -597,8 +610,10 @@ impl PpcInterpreter {
         } else {
             0
         };
-        self.state.srr1 =
-            (self.state.msr & SRR1_MSR_MASK) | fp_enabled_status | exception_status | program_syndrome;
+        self.state.srr1 = (self.state.msr & SRR1_MSR_MASK)
+            | fp_enabled_status
+            | exception_status
+            | program_syndrome;
         self.state.msr = (self.state.msr & PROGRAM_ENTRY_MSR_MASK) | PROGRAM_ENTRY_MSR_BITS;
         self.state.msr &= !PPC_MSR_EE;
         self.state.pc = vector;
@@ -667,11 +682,8 @@ impl PpcInterpreter {
         access: PpcMemoryAccess,
     ) -> Result<(), PpcError> {
         if effective_address & (alignment - 1) != 0 {
-            let exception = self.raise_alignment_exception(
-                instruction_pc,
-                effective_address,
-                access,
-            );
+            let exception =
+                self.raise_alignment_exception(instruction_pc, effective_address, access);
             return Err(PpcError::PendingException(exception));
         }
         Ok(())
@@ -1675,10 +1687,8 @@ impl PpcInterpreter {
                 let lhs = self.state.gpr[ra];
                 let rhs = immediate as u64;
                 if Self::trap_condition(to, lhs, rhs, true) {
-                    let exception = self.raise_program_exception(
-                        pc,
-                        PpcProgramExceptionCause::Trap,
-                    );
+                    let exception =
+                        self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
                     return Err(PpcError::PendingException(exception));
                 }
                 self.state.pc = next_pc;
@@ -1921,10 +1931,8 @@ impl PpcInterpreter {
                     4 => {
                         let to = ((instruction >> 21) & 0x1F) as u8;
                         if Self::trap_condition(to, left, right, false) {
-                            let exception = self.raise_program_exception(
-                                pc,
-                                PpcProgramExceptionCause::Trap,
-                            );
+                            let exception =
+                                self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
                             return Err(PpcError::PendingException(exception));
                         }
                     }
@@ -1950,9 +1958,7 @@ impl PpcInterpreter {
                         }
                         let spr =
                             (((instruction >> 11) & 0x1F) << 5) | ((instruction >> 16) & 0x1F);
-                        if self.state.msr & PPC_MSR_PR != 0
-                            && matches!(spr, 18 | 19 | 22 | 26 | 27)
-                        {
+                        if self.state.msr & PPC_MSR_PR != 0 && matches!(spr, 18 | 19 | 22 | 26 | 27) {
                             let exception = self.raise_program_exception(
                                 pc,
                                 PpcProgramExceptionCause::PrivilegedInstruction,
@@ -1972,7 +1978,7 @@ impl PpcInterpreter {
                             (467, 22) => {
                                 self.state.decrementer = self.state.gpr[rt_rs] as u32;
                                 self.decrementer_interrupt_pending = false;
-                            },
+                            }
                             (467, 8) => self.state.lr = self.state.gpr[rt_rs],
                             (467, 9) => self.state.ctr = self.state.gpr[rt_rs],
                             (467, 18) => self.state.dsisr = self.state.gpr[rt_rs] as u32,
@@ -2303,7 +2309,11 @@ impl PpcInterpreter {
                         self.check_data_alignment(
                             pc,
                             address,
-                            if matches!(extended_opcode, 535 | 567) { 4 } else { 8 },
+                            if matches!(extended_opcode, 535 | 567) {
+                                4
+                            } else {
+                                8
+                            },
                             PpcMemoryAccess::Read,
                         )?;
                         let value = if extended_opcode == 535 || extended_opcode == 567 {
@@ -2338,7 +2348,11 @@ impl PpcInterpreter {
                         self.check_data_alignment(
                             pc,
                             address,
-                            if matches!(extended_opcode, 663 | 695) { 4 } else { 8 },
+                            if matches!(extended_opcode, 663 | 695) {
+                                4
+                            } else {
+                                8
+                            },
                             PpcMemoryAccess::Write,
                         )?;
                         if extended_opcode == 663 || extended_opcode == 695 {
@@ -2395,12 +2409,7 @@ impl PpcInterpreter {
                                     memory.read_u8(GuestAddress(address)).map_err(Into::into)?;
                             }
                             39 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    2,
-                                    PpcMemoryAccess::Read,
-                                )?;
+                                self.check_data_alignment(pc, address, 2, PpcMemoryAccess::Read)?;
                                 let lane = ((address & 0xE) >> 1) as usize;
                                 let value = memory
                                     .read_u16_be(GuestAddress(address))
@@ -2409,12 +2418,7 @@ impl PpcInterpreter {
                                     .copy_from_slice(&value.to_be_bytes());
                             }
                             71 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    4,
-                                    PpcMemoryAccess::Read,
-                                )?;
+                                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Read)?;
                                 let lane = ((address & 0xC) >> 2) as usize;
                                 let value = memory
                                     .read_u32_be(GuestAddress(address))
@@ -2442,12 +2446,7 @@ impl PpcInterpreter {
                                     .map_err(Into::into)?;
                             }
                             167 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    2,
-                                    PpcMemoryAccess::Write,
-                                )?;
+                                self.check_data_alignment(pc, address, 2, PpcMemoryAccess::Write)?;
                                 let lane = ((address & 0xE) >> 1) as usize;
                                 let value =
                                     u16::from_be_bytes([vector[lane * 2], vector[lane * 2 + 1]]);
@@ -2456,12 +2455,7 @@ impl PpcInterpreter {
                                     .map_err(Into::into)?;
                             }
                             199 => {
-                                self.check_data_alignment(
-                                    pc,
-                                    address,
-                                    4,
-                                    PpcMemoryAccess::Write,
-                                )?;
+                                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Write)?;
                                 let lane = ((address & 0xC) >> 2) as usize;
                                 let value = u32::from_be_bytes(
                                     vector[lane * 4..lane * 4 + 4].try_into().unwrap(),
@@ -2625,8 +2619,7 @@ impl PpcInterpreter {
                                 )?;
                                 memory
                                     .read_u16_be(GuestAddress(address))
-                                    .map_err(Into::into)?
-                                    as u64
+                                    .map_err(Into::into)? as u64
                             }
                             343 | 375 => {
                                 self.check_data_alignment(
@@ -2650,7 +2643,7 @@ impl PpcInterpreter {
                                 memory
                                     .read_u32_be(GuestAddress(address))
                                     .map_err(Into::into)? as u64
-                            },
+                            }
                             _ => unreachable!(),
                         };
                         self.state.gpr[rt_rs] = value;
@@ -5462,7 +5455,7 @@ impl PpcInterpreter {
                     33 => {
                         self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Read)?;
                         memory
-                        .read_u32_be(GuestAddress(address))
+                            .read_u32_be(GuestAddress(address))
                             .map_err(Into::into)? as u64
                     }
                     35 => memory.read_u8(GuestAddress(address)).map_err(Into::into)? as u64,
@@ -5510,7 +5503,7 @@ impl PpcInterpreter {
                         memory
                             .write_u32_be(GuestAddress(address), self.state.gpr[rt_rs] as u32)
                             .map_err(Into::into)?
-                    },
+                    }
                     39 => memory
                         .write_u8(GuestAddress(address), self.state.gpr[rt_rs] as u8)
                         .map_err(Into::into)?,
