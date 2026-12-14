@@ -16,6 +16,7 @@ use crate::kernel_abi::{
 use crate::kernel_exports::{KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_image};
 use crate::memory::{GuestAddress, GuestMemoryAccess};
+use crate::vfs::GuestVfs;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -4193,6 +4194,7 @@ pub struct KernelRuntime {
     kpcr_by_processor: Arc<Mutex<HashMap<u8, GuestAddress>>>,
     pool_allocations: Arc<Mutex<HashMap<u32, KernelPoolAllocation>>>,
     next_thread_id: Arc<AtomicU32>,
+    vfs: GuestVfs,
 }
 
 fn guest_ppc_pointer(pointer: u64) -> Result<u32, NtStatus> {
@@ -4210,6 +4212,61 @@ fn critical_section_address(arguments: &[u64]) -> Result<GuestAddress, NtStatus>
         return Err(STATUS_INVALID_PARAMETER);
     }
     Ok(GuestAddress(address))
+}
+
+/// XSDK uses the eight-byte big-endian Xbox ANSI_STRING and twelve-byte
+/// OBJECT_ATTRIBUTES structures rather than the host OS's native structs.
+fn read_guest_file_name(
+    processes: &ProcessTable,
+    process_id: u32,
+    attributes_address: u32,
+) -> Result<String, NtStatus> {
+    if attributes_address == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let attributes = processes
+        .read_guest_bytes(process_id, GuestAddress(attributes_address), 12)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let root_directory = u32::from_be_bytes(attributes[0..4].try_into().unwrap());
+    // 0xFFFFFFFD is OB_DOS_DEVICES (the Xbox virtual path root).
+    if root_directory != 0 && root_directory != 0xFFFF_FFFD {
+        return Err(0xC000_003Au32 as i32); // STATUS_OBJECT_PATH_NOT_FOUND
+    }
+    let string_address = u32::from_be_bytes(attributes[4..8].try_into().unwrap());
+    if string_address == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let string_header = processes
+        .read_guest_bytes(process_id, GuestAddress(string_address), 8)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let length = u16::from_be_bytes(string_header[0..2].try_into().unwrap()) as usize;
+    let capacity = u16::from_be_bytes(string_header[2..4].try_into().unwrap()) as usize;
+    let string_pointer = u32::from_be_bytes(string_header[4..8].try_into().unwrap());
+    if length == 0 || length > capacity || length > 1024 || string_pointer == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let name = processes
+        .read_guest_bytes(process_id, GuestAddress(string_pointer), length)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    String::from_utf8(name).map_err(|_| 0xC000_0033u32 as i32)
+}
+
+fn write_file_io_status(
+    processes: &ProcessTable,
+    process_id: u32,
+    address: u32,
+    status: NtStatus,
+    information: u32,
+) -> Result<(), NtStatus> {
+    if address == 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut bytes = [0_u8; 8];
+    bytes[..4].copy_from_slice(&status.to_be_bytes());
+    bytes[4..].copy_from_slice(&information.to_be_bytes());
+    processes
+        .write_guest_bytes(process_id, GuestAddress(address), &bytes)
+        .map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
 impl KernelRuntime {
@@ -4273,6 +4330,7 @@ impl KernelRuntime {
             kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
             pool_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
+            vfs: GuestVfs::default(),
         };
         runtime.register_default_guest_variable_backings()?;
         runtime.register_default_event_shims()?;
@@ -4280,6 +4338,7 @@ impl KernelRuntime {
         runtime.register_default_memory_shims()?;
         runtime.register_default_pool_shims()?;
         runtime.register_default_thread_shims()?;
+        runtime.register_default_file_shims()?;
         Ok(runtime)
     }
 
@@ -4874,6 +4933,187 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("ExQueryPoolBlockSize".to_owned()),
             query_pool,
+        )?;
+        Ok(())
+    }
+
+    /// Minimal isolated Xbox NT I/O layer. Guest paths are validated and
+    /// resolved in-memory; no host path or writable directory is implicitly
+    /// exposed. The current syscall window supplies eight GPR parameters,
+    /// so extended NT file options still require typed stack-argument support.
+    fn register_default_file_shims(&self) -> Result<(), KernelError> {
+        let processes = self.processes.clone();
+        let vfs = self.vfs.clone();
+        let create_file: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 8 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle_pointer = arguments[0] as u32;
+            let io_status_pointer = arguments[3] as u32;
+            if handle_pointer == 0 || io_status_pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let result = read_guest_file_name(
+                &processes,
+                context.process_id,
+                arguments[2] as u32,
+            )
+            .and_then(|name| {
+                vfs.open(
+                    context.process_id,
+                    &name,
+                    arguments[1] as u32,
+                    arguments[7] as u32,
+                )
+            });
+            match result {
+                Ok(opened) => {
+                    if processes
+                        .write_memory(
+                            context.process_id,
+                            GuestAddress(handle_pointer),
+                            opened.handle,
+                        )
+                        .is_err()
+                        || write_file_io_status(
+                            &processes,
+                            context.process_id,
+                            io_status_pointer,
+                            STATUS_SUCCESS,
+                            opened.information,
+                        )
+                        .is_err()
+                    {
+                        let _ = vfs.close(context.process_id, opened.handle);
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    Ok(0)
+                }
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        io_status_pointer,
+                        status,
+                        0,
+                    )?;
+                    Err(status)
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtCreateFile".to_owned()),
+            create_file,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let objects = self.objects.clone();
+        let guest_objects = self.guest_objects.clone();
+        let close_file: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let handle = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if vfs.owns_handle(handle) {
+                vfs.close(context.process_id, handle)?;
+            } else {
+                objects.close(handle).map_err(kernel_error_status)?;
+                guest_objects
+                    .lock()
+                    .map_err(|_| STATUS_NOT_SUPPORTED)?
+                    .remove(&handle);
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtClose".to_owned()),
+            close_file,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let read_file: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 8 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as u32;
+            let status_pointer = arguments[4] as u32;
+            let buffer = arguments[5] as u32;
+            let length = arguments[6] as usize;
+            if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            if arguments[7] != 0 {
+                return Err(STATUS_NOT_SUPPORTED); // explicit offsets not modeled
+            }
+            match vfs.read(context.process_id, handle, length) {
+                Ok(bytes) => {
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        STATUS_SUCCESS,
+                        bytes.len() as u32,
+                    )?;
+                    Ok(0)
+                }
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        status,
+                        0,
+                    )?;
+                    Err(status)
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtReadFile".to_owned()),
+            read_file,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let write_file: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 8 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as u32;
+            let status_pointer = arguments[4] as u32;
+            let buffer = arguments[5] as u32;
+            let length = arguments[6] as usize;
+            if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            if arguments[7] != 0 {
+                return Err(STATUS_NOT_SUPPORTED); // explicit offsets not modeled
+            }
+            let bytes = processes
+                .read_guest_bytes(context.process_id, GuestAddress(buffer), length)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let count = vfs.write(context.process_id, handle, &bytes)?;
+            write_file_io_status(
+                &processes,
+                context.process_id,
+                status_pointer,
+                STATUS_SUCCESS,
+                count as u32,
+            )?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtWriteFile".to_owned()),
+            write_file,
         )?;
         Ok(())
     }
