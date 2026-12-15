@@ -53,6 +53,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P29/P30 — PM4 em memoria fisica mapeada (incremental):** `GuestGpuState::execute_known_pm4_prefix_with_physical_memory` roteia leitura de ring, indices e writeback de RPTR pelo adaptador real de alias GPU fisico, com emprestimo exclusivo e rollback de validacao de memoria. Testes positivos comprovam NOP e RPTR em memoria real mapeada; negativos comprovam `DRAW_INDX_2` nao comprovado sem RPTR/fence/event posterior, inclusive reexecucao. O backend de draw Vulkan ainda recusa guest draw sem render target/EDRAM e readback fisico verificados, portanto **nao foi liberada conclusao PM4**.
 
+- **P27/P29/P30 — proteger RPTR/fence antes do draw fisico (parcial):** `guest_pm4_target.rs` valida o destino `RB_COPY_*` com o snapshot PM4 atual e recusa resolve cujas linhas visiveis atinjam a faixa fisica do ring, o dword de RPTR ou o dword de fence em RPTR+0x20, incluindo overflow e configuracoes ausentes. A API `draw_guest_edram_to_physical_memory_diagnostic` exige `GuestGpuSnapshot` e valida o destino antes de tocar em shaders, Vulkan e GuestPhysicalMemory. Testes unitarios positivos/negativos abrangem regioes sobrepostas e a entrada protegida da bridge. Isto nao significa que o render target offscreen seja EDRAM guest real; `GpuDrawBackend` continua fail-closed, sem draw guest, RPTR/fence nem frame aceitos.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

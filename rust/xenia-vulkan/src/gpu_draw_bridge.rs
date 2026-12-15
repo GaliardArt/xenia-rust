@@ -16,8 +16,10 @@ use crate::guest_color_target::{
     stage_guest_color_resolve, validate_guest_color_surface,
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
+use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
 use std::sync::Mutex;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
+use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +32,7 @@ pub enum GuestDiagnosticError {
     Readback(crate::VulkanInitError),
     Edram(EdramColorError),
     PersistentEdram(PersistentEdramError),
+    Pm4Target(GuestPm4TargetError),
 }
 
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
@@ -151,7 +154,17 @@ impl SynchronizedVulkanDrawBackend {
         &self,
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
     ) -> Result<u64, GuestDiagnosticError> {
+        let checked = validate_guest_pm4_copy_target(
+            request.registers, request.surface.width, request.surface.height, snapshot,
+        ).map_err(GuestDiagnosticError::Pm4Target)?;
+        if checked != request.surface {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        // The destination was checked against the live PM4 ring, RPTR and
+        // fence addresses before touching Vulkan or guest memory. This is
+        // still a diagnostic, not a successful draw returned to PM4.
         self.draw_guest_edram_to_memory_diagnostic(request, memory)
     }
 
@@ -582,4 +595,71 @@ mod tests {
         assert_eq!(memory.read_u32_be(GuestAddress(0x1000)), Ok(0x0000_00ff));
         assert_eq!(memory.read_u32_be(GuestAddress(0x1010)), Ok(0x0a14_1eff));
     }
+    #[test]
+    fn physical_pm4_target_guard_rejects_rptr_alias_before_shader_or_read() {
+        use xenia_core::gpu::{GpuRingConfig, GpuWritebackConfig};
+        let Ok(vulkan) = VulkanBackend::new() else { return };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
+        };
+        let mut regs = vec![0; crate::edram_persistence::RB_COPY_DEST_INFO + 1];
+        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x20;
+        regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 80 | (16 << 16);
+        regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
+        let snapshot = GuestGpuSnapshot {
+            ring: Some(GpuRingConfig {
+                physical_base: 0x10000,
+                size_bytes: 0x8000,
+                size_log2: 12,
+            }),
+            writeback: Some(GpuWritebackConfig {
+                physical_address: 0x20000,
+                block_size_log2: 6,
+            }),
+            interrupt: None,
+        };
+        let mut space = GuestAddressSpace::new();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        let mut reads = 0;
+        let result = backend.draw_guest_edram_to_physical_memory_diagnostic(
+            GuestDrawReadbackRequest {
+                draw: &draw,
+                vertex_microcode: &[],
+                pixel_microcode: &[],
+                indices: &[0, 1, 2],
+                registers: &regs,
+                read_physical: &mut |_| {
+                    reads += 1;
+                    None
+                },
+                surface: GuestColorSurface {
+                    physical_base: 0x20000,
+                    width: 32,
+                    height: 16,
+                    pitch_bytes: 320,
+                    layout: crate::guest_color_target::GuestColorLayout::LinearRgba8,
+                },
+                samples: [
+                    PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
+                    PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+                ],
+            },
+            &mut memory,
+            &snapshot,
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(result, Err(GuestDiagnosticError::Pm4Target(
+            GuestPm4TargetError::ReadPointerOverlap,
+        )));
+    }
+
 }

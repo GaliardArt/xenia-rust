@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P29/P30: proteção física de ring, RPTR e fence
+- **Commit:** parent `fe8313a6`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P29/P30 permanecem parciais; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** `guest_pm4_target` decodifica superficie RB_COPY e compara cada linha com ring fisico, RPTR e fence fisico; diagnostico de writeback fisico exige snapshot e executa guarda antes do GPU. Regioes com sobreposicao falham sem executar shaders ou gravar memoria.
+- **Validacao:** testes positivos/negativos de seguranca de destino mais os sete workflows Windows/Linux a confirmar.
+- **Bloqueios:** estados raster gerais, render target EDRAM fisico, prova Vulkan real e writeback causal em PM4; sem aceite de DRAW_INDX_2.
+
+
 ### 2026-12-14 — Rustfmt da transacao PM4 memoria fisica
 - **Commit:** parent `66efab03`; codigo e HISTORY.md no mesmo commit.
 - **Pacotes:** P29/P30 parciais.
