@@ -38,10 +38,17 @@ jobs:
           test "$(grep -c '^probe-title: M3 display mmio register=' m3-display-probe.log)" -eq 5
           grep -E 'probe-title: (M3 surface-less summary|gpu first-draw state|guest log line.*(display|triangle)|bounded continuation)' m3-display-probe.log | tail -90 || true
           if grep -q '^probe-title: gpu first-draw state' m3-display-probe.log; then
-            echo 'M3_CAPABILITY: pending draw captured; inspect target register state before declaring success'
-          else
-            echo 'M3_BLOCKED_DIAGNOSTIC: no pending guest draw with valid RT captured; RPTR/fence remain fail-closed'
+            echo 'M3_UNVERIFIED_DRAW: pending draw requires RT provenance and causal Vulkan/readback proof'
+            exit 1
           fi
+          # Negative control: no guest/XAM display bootstrap is present; a
+          # fabricated viewport would mask the original blocking condition.
+          grep -Fq 'M3 display mmio register=0x1961 name=viewport reads=2 writes=0 last_read=Some(0) last_write=None' m3-display-probe.log
+          grep -Fq 'M3 display mmio register=0x1928 name=lut_autofill reads=0 writes=0' m3-display-probe.log
+          grep -Fq 'M3 display mmio register=0x183B name=flip_control reads=0 writes=0' m3-display-probe.log
+          grep -Fq 'guest log line "display: no display controller"' m3-display-probe.log
+          grep -Fq 'M3 surface-less summary count=48 captured=48' m3-display-probe.log
+          echo 'M3_BLOCKED_DIAGNOSTIC: authentic guest viewport remained zero; no RT; RPTR/fence fail-closed'
       - if: always()
         uses: actions/upload-artifact@v4
         with:

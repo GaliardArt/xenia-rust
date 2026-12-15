@@ -11,6 +11,7 @@ on:
       - "tools/check_branch_purity.py"
       - "docs/GPU.md"
       - "docs/TRACKER.md"
+      - ".github/workflows/m3-xsdk-display-probe.yml"
       - ".github/workflows/rust-ci.yml"
   pull_request:
     branches: [rust-rewrite]
@@ -22,6 +23,7 @@ on:
       - "tools/check_branch_purity.py"
       - "docs/GPU.md"
       - "docs/TRACKER.md"
+      - ".github/workflows/m3-xsdk-display-probe.yml"
       - ".github/workflows/rust-ci.yml"
   workflow_dispatch:
 
