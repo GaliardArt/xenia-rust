@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt da importacao do decoder raster
+- **Commit:** parent `74444b66`; codigo GPU e HISTORY.md juntos.
+- **Alteracoes:** aplicar unica linha de importacao exigida por Rust rewrite checks 49470730494.
+- **Validacao:** sete workflows do SHA a executar; o contrato PM4 continua bloqueado.
+
+
 ### 2026-12-15 — Clippy: remover import redundante apos gate raster
 - **Commit:** parent `57c4ece8`; codigo Rust e HISTORY.md no mesmo commit.
 - **Alteracoes:** remover import nao utilizado validate_no_unhandled_raster_state; decode_supported_raster_subset ja executa essa validacao internamente.
