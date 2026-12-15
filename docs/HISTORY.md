@@ -1,3 +1,7 @@
+### 2026-12-15 — Corrigir borrow após ampliar binding de geração EDRAM
+- **Base:** ded21d54. Rust CI identificou E0382 no teste de identidade: `GuestRenderTargetBinding` agora contém snapshot de Vec e deixou de ser Copy. Corrigido com clone na fixture, preservando lógica de produção.
+- GPU.md e HISTORY.md no mesmo commit; revalidar sete workflows.
+
 ### 2026-12-15 — Ajustar rustfmt do clear causal e da prova E2E
 - **Base:** b262da1e. Correções exatas em edram_persistence.rs e gpu_draw_bridge.rs conforme o formato exigido pelo Rust rewrite checks. Não muda execução ou provas.
 - **Documentação:** GPU.md e HISTORY.md no mesmo commit; executar novamente sete workflows.

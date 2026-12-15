@@ -1876,7 +1876,7 @@ mod tests {
         let mut changed = binding.clone();
         changed.target.base_tile += 1;
         assert_ne!(changed, binding);
-        let mut changed = binding;
+        let mut changed = binding.clone();
         changed.surface.physical_base += 4096;
         assert_ne!(changed, binding);
     }
