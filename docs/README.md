@@ -21,3 +21,5 @@
 ## Ativar verificações locais
 
 Após clonar no Linux, execute `git config core.hooksPath .githooks`. O pre-commit verifica formatação e o pre-push executa `sh scripts/check.sh` (fmt, Clippy e testes). Os hooks não substituem CI; precisam ser habilitados por clone. Na falta de toolchain local, declarar a limitação e corrigir falhas no CI, sem declarar validação local inexistente.
+
+**Limite de automação:** `workflow_dispatch` está disponível na branch de trabalho; agendamentos `schedule` só operam automaticamente quando o workflow está presente na branch padrão do GitHub. Não contar cron configurado em `rust-rewrite` como execução noturna verificada.

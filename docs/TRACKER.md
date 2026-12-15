@@ -14,7 +14,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 
 | Marco | Resultado verificável | Pacotes legados | Situação |
 | --- | --- | --- | --- |
-| M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | EM VALIDAÇÃO |
+| M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | NÃO INICIADO |
 | M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | NÃO INICIADO |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
