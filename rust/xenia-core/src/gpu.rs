@@ -671,7 +671,10 @@ impl GuestGpuState {
             .display_mmio_observations
             .lock()
             .expect("GPU display observations poisoned");
-        let entry = if let Some(existing) = observations.iter().position(|entry| entry.register == index) {
+        let entry = if let Some(existing) = observations
+            .iter()
+            .position(|entry| entry.register == index)
+        {
             &mut observations[existing]
         } else {
             observations.push(DisplayMmioObservation {
@@ -2696,11 +2699,17 @@ mod tests {
         assert!(gpu.display_mmio_observations().is_empty());
         assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4), Ok(vec![0; 4]));
         gpu.write_mmio_bytes(LUT, &1_u32.to_be_bytes()).unwrap();
-        assert_eq!(gpu.read_mmio_bytes(LUT, 4), Ok(1_u32.to_be_bytes().to_vec()));
+        assert_eq!(
+            gpu.read_mmio_bytes(LUT, 4),
+            Ok(1_u32.to_be_bytes().to_vec())
+        );
         let observations = gpu.display_mmio_observations();
         assert_eq!(observations.len(), 2);
         assert_eq!(
-            observations.iter().find(|entry| entry.register == 0x1961).copied(),
+            observations
+                .iter()
+                .find(|entry| entry.register == 0x1961)
+                .copied(),
             Some(DisplayMmioObservation {
                 register: 0x1961,
                 reads: 1,
@@ -2709,7 +2718,10 @@ mod tests {
             })
         );
         assert_eq!(
-            observations.iter().find(|entry| entry.register == 0x1928).copied(),
+            observations
+                .iter()
+                .find(|entry| entry.register == 0x1928)
+                .copied(),
             Some(DisplayMmioObservation {
                 register: 0x1928,
                 reads: 1,
@@ -2719,9 +2731,18 @@ mod tests {
             })
         );
         // Telemetry never raises the done bit or modifies the register bank.
-        assert_eq!(gpu.read_mmio_bytes(LUT, 4), Ok(1_u32.to_be_bytes().to_vec()));
-        assert_eq!(gpu.display_mmio_observations().iter()
-            .find(|entry| entry.register == 0x1928).unwrap().reads, 2);
+        assert_eq!(
+            gpu.read_mmio_bytes(LUT, 4),
+            Ok(1_u32.to_be_bytes().to_vec())
+        );
+        assert_eq!(
+            gpu.display_mmio_observations()
+                .iter()
+                .find(|entry| entry.register == 0x1928)
+                .unwrap()
+                .reads,
+            2
+        );
         assert_eq!(gpu.snapshot().ring, None);
         assert_eq!(gpu.snapshot().writeback, None);
     }
