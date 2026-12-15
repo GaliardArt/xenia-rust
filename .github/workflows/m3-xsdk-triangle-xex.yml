@@ -1,0 +1,94 @@
+name: M3 build authentic XSDK triangle and capture guest PM4 (one-shot)
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - ".github/workflows/m3-xsdk-triangle-xex.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  triangle-xex-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Checkout exact upstream XSDK (real sample, no binary substitution)
+        uses: actions/checkout@v4
+        with:
+          repository: xenosworks/xsdk
+          ref: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+          path: upstream-xsdk
+          persist-credentials: false
+      - name: Prepare Linux host dependencies and build space
+        run: |
+          set -euxo pipefail
+          df -h .
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git
+          df -h .
+      - name: Build upstream PPC XSDK toolchain with its original patches and checks
+        timeout-minutes: 50
+        env:
+          PREFIX: ${{ github.workspace }}/xsdk-gcc
+          WORK: ${{ github.workspace }}/xsdk-toolchain-work
+          JOBS: "4"
+        run: |
+          set -euxo pipefail
+          cd upstream-xsdk
+          tools/toolchain/build.sh
+          "${PREFIX}/bin/powerpc-xsdk-elf-gcc" --version
+      - name: Compile genuine upstream XSDK triangle XEX
+        timeout-minutes: 10
+        env:
+          XSDK_TOOLCHAIN: ${{ github.workspace }}/xsdk-gcc
+          XSDK_GLSLANG: /usr/bin/glslangValidator
+        run: |
+          set -euxo pipefail
+          sudo apt-get install -y glslang-tools
+          cd upstream-xsdk
+          make -j4 TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+          make samples TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+          test -s build/samples/triangle/triangle.xex
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          raw = Path('build/samples/triangle/triangle.xex').read_bytes()
+          assert raw[:4] == b'XEX2', 'not a genuine XEX2 binary'
+          print('M3 TRIANGLE XEX REAL sha256=', hashlib.sha256(raw).hexdigest(), 'bytes=', len(raw))
+          PY
+      - name: Inspect and execute authentic triangle XEX on Linux
+        timeout-minutes: 10
+        run: |
+          set -uo pipefail
+          cargo build --locked --release -p xenia-rust
+          target/release/xenia-rust inspect-xex upstream-xsdk/build/samples/triangle/triangle.xex > triangle-inspect.log 2>&1
+          inspection=$?
+          target/release/xenia-rust probe-title upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 5000000 --diagnostic-gpu-vulkan > triangle-probe.log 2>&1
+          probe=$?
+          echo "M3 triangle inspection exit=${inspection}, probe exit=${probe}"
+          grep -E '^probe-title: (gpu |M3 |indirect )' triangle-probe.log | tail -100 || true
+          echo "M3 TRIANGLE probe log bytes:"
+          wc -c triangle-probe.log
+          if test "${inspection}" -ne 0 || test "${probe}" -ne 0; then
+            echo "BLOCKED: genuine triangle XEX did not successfully complete inspection/probe"
+            exit 1
+          fi
+          if ! grep -q '^probe-title: gpu first-draw state' triangle-probe.log; then
+            echo "BLOCKED: triangle XEX did not provide a captured pending GPU draw; inspect uploaded logs"
+            exit 1
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-authentic-xsdk-triangle-provenance-linux
+          if-no-files-found: warn
+          path: |
+            triangle-inspect.log
+            triangle-probe.log
+            upstream-xsdk/build/samples/triangle/triangle.xex
+            xsdk-toolchain-work/logs/
