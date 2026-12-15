@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt de entrada de readback agrupada
+- **Commit:** parent `d422b166`; alteracao de formato e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 / B10 parciais.
+- **Alteracoes:** formatacao estrita de destructuring e teste de GuestDrawReadbackRequest, sem alterar o contrato da bridge ou completude PM4.
+- **Validacao:** Clippy too_many_arguments corrigido em d422b166, rustfmt falhou no run 49442820222; validar nova CI.
+- **Bloqueios:** EDRAM tiled nao implementada, sem draw/frame guest.
+
+
 ### 2026-12-14 — Clippy: agrupar entrada de draw/readback diagnostic
 - **Commit:** parent `8db3f519`; bridge e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 / B10, parciais.

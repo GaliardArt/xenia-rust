@@ -84,8 +84,14 @@ impl SynchronizedVulkanDrawBackend {
         request: GuestDrawReadbackRequest<'_>,
     ) -> Result<StagedGuestColorResolve, GuestDiagnosticError> {
         let GuestDrawReadbackRequest {
-            draw, vertex_microcode, pixel_microcode, indices, registers,
-            read_physical, surface, samples,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
+            surface,
+            samples,
         } = request;
         validate_guest_color_surface(surface).map_err(GuestDiagnosticError::Surface)?;
         let prepared = prepare_guest_gpu_fetch_triangle(
@@ -235,8 +241,8 @@ mod tests {
             index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
         };
         let mut reads = 0;
-        let result = backend.draw_guest_triangle_with_readback_diagnostic(
-            GuestDrawReadbackRequest {
+        let result =
+            backend.draw_guest_triangle_with_readback_diagnostic(GuestDrawReadbackRequest {
                 draw: &draw,
                 vertex_microcode: &[],
                 pixel_microcode: &[],
@@ -265,8 +271,7 @@ mod tests {
                         rgba: [255, 255, 255, 255],
                     },
                 ],
-            },
-        );
+            });
         assert_eq!(reads, 0);
         assert_eq!(
             result,
