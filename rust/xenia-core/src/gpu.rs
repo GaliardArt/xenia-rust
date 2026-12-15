@@ -629,11 +629,24 @@ pub struct GpuInterruptCallback {
     pub argument: u32,
 }
 
+/// Logical command-processor ownership established by the Vd* HLE.
+///
+/// This is kernel/guest ownership state, not proof that a physical GPU has
+/// completed work or that the display controller has been initialized.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GpuCommandProcessorOwner {
+    #[default]
+    Unassigned,
+    GuestTitle,
+    System,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GuestGpuSnapshot {
     pub ring: Option<GpuRingConfig>,
     pub writeback: Option<GpuWritebackConfig>,
     pub interrupt: Option<GpuInterruptCallback>,
+    pub command_processor_owner: GpuCommandProcessorOwner,
 }
 
 /// Read-only instrumentation of direct guest MMIO accesses to the XSDK display
@@ -767,6 +780,29 @@ impl GuestGpuState {
             .expect("GPU engine register samples poisoned")
             .push(sample);
         self.record_display_causal_event(DisplayCausalEvent::EngineExport(export));
+    }
+
+    /// Model the guest title acquiring command-processor ownership through
+    /// VdInitializeEngines. Canary returns success without exposing this
+    /// lifecycle state; XSDK's hardware path relies on the handoff before
+    /// programming its ring. This does not initialize scanout or execute PM4.
+    pub fn acquire_command_processor(&self) {
+        self.record_video_engine_request("VdInitializeEngines");
+        self.inner
+            .lock()
+            .expect("GPU state poisoned")
+            .command_processor_owner = GpuCommandProcessorOwner::GuestTitle;
+    }
+
+    /// Model the system regaining command-processor ownership through
+    /// VdShutdownEngines. No guest callback is invoked here: callback
+    /// trampolines are a separate kernel-runtime capability.
+    pub fn release_command_processor(&self) {
+        self.record_video_engine_request("VdShutdownEngines");
+        self.inner
+            .lock()
+            .expect("GPU state poisoned")
+            .command_processor_owner = GpuCommandProcessorOwner::System;
     }
 
     pub fn video_engine_register_samples(&self) -> Vec<VideoEngineRegisterSample> {
