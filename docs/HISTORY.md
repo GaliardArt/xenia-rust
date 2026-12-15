@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P29/P30: preflight atomico do destino fisico antes do draw Vulkan
+- **Commit:** parent `b942604e`; codigo, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** preflight sem mutacao de todos os dwords da superficie de resolve antes do upload/submissao Vulkan; mesmo criterio de backing e permissao do batch atomico; adaptador de alias fisico com testes de varias linhas, regiao ausente, duplicatas e alinhamento.
+- **Validacao:** sete workflows do novo SHA a observar, sem afirmar execucao GPU fisica.
+- **Bloqueios:** PM4 DRAW_INDX_2 continua rejeitado, sem avance RPTR/fence; sem render target/EDRAM guest geral, sinais causais ou frame real.
+
+
 ### 2026-12-15 — P27/P29/P30: validar geometria do ring no preflight fisico
 - **Commit:** parent `3702cc68`; codigo, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais; aceite formal inalterado 2/36, 1/12, 0/8.

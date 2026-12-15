@@ -515,29 +515,19 @@ impl GuestAddressSpace {
         &mut self,
         writes: &[(GuestAddress, u32)],
     ) -> Result<(), AddressSpaceError> {
-        let mut destinations = Vec::with_capacity(writes.len());
-        let mut seen = std::collections::BTreeSet::new();
-        for &(address, value) in writes {
-            if address.0 & 3 != 0 || !seen.insert(address.0) {
-                return Err(AddressSpaceError::AddressRangeOverflow);
-            }
-            let region_index = self
-                .regions
-                .iter()
-                .position(|region| region.contains(address))
-                .ok_or(AddressSpaceError::UnmappedAddress)?;
-            let region = &self.regions[region_index];
-            if !region.permissions.write {
-                return Err(AddressSpaceError::PermissionDenied);
-            }
-            let memory = region
-                .memory
-                .as_ref()
-                .ok_or(AddressSpaceError::PermissionDenied)?;
-            // A region may contain the first byte without holding all four.
-            memory.read_bytes(address, 4)?;
-            destinations.push((region_index, address, value));
-        }
+        let addresses: Vec<_> = writes.iter().map(|&(address, _)| address).collect();
+        self.validate_u32_be_batch_writable(&addresses)?;
+        let destinations: Vec<_> = writes
+            .iter()
+            .map(|&(address, value)| {
+                let region_index = self
+                    .regions
+                    .iter()
+                    .position(|region| region.contains(address))
+                    .expect("preflight verified region");
+                (region_index, address, value)
+            })
+            .collect();
         // The exact checked region and immutable backing layout are still
         // owned by this &mut self. Every write below is therefore infallible.
         for (index, address, value) in destinations {
@@ -547,6 +537,35 @@ impl GuestAddressSpace {
                 .expect("preflight verified committed memory")
                 .write_u32_be(address, value)
                 .expect("preflight verified complete four-byte range");
+        }
+        Ok(())
+    }
+
+    /// Read-only preflight for the exact aligned dwords of a future atomic
+    /// batch. No guest bytes are modified; callers must still use the atomic
+    /// commit method under the same exclusive ownership boundary.
+    pub fn validate_u32_be_batch_writable(
+        &self,
+        addresses: &[GuestAddress],
+    ) -> Result<(), AddressSpaceError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for &address in addresses {
+            if address.0 & 3 != 0 || !seen.insert(address.0) {
+                return Err(AddressSpaceError::AddressRangeOverflow);
+            }
+            let region = self
+                .regions
+                .iter()
+                .find(|region| region.contains(address))
+                .ok_or(AddressSpaceError::UnmappedAddress)?;
+            if !region.permissions.write {
+                return Err(AddressSpaceError::PermissionDenied);
+            }
+            let memory = region
+                .memory
+                .as_ref()
+                .ok_or(AddressSpaceError::PermissionDenied)?;
+            memory.read_bytes(address, 4)?;
         }
         Ok(())
     }

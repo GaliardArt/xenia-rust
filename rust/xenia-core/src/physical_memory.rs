@@ -50,6 +50,26 @@ impl<'a> GuestPhysicalMemory<'a> {
             .map_err(PhysicalGuestMemoryError::Mapping)
     }
 
+    /// Validate a future atomic GPU color resolve without writing any bytes.
+    pub fn validate_u32_be_batch_writable(
+        &self,
+        addresses: &[u32],
+    ) -> Result<(), PhysicalGuestMemoryError> {
+        let mut mapped = Vec::with_capacity(addresses.len());
+        for &physical in addresses {
+            if physical & 3 != 0 {
+                return Err(PhysicalGuestMemoryError::Misaligned);
+            }
+            if physical > GPU_PHYSICAL_APERTURE_SIZE - 4 {
+                return Err(PhysicalGuestMemoryError::OutOfAperture);
+            }
+            mapped.push(gpu_physical_to_guest_address(physical)?);
+        }
+        self.address_space
+            .validate_u32_be_batch_writable(&mapped)
+            .map_err(PhysicalGuestMemoryError::Mapping)
+    }
+
     pub fn write_u32_be_batch_atomic(
         &mut self,
         words: &[(u32, u32)],
@@ -94,6 +114,42 @@ mod tests {
             memory.read_bytes(GuestAddress(0xA000_1000), 4).unwrap(),
             &[0x12, 0x34, 0x56, 0x78]
         );
+    }
+
+    #[test]
+    fn physical_color_preflight_checks_all_rows_without_writing() {
+        let mut memory = GuestAddressSpace::new();
+        memory
+            .map(GuestAddress(0xA000_3000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map(GuestAddress(0xA000_3040), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let physical = GuestPhysicalMemory::new(&mut memory);
+        assert_eq!(
+            physical.validate_u32_be_batch_writable(&[
+                0x3000, 0x3004, 0x3040, 0x3044
+            ]),
+            Ok(())
+        );
+        assert_eq!(physical.read_u32_be(0x3000), Ok(0));
+        assert_eq!(
+            physical.validate_u32_be_batch_writable(&[0x3000, 0x3080]),
+            Err(PhysicalGuestMemoryError::Mapping(
+                AddressSpaceError::UnmappedAddress
+            ))
+        );
+        assert_eq!(
+            physical.validate_u32_be_batch_writable(&[0x3000, 0x3000]),
+            Err(PhysicalGuestMemoryError::Mapping(
+                AddressSpaceError::AddressRangeOverflow
+            ))
+        );
+        assert_eq!(
+            physical.validate_u32_be_batch_writable(&[0x3002]),
+            Err(PhysicalGuestMemoryError::Misaligned)
+        );
+        assert_eq!(physical.read_u32_be(0x3000), Ok(0));
     }
 
     #[test]

@@ -166,6 +166,29 @@ impl SynchronizedVulkanDrawBackend {
         if checked != request.surface {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
+        // Validate every visible word of the actual physical destination
+        // before uploading or submitting any work. Commit remains atomic and
+        // is revalidated by GuestPhysicalMemory at the writeback boundary.
+        let mut addresses = Vec::with_capacity(
+            (checked.width as usize) * (checked.height as usize),
+        );
+        for y in 0..checked.height {
+            for x in 0..checked.width {
+                let address = u64::from(checked.physical_base)
+                    + u64::from(y) * u64::from(checked.pitch_bytes)
+                    + u64::from(x) * 4;
+                addresses.push(u32::try_from(address).map_err(|_| {
+                    GuestDiagnosticError::Pm4Target(GuestPm4TargetError::InvalidCopyDestination(
+                        PersistentEdramError::InvalidDestination,
+                    ))
+                })?);
+            }
+        }
+        memory
+            .validate_u32_be_batch_writable(&addresses)
+            .map_err(|_| {
+                GuestDiagnosticError::PersistentEdram(PersistentEdramError::AtomicWriteRejected)
+            })?;
         // The destination was checked against the live PM4 ring, RPTR and
         // fence addresses before touching Vulkan or guest memory. This is
         // still a diagnostic, not a successful draw returned to PM4.
