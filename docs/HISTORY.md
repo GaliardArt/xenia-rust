@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Clippy: div_ceil no pitch EDRAM
+- **Commit:** parent `5e404e04`; correcao e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27 B10 parcial.
+- **Alteracoes:** substituir formula manual de arredondamento por u32::div_ceil para pitch de tiles, sem alteracao semantica.
+- **Validacao:** Rustfmt, testes e spirv-val passaram no run 49444132366; Clippy requer revalidacao.
+- **Bloqueios:** PM4 sem EDRAM guest real, sem frame.
+
+
 ### 2026-12-14 — Corrigir rustfmt do mapeamento EDRAM 1x
 - **Commit:** parent `323f882e`; código e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 B10 parciais.

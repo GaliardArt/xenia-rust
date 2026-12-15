@@ -69,7 +69,7 @@ pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, 
     Ok(EdramColorTarget {
         base_tile: color & 0x7ff,
         pitch_pixels: pitch,
-        pitch_tiles: (pitch + EDRAM_TILE_WIDTH - 1) / EDRAM_TILE_WIDTH,
+        pitch_tiles: pitch.div_ceil(EDRAM_TILE_WIDTH),
         format,
     })
 }
