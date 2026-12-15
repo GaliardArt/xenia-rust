@@ -10668,10 +10668,7 @@ mod tests {
         const LUT: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x1928 * 4;
         const FLIP: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x183B * 4;
         let gpu = runtime.guest_gpu_state();
-        for (name, expected) in [
-            ("VdInitializeEngines", 1_u64),
-            ("VdShutdownEngines", 0_u64),
-        ] {
+        for (name, expected) in [("VdInitializeEngines", 1_u64), ("VdShutdownEngines", 0_u64)] {
             let export = runtime
                 .modules
                 .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
