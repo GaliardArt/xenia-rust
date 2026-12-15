@@ -1006,6 +1006,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
             Ok(None) => {}
         }
+        // Color/depth rasterization is mode 4 on Xenos. Mode 0 is no-op,
+        // and COPY mode 6 without a clear is a resolve, not an ordinary
+        // color draw. Never retire either as DRAW_INDX_2 color output.
+        if registers.get(RB_MODECONTROL).copied() != Some(4) {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
         // A guest draw may authenticate the first RT only if the entire
         // surface is independently verified as overwritten by that draw.
         if self
@@ -1593,6 +1599,7 @@ mod tests {
         regs[RB_COPY_DEST_INFO] = 6 << 7;
         // First guest draw must explicitly allow all four RT0 channels.
         regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0xf;
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = 4;
         let surface = GuestColorSurface {
             physical_base: 0x30000,
             width: 32,
@@ -1952,7 +1959,7 @@ mod tests {
         // pixels, but the current EDRAM starts black. The next verified
         // Vulkan draw must compare against the copied old generation,
         // then publish the newly rendered generation with RPTR=4.
-        regs[crate::pm4_color_clear::RB_MODECONTROL] = 0;
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = 4;
         regs[crate::pm4_color_clear::RB_COPY_CONTROL] = 0;
         for (vertex_index, vertex) in vertices.iter().enumerate() {
             let words: Vec<_> = vertex

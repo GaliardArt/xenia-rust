@@ -123,6 +123,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (formatação do bootstrap guest Vulkan):** aplicadas as 17 diferenças de rustfmt identificadas em `gpu_draw_bridge.rs` e `pm4_raster_proof.rs` na primeira rodada de CI do primeiro RT por overwrite integral. Sem modificação no contrato fail-closed, na sentinela host inversa ao shader, no batch atômico ou no binding. Revalidar os sete workflows após o SHA corrigido.
 
+
+
+- **P28/P29 — 2026-12-15 (gating explícito do modo color/depth Xenos):** a via PM4 de `DRAW_INDX_2` passou a exigir `RB_MODECONTROL=4`, modo **color/depth**. Modo 0 é no-op e não pode ser aposentado como draw; modo COPY=6 sem clear tampouco pode entrar no pipeline comum. `pm4_raster_state` traduz somente estados 0 e 4 na validação de raster (0 apenas para inspeções diagnósticas e preflight de COPY) e rejeita 6. O teste Vulkan de sequência autenticada agora configura modo 4 nos draws reais. Não há mudança de aceite sem prova de pixels/readback e batch RPTR atômico.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

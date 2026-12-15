@@ -126,7 +126,8 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 15] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 16] = [
+    0x2208, // RB_MODECONTROL: 0 (no-op) or 4 (color/depth), never COPY 6 here.
     0x2000,
     0x2001,
     RB_COLOR_MASK,
@@ -174,6 +175,13 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         .get(RASTER_STATE_START..RASTER_STATE_END)
         .ok_or(RasterStateError::MissingStateBank)?;
     decode_rt0_color_write_mask(registers)?;
+    let mode = registers[0x2208];
+    if mode != 0 && mode != 4 {
+        return Err(RasterStateError::UnsupportedRegister {
+            index: 0x2208,
+            value: mode,
+        });
+    }
     for &index in &[PA_SC_WINDOW_SCISSOR_TL, PA_SC_WINDOW_SCISSOR_BR] {
         if registers[index] & 0xc000_c000 != 0 {
             return Err(RasterStateError::InvalidScissor);
@@ -219,6 +227,21 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_draw_mode_is_explicit_and_copy_mode_is_not_raster() {
+        let mut regs = vec![0_u32; RASTER_STATE_END];
+        regs[0x2208] = 4;
+        assert_eq!(validate_no_unhandled_raster_state(&regs), Ok(()));
+        regs[0x2208] = 6;
+        assert_eq!(
+            validate_no_unhandled_raster_state(&regs),
+            Err(RasterStateError::UnsupportedRegister {
+                index: 0x2208,
+                value: 6,
+            })
+        );
+    }
 
     #[test]
     fn permits_only_explicitly_decoded_render_target_and_copy_fields() {

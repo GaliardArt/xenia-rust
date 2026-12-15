@@ -1,3 +1,8 @@
+### 2026-12-15 — P28/P29: RB_MODECONTROL color/depth explícito antes do PM4 retire
+- **Base:** accb735d. Rejeitar draw físico em modo no-op 0 ou COPY 6 sem clear. Exigir modo 4 (color/depth) para primeiro overwrite e draws posteriores.
+- **Regressões:** raster aceita modo color/depth 4 e recusa modo COPY 6; fixture Vulkan física marca seus draws como modo 4. Sem alteração de RPTR/fence sem prova.
+- GPU.md e HISTORY.md no mesmo commit; revalidar sete workflows.
+
 ### 2026-12-15 — Formatação da prova Vulkan de primeiro overwrite guest
 - Base: acd2cfaa. Aplicadas 17 correções rustfmt a gpu_draw_bridge.rs e pm4_raster_proof.rs a partir dos diffs do Rust rewrite checks.
 - Sem liberação de amostras externas nem retirada de gates de EDRAM/RPTR/fence. GPU.md e HISTORY.md no mesmo commit.
