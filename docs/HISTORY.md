@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do path RB_COLOR_MASK guest EDRAM
+- **Commit:** parent `d16dabac`; codigo e HISTORY.md juntos.
+- **Alteracoes:** aplicar os dois diffs de formato exigidos por Rust rewrite checks 49466683624, sem mudar comportamento.
+- **Validacao:** sete workflows do novo SHA a revalidar. P27/P28/P29/P30 continuam abertos.
+
+
 ### 2026-12-15 — P28/P29: mascara RT0 na continuacao fisica EDRAM/Vulkan
 - **Commit:** parent `6aed8515`; codigo, regressao, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P28/P29 parciais; P27/P30 abertos; 2/36 formalmente aceitos.
