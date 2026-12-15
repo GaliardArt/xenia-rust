@@ -408,9 +408,7 @@ impl SynchronizedVulkanDrawBackend {
         // narrowly supported first-clear full-mask/full-viewport triangle.
         // This strengthens diagnostics but is NOT PM4 retirement evidence:
         // this Vulkan image still lacks a causally bound guest RT identity.
-        if !preserve
-            && physical_write_mask == Some(0xf)
-            && prepared.reference_pixel_rgba8.is_some()
+        if !preserve && physical_write_mask == Some(0xf) && prepared.reference_pixel_rgba8.is_some()
         {
             let raster = physical_raster.ok_or(GuestDiagnosticError::RasterProof(
                 crate::pm4_raster_proof::GuestRasterProofError::UnsupportedRaster,

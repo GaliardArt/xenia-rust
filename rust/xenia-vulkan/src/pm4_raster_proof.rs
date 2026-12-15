@@ -79,7 +79,10 @@ pub fn verify_guest_first_triangle_readback(
         {
             return Err(GuestRasterProofError::InvalidVertexReference);
         }
-        *position = ((x + 1.0) * width as f32 * 0.5, (y + 1.0) * height as f32 * 0.5);
+        *position = (
+            (x + 1.0) * width as f32 * 0.5,
+            (y + 1.0) * height as f32 * 0.5,
+        );
     }
     let area = signed_edge(vertices[0], vertices[1], vertices[2]);
     if !area.is_finite() || area.abs() < 1.0 {
@@ -122,7 +125,11 @@ pub fn verify_guest_first_triangle_readback(
             if pixels[at..at + 4] != expected {
                 return Err(GuestRasterProofError::PixelMismatch);
             }
-            let sample = PixelSample { x, y, rgba: expected };
+            let sample = PixelSample {
+                x,
+                y,
+                rgba: expected,
+            };
             if safely_inside && foreground.is_none() {
                 foreground = Some(sample);
             } else if safely_outside && background.is_none() {
@@ -181,9 +188,9 @@ mod tests {
                 let cy = y as f32 + 0.5;
                 let v = [(3.2, 3.2), (28.8, 3.2), (16.0, 28.8)];
                 let area = signed_edge(v[0], v[1], v[2]).signum();
-                let inside = [(0, 1), (1, 2), (2, 0)].iter().all(|&(a, b)| {
-                    area * signed_edge(v[a], v[b], (cx, cy)) >= 0.0
-                });
+                let inside = [(0, 1), (1, 2), (2, 0)]
+                    .iter()
+                    .all(|&(a, b)| area * signed_edge(v[a], v[b], (cx, cy)) >= 0.0);
                 if inside {
                     pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4]
                         .copy_from_slice(&[255, 255, 255, 255]);
@@ -196,10 +203,8 @@ mod tests {
     #[test]
     fn internally_predicted_triangle_proves_foreground_and_background() {
         let (prepared, raster, pixels) = fixture();
-        let samples = verify_guest_first_triangle_readback(
-            &prepared, raster, 0xf, 32, 32, &pixels,
-        )
-        .unwrap();
+        let samples =
+            verify_guest_first_triangle_readback(&prepared, raster, 0xf, 32, 32, &pixels).unwrap();
         assert_eq!(samples[0].rgba, [255, 255, 255, 255]);
         assert_eq!(samples[1].rgba, [0, 0, 0, 255]);
         assert_ne!((samples[0].x, samples[0].y), (samples[1].x, samples[1].y));

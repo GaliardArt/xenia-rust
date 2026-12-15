@@ -1,3 +1,8 @@
+### 2026-12-15 — Formatar prova raster e integração no readback
+- Base: 45b0003a; correção exata das cinco diferenças reportadas por cargo fmt --check no workflow Rust rewrite checks.
+- Código e GPU.md/HISTORY.md no mesmo commit; aguardar sete workflows de Windows/Linux antes de aceitar regressões.
+- Sem mudanças semânticas nem liberação de DRAW_INDX_2/RPTR/fence.
+
 ### 2026-12-15 — P24/P27/P29: verificar cobertura raster e cor guest no readback Vulkan
 - **Base:** 84cb1f64. Código, regressões, GPU.md e HISTORY.md nos mesmos commits.
 - **Código:** nova referência raster independente de dados de readback; usa saídas de VS guest, PS de ADDv de constantes e os estados conservadores de viewport. Rejeita estados de cull, clipping, cor não exata e readbacks inconsistentes; testa todos os pixels distantes das bordas e exige foreground/background.
