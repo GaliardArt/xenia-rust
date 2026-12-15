@@ -10719,7 +10719,9 @@ mod tests {
         let runtime = KernelRuntime::new().unwrap();
         let gpu = runtime.guest_gpu_state();
         assert!(gpu.video_engine_requests().is_empty());
-        let pid = runtime.create_process(10, 0x8200_0000, 0x8200_1000).unwrap();
+        let pid = runtime
+            .create_process(10, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         let context = KernelCallContext {
             process_id: pid,
             thread_id: 0,
