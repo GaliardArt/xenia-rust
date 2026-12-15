@@ -20,6 +20,7 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
+use crate::pm4_raster_state::validate_no_unhandled_raster_state;
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
@@ -504,6 +505,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .offscreen_target_extent()
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        // Reject nonzero render-state values not yet translated into the
+        // fixed Vulkan triangle pipeline. This is necessary but not sufficient
+        // to demonstrate Xenos raster-state equivalence.
+        validate_no_unhandled_raster_state(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)

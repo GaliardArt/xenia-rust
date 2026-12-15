@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28/P29: bloquear estado grafico guest nao traduzido
+- **Commit:** parent `7eb8eef0`; codigo, testes, GPU.md e HISTORY.md neste mesmo commit.
+- **Pacotes:** P28/P29 parciais, P27/P30 bloqueados; aceite formal 2/36, 1/12, 0/8.
+- **Alteracoes:** `pm4_raster_state.rs` verifica integralidade do banco render 0x2000..0x23ff e rejeita registradores nao-zero nao traduzidos pelo pipeline Vulkan fixo; aceita somente os campos RB_COLOR/RB_COPY validados separadamente. Regressao positiva e negativas de estado desconhecido e banco truncado.
+- **Validacao:** sete workflows do SHA a observar. Nenhuma prova de estado raster Xenos completo.
+- **Seguranca:** a guarda e somente condicao necessaria; execute_draw_with_physical_memory permanece fail-closed, sem progresso ficticio de DRAW_INDX_2/RPTR/fence.
+
+
 ### 2026-12-15 — Rustfmt do guard de coerencia P27/P30
 - **Commit:** parent `53004fff`; codigo e HISTORY.md atualizados juntos.
 - **Mudanca:** aplicar formatacao do workflow Rust rewrite checks 49464448532 ao preflight de pixels e rejeicao `StalePhysicalResolve`.
