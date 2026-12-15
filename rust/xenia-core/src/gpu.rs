@@ -117,7 +117,6 @@ pub struct GpuCommandProgress {
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
-    pub indirect_rejections: Vec<(u32, u32, GpuCommandBlocker)>,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -686,10 +685,8 @@ impl GuestGpuState {
         });
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         let history = std::mem::take(&mut engine.progress.indirect_commit_history);
-        let rejections = std::mem::take(&mut engine.progress.indirect_rejections);
         *engine = GpuCommandEngine::default();
         engine.progress.indirect_commit_history = history;
-        engine.progress.indirect_rejections = rejections;
         Ok(())
     }
 
@@ -1030,11 +1027,6 @@ impl GuestGpuState {
                             Err(IndirectDecodeFailure::Physical(address)) => {
                                 let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
                                 engine.progress.stalled = Some(blocker);
-                                if engine.progress.indirect_rejections.len() < 32 {
-                                    engine.progress.indirect_rejections.push((
-                                        arguments[0], arguments[1], blocker,
-                                    ));
-                                }
                                 break;
                             }
                             Err(IndirectDecodeFailure::Unsupported) => {
@@ -1043,11 +1035,6 @@ impl GuestGpuState {
                                     header,
                                 };
                                 engine.progress.stalled = Some(blocker);
-                                if engine.progress.indirect_rejections.len() < 32 {
-                                    engine.progress.indirect_rejections.push((
-                                        arguments[0], arguments[1], blocker,
-                                    ));
-                                }
                                 break;
                             }
                         };
@@ -1055,10 +1042,7 @@ impl GuestGpuState {
                     let committed_events = writes.clone();
                     let next_rptr = (index + total_packet_dwords) % total_dwords;
                     if let Some(writeback) = snapshot.writeback {
-                        writes.push((
-                            writeback.physical_address,
-                            next_rptr,
-                        ));
+                        writes.push((writeback.physical_address, next_rptr));
                     }
                     // Event writes and the parent RPTR must be one transaction.
                     // A missing event destination leaves the parent packet and
@@ -1075,11 +1059,6 @@ impl GuestGpuState {
                             header,
                         };
                         engine.progress.stalled = Some(blocker);
-                        if engine.progress.indirect_rejections.len() < 32 {
-                            engine.progress.indirect_rejections.push((
-                                arguments[0], arguments[1], blocker,
-                            ));
-                        }
                         break;
                     }
                     {
@@ -1099,7 +1078,10 @@ impl GuestGpuState {
                     };
                     engine.progress.last_indirect_commit = Some(completed_indirect.clone());
                     if engine.progress.indirect_commit_history.len() < 32 {
-                        engine.progress.indirect_commit_history.push(completed_indirect);
+                        engine
+                            .progress
+                            .indirect_commit_history
+                            .push(completed_indirect);
                     }
                     engine.progress.packets_executed += prepared.packets;
                     engine.progress.event_writes +=
@@ -1339,6 +1321,7 @@ impl GuestGpuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("fixtures/xsdk_indirect_112.rs");
 
     #[test]
     fn dma_indices_respect_xenos_16_and_32_bit_endianness() {
@@ -1504,6 +1487,55 @@ mod tests {
     }
 
     #[test]
+    fn authentic_xsdk_112_dword_indirect_list_commits_event_and_parent_rptr() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+
+        let mut space = GuestAddressSpace::new();
+        for (address, size) in [
+            (0xA042_0000, 0x8000),
+            (0xA044_0000, 0x1000),
+            (0xA043_0000, 0x1000),
+            (0xA041_0000, 0x1000),
+        ] {
+            space
+                .map(GuestAddress(address), size, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0x0042_0000, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x0041_0000, 6).unwrap();
+        let ring_command = 0x0042_0000 + 873 * 4;
+        let mut content = vec![
+            (ring_command, 0xC001_3F00),
+            (ring_command + 4, 0x0044_0000),
+            (ring_command + 8, 112),
+        ];
+        content.extend(
+            XSDK_INDIRECT_112
+                .iter()
+                .enumerate()
+                .map(|(i, &word)| (0x0044_0000 + i as u32 * 4, word)),
+        );
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        memory.write_u32_be_batch_atomic(&content).unwrap();
+        gpu.command_engine.lock().unwrap().progress.read_index = 873;
+        let completed = gpu.execute_known_pm4_prefix_with_physical_memory(876, &mut memory);
+        assert_eq!(completed.stalled, None);
+        assert_eq!(completed.read_index, 876);
+        assert_eq!(completed.packets_executed, 56);
+        assert_eq!(completed.event_writes, 1);
+        assert_eq!(memory.read_u32_be(0x0041_0000), Ok(876));
+        assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
+        let commit = completed.last_indirect_commit.unwrap();
+        assert_eq!(commit.base, 0x0044_0000);
+        assert_eq!(commit.dwords, 112);
+        assert_eq!(commit.parent_rptr, 876);
+        assert_eq!(commit.event_words, vec![(0x0043_0020, 2)]);
+    }
+
+    #[test]
     fn indirect_xsdk_registers_event_and_parent_rptr_commit_together() {
         use crate::address_space::{GuestAddressSpace, MemoryPermissions};
         use crate::memory::GuestAddress;
@@ -1558,7 +1590,10 @@ mod tests {
         assert_eq!(progress.indirect_commit_history.len(), 1);
         gpu.initialize_ring(0, 12).unwrap();
         assert_eq!(gpu.command_progress().read_index, 0);
-        assert_eq!(gpu.command_progress().indirect_commit_history, progress.indirect_commit_history);
+        assert_eq!(
+            gpu.command_progress().indirect_commit_history,
+            progress.indirect_commit_history
+        );
         assert_eq!(
             u32::from_be_bytes(
                 gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4)
