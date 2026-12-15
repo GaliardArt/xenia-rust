@@ -107,3 +107,9 @@ Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais per
 EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu.rs`/`kernel.rs`, apresentação gráfica não pertinente ao bloqueio atual. Windows está suspenso por decisão de escopo, sem acompanhamento ativo.
 
 [CPU](CPU.md) · [GPU](GPU.md) · [KERNEL](KERNEL.md)
+
+## Continuidade observada após M1 (objetivo fechado)
+
+- **WAIT_REG_MEM no RPTR 826 — CONCLUÍDO** em código `2aaf7ac8`, com leitura de `COHER_STATUS_HOST=0x01000000`, bit31 limpo, igualdade com referência zero sob máscara `0x80000000`. O Canary retorna de MakeCoherent sem efeitos nesse estado; sem cache fictício, o Rust avalia o wait, mantendo condição e tratamento de status31 ativo fail-closed.
+- Homebrew real Linux: `RPTR engine=873`, writeback `RPTR=873`, 217 pacotes, fence final 1 produzido no lote posterior; testes confirmam que o wait isolado escreve apenas RPTR. [Prova XEX](https://github.com/GaliardArt/xenia-rust/actions/runs/49590485345) · [CI Linux](https://github.com/GaliardArt/xenia-rust/actions/runs/49590485216).
+- **Próximo bloqueio para uma nova entrega:** RPTR 873, `INDIRECT_BUFFER 0x3F` com destino físico `0x00440000` e comprimento `0x70` DWORDs. Não incluído nesta entrega; a próxima execução deverá tratar somente a chamada indireta real e seus comandos, mantendo RPTR/fence fail-closed.

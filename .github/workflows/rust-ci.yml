@@ -56,3 +56,5 @@ jobs:
           XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan validates_spirv_1_0_with_spirv_val_when_ci_requires -- --nocapture
 
 # M1 acceptance: source-only change to force final Linux milestone CI run.
+
+# Completed focused Linux WAIT_REG_MEM validation; no temporary probe workflow retained.
