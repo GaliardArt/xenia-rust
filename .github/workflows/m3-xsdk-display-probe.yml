@@ -38,7 +38,52 @@ jobs:
           target/release/xenia-rust inspect-xex m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex > m3-inspect.log 2>&1
           target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 5000000 > m3-display-probe.log 2>&1
           grep -E '^probe-title: M3 (engine handoff|engine sample|display mmio|causal timeline|causal event) ' m3-display-probe.log
-          grep -Eq '^probe-title: M3 causal timeline count=[0-9]+ truncated=false firmware_boot_verified=false$' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 pre-title scanout viewport=0x00000000 surface=0x00000000 pitch=0 lut=0x00000000 flip=0x00000000 paired_surface=0x00000000 firmware_boot_verified=false' m3-display-probe.log
+          grep -Eq '^probe-title: M3 causal timeline count=[0-9]+ truncated=false firmware_boot_verified=false
+          grep -Eq '^probe-title: M3 causal event index=[0-9]+ kind=mmio register=0x1961 write=false value=0x00000000$' m3-display-probe.log
+          test "$(grep -c '^probe-title: M3 causal event index=.*kind=engine export=' m3-display-probe.log)" -eq 4
+          grep -Fqx 'probe-title: M3 causal timeline count=6 truncated=false firmware_boot_verified=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=0 kind=engine export=VdInitializeEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=1 kind=mmio register=0x1961 write=false value=0x00000000' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=2 kind=engine export=VdShutdownEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=3 kind=engine export=VdInitializeEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=4 kind=mmio register=0x1961 write=false value=0x00000000' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=5 kind=engine export=VdShutdownEngines verified_handoff=false' m3-display-probe.log
+          if grep -Eq '^probe-title: M3 causal event index=.*kind=mmio .*write=true' m3-display-probe.log; then
+            echo 'M3_BOOT_PROVENANCE_CHANGED: unexpected guest MMIO write; inspect before accepting'
+            exit 1
+          fi
+          test "$(grep -c '^probe-title: M3 engine sample index=' m3-display-probe.log)" -eq 4
+          for index in 0 1 2 3; do
+            grep -Eq "^probe-title: M3 engine sample index=${index} export=Vd(Initialize|Shutdown)Engines viewport=0x00000000 surface=0x00000000 pitch=0 lut=0x00000000 flip=0x00000000 verified_handoff=false$" m3-display-probe.log
+          done
+          grep -Fq 'probe-title: M3 engine handoff export requests count=4 ordered=["VdInitializeEngines", "VdShutdownEngines", "VdInitializeEngines", "VdShutdownEngines"] verified_handoff=false' m3-display-probe.log
+          test "$(grep -c '^probe-title: M3 display mmio register=' m3-display-probe.log)" -eq 11
+          for register in 0x1844 0x1848 0x184D 0x184E 0x0A10 0x0A11; do
+            grep -Eq "^probe-title: M3 display mmio register=${register} name=[a-z_]+ reads=0 writes=0 last_read=None last_write=None$" m3-display-probe.log
+          done
+          grep -E 'probe-title: (M3 surface-less summary|gpu first-draw state|guest log line.*(display|triangle)|bounded continuation)' m3-display-probe.log | tail -90 || true
+          if grep -q '^probe-title: gpu first-draw state' m3-display-probe.log; then
+            echo 'M3_UNVERIFIED_DRAW: pending draw requires RT provenance and causal Vulkan/readback proof'
+            exit 1
+          fi
+          # Negative control: no guest/XAM display bootstrap is present; a
+          # fabricated viewport would mask the original blocking condition.
+          grep -Fq 'M3 display mmio register=0x1961 name=viewport reads=2 writes=0 last_read=Some(0) last_write=None' m3-display-probe.log
+          grep -Fq 'M3 display mmio register=0x1928 name=lut_autofill reads=0 writes=0' m3-display-probe.log
+          grep -Fq 'M3 display mmio register=0x183B name=flip_control reads=0 writes=0' m3-display-probe.log
+          grep -Fq 'guest log line "display: no display controller"' m3-display-probe.log
+          grep -Fq 'M3 surface-less summary count=48 captured=48' m3-display-probe.log
+          echo 'M3_BLOCKED_DIAGNOSTIC: authentic guest viewport remained zero; no RT; RPTR/fence fail-closed'
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-authentic-display-mmio-probe-linux
+          if-no-files-found: warn
+          path: |
+            m3-inspect.log
+            m3-display-probe.log
+ m3-display-probe.log
           grep -Eq '^probe-title: M3 causal event index=[0-9]+ kind=mmio register=0x1961 write=false value=0x00000000$' m3-display-probe.log
           test "$(grep -c '^probe-title: M3 causal event index=.*kind=engine export=' m3-display-probe.log)" -eq 4
           grep -Fqx 'probe-title: M3 causal timeline count=6 truncated=false firmware_boot_verified=false' m3-display-probe.log
