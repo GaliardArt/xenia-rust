@@ -10689,9 +10689,11 @@ mod tests {
                 Vec::new()
             };
             assert_eq!(
-                runtime
-                    .exports
-                    .dispatch_syscall_with_context(context, export.syscall_id, &arguments),
+                runtime.exports.dispatch_syscall_with_context(
+                    context,
+                    export.syscall_id,
+                    &arguments
+                ),
                 Ok(expected)
             );
             let expected_owner = if name == "VdInitializeEngines" {
