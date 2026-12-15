@@ -103,6 +103,7 @@ pub struct GpuCommandProgress {
     pub pixel_shader_dwords: usize,
     pub pending_draw: Option<GpuDrawCommand>,
     pub event_writes: u64,
+    pub surface_less_draws: u64,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -197,6 +198,21 @@ pub fn decode_gpu_draw_packet(
         viz_query_condition,
         index_source,
     })
+}
+
+/// The Canary Vulkan/D3D12 IssueDraw early return for a missing color/depth
+/// render surface. The first XSDK point is known to have pitch zero.
+/// COPY mode is deliberately excluded; writes still use regular PM4 RPTR.
+fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool {
+    draw.header_opcode == 0x36
+        && draw.primitive_type == 1
+        && draw.index_count == 1
+        && matches!(draw.index_source, GpuDrawIndexSource::AutoIndex)
+        && registers.get(0x2208).copied() == Some(4)
+        && registers
+            .get(0x2000)
+            .copied()
+            .is_some_and(|surface| surface & 0x3FFF == 0)
 }
 
 /// Materialize the vertex index sequence visible to a Xenos draw. Canary
@@ -907,7 +923,18 @@ impl GuestGpuState {
                     match decode_gpu_draw_packet(((header >> 8) & 0x7F) as u8, &arguments) {
                         Ok(draw) => {
                             engine.progress.pending_draw = Some(draw);
-                            if let Some(renderer) = backend.as_ref() {
+                            let surface_less = {
+                                let registers =
+                                    self.registers.lock().expect("GPU registers poisoned");
+                                is_surface_less_guest_point(&draw, &registers)
+                            };
+                            if surface_less {
+                                // No raster target exists in authenticated guest state.
+                                // The standard PM4 completion writes RPTR, never
+                                // Vulkan or a fabricated color/EDRAM generation.
+                                engine.progress.pending_draw = None;
+                                engine.progress.surface_less_draws += 1;
+                            } else if let Some(renderer) = backend.as_ref() {
                                 let register_values = self
                                     .registers
                                     .lock()
@@ -1072,7 +1099,11 @@ impl GuestGpuState {
     pub fn pending_draw_diagnostic(&self) -> Option<GpuPendingDrawDiagnostic> {
         let engine = self.command_engine.lock().expect("GPU processor poisoned");
         let draw = engine.progress.pending_draw?;
-        let registers = self.registers.lock().expect("GPU registers poisoned").clone();
+        let registers = self
+            .registers
+            .lock()
+            .expect("GPU registers poisoned")
+            .clone();
         Some(GpuPendingDrawDiagnostic {
             draw,
             registers,
@@ -1413,6 +1444,59 @@ mod tests {
                 read_index: 0,
                 header: ring[0],
                 error: GpuDrawBackendError::ResourceUnavailable,
+            })
+        );
+    }
+
+    #[test]
+    fn xsdk_surface_less_point_retires_but_nonzero_pitch_and_copy_stall() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let ring = [
+            0xC000_3600, 0x0001_0081, 0x0000_2000, 0x0000_0080,
+            0xC000_3600, 0x0001_0081,
+        ];
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
+            .unwrap();
+        let writes = std::cell::RefCell::new(Vec::new());
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |physical, value| {
+                writes.borrow_mut().push((physical, value));
+                true
+            },
+        );
+        assert_eq!(progress.surface_less_draws, 1);
+        assert_eq!(progress.read_index, 4);
+        assert_eq!(progress.packets_executed, 2);
+        assert_eq!(*writes.borrow(), vec![(0x100, 2), (0x100, 4)]);
+        assert_eq!(
+            progress.stalled,
+            Some(GpuCommandBlocker::DrawBackendUnavailable {
+                read_index: 4,
+                header: 0xC000_3600,
+            })
+        );
+        assert_eq!(progress.pending_draw.unwrap().primitive_type, 1);
+
+        let copy = GuestGpuState::default();
+        copy.initialize_ring(0, 12).unwrap();
+        copy.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &6_u32.to_be_bytes())
+            .unwrap();
+        let blocked = copy.execute_known_pm4_prefix(
+            2,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| panic!("COPY mode cannot retire without a backend"),
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(blocked.surface_less_draws, 0);
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::DrawBackendUnavailable {
+                read_index: 0,
+                header: 0xC000_3600,
             })
         );
     }
