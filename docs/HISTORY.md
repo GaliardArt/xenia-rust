@@ -1,3 +1,7 @@
+### 2026-12-15 — Ajustar rustfmt do clear causal e da prova E2E
+- **Base:** b262da1e. Correções exatas em edram_persistence.rs e gpu_draw_bridge.rs conforme o formato exigido pelo Rust rewrite checks. Não muda execução ou provas.
+- **Documentação:** GPU.md e HISTORY.md no mesmo commit; executar novamente sete workflows.
+
 ### 2026-12-15 — P27/P29/P30: regressão guest COPY-clear -> Vulkan DRAW -> commit físico
 - **Base:** b2fac3ac. A fixture Vulkan valida a sequência positiva autenticada: EDRAM antiga branca é resolvida ao guest físico, EDRAM nova recebe clear opaco, RPTR=3 é atômico; o draw seguinte restaura attachment preto, renderiza o PS guest, prova readback e publica RPTR=4.
 - **Negativos:** COPY sem fetch válido, RPTR fora de ring, estados não suportados permanecem bloqueados. A inicialização sintética de RT permanece estritamente sob cfg(test).

@@ -205,14 +205,13 @@ impl SynchronizedVulkanDrawBackend {
         for y in 0..height {
             for x in 0..width {
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                let value = u32::from_be_bytes(
-                    previous[offset..offset + 4].try_into().expect("RGBA8"),
-                );
+                let value =
+                    u32::from_be_bytes(previous[offset..offset + 4].try_into().expect("RGBA8"));
                 let address = u64::from(surface.physical_base)
                     + u64::from(y) * u64::from(surface.pitch_bytes)
                     + u64::from(x) * 4;
-                let address = u32::try_from(address)
-                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+                let address =
+                    u32::try_from(address).map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
                 writes.push((address, value));
             }
         }
@@ -1647,8 +1646,11 @@ mod tests {
             .lock()
             .unwrap()
             .seed_authenticated_black_clear_for_test(target, 32, 32);
-        *backend.guest_render_target.lock().unwrap() =
-            Some(GuestRenderTargetBinding { target, surface, last_resolved_physical: None });
+        *backend.guest_render_target.lock().unwrap() = Some(GuestRenderTargetBinding {
+            target,
+            surface,
+            last_resolved_physical: None,
+        });
         let clear_words: Vec<_> = (0..32 * 32)
             .map(|pixel| (0x30000 + pixel * 4, 0x0000_00ff))
             .collect();
@@ -1770,14 +1772,16 @@ mod tests {
             backend.edram.lock().unwrap().generation(),
             before_generation + 2
         );
-        assert!(backend
-            .guest_render_target
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .last_resolved_physical
-            .is_some());
+        assert!(
+            backend
+                .guest_render_target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_resolved_physical
+                .is_some()
+        );
 
         // Revert to color/depth mode and restore the shader's original
         // physical float4 input. The physical copy still holds OLD white
@@ -1791,7 +1795,10 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(component, value)| {
-                    (0x1000 + (vertex_index * 16 + component * 4) as u32, value.to_bits())
+                    (
+                        0x1000 + (vertex_index * 16 + component * 4) as u32,
+                        value.to_bits(),
+                    )
                 })
                 .collect();
             physical.write_u32_be_batch_atomic(&words).unwrap();
@@ -1811,14 +1818,16 @@ mod tests {
         );
         assert_eq!(physical.read_u32_be(0x20000), Ok(4));
         assert_eq!(physical.read_u32_be(center), Ok(0xffff_ffff));
-        assert!(backend
-            .guest_render_target
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .last_resolved_physical
-            .is_none());
+        assert!(
+            backend
+                .guest_render_target
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_resolved_physical
+                .is_none()
+        );
         assert_eq!(
             backend.edram.lock().unwrap().generation(),
             before_generation + 3
@@ -1857,7 +1866,11 @@ mod tests {
         };
         let target = validate_edram_target_extent(&registers, 32, 32).unwrap();
         let surface = decode_copy_destination(&registers, 32, 32).unwrap();
-        let binding = GuestRenderTargetBinding { target, surface, last_resolved_physical: None };
+        let binding = GuestRenderTargetBinding {
+            target,
+            surface,
+            last_resolved_physical: None,
+        };
         assert_eq!(binding.target, target);
         assert_eq!(binding.surface, surface);
         let mut changed = binding.clone();

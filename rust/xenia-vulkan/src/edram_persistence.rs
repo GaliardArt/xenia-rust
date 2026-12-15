@@ -75,8 +75,8 @@ impl PersistentEdramRgba8 {
         for rgba in black.chunks_exact_mut(4) {
             rgba[3] = 255;
         }
-        let staged =
-            stage_edram_tile_image(target, width, height, &black).map_err(PersistentEdramError::Edram)?;
+        let staged = stage_edram_tile_image(target, width, height, &black)
+            .map_err(PersistentEdramError::Edram)?;
         let mut candidate = self.clone();
         candidate.samples.extend(staged.samples);
         candidate.generation = candidate
