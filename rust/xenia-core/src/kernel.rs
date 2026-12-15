@@ -5340,9 +5340,7 @@ impl KernelRuntime {
             if physical & 3 != 0
                 || physical
                     .checked_add(size_bytes)
-                    .is_none_or(|end| {
-                        end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE
-                    })
+                    .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
             {
                 return Err(STATUS_INVALID_PARAMETER);
             }
