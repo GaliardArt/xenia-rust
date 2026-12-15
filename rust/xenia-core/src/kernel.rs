@@ -10878,7 +10878,9 @@ mod tests {
             }
         }
         let runtime = KernelRuntime::new().unwrap();
-        let process_id = runtime.create_process(23, 0x8200_0000, 0x8200_1000).unwrap();
+        let process_id = runtime
+            .create_process(23, 0x8200_0000, 0x8200_1000)
+            .unwrap();
         for (address, length) in [(0xA000_0000, 0x10000), (0xA001_0000, 0x1000)] {
             runtime
                 .processes
@@ -10913,7 +10915,10 @@ mod tests {
             .unwrap();
         assert!(seen.load(Ordering::SeqCst));
         assert_eq!(gpu.command_progress().read_index, 0);
-        assert_eq!(gpu.command_progress().pending_draw.unwrap().primitive_type, 1);
+        assert_eq!(
+            gpu.command_progress().pending_draw.unwrap().primitive_type,
+            1
+        );
         assert_eq!(
             gpu.command_progress().stalled,
             Some(GpuCommandBlocker::DrawBackendRejected {
@@ -10923,11 +10928,15 @@ mod tests {
             })
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0000)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0xA001_0000)),
             Ok(0)
         );
         assert_eq!(
-            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0020)),
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0xA001_0020)),
             Ok(0)
         );
     }

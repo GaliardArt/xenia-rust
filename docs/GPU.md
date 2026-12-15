@@ -197,3 +197,5 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 - Explicit `probe-title --diagnostic-gpu-vulkan` attaches the real Vulkan renderer without faking RT state. It fails when host Vulkan is unavailable; ordinary XEX probes remain hardware-independent. Point-list primitive 1 still returns UnsupportedPrimitive before bootstrap, not a triangle replay or a fabricated clear.
 - End-to-end kernel regression invokes an actual CP_RB_WPTR write with a one-index point and an exclusive rejecting renderer. It requires the mapped physical read and next RPTR=2 argument, but verifies pending draw, RPTR=0, fence=0 on rejection. No real Vulkan point raster, guest RT/PS validation, physical Windows/Linux GPU proof or boot has been achieved.
 - P17/P27/P28/P29/P30 partial; formal total remains P01/P25 only (2/36). The next implementation must provide authentic point raster/RT behavior and guest shader evidence, not turn diagnostic pixels into completion.
+
+- O CI exigiu somente rustfmt no teste de MMIO fisico; nenhuma condicao de render, RPTR ou fence foi alterada.

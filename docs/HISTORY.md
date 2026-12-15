@@ -1,3 +1,6 @@
+### 2026-12-15 — Formatar regressao de MMIO GPU fisico
+- Base ba04ac1. Aplicadas as quebras de rustfmt observadas no teste do ponto real rejeitado. Sem mudanca de semantica. GPU.md e HISTORY.md no mesmo commit; sete workflows no novo SHA.
+
 ### 2026-12-15 — Connect CP_RB_WPTR PM4 execution to exclusive physical memory
 - Base 09677725. CPU MMIO kick now uses GuestPhysicalMemory and transactional PM4 entrypoint rather than per-word callbacks. Add strict point-draw backend rejection before Vulkan/RT bootstrap. Opt-in probe-title --diagnostic-gpu-vulkan attaches host Vulkan without substituting synthetic guest evidence. Positive integration evidence: backend receives physical word and correct packet boundary; negative evidence: point rejection preserves pending draw, RPTR and fence.
 - GPU.md/HISTORY.md updated together with code. Point Vulkan raster, independent RT/VS/PS/readback and physical device tests remain open. Acceptances 2/36; verify seven workflows on final SHA.
