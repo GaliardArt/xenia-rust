@@ -505,7 +505,6 @@ impl GuestAddressSpace {
         Ok(())
     }
 
-
     /// Atomically writes a batch of big-endian guest words to mapped memory.
     ///
     /// Every address, four-byte range, write permission, and committed
@@ -1073,21 +1072,34 @@ mod tests {
     #[test]
     fn atomic_guest_batch_cross_region_big_endian_and_rollback() {
         let mut space = GuestAddressSpace::new();
-        space.map(GuestAddress(0x1000), 8, MemoryPermissions::READ_WRITE).unwrap();
-        space.map(GuestAddress(0x2000), 8, MemoryPermissions::READ_WRITE).unwrap();
-        space.write_u32_be(GuestAddress(0x1000), 0xdead_beef).unwrap();
-        space.write_u32_be(GuestAddress(0x2000), 0xabcd_0123).unwrap();
-        space.write_u32_be_batch_atomic(&[
-            (GuestAddress(0x1000), 0x1122_3344),
-            (GuestAddress(0x2000), 0x5566_7788),
-        ]).unwrap();
-        assert_eq!(space.read_bytes(GuestAddress(0x1000), 4).unwrap(), &[0x11, 0x22, 0x33, 0x44]);
+        space
+            .map(GuestAddress(0x1000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0x2000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0x1000), 0xdead_beef)
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0x2000), 0xabcd_0123)
+            .unwrap();
+        space
+            .write_u32_be_batch_atomic(&[
+                (GuestAddress(0x1000), 0x1122_3344),
+                (GuestAddress(0x2000), 0x5566_7788),
+            ])
+            .unwrap();
+        assert_eq!(
+            space.read_bytes(GuestAddress(0x1000), 4).unwrap(),
+            &[0x11, 0x22, 0x33, 0x44]
+        );
         assert_eq!(space.read_u32_be(GuestAddress(0x2000)), Ok(0x5566_7788));
         assert_eq!(
-            space.write_u32_be_batch_atomic(&[
-                (GuestAddress(0x1000), 0),
-                (GuestAddress(0x3000), 0),
-            ]),
+            space
+                .write_u32_be_batch_atomic(
+                    &[(GuestAddress(0x1000), 0), (GuestAddress(0x3000), 0),]
+                ),
             Err(AddressSpaceError::UnmappedAddress)
         );
         assert_eq!(space.read_u32_be(GuestAddress(0x1000)), Ok(0x1122_3344));
@@ -1097,14 +1109,23 @@ mod tests {
     #[test]
     fn atomic_guest_batch_rejects_readonly_decommitted_boundary_and_alias() {
         let mut space = GuestAddressSpace::new();
-        space.map(GuestAddress(0x1000), 8, MemoryPermissions::READ_WRITE).unwrap();
-        space.map(GuestAddress(0x2000), 4, MemoryPermissions::READ_ONLY).unwrap();
+        space
+            .map(GuestAddress(0x1000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0x2000), 4, MemoryPermissions::READ_ONLY)
+            .unwrap();
         space.reserve(GuestAddress(0x3000), 0x1000).unwrap();
-        space.write_u32_be(GuestAddress(0x1000), 0x1234_5678).unwrap();
+        space
+            .write_u32_be(GuestAddress(0x1000), 0x1234_5678)
+            .unwrap();
         for (address, error) in [
             (GuestAddress(0x2000), AddressSpaceError::PermissionDenied),
             (GuestAddress(0x3000), AddressSpaceError::PermissionDenied),
-            (GuestAddress(0x1006), AddressSpaceError::AddressRangeOverflow),
+            (
+                GuestAddress(0x1006),
+                AddressSpaceError::AddressRangeOverflow,
+            ),
         ] {
             assert_eq!(
                 space.write_u32_be_batch_atomic(&[
@@ -1116,20 +1137,19 @@ mod tests {
             assert_eq!(space.read_u32_be(GuestAddress(0x1000)), Ok(0x1234_5678));
         }
         assert_eq!(
-            space.write_u32_be_batch_atomic(&[
-                (GuestAddress(0x1000), 1),
-                (GuestAddress(0x1000), 2),
-            ]),
+            space
+                .write_u32_be_batch_atomic(
+                    &[(GuestAddress(0x1000), 1), (GuestAddress(0x1000), 2),]
+                ),
             Err(AddressSpaceError::AddressRangeOverflow)
         );
         assert_eq!(
-            space.write_u32_be_batch_atomic(&[
-                (GuestAddress(0x1000), 1),
-                (GuestAddress(0x1008), 2),
-            ]),
+            space
+                .write_u32_be_batch_atomic(
+                    &[(GuestAddress(0x1000), 1), (GuestAddress(0x1008), 2),]
+                ),
             Err(AddressSpaceError::UnmappedAddress)
         );
         assert_eq!(space.read_u32_be(GuestAddress(0x1000)), Ok(0x1234_5678));
     }
-
 }

@@ -3,9 +3,10 @@
 //! until guest EDRAM target mappings and completion semantics are implemented.
 
 use crate::VulkanBackend;
-use xenia_core::{GuestAddress, GuestAddressSpace};
-use crate::edram_persistence::{AtomicGuestColorMemory, AtomicGuestWriteError, GuestColorCommitRequest};
 use crate::diagnostic_pipeline::DiagnosticDrawError;
+use crate::edram_persistence::{
+    AtomicGuestColorMemory, AtomicGuestWriteError, GuestColorCommitRequest,
+};
 use crate::edram_persistence::{
     PersistentEdramError, PersistentEdramRgba8, decode_copy_destination,
 };
@@ -17,6 +18,7 @@ use crate::guest_color_target::{
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use std::sync::Mutex;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
+use xenia_core::{GuestAddress, GuestAddressSpace};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestDiagnosticError {
@@ -157,30 +159,46 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
         let prepared = prepare_guest_gpu_fetch_triangle(
-            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
-        ).map_err(GuestDiagnosticError::Preflight)?;
-        let mut renderer = self.renderer.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
+        )
+        .map_err(GuestDiagnosticError::Preflight)?;
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
         if renderer.offscreen_target_extent() != Some((surface.width, surface.height)) {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
-        renderer.draw_guest_fetch_triangle_diagnostic(&prepared)
+        renderer
+            .draw_guest_fetch_triangle_diagnostic(&prepared)
             .map_err(GuestDiagnosticError::Vulkan)?;
-        let pixels = renderer.read_offscreen_rgba8()
+        let pixels = renderer
+            .read_offscreen_rgba8()
             .map_err(GuestDiagnosticError::Readback)?;
         // Complete the atomic memory transaction under the persistent state
         // lock; commit failure leaves the previous EDRAM generation intact.
-        let mut edram = self.edram.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
-        edram.persist_resolve_and_commit(
-            GuestColorCommitRequest {
-                target,
-                registers,
-                width: surface.width,
-                height: surface.height,
-                readback: &pixels,
-                proof: samples,
-            },
-            memory,
-        ).map_err(GuestDiagnosticError::PersistentEdram)
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
+        edram
+            .persist_resolve_and_commit(
+                GuestColorCommitRequest {
+                    target,
+                    registers,
+                    width: surface.width,
+                    height: surface.height,
+                    readback: &pixels,
+                    proof: samples,
+                },
+                memory,
+            )
+            .map_err(GuestDiagnosticError::PersistentEdram)
     }
 
     /// Same locked diagnostic submission as the linear proof path, followed by
@@ -236,7 +254,6 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(GuestDiagnosticError::PersistentEdram)
     }
 }
-
 
 impl AtomicGuestColorMemory for GuestAddressSpace {
     fn commit_words_atomically(

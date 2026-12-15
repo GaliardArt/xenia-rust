@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt do batch guest mapeado e bridge
+- **Commit:** parent `40bf42b0`; código e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30, parciais.
+- **Correções:** aplicar diff rustfmt de GitHub Actions para preflight de regioes e transacao diagnostica Vulkan.
+- **Validação:** run 49446962179 reportou falha de formatacao, nova rodada necessaria.
+- **Integridade:** nenhum RPTR/fence ou frame e declarado concluido.
+
+
 ### 2026-12-14 — P27/P29/P30: atomicidade real no GuestAddressSpace e ponte Vulkan
 - **Commit:** parent `5567a079`; codigo, testes, GPU.md e HISTORY.md neste commit.
 - **Pacotes/frentes:** P27/P29/P30 em B10 parciais; criterios formais 2/36, 1/12, 0/8.
