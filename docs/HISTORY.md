@@ -1,3 +1,8 @@
+### 2026-12-15 — Formatação do inspector de geometria de resolve
+- Base: 7b15762c. Corrigidas três diferenças rustfmt no inspector segundo o workflow Rust rewrite checks.
+- GPU.md e HISTORY.md no mesmo commit. Sem alteração de semântica de PM4, RT ou RPTR/fence.
+- Revalidar os sete workflows do SHA final.
+
 ### 2026-12-15 — P27/P29: geometria de resolve obtida do vertex fetch guest
 - **Base:** 2f94470a. Novo inspector lê os três vértices float2 do fetch constant zero e valida o bounding box completo; não cria binding nem escreve EDRAM.
 - **Testes:** geometria full-surface, tamanho diferente, memória ausente, endian incompatível e NaN.

@@ -102,7 +102,8 @@ pub fn inspect_guest_color_clear_rectangle(
     let mut positions = [(0.0_f32, 0.0_f32); 3];
     for (vertex_index, vertex) in positions.iter_mut().enumerate() {
         let address = u64::from(fetch.base_address) + vertex_index as u64 * 8;
-        let first = u32::try_from(address).map_err(|_| GuestColorClearGeometryError::InvalidVertex)?;
+        let first =
+            u32::try_from(address).map_err(|_| GuestColorClearGeometryError::InvalidVertex)?;
         let second = first
             .checked_add(4)
             .ok_or(GuestColorClearGeometryError::InvalidVertex)?;
@@ -119,8 +120,14 @@ pub fn inspect_guest_color_clear_rectangle(
     }
     let min_x = positions.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
     let min_y = positions.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let max_x = positions.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let max_y = positions.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    let max_x = positions
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = positions
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max);
     if min_x != 0.0 || min_y != 0.0 || max_x != width as f32 || max_y != height as f32 {
         return Err(GuestColorClearGeometryError::PartialCoverage);
     }
