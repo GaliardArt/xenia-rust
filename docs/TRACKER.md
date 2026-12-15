@@ -463,3 +463,11 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Plataforma:** Linux exclusivamente. Nenhum job Windows, build Windows ou critério Windows permanece no fluxo ativo.
 - **Estado:** CONCLUÍDO para a export HLE VdSwap e suas validações Linux. M3 permanece aberto até processar o pacote de swap no backend e comprovar pixels guest com causalidade real.
 
+
+
+## M3 Task 6 — perfil HLE explícito de display XSDK — EM VALIDAÇÃO
+
+- **Motivo observado:** o probe anterior terminou com `xsdk_splash_show failed: 0xC00000BB` e `xsdk_present_open failed: 0xC00000BB`; o viewport `0x1961` estava zerado. O log terminou em `guest_process_terminated`; portanto, a leitura posterior do ring como não mapeado ocorreu após a limpeza das alocações e não prova ausência de backing durante a execução.
+- **Escopo:** habilitar o caminho de apresentação do XSDK com perfil HLE explícito, sem alegar execução do INIT_VIDEO_DRIVER Microsoft: viewport 640x480, `VdQueryVideoMode` 1920x1080 progressivo/widescreen/HD a 59.94 Hz, conclusão HLE de LUT autofill e auto-clear de CRTC apply.
+- **Limites:** não gerar vblank, flip, scanout físico, pixels, RPTR ou fence; `VdSwap` continua apenas construindo o buffer. O PM4 draw continua fail-closed sem backend de rasterização completo.
+- **Validação pendente:** CI Linux e rebuild/probe do XEX XSDK original no SHA desta tarefa; capturar o primeiro draw com RT guest explícito. Windows permanece fora do escopo.

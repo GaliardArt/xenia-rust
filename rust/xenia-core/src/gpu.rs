@@ -686,6 +686,11 @@ pub enum DisplayCausalEvent {
     EngineExport(&'static str),
 }
 
+const XSDK_KERNEL_VIEWPORT_REGISTER: usize = 0x1961;
+const XSDK_LUT_AUTOFILL_REGISTER: usize = 0x1928;
+const XSDK_CRTC_FLIP_CONTROL_REGISTER: usize = 0x183B;
+const XSDK_KERNEL_VIEWPORT: u32 = (640 << 16) | 480;
+
 const MAX_DISPLAY_CAUSAL_EVENTS: usize = 256;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -733,6 +738,18 @@ impl GuestGpuState {
         } else {
             trace.truncated = true;
         }
+    }
+
+    /// Install the explicit XSDK compatibility display profile used by the M3
+    /// guest probe. The values come from the XSDK hardware observation at title
+    /// entry (640x480 kernel viewport); this is an HLE profile, not a claim that
+    /// the Microsoft INIT_VIDEO_DRIVER or XAM boot sequence was executed.
+    pub fn initialize_xsdk_display_profile(&self) {
+        let mut registers = self.registers.lock().expect("GPU registers poisoned");
+        if registers.is_empty() {
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+        }
+        registers[XSDK_KERNEL_VIEWPORT_REGISTER] = XSDK_KERNEL_VIEWPORT;
     }
 
     /// Read-only state at a precise boundary, without generating guest MMIO
@@ -862,8 +879,9 @@ impl GuestGpuState {
         });
     }
 
-    /// Observed direct guest MMIO reads/writes only. Read-only, no hardware
-    /// completion, virtual resolution, LUT, vblank, or fence synthesis.
+    /// Observed direct guest MMIO reads/writes. The explicit XSDK HLE profile
+    /// models only LUT autofill completion and the self-clearing CRTC apply bit;
+    /// it does not synthesize vblank, scanout, frame presentation, or fences.
     pub fn display_mmio_observations(&self) -> Vec<DisplayMmioObservation> {
         self.display_mmio_observations
             .lock()
@@ -925,11 +943,22 @@ impl GuestGpuState {
             *word = (*word & !(0xFF_u32 << shift)) | (u32::from(*byte) << shift);
         }
         if bytes.len() == 4 && offset % 4 == 0 {
-            self.record_display_mmio(
-                address,
-                u32::from_be_bytes(bytes.try_into().expect("four-byte MMIO write")),
-                true,
-            );
+            let written = u32::from_be_bytes(bytes.try_into().expect("four-byte MMIO write"));
+            match offset / 4 {
+                XSDK_LUT_AUTOFILL_REGISTER if written == 1 => {
+                    // XSDK's display probe waits for AUTOFILL_DONE (bit 1).
+                    // This is the bounded completion behavior of the explicit
+                    // HLE profile, not evidence of a physical LUT operation.
+                    registers[XSDK_LUT_AUTOFILL_REGISTER] = 2;
+                }
+                XSDK_CRTC_FLIP_CONTROL_REGISTER if written & 1 != 0 => {
+                    // The display apply request is self-clearing once accepted.
+                    // This does not advance the vblank counter or flip a frame.
+                    registers[XSDK_CRTC_FLIP_CONTROL_REGISTER] = 0;
+                }
+                _ => {}
+            }
+            self.record_display_mmio(address, written, true);
         }
         Ok(())
     }
@@ -1696,6 +1725,51 @@ impl GuestGpuState {
 mod tests {
     use super::*;
     include!("fixtures/xsdk_indirect_112.rs");
+
+    #[test]
+    fn xsdk_display_profile_starts_with_observed_kernel_viewport() {
+        let gpu = GuestGpuState::default();
+        assert_eq!(gpu.scanout_register_baseline()[0], 0);
+        gpu.initialize_xsdk_display_profile();
+        assert_eq!(gpu.scanout_register_baseline()[0], XSDK_KERNEL_VIEWPORT);
+        assert_eq!(
+            gpu.scanout_register_baseline()[1..],
+            [0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn xsdk_display_hle_completes_lut_and_flip_requests_without_vblank() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_xsdk_display_profile();
+        let lut = XENON_GPU_MMIO_BASE + XSDK_LUT_AUTOFILL_REGISTER as u32 * 4;
+        let flip = XENON_GPU_MMIO_BASE + XSDK_CRTC_FLIP_CONTROL_REGISTER as u32 * 4;
+
+        // Partial writes are ordinary register writes; only the aligned full
+        // word command triggers the explicit HLE completion behavior.
+        gpu.write_mmio_bytes(lut + 3, &[1]).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(lut, 4).unwrap(), 1_u32.to_be_bytes());
+        gpu.write_mmio_bytes(lut, &1_u32.to_be_bytes()).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(lut, 4).unwrap(), 2_u32.to_be_bytes());
+
+        gpu.write_mmio_bytes(flip, &1_u32.to_be_bytes()).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(flip, 4).unwrap(), 0_u32.to_be_bytes());
+        assert_eq!(gpu.scanout_register_baseline()[0], XSDK_KERNEL_VIEWPORT);
+
+        let observations = gpu.display_mmio_observations();
+        assert!(observations.iter().any(|entry| {
+            entry.register == XSDK_LUT_AUTOFILL_REGISTER as u32
+                && entry.last_write == Some(1)
+                && entry.last_read == Some(2)
+        }));
+        assert!(observations.iter().any(|entry| {
+            entry.register == XSDK_CRTC_FLIP_CONTROL_REGISTER as u32
+                && entry.last_write == Some(1)
+                && entry.last_read == Some(0)
+        }));
+    }
+
+
 
     #[test]
     fn dma_indices_respect_xenos_16_and_32_bit_endianness() {

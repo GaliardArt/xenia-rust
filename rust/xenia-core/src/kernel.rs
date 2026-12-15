@@ -4363,6 +4363,7 @@ impl KernelRuntime {
         )?);
         let processes = ProcessTable::new();
         let processes_gpu = processes.gpu_state();
+        processes_gpu.initialize_xsdk_display_profile();
         processes.map_shared_kernel_memory_at(
             KE_TIMESTAMP_BUNDLE_ADDRESS,
             KE_TIMESTAMP_BUNDLE_SIZE,
@@ -5303,6 +5304,45 @@ impl KernelRuntime {
                 call,
             )?;
         }
+
+        // XSDK's observed console mode at title entry: progressive 1920x1080,
+        // widescreen/high-definition, 59.94 Hz, video standard 1. This explicit
+        // compatibility profile is not a reproduction of the proprietary boot.
+        let processes = self.processes.clone();
+        let query_video_mode: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            if address == 0 || address & 3 != 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let fields = [
+                1920_u32,
+                1080,
+                0,
+                1,
+                1,
+                59.94_f32.to_bits(),
+                1,
+                0x94,
+                1,
+                0,
+                0,
+                0,
+            ];
+            let mut bytes = [0_u8; 48];
+            for (index, value) in fields.into_iter().enumerate() {
+                bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(address), &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdQueryVideoMode".to_owned()),
+            query_video_mode,
+        )?;
 
         // Matches the Canary stub: a 0x94-byte system command header
         // initialized with the sentinel identifier 0xBEEF0000 and a
@@ -11115,12 +11155,73 @@ mod tests {
     }
 
     #[test]
-    fn video_engine_handoff_shims_do_not_fabricate_xam_display_boot() {
-        // Xbox 360 hardware evidence (XSDK probe-swap-3) reports an
-        // already-configured 640x480 viewport at title entry. This runtime
-        // does not execute the preceding boot/XAM display setup. Merely
-        // returning Canary-compatible values from VdInitializeEngines and
-        // VdShutdownEngines cannot stand in for that sequence.
+    fn vd_query_video_mode_returns_xsdk_observed_1080p_profile() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(8, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdQueryVideoMode".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext { process_id, thread_id: 0 },
+                export.syscall_id,
+                &[0xB000],
+            ),
+            Ok(0)
+        );
+        let bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xB000), 48)
+            .unwrap();
+        let values: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                1920,
+                1080,
+                0,
+                1,
+                1,
+                59.94_f32.to_bits(),
+                1,
+                0x94,
+                1,
+                0,
+                0,
+                0,
+            ]
+        );
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                KernelCallContext { process_id, thread_id: 0 },
+                export.syscall_id,
+                &[0xC000],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
+    fn video_engine_handoff_preserves_explicit_xsdk_display_profile() {
+        // The runtime installs a documented XSDK compatibility profile at
+        // title entry. VdInitializeEngines changes command-processor ownership
+        // only; it does not create or alter the display profile.
         let runtime = KernelRuntime::new().unwrap();
         let process_id = runtime.create_process(9, 0x8200_0000, 0x8200_1000).unwrap();
         let context = KernelCallContext {
@@ -11157,9 +11258,13 @@ mod tests {
                 crate::gpu::GpuCommandProcessorOwner::System
             };
             assert_eq!(gpu.snapshot().command_processor_owner, expected_owner);
-            // Negative: the ownership handoff does not initialize XAM display
-            // registers, configure writeback, or complete any guest GPU work.
-            for register in [VIEWPORT, LUT, FLIP] {
+            // Ownership handoff leaves the explicit viewport profile intact;
+            // LUT/flip remain idle until the guest issues their MMIO requests.
+            assert_eq!(
+                gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(),
+                0x0280_01E0_u32.to_be_bytes()
+            );
+            for register in [LUT, FLIP] {
                 assert_eq!(gpu.read_mmio_bytes(register, 4).unwrap(), [0; 4]);
             }
             assert_eq!(gpu.snapshot().writeback, None);
@@ -11188,7 +11293,7 @@ mod tests {
     }
 
     #[test]
-    fn video_engine_bootstrap_request_observations_start_empty_and_never_initialize_scanout() {
+    fn video_engine_bootstrap_request_observations_start_empty_and_preserve_display_profile() {
         let runtime = KernelRuntime::new().unwrap();
         let gpu = runtime.guest_gpu_state();
         assert!(gpu.video_engine_requests().is_empty());
@@ -11222,7 +11327,7 @@ mod tests {
         assert_eq!(
             gpu.read_mmio_bytes(crate::gpu::XENON_GPU_MMIO_BASE + 0x1961 * 4, 4)
                 .unwrap(),
-            [0; 4]
+            0x0280_01E0_u32.to_be_bytes()
         );
         assert_eq!(gpu.snapshot().writeback, None);
     }

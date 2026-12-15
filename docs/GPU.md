@@ -502,3 +502,16 @@ Objetivo observável: primeiro draw de XEX autêntico SHA-256 verificado, com RT
 Escopo: auditar exports VdInitializeEngines, VdInitializeRingBuffer, VdEnableRingBufferRPtrWriteBack, VdSetGraphicsInterruptCallback e VdSwap existentes; implementar somente comportamentos necessários ao guest, com validação de argumentos e memória. Estado de display/scaler/LUT pode ser modelado por HLE explícito e documentado, sem alegar reprodução do boot Microsoft nem inventar RT ou conclusão. Usar Canary (xboxkrnl_video.cc e command processor) como referência diferencial e libxenon como implementação alternativa, não como trace original. Reaproveitar P24–P30; priorizar guest com RT explícito e RECT_LIST, traduzindo shaders reais. Comparar PM4 e registradores para o mesmo guest, classificando divergências. Testes positivos/negativos, fmt, Clippy, CI Linux e prova de pixels obrigatórios conforme CONTRATO_EXECUCAO.md.
 
 Esta revisão é exclusivamente documental: nenhum código, teste, execução XEX ou resultado de CI novo é alegado. Baseline anterior preservada: run 49638802889, XEX SHA-256 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90. Próxima ação: localizar implementação Vd* e selecionar guest comparável, sem repetir auditoria do kernel proprietário.
+
+
+## M3 Task 6 — perfil explícito de display XSDK e entrada no caminho de apresentação — EM VALIDAÇÃO
+
+A falha do probe anterior foi reclassificada com base no log completo: o XEX registrou `xsdk_splash_show failed: 0xC00000BB` e `xsdk_present_open failed: 0xC00000BB`, depois encerrou com status 1. O diagnóstico de ring não mapeado foi coletado **depois** de `guest_process_terminated`, quando a limpeza do processo já havia liberado as alocações; não demonstra que o ring estivesse ausente durante a execução.
+
+O bloqueio imediato é o viewport de display zerado que faz `xsdk_display_open` retornar `STATUS_NOT_SUPPORTED`. O M3 agora usa um perfil HLE explicitamente nomeado e separado da alegação de boot Microsoft:
+- viewport de kernel 640x480 observado no probe de hardware XSDK;
+- `VdQueryVideoMode` retorna 1920x1080, progressivo, widescreen, HD e 59.94 Hz, com o layout big-endian de 48 bytes observado no XSDK;
+- `DC_LUT_AUTOFILL` conclui a solicitação HLE com o bit de conclusão; `D1CRTC_DOUBLE_BUFFER_CONTROL` é autolimpante após aceitar o pedido;
+- nenhum vblank, flip de frame, RPTR, fence, scanout físico ou boot proprietário é simulado.
+
+A aceitação desta tarefa exige CI Linux e a execução do XEX XSDK autêntico chegando a um draw guest com RT explícito; o executor de draw continua fail-closed até existir backend que comprove os efeitos reais. Este perfil é compatibilidade HLE documentada, não evidência de que o INIT_VIDEO_DRIVER original foi executado.
