@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P29/P30: entregar contexto fisico exclusivo ao backend PM4
+- **Commit:** parent `24588775`; codigo, regressao, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais; P28 ainda em aberto; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** adicionar contrato de backend PM4 com GuestPhysicalMemory mutavel e snapshot; dispatch do executor fisico por contexto exclusivo; defaults falham fechados. Bridge verifica registradores RB_COLOR/RB_COPY, destino seguro e gravavel e preflight de vertices fisicos, sem anunciar draw concluido. Teste positivo de contexto real e negativo de bloqueio de RPTR/fence.
+- **Validacao:** workflows do SHA novo a executar. Hardware Vulkan Windows/Linux ainda sem prova.
+- **Bloqueios:** falta RT guest e states graficos abrangentes; nenhum DRAW_INDX_2 ou frame novo aceito.
+
+
 ### 2026-12-15 — Rustfmt do teste de bloqueio causal RPTR
 - **Commit:** parent `21d6994c`; codigo e HISTORY.md neste commit.
 - **Alteracoes:** corrigir exatamente dois diffs rustfmt no novo teste de destino de writeback.

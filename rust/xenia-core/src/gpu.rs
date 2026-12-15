@@ -338,6 +338,23 @@ pub trait GpuDrawBackend: Send + Sync {
     ) -> Result<(), GpuDrawBackendError> {
         self.execute_draw(draw, vertex_microcode, pixel_microcode, indices, registers)
     }
+
+    /// Exclusive guest-physical context for PM4 packets executed against
+    /// mapped CPU/GPU aliases. Implementations must atomically commit all
+    /// guest writes and complete GPU execution before reporting Ok.
+    /// Unlike the legacy read-only adapter, the default fails closed.
+    fn execute_draw_with_physical_memory(
+        &self,
+        _draw: &GpuDrawCommand,
+        _vertex_microcode: &[u32],
+        _pixel_microcode: &[u32],
+        _indices: &[u32],
+        _registers: &[u32],
+        _memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+        _snapshot: &GuestGpuSnapshot,
+    ) -> Result<(), GpuDrawBackendError> {
+        Err(GpuDrawBackendError::UnsupportedState)
+    }
 }
 
 #[derive(Default)]
@@ -555,8 +572,24 @@ impl GuestGpuState {
     pub fn execute_known_pm4_prefix<R, W>(
         &self,
         write_index: u32,
+        read_physical: R,
+        write_physical: W,
+    ) -> GpuCommandProgress
+    where
+        R: FnMut(u32) -> Option<u32>,
+        W: FnMut(u32, u32) -> bool,
+    {
+        self.execute_known_pm4_prefix_inner(write_index, read_physical, write_physical, None)
+    }
+
+    fn execute_known_pm4_prefix_inner<R, W>(
+        &self,
+        write_index: u32,
         mut read_physical: R,
         mut write_physical: W,
+        physical_context: Option<
+            &std::cell::RefCell<&mut crate::physical_memory::GuestPhysicalMemory<'_>>,
+        >,
     ) -> GpuCommandProgress
     where
         R: FnMut(u32) -> Option<u32>,
@@ -855,14 +888,27 @@ impl GuestGpuState {
                                             break;
                                         }
                                     };
-                                match renderer.execute_draw_with_guest_memory(
-                                    &draw,
-                                    &engine.active_vertex_shader,
-                                    &engine.active_pixel_shader,
-                                    &indices,
-                                    &register_values,
-                                    &mut read_physical,
-                                ) {
+                                let result = if let Some(context) = physical_context {
+                                    renderer.execute_draw_with_physical_memory(
+                                        &draw,
+                                        &engine.active_vertex_shader,
+                                        &engine.active_pixel_shader,
+                                        &indices,
+                                        &register_values,
+                                        &mut **context.borrow_mut(),
+                                        &snapshot,
+                                    )
+                                } else {
+                                    renderer.execute_draw_with_guest_memory(
+                                        &draw,
+                                        &engine.active_vertex_shader,
+                                        &engine.active_pixel_shader,
+                                        &indices,
+                                        &register_values,
+                                        &mut read_physical,
+                                    )
+                                };
+                                match result {
                                     Ok(()) => {
                                         // Only a completed draw is consumed.
                                         engine.progress.pending_draw = None;
@@ -944,7 +990,7 @@ impl GuestGpuState {
             }
         }
         let memory = std::cell::RefCell::new(physical_memory);
-        self.execute_known_pm4_prefix(
+        self.execute_known_pm4_prefix_inner(
             write_index,
             |physical| memory.borrow().read_u32_be(physical).ok(),
             |physical, word| {
@@ -953,6 +999,7 @@ impl GuestGpuState {
                     .write_u32_be_batch_atomic(&[(physical, word)])
                     .is_ok()
             },
+            Some(&memory),
         )
     }
 
@@ -1750,6 +1797,100 @@ mod tests {
         assert_eq!(progress.packets_executed, 1);
         assert_eq!(progress.stalled, None);
         assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(2));
+    }
+
+    #[test]
+    fn pm4_physical_draw_dispatches_exclusive_context_and_preserves_rptr_on_rejection() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PhysicalOnly(AtomicUsize);
+        impl GpuDrawBackend for PhysicalOnly {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                panic!("physical draw must not use legacy entrypoint");
+            }
+
+            fn execute_draw_with_physical_memory(
+                &self,
+                draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+                memory: &mut GuestPhysicalMemory<'_>,
+                snapshot: &GuestGpuSnapshot,
+            ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(draw.header_opcode, 0x36);
+                assert_eq!(memory.read_u32_be(0x30000), Ok(0x1122_3344));
+                assert_eq!(snapshot.writeback.unwrap().physical_address, 0x10000);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let renderer = Arc::new(PhysicalOnly(AtomicUsize::new(0)));
+        gpu.set_draw_backend(Some(renderer.clone()));
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0xA003_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for (i, word) in [0xC000_3600_u32, 0x0003_0084].into_iter().enumerate() {
+            space
+                .write_u32_be(GuestAddress(0xA000_0000 + i as u32 * 4), word)
+                .unwrap();
+        }
+        space
+            .write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF)
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0xA003_0000), 0x1122_3344)
+            .unwrap();
+        let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(
+            2,
+            &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(renderer.0.load(Ordering::SeqCst), 1);
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(blocked.packets_executed, 0);
+        assert!(blocked.pending_draw.is_some());
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::DrawBackendRejected {
+                read_index: 0,
+                header: 0xC000_3600,
+                error: GpuDrawBackendError::UnsupportedState,
+            })
+        );
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA001_0000)),
+            Ok(0xDEAD_BEEF)
+        );
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA003_0000)),
+            Ok(0x1122_3344)
+        );
     }
 
     #[test]

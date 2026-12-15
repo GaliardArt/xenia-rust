@@ -371,6 +371,58 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         Err(GpuDrawBackendError::UnsupportedState)
     }
 
+    fn execute_draw_with_physical_memory(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+    ) -> Result<(), GpuDrawBackendError> {
+        // Read actual mapped physical inputs and require supported RB_COLOR,
+        // RB_COPY and PM4-protected destination before considering submission.
+        // Never treat the host-only diagnostic framebuffer as guest EDRAM.
+        let (width, height) = self
+            .renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .offscreen_target_extent()
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        crate::edram_tiled::decode_edram_color_target(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let mut destinations = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let address = u64::from(surface.physical_base)
+                    + u64::from(y) * u64::from(surface.pitch_bytes)
+                    + u64::from(x) * 4;
+                destinations.push(
+                    u32::try_from(address).map_err(|_| GpuDrawBackendError::UnsupportedState)?,
+                );
+            }
+        }
+        memory
+            .validate_u32_be_batch_writable(&destinations)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let mut reader = |address| memory.read_u32_be(address).ok();
+        prepare_guest_gpu_fetch_triangle(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            &mut reader,
+        )
+        .map_err(map_preflight_error)?;
+        // There is no independent guest RT proof nor complete Xenos state:
+        // do not submit, commit samples or grant RPTR/fence progression.
+        Err(GpuDrawBackendError::UnsupportedState)
+    }
+
     fn execute_draw_with_guest_memory(
         &self,
         draw: &GpuDrawCommand,
