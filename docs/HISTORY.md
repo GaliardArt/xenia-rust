@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P29/P30: validar geometria do ring no preflight fisico
+- **Commit:** parent `3702cc68`; codigo, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais; aceite formal inalterado 2/36, 1/12, 0/8.
+- **Alteracoes:** rejeitar ring PM4 fisico com base desalinhada ou tamanho nao potencia de dois antes do resolve diagnostico; adicionar dois cenarios negativos mantendo o caminho positivo existente.
+- **Validacao:** GitHub Actions do SHA deste commit a verificar; nenhum teste de GPU fisica Windows/Linux reivindicado.
+- **Bloqueios:** DRAW_INDX_2 continua fail-closed; falta render target guest real, writeback causal PM4 e prova Vulkan nativa nos dois sistemas.
+
+
 ### 2026-12-15 — Eliminar warning Clippy no guard de RPTR
 - **Commit:** parent `5117d5c3`; correcao e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.

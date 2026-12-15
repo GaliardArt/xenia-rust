@@ -36,7 +36,11 @@ pub fn validate_guest_pm4_copy_target(
     let ring = snapshot.ring.ok_or(GuestPm4TargetError::MissingRing)?;
     let ring_start = u64::from(ring.physical_base);
     let ring_end = ring_start + u64::from(ring.size_bytes);
-    if ring.size_bytes == 0 || ring_end > 0x2000_0000 {
+    if ring.size_bytes == 0
+        || !ring.size_bytes.is_power_of_two()
+        || ring_start & 3 != 0
+        || ring_end > 0x2000_0000
+    {
         return Err(GuestPm4TargetError::InvalidRing);
     }
     let writeback = snapshot.writeback.map(|wb| {
@@ -124,6 +128,22 @@ mod tests {
         assert_eq!(
             validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::FenceOverlap)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_ring_geometry_before_accepting_guest_color_copy() {
+        let mut state = snapshot();
+        state.ring.as_mut().unwrap().physical_base += 1;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::InvalidRing)
+        );
+        state = snapshot();
+        state.ring.as_mut().unwrap().size_bytes = 0x6000;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::InvalidRing)
         );
     }
 
