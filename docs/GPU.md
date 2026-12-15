@@ -37,6 +37,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P24 GPU ALU fetch/temporarios (incremental):** `vertex_fetch_spirv.rs` traduz apenas o padrao Xenos validado `fetch RGBA32_FLOAT c4 -> r2; ADDv r3=r2+r2; ADDv export62=r3+r3` para duas instrucoes `OpFAdd` no vertex shader Vulkan. Endereco de recurso, endian e bounds ainda sao resolvidos na CPU; a entrada de vertex buffer agora transporta r2 bruto, nao a posicao final. `prepare_guest_gpu_fetch_triangle` combina validacao e referencia diferencial; `draw_guest_fetch_triangle_diagnostic` faz upload, bind, draw e `queue_wait_idle` apenas em render target host. `spirv-val` obrigatorio no CI Linux. `GpuDrawBackend` ainda retorna erro por nao existir render target guest/EDRAM/sincronizacao de PM4. Nao interpretar este passo como draw/frame guest.
 
+- **P29 estado mutavel sincronizado (incremental):** `SynchronizedVulkanDrawBackend` compartilha `VulkanBackend` sob `Mutex`, e expos `draw_guest_triangle_diagnostic` para o caminho guest fetch -> staging -> upload P26 -> shaders SPIR-V P24 -> `vkCmdDraw` host -> `queue_wait_idle` P28 em uma secao critica unica. O `GpuDrawBackend` de PM4 faz preflight, mas continua retornando `UnsupportedState` (nao desenha no render target host e nao avanca RPTR/fence) ate existir EDRAM/render target guest e completion real. Testes verificam erros de preflight e rejeicao de comandos guest. Sem GPU no CI, nao ha prova de pixels.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P29: bridge Mutex para transacao Vulkan host, guest fail-closed
+- **Commit:** parent `e6b7fa62`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10 (parciais).
+- **Alteracoes:** `SynchronizedVulkanDrawBackend` usa Mutex para manter a propriedade exclusiva do contexto durante upload+draw+queue_wait_idle host-only. PM4 faz preflight de dados reais, mas retorna erro ate existir guest RT/EDRAM; nenhuma conclusao prematura.
+- **Validacao:** testes de mapeamento de erro e rejeicao PM4; workflows Windows/Linux a validar no SHA deste commit.
+- **Bloqueios:** EDRAM/render target guest, estados de PS, fences e RPTR, GPU fisica; nenhum frame.
+
+
 ### 2026-12-14 — P24 formatacao VS fetch SPIR-V e staging
 - **Commit:** parent `d5b10557`; rustfmt e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P24/P26/P28/P29, parciais.
