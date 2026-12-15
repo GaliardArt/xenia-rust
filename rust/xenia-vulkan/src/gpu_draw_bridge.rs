@@ -36,6 +36,7 @@ pub enum GuestDiagnosticError {
     Edram(EdramColorError),
     PersistentEdram(PersistentEdramError),
     Pm4Target(GuestPm4TargetError),
+    StalePhysicalResolve { physical_address: u32 },
 }
 
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
@@ -55,6 +56,8 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// VulkanBackend remains exclusively borrowed during upload, recording,
 /// queue submission and the wait; no second guest command can interleave.
 pub struct SynchronizedVulkanDrawBackend {
+    // Serialize physical-coherence validation, GPU work and EDRAM commit.
+    transaction: Mutex<()>,
     renderer: Mutex<VulkanBackend>,
     edram: Mutex<PersistentEdramRgba8>,
 }
@@ -62,6 +65,7 @@ pub struct SynchronizedVulkanDrawBackend {
 impl SynchronizedVulkanDrawBackend {
     pub fn new(backend: VulkanBackend) -> Self {
         Self {
+            transaction: Mutex::new(()),
             renderer: Mutex::new(backend),
             edram: Mutex::new(PersistentEdramRgba8::default()),
         }
@@ -147,6 +151,10 @@ impl SynchronizedVulkanDrawBackend {
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut GuestAddressSpace,
     ) -> Result<u64, GuestDiagnosticError> {
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
         self.draw_guest_edram_to_memory_diagnostic(request, memory)
     }
 
@@ -182,6 +190,10 @@ impl SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         preserve: bool,
     ) -> Result<u64, GuestDiagnosticError> {
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
         let checked = validate_guest_pm4_copy_target(
             request.registers,
             request.surface.width,
@@ -214,6 +226,38 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| {
                 GuestDiagnosticError::PersistentEdram(PersistentEdramError::AtomicWriteRejected)
             })?;
+        // A continuation must not overwrite CPU/guest modifications made
+        // since the preceding successful resolve. Validate *every* visible
+        // physical word against persistent tiled samples while holding the
+        // transaction mutex and the exclusive GuestPhysicalMemory borrow.
+        // Failure precedes shader preparation, upload and queue submission.
+        if preserve {
+            let target = validate_edram_target_extent(
+                request.registers,
+                checked.width,
+                checked.height,
+            )
+            .map_err(GuestDiagnosticError::Edram)?;
+            let previous = self
+                .edram
+                .lock()
+                .map_err(|_| GuestDiagnosticError::Poisoned)?
+                .read_visible_rgba8(target, checked.width, checked.height)
+                .map_err(GuestDiagnosticError::PersistentEdram)?;
+            for (index, &physical_address) in addresses.iter().enumerate() {
+                let offset = index * 4;
+                let expected = u32::from_be_bytes(
+                    previous[offset..offset + 4]
+                        .try_into()
+                        .expect("validated RGBA8 pixel extent"),
+                );
+                if memory.read_u32_be(physical_address) != Ok(expected) {
+                    return Err(GuestDiagnosticError::StalePhysicalResolve {
+                        physical_address,
+                    });
+                }
+            }
+        }
         // The destination was checked against the live PM4 ring, RPTR and
         // fence addresses before touching Vulkan or guest memory. This is
         // still a diagnostic, not a successful draw returned to PM4.
@@ -337,6 +381,10 @@ impl SynchronizedVulkanDrawBackend {
         &self,
         request: GuestDrawReadbackRequest<'_>,
     ) -> Result<StagedGuestColorResolve, GuestDiagnosticError> {
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
         let registers = request.registers;
         // Reject unsupported color register configurations before any draw.
         validate_edram_target_extent(registers, request.surface.width, request.surface.height)
@@ -970,6 +1018,36 @@ mod tests {
             physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
             Ok(0xffff_ffff)
         );
+
+        // A guest CPU write after the first resolve must not be silently
+        // erased by the next Vulkan LOAD operation.
+        physical
+            .write_u32_be_batch_atomic(&[(0x30000, 0x1234_5678)])
+            .unwrap();
+        assert_eq!(
+            backend.draw_guest_edram_continuation_to_physical_memory_diagnostic(
+                GuestDrawReadbackRequest {
+                    draw: &draw,
+                    vertex_microcode: &vs,
+                    pixel_microcode: &ps,
+                    indices: &[0, 1, 2],
+                    registers: &regs,
+                    read_physical: &mut reader,
+                    surface,
+                    samples: proof,
+                },
+                &mut physical,
+                &snapshot,
+            ),
+            Err(GuestDiagnosticError::StalePhysicalResolve {
+                physical_address: 0x30000,
+            })
+        );
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0x1234_5678));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 1);
+        physical
+            .write_u32_be_batch_atomic(&[(0x30000, 0x0000_00ff)])
+            .unwrap();
 
         let offscreen = [[0.75_f32, 0.75, 0.0, 0.25]; 3];
         for (vertex, words) in offscreen.iter().enumerate() {

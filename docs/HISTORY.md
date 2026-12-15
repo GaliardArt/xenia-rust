@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P29/P30: impedir restore Vulkan de EDRAM obsoleta
+- **Commit:** parent `0709815b`; alteração de código, teste de regressão, GPU.md e HISTORY.md neste mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais, P28 ainda sem estados Xenos completos; aceite inalterado 2/36.
+- **Alterações:** mutex de transação para as rotas diagnósticas que persistem EDRAM, verificação integral de bytes persistidos contra words reais em GuestPhysicalMemory antes de upload Vulkan LOAD; falha específica `StalePhysicalResolve`, sem commit e sem progresso PM4. Regressão negativa com mutação guest entre dois draws e positiva após restauração.
+- **Validação:** workflows do SHA a acompanhar, sem alegação de first frame ou fidelidade gráfica completa.
+- **Bloqueio:** execute_draw_with_physical_memory ainda retorna UnsupportedState; DRAW_INDX_2, RPTR/fence e IRQ permanecem fail-closed.
+
+
 ### 2026-12-15 — Rustfmt do teste end-to-end 2 draws EDRAM
 - **Commit:** parent `18def6cc`; teste Rust e HISTORY.md no mesmo commit.
 - **Alteracoes:** formatacao exata do diff no run 49462718620; nenhum comportamento de GPU alterado.
