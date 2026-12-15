@@ -1709,13 +1709,26 @@ mod tests {
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
         let mut space = GuestAddressSpace::new();
-        space.map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE).unwrap();
-        space.map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE).unwrap();
-        space.write_u32_be(GuestAddress(0xA000_0000), 0xC000_1000).unwrap();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0xA000_0000), 0xC000_1000)
+            .unwrap();
         space.write_u32_be(GuestAddress(0xA000_0004), 0).unwrap();
-        space.write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF).unwrap();
+        space
+            .write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF)
+            .unwrap();
         let progress = gpu.execute_known_pm4_prefix_with_physical_memory(
-            2, &mut GuestPhysicalMemory::new(&mut space),
+            2,
+            &mut GuestPhysicalMemory::new(&mut space),
         );
         assert_eq!(progress.read_index, 2);
         assert_eq!(progress.packets_executed, 1);
@@ -1732,25 +1745,47 @@ mod tests {
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
         let mut space = GuestAddressSpace::new();
-        space.map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE).unwrap();
-        space.map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE).unwrap();
-        for (index, word) in [0xC000_3600_u32, 0x0003_0084, 0xC002_5800, 7, 0x1000, 1].into_iter().enumerate() {
-            space.write_u32_be(GuestAddress(0xA000_0000 + index as u32 * 4), word).unwrap();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for (index, word) in [0xC000_3600_u32, 0x0003_0084, 0xC002_5800, 7, 0x1000, 1]
+            .into_iter()
+            .enumerate()
+        {
+            space
+                .write_u32_be(GuestAddress(0xA000_0000 + index as u32 * 4), word)
+                .unwrap();
         }
-        space.write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF).unwrap();
+        space
+            .write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF)
+            .unwrap();
         let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(
-            6, &mut GuestPhysicalMemory::new(&mut space),
+            6,
+            &mut GuestPhysicalMemory::new(&mut space),
         );
         assert_eq!(blocked.read_index, 0);
         assert_eq!(blocked.packets_executed, 0);
         assert_eq!(blocked.event_writes, 0);
         assert!(blocked.pending_draw.is_some());
-        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(0xDEAD_BEEF));
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA001_0000)),
+            Ok(0xDEAD_BEEF)
+        );
         let retried = gpu.execute_known_pm4_prefix_with_physical_memory(
-            6, &mut GuestPhysicalMemory::new(&mut space),
+            6,
+            &mut GuestPhysicalMemory::new(&mut space),
         );
         assert_eq!(retried.read_index, 0);
-        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(0xDEAD_BEEF));
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA001_0000)),
+            Ok(0xDEAD_BEEF)
+        );
     }
-
 }

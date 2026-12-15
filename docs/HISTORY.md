@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt da transacao PM4 memoria fisica
+- **Commit:** parent `66efab03`; codigo e HISTORY.md no mesmo commit.
+- **Pacotes:** P29/P30 parciais.
+- **Alteracoes:** formatacao rustfmt dos testes de NOP, RPTR e DRAW_INDX_2 contra GuestPhysicalMemory real.
+- **Validacao:** run 49448179866 falhou em formatacao; revalidar sete workflows.
+
+
 ### 2026-12-14 — P29/P30: PM4 usando aliases fisicos reais sem liberar draw
 - **Commit:** parent `fdc09ca0`; codigo, testes, GPU.md e HISTORY.md neste commit.
 - **Pacotes/frentes:** P29/P30 ainda parciais.
