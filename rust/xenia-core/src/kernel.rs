@@ -11176,7 +11176,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             runtime.exports.dispatch_syscall_with_context(
-                KernelCallContext { process_id, thread_id: 0 },
+                KernelCallContext {
+                    process_id,
+                    thread_id: 0
+                },
                 export.syscall_id,
                 &[0xB000],
             ),

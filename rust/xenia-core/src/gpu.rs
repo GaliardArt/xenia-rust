@@ -1732,10 +1732,7 @@ mod tests {
         assert_eq!(gpu.scanout_register_baseline()[0], 0);
         gpu.initialize_xsdk_display_profile();
         assert_eq!(gpu.scanout_register_baseline()[0], XSDK_KERNEL_VIEWPORT);
-        assert_eq!(
-            gpu.scanout_register_baseline()[1..],
-            [0, 0, 0, 0, 0]
-        );
+        assert_eq!(gpu.scanout_register_baseline()[1..], [0, 0, 0, 0, 0]);
     }
 
     #[test]
