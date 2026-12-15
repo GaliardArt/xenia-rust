@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: impedir vertex fetch de ler o próprio resolve
+- **Base:** 3863c195. Esta entrada pertence ao mesmo commit que o código e GPU.md.
+- **Implementação:** a leitura física do vertex fetch no preflight PM4 rejeita endereços de pixels visíveis no próprio destino RB_COPY; separa corretamente padding e palavras de pixel. Usa ResourceUnavailable antes da fila Vulkan e do commit de EDRAM/memória.
+- **Regressões:** alias em ambas as linhas de uma superfície com pitch, padding aceito, intervalo vazio.
+- **Gate de aceite:** ainda falta a prova de conclusão da transação Vulkan/EDRAM/GuestPhysicalMemory sem provas de pixels externas; DRAW_INDX_2 permanece UnsupportedState e RPTR/fence não progridem.
+- **CI:** verificar os sete workflows do SHA produzido, inclusive Windows e Linux.
+
 ### 2026-12-15 — Formatar teste de isolamento ring/writeback
 - Base: bce2aa27. Corrigido o único hunk de rustfmt informado no workflow Rust rewrite checks (run 49557457515).
 - Sem mudança na semântica de proteção; GPU.md e HISTORY.md no mesmo commit.

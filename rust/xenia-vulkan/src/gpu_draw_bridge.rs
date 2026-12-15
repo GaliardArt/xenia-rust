@@ -62,6 +62,14 @@ fn first_stale_physical_resolve(
     None
 }
 
+// The PM4 fetch reader must never source a vertex dword from the same
+// physical word being resolved by this draw. Such self-aliasing would make
+// replays of a stalled command depend on partially updated guest memory.
+// Destination words are ordered by row/pitch in the accepted linear target.
+fn guest_fetch_overlaps_resolve(address: u32, destination_words: &[u32]) -> bool {
+    destination_words.binary_search(&address).is_ok()
+}
+
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
 /// This is not a PM4 submission or guest EDRAM mapping.
 pub struct GuestDrawReadbackRequest<'a> {
@@ -623,16 +631,30 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             }
         }
         drop(edram);
-        let mut reader = |address| memory.read_u32_be(address).ok();
-        prepare_guest_gpu_fetch_triangle(
+        // The GPU input snapshot is not isolated from the output writeback
+        // until an entire PM4 transaction can retire atomically. Refuse the
+        // known self-aliasing case now, before any Vulkan queue submission.
+        let mut aliased_fetch = false;
+        let mut reader = |address| {
+            if guest_fetch_overlaps_resolve(address, &destinations) {
+                aliased_fetch = true;
+                None
+            } else {
+                memory.read_u32_be(address).ok()
+            }
+        };
+        let prepared = prepare_guest_gpu_fetch_triangle(
             draw,
             vertex_microcode,
             pixel_microcode,
             indices,
             registers,
             &mut reader,
-        )
-        .map_err(map_preflight_error)?;
+        );
+        if aliased_fetch {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        prepared.map_err(map_preflight_error)?;
         // There is no independent guest RT proof nor complete Xenos state:
         // do not submit, commit samples or grant RPTR/fence progression.
         Err(GpuDrawBackendError::UnsupportedState)
@@ -682,6 +704,20 @@ mod tests {
             map_preflight_error(GuestDrawPreflightError::UnsupportedCount),
             GpuDrawBackendError::UnsupportedState
         );
+    }
+
+    #[test]
+    fn pm4_guest_fetch_cannot_alias_visible_resolve_pixels() {
+        // A pitch larger than the visible row leaves holes which remain
+        // valid inputs. Only actual destination dwords are forbidden.
+        let destinations = [0x30000, 0x30004, 0x30010, 0x30014];
+        for address in destinations {
+            assert!(guest_fetch_overlaps_resolve(address, &destinations));
+        }
+        for address in [0x2fffc, 0x30008, 0x3000c, 0x30018] {
+            assert!(!guest_fetch_overlaps_resolve(address, &destinations));
+        }
+        assert!(!guest_fetch_overlaps_resolve(0x30000, &[]));
     }
 
     #[test]
