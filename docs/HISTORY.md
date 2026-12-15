@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27: restaurar retangulo RGBA8 da EDRAM persistente
+- **Commit:** parent `52b18ec6`; codigo, teste, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28 parciais, 2/36 aceitos.
+- **Alteracoes:** `read_visible_rgba8` produz snapshot linear exacto dos samples EDRAM existentes, com deteccao de missing/alias e sem modificar generation. Testes exercitam sucesso e falhas.
+- **Validacao:** sete workflows do SHA a conferir; ainda nao e prova de raster guest ou conclusao PM4.
+
+
 ### 2026-12-15 — Windows CI: corrigir teste temporal nao deterministico sem simular clock
 - **Commit:** parent `0ce17ecb`; kernel.rs, KERNEL.md, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P07/P08 infraestrutura de teste e P27/P28/P29 aguardando validacao; aceite 2/36, 1/12, 0/8.

@@ -44,6 +44,39 @@ impl PersistentEdramRgba8 {
         self.samples.get(&offset).copied()
     }
 
+    /// Materialize the exact visible guest EDRAM samples as tightly packed
+    /// RGBA8 bytes for a subsequent Vulkan attachment upload. Missing or
+    /// aliased tiles abort without synthesizing uninitialized guest pixels.
+    /// This is a read-only snapshot; it does not advance EDRAM generation.
+    pub fn read_visible_rgba8(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, PersistentEdramError> {
+        if width == 0 || height == 0 || width > target.pitch_pixels {
+            return Err(PersistentEdramError::Edram(EdramColorError::InvalidExtent));
+        }
+        let capacity = usize::try_from(u64::from(width) * u64::from(height) * 4)
+            .map_err(|_| PersistentEdramError::Edram(EdramColorError::InvalidExtent))?;
+        let mut pixels = Vec::with_capacity(capacity);
+        let mut seen = std::collections::BTreeSet::new();
+        for y in 0..height {
+            for x in 0..width {
+                let offset = target.sample_offset(x, y).map_err(PersistentEdramError::Edram)?;
+                if !seen.insert(offset) {
+                    return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
+                }
+                let sample = self
+                    .samples
+                    .get(&offset)
+                    .ok_or(PersistentEdramError::Edram(EdramColorError::MissingSample))?;
+                pixels.extend_from_slice(sample);
+            }
+        }
+        Ok(pixels)
+    }
+
     /// Stage, validate, then atomically replace the sparse persistent sample
     /// map. On malformed readback or ambiguous aliases, not one sample changes.
     pub fn store_verified(
@@ -326,6 +359,33 @@ mod tests {
         [
             0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
         ]
+    }
+
+    #[test]
+    fn persistent_samples_restore_exact_visible_pixels_without_mutation() {
+        let mut state = PersistentEdramRgba8::default();
+        let registers = registers();
+        let target = decode_edram_color_target(&registers).unwrap();
+        let pixels = [
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ];
+        let proof = [
+            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
+            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+        ];
+        assert_eq!(
+            state.read_visible_rgba8(target, 2, 2),
+            Err(PersistentEdramError::Edram(EdramColorError::MissingSample))
+        );
+        state.store_verified(target, 2, 2, &pixels, proof).unwrap();
+        let generation = state.generation();
+        assert_eq!(state.read_visible_rgba8(target, 2, 2), Ok(pixels.to_vec()));
+        assert_eq!(state.generation(), generation);
+        assert_eq!(
+            state.read_visible_rgba8(target, 3, 2),
+            Err(PersistentEdramError::Edram(EdramColorError::MissingSample))
+        );
+        assert_eq!(state.generation(), generation);
     }
 
     #[test]
