@@ -22,6 +22,19 @@ pub enum GuestDiagnosticError {
     Readback(crate::VulkanInitError),
 }
 
+/// Inputs are borrowed for one bounded guest diagnostic transaction.
+/// This is not a PM4 submission or guest EDRAM mapping.
+pub struct GuestDrawReadbackRequest<'a> {
+    pub draw: &'a GpuDrawCommand,
+    pub vertex_microcode: &'a [u32],
+    pub pixel_microcode: &'a [u32],
+    pub indices: &'a [u32],
+    pub registers: &'a [u32],
+    pub read_physical: &'a mut dyn FnMut(u32) -> Option<u32>,
+    pub surface: GuestColorSurface,
+    pub samples: [PixelSample; 2],
+}
+
 /// A synchronized ownership boundary suitable for sharing with PM4.
 /// VulkanBackend remains exclusively borrowed during upload, recording,
 /// queue submission and the wait; no second guest command can interleave.
@@ -68,15 +81,12 @@ impl SynchronizedVulkanDrawBackend {
     /// PM4 completion. Both the draw and readback hold the same mutex.
     pub fn draw_guest_triangle_with_readback_diagnostic(
         &self,
-        draw: &GpuDrawCommand,
-        vertex_microcode: &[u32],
-        pixel_microcode: &[u32],
-        indices: &[u32],
-        registers: &[u32],
-        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
-        surface: GuestColorSurface,
-        samples: [PixelSample; 2],
+        request: GuestDrawReadbackRequest<'_>,
     ) -> Result<StagedGuestColorResolve, GuestDiagnosticError> {
+        let GuestDrawReadbackRequest {
+            draw, vertex_microcode, pixel_microcode, indices, registers,
+            read_physical, surface, samples,
+        } = request;
         validate_guest_color_surface(surface).map_err(GuestDiagnosticError::Surface)?;
         let prepared = prepare_guest_gpu_fetch_triangle(
             draw,
@@ -226,34 +236,36 @@ mod tests {
         };
         let mut reads = 0;
         let result = backend.draw_guest_triangle_with_readback_diagnostic(
-            &draw,
-            &[],
-            &[],
-            &[0, 1, 2],
-            &[],
-            &mut |_| {
-                reads += 1;
-                None
-            },
-            GuestColorSurface {
-                physical_base: 0,
-                width: 32,
-                height: 32,
-                pitch_bytes: 128,
-                layout: crate::guest_color_target::GuestColorLayout::EdRamTiled,
-            },
-            [
-                PixelSample {
-                    x: 0,
-                    y: 0,
-                    rgba: [0, 0, 0, 255],
+            GuestDrawReadbackRequest {
+                draw: &draw,
+                vertex_microcode: &[],
+                pixel_microcode: &[],
+                indices: &[0, 1, 2],
+                registers: &[],
+                read_physical: &mut |_| {
+                    reads += 1;
+                    None
                 },
-                PixelSample {
-                    x: 16,
-                    y: 16,
-                    rgba: [255, 255, 255, 255],
+                surface: GuestColorSurface {
+                    physical_base: 0,
+                    width: 32,
+                    height: 32,
+                    pitch_bytes: 128,
+                    layout: crate::guest_color_target::GuestColorLayout::EdRamTiled,
                 },
-            ],
+                samples: [
+                    PixelSample {
+                        x: 0,
+                        y: 0,
+                        rgba: [0, 0, 0, 255],
+                    },
+                    PixelSample {
+                        x: 16,
+                        y: 16,
+                        rgba: [255, 255, 255, 255],
+                    },
+                ],
+            },
         );
         assert_eq!(reads, 0);
         assert_eq!(

@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Clippy: agrupar entrada de draw/readback diagnostic
+- **Commit:** parent `8db3f519`; bridge e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 / B10, parciais.
+- **Alteracoes:** estrutura emprestada GuestDrawReadbackRequest reduz aridade de metodo de 9 para 2 sem permissao global de lint, mantendo lifetime de read_physical confinado a transacao.
+- **Validacao:** testes e spirv-val aprovados no run 49442681937, Clippy alertou too_many_arguments; revalidacao do SHA corrigido necessaria.
+- **Bloqueios:** layout EDRAM tiled ainda sem suporte, nenhum guest draw aceito.
+
+
 ### 2026-12-14 — P27: ajuste rustfmt dos testes de surface/readback
 - **Commit:** parent `25c8f511`; arquivos Rust e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 / B10, todos parciais.
