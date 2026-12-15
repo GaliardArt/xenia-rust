@@ -4325,6 +4325,33 @@ fn write_file_io_status(
         .map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
+const VD_SWAP_BUFFER_DWORDS: usize = 64;
+const VD_SWAP_BUFFER_BYTES: usize = VD_SWAP_BUFFER_DWORDS * 4;
+const XENON_GPU_REG_SHADER_CONSTANT_FETCH_00_0: u32 = 0x4800;
+const PM4_XE_SWAP: u32 = 0x64;
+const XE_SWAP_SIGNATURE: u32 = u32::from_le_bytes(*b"SWAP");
+
+/// Builds the exact 64-dword command buffer emitted by Canary's VdSwap HLE.
+/// The fetch's virtual base is replaced with its validated physical address.
+fn build_vd_swap_command_buffer(
+    mut fetch: [u32; 6],
+    physical_address: u32,
+    width: u32,
+    height: u32,
+) -> [u32; VD_SWAP_BUFFER_DWORDS] {
+    fetch[1] = (fetch[1] & 0x0000_0FFF) | ((physical_address >> 12) << 12);
+
+    let mut words = [0x8000_0000; VD_SWAP_BUFFER_DWORDS];
+    words[0] = (5 << 16) | XENON_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    words[1..7].copy_from_slice(&fetch);
+    words[7] = (3 << 30) | (3 << 16) | (PM4_XE_SWAP << 8);
+    words[8] = XE_SWAP_SIGNATURE;
+    words[9] = physical_address;
+    words[10] = width;
+    words[11] = height;
+    words
+}
+
 impl KernelRuntime {
     pub fn new() -> Result<Self, KernelError> {
         Self::with_tick_frequency(DEFAULT_GUEST_TICK_FREQUENCY)
@@ -5384,6 +5411,112 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("VdSetGraphicsInterruptCallback".to_owned()),
             register_interrupt,
+        )?;
+
+        // Canary's VdSwap turns the Direct3D texture header into a fetch
+        // constant and writes an XE_SWAP packet into the caller's reserved
+        // 64-dword ring-buffer window. It does not itself complete a GPU draw.
+        let processes = self.processes.clone();
+        let physical_allocations = self.physical_allocations.clone();
+        let gpu = self.gpu.clone();
+        let swap: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 10 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let buffer_ptr = arguments[0] as u32;
+            let fetch_ptr = arguments[1] as u32;
+            let frontbuffer_ptr = arguments[5] as u32;
+            let texture_format_ptr = arguments[6] as u32;
+            let color_space_ptr = arguments[7] as u32;
+            let width_ptr = arguments[8] as u32;
+            let height_ptr = arguments[9] as u32;
+            if [buffer_ptr, fetch_ptr, frontbuffer_ptr, texture_format_ptr,
+                color_space_ptr, width_ptr, height_ptr].contains(&0)
+                || buffer_ptr & 3 != 0
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+
+            let ring = gpu.snapshot().ring.ok_or(STATUS_INVALID_PARAMETER)?;
+            let ring_guest_start = 0xA000_0000_u32
+                .checked_add(ring.physical_base)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let ring_guest_end = ring_guest_start
+                .checked_add(ring.size_bytes)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let buffer_end = buffer_ptr
+                .checked_add(VD_SWAP_BUFFER_BYTES as u32)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            if buffer_ptr < ring_guest_start || buffer_end > ring_guest_end {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+
+            let fetch_bytes = processes
+                .read_guest_bytes(context.process_id, GuestAddress(fetch_ptr), 24)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut fetch = [0_u32; 6];
+            for (index, chunk) in fetch_bytes.chunks_exact(4).enumerate() {
+                fetch[index] = u32::from_be_bytes(chunk.try_into().expect("four-byte fetch word"));
+            }
+
+            let virtual_address = ((fetch[1] >> 12) & 0x000F_FFFF) << 12;
+            let declared_frontbuffer = processes
+                .read_memory(context.process_id, GuestAddress(frontbuffer_ptr))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if declared_frontbuffer != virtual_address
+                || !(0xA000_0000..0xB000_0000).contains(&virtual_address)
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let region = processes
+                .query_memory(context.process_id, GuestAddress(virtual_address))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !physical_allocations
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .contains_key(&(context.process_id, region.base.0))
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let physical_address = virtual_address - 0xA000_0000;
+
+            let texture_format = processes
+                .read_memory(context.process_id, GuestAddress(texture_format_ptr))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let color_space = processes
+                .read_memory(context.process_id, GuestAddress(color_space_ptr))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let width = processes
+                .read_memory(context.process_id, GuestAddress(width_ptr))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let height = processes
+                .read_memory(context.process_id, GuestAddress(height_ptr))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let fetch_width = (fetch[2] & 0x1FFF) + 1;
+            let fetch_height = ((fetch[2] >> 13) & 0x1FFF) + 1;
+            if !matches!(texture_format, 6 | 54)
+                || color_space != 0
+                || width != fetch_width
+                || height != fetch_height
+            {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+
+            let words = build_vd_swap_command_buffer(fetch, physical_address, width, height);
+            let mut bytes = Vec::with_capacity(VD_SWAP_BUFFER_BYTES);
+            for word in words {
+                bytes.extend_from_slice(&word.to_be_bytes());
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(buffer_ptr), &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdSwap".to_owned()),
+            swap,
         )?;
         Ok(())
     }
