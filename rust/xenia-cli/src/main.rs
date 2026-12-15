@@ -774,6 +774,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             // Sample these before diagnostic reads to distinguish guest MMIO
             // activity from probe-generated register inspection.
             let display_observations = gpu.display_mmio_observations();
+            let engine_requests = gpu.video_engine_requests();
+            println!(
+                "probe-title: M3 engine handoff export requests count={} ordered={engine_requests:?} verified_handoff=false",
+                engine_requests.len()
+            );
             for (register, label) in [
                 (0x1961, "viewport"),
                 (0x1928, "lut_autofill"),

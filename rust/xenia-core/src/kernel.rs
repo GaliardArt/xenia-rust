@@ -5275,7 +5275,13 @@ impl KernelRuntime {
             ("VdEnableDisableClockGating", 0),
             ("VdSetSystemCommandBufferGpuIdentifierAddress", 0),
         ] {
-            let call: ContextualKernelCall = Arc::new(move |_context, _arguments| Ok(result));
+            let gpu = self.gpu.clone();
+            let call: ContextualKernelCall = Arc::new(move |_context, _arguments| {
+                if name == "VdInitializeEngines" || name == "VdShutdownEngines" {
+                    gpu.record_video_engine_request(name);
+                }
+                Ok(result)
+            });
             self.exports.bind_contextual_export(
                 &self.modules,
                 "xboxkrnl.exe",
@@ -10686,6 +10692,13 @@ mod tests {
             assert_eq!(gpu.snapshot().writeback, None);
         }
 
+        // Positive: export dispatch chronology is observed, not interpreted
+        // as completed hardware ownership transfer or bootstrap.
+        assert_eq!(
+            gpu.video_engine_requests(),
+            vec!["VdInitializeEngines", "VdShutdownEngines"]
+        );
+
         // Positive: a distinct guest-originated register write really is
         // visible across the shared GPU state. It is not boot initialization.
         runtime
@@ -10698,6 +10711,40 @@ mod tests {
         );
         assert_eq!(gpu.read_mmio_bytes(LUT, 4).unwrap(), [0; 4]);
         assert_eq!(gpu.read_mmio_bytes(FLIP, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
+    fn video_engine_bootstrap_request_observations_start_empty_and_never_initialize_scanout() {
+        let runtime = KernelRuntime::new().unwrap();
+        let gpu = runtime.guest_gpu_state();
+        assert!(gpu.video_engine_requests().is_empty());
+        let pid = runtime.create_process(10, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id: pid,
+            thread_id: 0,
+        };
+        for name in ["VdInitializeEngines", "VdInitializeEngines"] {
+            let export = runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .exports
+                    .dispatch_syscall_with_context(context, export.syscall_id, &[]),
+                Ok(1)
+            );
+        }
+        assert_eq!(
+            gpu.video_engine_requests(),
+            vec!["VdInitializeEngines", "VdInitializeEngines"]
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes(crate::gpu::XENON_GPU_MMIO_BASE + 0x1961 * 4, 4)
+                .unwrap(),
+            [0; 4]
+        );
         assert_eq!(gpu.snapshot().writeback, None);
     }
 

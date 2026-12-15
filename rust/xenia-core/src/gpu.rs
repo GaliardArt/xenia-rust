@@ -657,11 +657,30 @@ pub struct GuestGpuState {
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
     display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
+    // Direct export dispatch observations, not proof of physical ownership.
+    video_engine_requests: Arc<Mutex<Vec<&'static str>>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
 }
 
 impl GuestGpuState {
+    /// A kernel export was dispatched. This does not claim that XAM released
+    /// hardware, that a display controller was initialized, or that a fence
+    /// was completed.
+    pub fn record_video_engine_request(&self, export: &'static str) {
+        self.video_engine_requests
+            .lock()
+            .expect("GPU engine requests poisoned")
+            .push(export);
+    }
+
+    pub fn video_engine_requests(&self) -> Vec<&'static str> {
+        self.video_engine_requests
+            .lock()
+            .expect("GPU engine requests poisoned")
+            .clone()
+    }
+
     fn record_display_mmio(&self, address: u32, value: u32, write: bool) {
         let index = (address - XENON_GPU_MMIO_BASE) / 4;
         if !DISPLAY_MMIO_INDICES.contains(&index) {
