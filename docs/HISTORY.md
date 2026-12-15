@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt do primeiro VS SPIR-V real
+- **Commit:** parent `b9ebce33`; formatação e histórico no mesmo commit.
+- **Pacotes/frentes:** P24/P28 / B10 (parciais).
+- **Alterações:** corrigir hunks de `cargo fmt --check` do VS e do teste `spirv-val`, mantendo semântica.
+- **Validação:** rustfmt falhou no run 49436736169; reexecução no SHA deste commit. Nenhuma evidência de frame.
+- **Bloqueios:** `spirv-val`, Clippy e matriz Windows/Linux ainda requerem confirmação; P29 não aceito.
+
+
 ### 2026-12-14 — P24: vertex ADDv/export-62 SPIR-V, validação Vulkan 1.0
 - **Commit:** parent `e32d40f5`; registro no mesmo commit de shaders, tests, workflow e GPU.md.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10 (sem novos aceites).

@@ -214,14 +214,12 @@ impl VulkanBackend {
         vertex_constants: &[[f32; 4]; 256],
         pixel_constants: &[[f32; 4]; 256],
     ) -> Result<(), DiagnosticDrawError> {
-        let vertex = crate::vertex_spirv::translate_vertex_add_export(
-            vertex_microcode, vertex_constants,
-        )
-        .map_err(DiagnosticDrawError::VertexTranslation)?;
-        let pixel = crate::pixel_spirv::translate_pixel_add_export(
-            pixel_microcode, pixel_constants,
-        )
-        .map_err(DiagnosticDrawError::PixelTranslation)?;
+        let vertex =
+            crate::vertex_spirv::translate_vertex_add_export(vertex_microcode, vertex_constants)
+                .map_err(DiagnosticDrawError::VertexTranslation)?;
+        let pixel =
+            crate::pixel_spirv::translate_pixel_add_export(pixel_microcode, pixel_constants)
+                .map_err(DiagnosticDrawError::PixelTranslation)?;
         self.draw_uploaded_triangle_with_shaders(&vertex, &pixel)
     }
 

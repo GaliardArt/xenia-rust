@@ -70,8 +70,7 @@ pub fn translate_vertex_add_export(
         }
     }
     for lane in 0..4 {
-        if !(constants[usize::from(indices[0])][lane]
-            + constants[usize::from(indices[1])][lane])
+        if !(constants[usize::from(indices[0])][lane] + constants[usize::from(indices[1])][lane])
             .is_finite()
         {
             return Err(VertexSpirvError::NonFinitePosition);
@@ -125,11 +124,7 @@ mod tests {
 
     fn shader(words: [u32; 3]) -> Vec<u32> {
         let cf = (2_u64 << 44) | 1 | (1 << 12);
-        let mut code = vec![
-            cf as u32,
-            ((cf >> 32) & 0xffff) as u32,
-            0,
-        ];
+        let mut code = vec![cf as u32, ((cf >> 32) & 0xffff) as u32, 0];
         code.extend_from_slice(&words);
         code
     }
@@ -144,7 +139,11 @@ mod tests {
         assert_eq!(&output[..5], &[0x0723_0203, 0x0001_0000, 0, 25, 0]);
         assert!(output.windows(5).any(|w| w == [0x0005_0081, 4, 21, 19, 20]));
         assert!(output.windows(5).any(|w| w == [0x0005_0048, 5, 0, 11, 0]));
-        assert!(output.windows(4).any(|w| w == [0x0004_002b, 3, 11, 0.1_f32.to_bits()]));
+        assert!(
+            output
+                .windows(4)
+                .any(|w| w == [0x0004_002b, 3, 11, 0.1_f32.to_bits()])
+        );
     }
 
     #[test]

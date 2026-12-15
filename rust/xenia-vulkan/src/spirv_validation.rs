@@ -117,10 +117,8 @@ mod tests {
             crate::pixel_spirv::translate_pixel_add_export(&ps, &c).unwrap(),
         ];
         for (index, shader) in shaders.iter().enumerate() {
-            let file = std::env::temp_dir().join(format!(
-                "xenia-rust-p24-{}-{index}.spv",
-                std::process::id()
-            ));
+            let file = std::env::temp_dir()
+                .join(format!("xenia-rust-p24-{}-{index}.spv", std::process::id()));
             let bytes: Vec<u8> = shader.iter().flat_map(|word| word.to_le_bytes()).collect();
             std::fs::write(&file, bytes).expect("save generated SPIR-V");
             let output = std::process::Command::new("spirv-val")
