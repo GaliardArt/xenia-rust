@@ -9044,6 +9044,21 @@ impl KernelRuntime {
         }
     }
 
+    /// Returns the declared ABI widths for video exports that pass arguments
+    /// beyond the eight Xenon GPR argument registers. VdSwap has ten U32
+    /// parameters; its final two values are read from the guest stack.
+    fn ppc_argument_widths_for_syscall(&self, syscall_id: u32) -> Option<Vec<PpcArgumentWidth>> {
+        let descriptor = self
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdSwap".to_owned()),
+            )
+            .ok()?;
+        (descriptor.syscall_id == syscall_id)
+            .then(|| vec![PpcArgumentWidth::U32; 10])
+    }
+
     /// Completes a surfaced PPC system-call trap after the host resolves its syscall ID.
     /// LEV=0 resumes at the following instruction; LEV=2 returns through LR.
     pub fn complete_ppc_trap(
@@ -10336,14 +10351,28 @@ impl KernelRuntime {
                         return Err(KernelExecutionError::Status(status));
                     }
                 };
-                self.complete_ppc_trap_for_thread(
-                    &mut interpreter.state,
-                    thread_id,
-                    pc,
-                    level,
-                    syscall_id,
-                )
-                .map_err(KernelExecutionError::Status)?;
+                let completion = if let Some(argument_widths) =
+                    self.ppc_argument_widths_for_syscall(syscall_id)
+                {
+                    self.complete_ppc_trap_for_thread_with_memory(
+                        &mut interpreter.state,
+                        memory,
+                        thread_id,
+                        pc,
+                        level,
+                        syscall_id,
+                        &argument_widths,
+                    )
+                } else {
+                    self.complete_ppc_trap_for_thread(
+                        &mut interpreter.state,
+                        thread_id,
+                        pc,
+                        level,
+                        syscall_id,
+                    )
+                };
+                completion.map_err(KernelExecutionError::Status)?;
                 if self.scheduler.thread(thread_id).is_some() {
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
