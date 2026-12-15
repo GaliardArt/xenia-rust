@@ -1,0 +1,47 @@
+name: M3 authentic guest render-target evidence (one-shot)
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - ".github/workflows/m3-guest-surface-evidence.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest-surface:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Download public homebrew XEX
+        run: python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/xenosworks/homebrew-app-store/releases/download/v0.1.0.0/Homebrew-App-Store-Xbox360-0.1.0.0.zip", "upstream-homebrew.zip")'
+      - name: Capture real committed draw target state
+        run: |
+          cargo build --locked --release -p xenia-rust
+          python tools/probe_open_homebrew_xex.py --archive upstream-homebrew.zip --executable target/release/xenia-rust --xex-out upstream-homebrew.xex --report homebrew-xex-compatibility.json
+          target/release/xenia-rust probe-title upstream-homebrew.xex --diagnostic-instruction-limit 5000000 > m3-guest-surface.log 2>&1
+          grep '^probe-title: M3' m3-guest-surface.log
+          python - <<'PY'
+          import re
+          s = open("m3-guest-surface.log", encoding="utf-8").read()
+          rows = re.findall(r'M3 surface-less draw=(\d+) ring=0x([0-9A-Fa-f]+) rptr=(\d+) initiator=0x([0-9A-Fa-f]+) mode=0x([0-9A-Fa-f]+) surface=0x([0-9A-Fa-f]+) color=0x([0-9A-Fa-f]+) pitch=(\d+)', s)
+          summary = re.search(r'M3 surface-less summary count=(\d+) captured=(\d+) truncated=(\w+) stalled=([^\n]+)', s)
+          assert summary, 'missing causal draw evidence'
+          count, captured, truncated, stalled = summary.groups()
+          assert int(count) == len(rows) == int(captured), 'draw history incomplete'
+          assert int(count) > 0 and truncated == 'false', 'draw history missing/truncated'
+          assert all(int(mode,16)==4 and int(surface,16)&0x3fff==0 and int(pitch)==0 for _,_,_,_,mode,surface,_,pitch in rows), 'unclassified raster target'
+          assert 'None' in stalled, 'PM4 stopped before full probe completion'
+          print(f'M3 GUEST SURFACE PROOF: {count} committed draws, all with pitch=0, no rasterizable guest target')
+          PY
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-guest-surface-proof
+          path: |
+            m3-guest-surface.log
+            homebrew-xex-compatibility.json
