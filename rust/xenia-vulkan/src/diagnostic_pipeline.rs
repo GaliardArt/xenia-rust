@@ -260,7 +260,7 @@ impl VulkanBackend {
         &mut self,
         prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
     ) -> Result<(), DiagnosticDrawError> {
-        self.draw_guest_fetch_triangle_with_load(prepared, false)
+        self.draw_guest_fetch_triangle_with_load(prepared, false, None)
     }
 
     /// Draw into the already uploaded EDRAM color attachment without
@@ -278,13 +278,35 @@ impl VulkanBackend {
         {
             return Err(DiagnosticDrawError::MissingTarget);
         }
-        self.draw_guest_fetch_triangle_with_load(prepared, true)
+        self.draw_guest_fetch_triangle_with_load(prepared, true, None)
+    }
+
+    /// Apply the RT0 Xenos channel enables to the guest-fetched shader
+    /// draw while preserving the uploaded EDRAM attachment. This remains
+    /// diagnostic; only the caller can validate the other guest raster state.
+    pub fn draw_guest_fetch_triangle_preserving_color_mask_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+        rgba_mask: u8,
+    ) -> Result<(), DiagnosticDrawError> {
+        if rgba_mask & !0xf != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        if self
+            .offscreen_target
+            .as_ref()
+            .is_none_or(|target| target.layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        {
+            return Err(DiagnosticDrawError::MissingTarget);
+        }
+        self.draw_guest_fetch_triangle_with_load(prepared, true, Some(rgba_mask))
     }
 
     fn draw_guest_fetch_triangle_with_load(
         &mut self,
         prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
         preserve: bool,
+        mask: Option<u8>,
     ) -> Result<(), DiagnosticDrawError> {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
@@ -308,11 +330,32 @@ impl VulkanBackend {
         // position. Both OpFAdd operations must be performed by the VS.
         self.upload_position_bytes(&prepared.input_bytes)
             .map_err(DiagnosticDrawError::Upload)?;
-        self.draw_uploaded_triangle_with_shaders(
-            &prepared.vertex_spirv,
-            &prepared.pixel_spirv,
-            preserve,
-        )
+        if let Some(mask) = mask {
+            let channels = [
+                vk::ColorComponentFlags::R,
+                vk::ColorComponentFlags::G,
+                vk::ColorComponentFlags::B,
+                vk::ColorComponentFlags::A,
+            ];
+            let mut translated = vk::ColorComponentFlags::empty();
+            for (index, channel) in channels.iter().enumerate() {
+                if mask & (1 << index) != 0 {
+                    translated |= *channel;
+                }
+            }
+            self.draw_uploaded_triangle_with_color_mask(
+                &prepared.vertex_spirv,
+                &prepared.pixel_spirv,
+                preserve,
+                translated,
+            )
+        } else {
+            self.draw_uploaded_triangle_with_shaders(
+                &prepared.vertex_spirv,
+                &prepared.pixel_spirv,
+                preserve,
+            )
+        }
     }
 
     fn draw_uploaded_triangle_with_shaders(

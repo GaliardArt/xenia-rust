@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28/P29: mascara RT0 na continuacao fisica EDRAM/Vulkan
+- **Commit:** parent `6aed8515`; codigo, regressao, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P28/P29 parciais; P27/P30 abertos; 2/36 formalmente aceitos.
+- **Alteracoes:** thread de RB_COLOR_MASK do banco Xenos ao guest-fetch SPIR-V/Vulkan preservando attachment LOAD; validacao de raster antes de upload; regressao de mascara zero sem escrita, com EDRAM e writeback fisicos preservados.
+- **Validacao:** sete workflows do novo SHA a executar, incl. Windows/Linux; sem alegar prova de PM4 ou first frame.
+- **Bloqueio:** execute_draw_with_physical_memory continua fail-closed porque viewport/scissor/depth/cull/blend ainda nao traduzidos; RPTR/fence imoveis.
+
+
 ### 2026-12-15 — Rustfmt do RT0 RB_COLOR_MASK
 - **Commit:** parent `5d0473a2`; codigo e HISTORY.md no mesmo commit.
 - **Alteracoes:** formatacao literal apontada pelo Rust rewrite checks 49465904793, sem alterar a traducao de mascara nem a seguranca PM4.

@@ -308,6 +308,13 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
         if preserve {
+            // A continuation must interpret the same RT0 channel mask that
+            // was programmed by the guest, rather than overwriting RGBA.
+            // Unknown raster state fails before upload or guest writeback.
+            validate_no_unhandled_raster_state(registers)
+                .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+            let write_mask = decode_rt0_color_write_mask(registers)
+                .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
             // The same locks serialize persistent samples, GPU submission,
             // readback and writeback. Missing previous samples fail before
             // mutating the Vulkan image or the guest physical destination.
@@ -318,7 +325,10 @@ impl SynchronizedVulkanDrawBackend {
                 surface.height,
             )?;
             renderer
-                .draw_guest_fetch_triangle_preserving_target_diagnostic(&prepared)
+                .draw_guest_fetch_triangle_preserving_color_mask_diagnostic(
+                    &prepared,
+                    write_mask,
+                )
                 .map_err(GuestDiagnosticError::Vulkan)?;
         } else {
             renderer
@@ -1088,6 +1098,10 @@ mod tests {
             Ok(0xffff_ffff)
         );
         assert_eq!(backend.edram.lock().unwrap().generation(), 2);
+        // RB_COLOR_MASK=0 means the continuation cannot modify any
+        // channel even if a shader executes. Previously diagnostic
+        // continuation silently wrote RGBA regardless of guest state.
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
     }
 
     #[test]
