@@ -1,3 +1,10 @@
+### 2026-12-15 — P29/P30: contrato de conclusão atômica da transação PM4
+- **Base:** 8ddc74dc. Código e documentação atualizados no mesmo commit.
+- **Implementação:** `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` oferece o próximo RPTR ao backend; quando existe writeback PM4 físico, o executor exige o novo contrato e suprime escrita RPTR posterior. O default falha fechado.
+- **Testes:** mock transacional confirma RPTR via batch atômico; backend legado que retorna sucesso não pode aposentar DRAW_INDX_2 nem atualizar RPTR.
+- **Limite:** backend Vulkan ainda precisa implementar render target guest, prova interna Vulkan/readback, staging EDRAM e batch atômico de pixels+RPTR para chamar Ok. Nenhum frame real comprovado.
+- **CI:** sete workflows do SHA resultante devem ser inspecionados.
+
 ### 2026-12-15 — P27/P29/P30: impedir vertex fetch de ler o próprio resolve
 - **Base:** 3863c195. Esta entrada pertence ao mesmo commit que o código e GPU.md.
 - **Implementação:** a leitura física do vertex fetch no preflight PM4 rejeita endereços de pixels visíveis no próprio destino RB_COPY; separa corretamente padding e palavras de pixel. Usa ResourceUnavailable antes da fila Vulkan e do commit de EDRAM/memória.

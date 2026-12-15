@@ -67,6 +67,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (guest fetch vs. resolve físico):** o pré-flight de `execute_draw_with_physical_memory` agora recusa qualquer leitura de dword de vertex fetch que atinja um dword visível do destino `RB_COPY`, distinguindo padding entre linhas de pixels efetivos. Detecta o alias pela própria leitura no caminho guest e falha com `ResourceUnavailable` antes de submissão Vulkan, alteração de EDRAM ou writeback físico. Teste positivo/negativo da geometria com pitch. O gate evita uma dependência circular que impediria replay determinístico do comando bloqueado, mas **não constitui prova causal de `DRAW_INDX_2`; o comando continua fail-closed e RPTR/fence não avançam**.
 
+
+
+- **P29/P30 — 2026-12-15 (contrato de retire atômico PM4):** introduzido `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` fail-closed. Para PM4 físico com RPTR registrado, o executor chama exclusivamente esse contrato e fornece o próximo RPTR; `Ok(())` só é admissível se Vulkan, readback, EDRAM e os pixels físicos **e o RPTR** tiverem sido concluídos e gravados na mesma transação atômica guest. O executor não reescreve o RPTR depois de um `Ok` desse caminho. Backend legado que retorna `Ok` do método físico anterior é recusado; testes garantem RPTR imóvel. O mock de teste de sucesso publica RPTR por batch atômico. **A bridge Vulkan ainda não implementa esse contrato nem pode aceitar DRAW_INDX_2.**
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

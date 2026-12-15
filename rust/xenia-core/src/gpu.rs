@@ -356,6 +356,31 @@ pub trait GpuDrawBackend: Send + Sync {
     ) -> Result<(), GpuDrawBackendError> {
         Err(GpuDrawBackendError::UnsupportedState)
     }
+
+    /// Only this transaction-aware entrypoint may retire a physical PM4 draw
+    /// when RPTR writeback is enabled. An Ok result certifies that GPU work
+    /// completed and that *all* guest color writes AND the next RPTR value
+    /// were committed in one atomic GuestPhysicalMemory batch.
+    ///
+    /// Do not implement this by forwarding to execute_draw_with_physical_memory
+    /// or writing RPTR separately afterward: a failed RPTR write otherwise
+    /// leaves a rendered/committed draw pending for replay.
+    /// The default intentionally fails closed, including for legacy backends
+    /// which report Ok from execute_draw_with_physical_memory.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_draw_with_physical_memory_and_rptr(
+        &self,
+        _draw: &GpuDrawCommand,
+        _vertex_microcode: &[u32],
+        _pixel_microcode: &[u32],
+        _indices: &[u32],
+        _registers: &[u32],
+        _memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+        _snapshot: &GuestGpuSnapshot,
+        _next_read_index: u32,
+    ) -> Result<(), GpuDrawBackendError> {
+        Err(GpuDrawBackendError::UnsupportedState)
+    }
 }
 
 #[derive(Default)]
@@ -664,6 +689,9 @@ impl GuestGpuState {
                 engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(at));
                 break;
             }
+            // The physical draw transaction owns RPTR writeback when present.
+            // The generic per-packet path must not write it a second time.
+            let mut draw_committed_rptr = false;
             match packet.kind {
                 GpuPm4PacketKind::Nop => {}
                 GpuPm4PacketKind::RegisterWrite {
@@ -890,15 +918,31 @@ impl GuestGpuState {
                                         }
                                     };
                                 let result = if let Some(context) = physical_context {
-                                    renderer.execute_draw_with_physical_memory(
-                                        &draw,
-                                        &engine.active_vertex_shader,
-                                        &engine.active_pixel_shader,
-                                        &indices,
-                                        &register_values,
-                                        &mut context.borrow_mut(),
-                                        &snapshot,
-                                    )
+                                    if snapshot.writeback.is_some() {
+                                        // Atomic RPTR+color commit happens inside
+                                        // this backend transaction, never after Ok.
+                                        draw_committed_rptr = true;
+                                        renderer.execute_draw_with_physical_memory_and_rptr(
+                                            &draw,
+                                            &engine.active_vertex_shader,
+                                            &engine.active_pixel_shader,
+                                            &indices,
+                                            &register_values,
+                                            &mut context.borrow_mut(),
+                                            &snapshot,
+                                            (index + total_packet_dwords) % total_dwords,
+                                        )
+                                    } else {
+                                        renderer.execute_draw_with_physical_memory(
+                                            &draw,
+                                            &engine.active_vertex_shader,
+                                            &engine.active_pixel_shader,
+                                            &indices,
+                                            &register_values,
+                                            &mut context.borrow_mut(),
+                                            &snapshot,
+                                        )
+                                    }
                                 } else {
                                     renderer.execute_draw_with_guest_memory(
                                         &draw,
@@ -954,7 +998,9 @@ impl GuestGpuState {
             engine.progress.packets_executed += 1;
             budget -= total_packet_dwords;
             if let Some(writeback) = snapshot.writeback {
-                if !write_physical(writeback.physical_address, engine.progress.read_index) {
+                if !draw_committed_rptr
+                    && !write_physical(writeback.physical_address, engine.progress.read_index)
+                {
                     engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(
                         writeback.physical_address,
                     ));
@@ -1917,16 +1963,25 @@ mod tests {
             }
 
             #[allow(clippy::too_many_arguments)]
-            fn execute_draw_with_physical_memory(
+            fn execute_draw_with_physical_memory_and_rptr(
                 &self,
                 draw: &GpuDrawCommand,
                 vertex_microcode: &[u32],
                 pixel_microcode: &[u32],
                 indices: &[u32],
                 registers: &[u32],
-                _memory: &mut GuestPhysicalMemory<'_>,
-                _snapshot: &GuestGpuSnapshot,
+                memory: &mut GuestPhysicalMemory<'_>,
+                snapshot: &GuestGpuSnapshot,
+                next_read_index: u32,
             ) -> Result<(), GpuDrawBackendError> {
+                // Model a completed backend transaction containing the RPTR.
+                // Production Vulkan requires color words in the SAME batch.
+                memory
+                    .write_u32_be_batch_atomic(&[(
+                        snapshot.writeback.unwrap().physical_address,
+                        next_read_index,
+                    )])
+                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
                 self.execute_draw(draw, vertex_microcode, pixel_microcode, indices, registers)
             }
         }
@@ -1980,6 +2035,83 @@ mod tests {
         assert_eq!(completed.read_index, 2);
         assert_eq!(renderer.0.load(Ordering::SeqCst), 1);
         assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(2));
+    }
+
+    #[test]
+    fn physical_draw_legacy_success_never_retires_rptr_without_atomic_contract() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LegacySuccess(AtomicUsize);
+        impl GpuDrawBackend for LegacySuccess {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Ok(())
+            }
+            #[allow(clippy::too_many_arguments)]
+            fn execute_draw_with_physical_memory(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+                _memory: &mut GuestPhysicalMemory<'_>,
+                _snapshot: &GuestGpuSnapshot,
+            ) -> Result<(), GpuDrawBackendError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let legacy = Arc::new(LegacySuccess(AtomicUsize::new(0)));
+        gpu.set_draw_backend(Some(legacy.clone()));
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for (i, word) in [0xC000_3600_u32, 0x0003_0084].into_iter().enumerate() {
+            space
+                .write_u32_be(GuestAddress(0xA000_0000 + i as u32 * 4), word)
+                .unwrap();
+        }
+        space
+            .write_u32_be(GuestAddress(0xA001_0000), 0xFEED_CAFE)
+            .unwrap();
+        let result = gpu.execute_known_pm4_prefix_with_physical_memory(
+            2,
+            &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(legacy.0.load(Ordering::SeqCst), 0);
+        assert_eq!(result.read_index, 0);
+        assert_eq!(result.packets_executed, 0);
+        assert!(result.pending_draw.is_some());
+        assert_eq!(
+            result.stalled,
+            Some(GpuCommandBlocker::DrawBackendRejected {
+                read_index: 0,
+                header: 0xC000_3600,
+                error: GpuDrawBackendError::UnsupportedState,
+            })
+        );
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA001_0000)),
+            Ok(0xFEED_CAFE)
+        );
     }
 
     #[test]
