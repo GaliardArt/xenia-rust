@@ -797,6 +797,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 (0x183B, "flip_control"),
                 (0x1951, "vblank_interrupt_status"),
                 (0x194C, "vblank_line_counter"),
+                (0x1844, "scanout_surface"),
+                (0x1848, "scanout_pitch"),
+                (0x184D, "scanout_x_end"),
+                (0x184E, "scanout_y_end"),
+                (0x0A10, "paired_surface"),
+                (0x0A11, "paired_pitch"),
             ] {
                 let observed = display_observations
                     .iter()

@@ -647,7 +647,13 @@ pub struct DisplayMmioObservation {
     pub last_write: Option<u32>,
 }
 
-const DISPLAY_MMIO_INDICES: [u32; 5] = [0x1961, 0x1928, 0x183B, 0x1951, 0x194C];
+// Direct MMIO provenance: scanout front-buffer register block, the paired
+// 0x2840/0x2844 registers observed in XSDK's physical Guide capture,
+// and the existing viewport/LUT/flip/vblank observations.
+const DISPLAY_MMIO_INDICES: [u32; 11] = [
+    0x1961, 0x1928, 0x183B, 0x1951, 0x194C, 0x1844, 0x1848, 0x184D, 0x184E, 0x0A10,
+    0x0A11,
+];
 
 /// Register-bank evidence at the instant an Xenos video export is called.
 /// A nonzero register is not proof of a scanout or ownership transfer.
@@ -2832,6 +2838,38 @@ mod tests {
             2
         );
         assert_eq!(gpu.snapshot().ring, None);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
+    fn xam_scanout_source_observer_requires_real_mmio_writes() {
+        let gpu = GuestGpuState::default();
+        for index in [0x1844, 0x1848, 0x184D, 0x184E, 0x0A10, 0x0A11] {
+            assert_eq!(
+                gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + index * 4, 4).unwrap(),
+                [0; 4]
+            );
+        }
+        let observations = gpu.display_mmio_observations();
+        assert_eq!(observations.len(), 6);
+        assert!(observations.iter().all(|entry| entry.writes == 0));
+        assert!(observations.iter().all(|entry| entry.last_read == Some(0)));
+        // Physical XSDK Guide logs describe writes to both register groups.
+        // The observer must not conjure those writes from a handoff export.
+        gpu.record_video_engine_request("VdInitializeEngines");
+        assert!(gpu.display_mmio_observations().iter().all(|entry| entry.writes == 0));
+        gpu.write_mmio_bytes(
+            XENON_GPU_MMIO_BASE + 0x1848 * 4,
+            &640_u32.to_be_bytes(),
+        )
+        .unwrap();
+        let pitch = gpu
+            .display_mmio_observations()
+            .into_iter()
+            .find(|entry| entry.register == 0x1848)
+            .unwrap();
+        assert_eq!(pitch.writes, 1);
+        assert_eq!(pitch.last_write, Some(640));
         assert_eq!(gpu.snapshot().writeback, None);
     }
 

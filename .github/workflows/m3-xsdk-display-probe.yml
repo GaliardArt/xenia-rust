@@ -41,7 +41,10 @@ jobs:
             grep -Eq "^probe-title: M3 engine sample index=${index} export=Vd(Initialize|Shutdown)Engines viewport=0x00000000 surface=0x00000000 pitch=0 lut=0x00000000 flip=0x00000000 verified_handoff=false$" m3-display-probe.log
           done
           grep -Fq 'probe-title: M3 engine handoff export requests count=4 ordered=["VdInitializeEngines", "VdShutdownEngines", "VdInitializeEngines", "VdShutdownEngines"] verified_handoff=false' m3-display-probe.log
-          test "$(grep -c '^probe-title: M3 display mmio register=' m3-display-probe.log)" -eq 5
+          test "$(grep -c '^probe-title: M3 display mmio register=' m3-display-probe.log)" -eq 11
+          for register in 0x1844 0x1848 0x184D 0x184E 0x0A10 0x0A11; do
+            grep -Eq "^probe-title: M3 display mmio register=${register} name=[a-z_]+ reads=0 writes=0 last_read=None last_write=None$" m3-display-probe.log
+          done
           grep -E 'probe-title: (M3 surface-less summary|gpu first-draw state|guest log line.*(display|triangle)|bounded continuation)' m3-display-probe.log | tail -90 || true
           if grep -q '^probe-title: gpu first-draw state' m3-display-probe.log; then
             echo 'M3_UNVERIFIED_DRAW: pending draw requires RT provenance and causal Vulkan/readback proof'
