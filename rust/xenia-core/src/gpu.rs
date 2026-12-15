@@ -20,6 +20,7 @@ pub enum GpuConfigError {
     InvalidRingSize,
     MisalignedRingBase,
     InvalidRingRange,
+    InvalidWritebackAddress,
     InvalidWritebackBlock,
     InvalidMmioRange,
 }
@@ -621,7 +622,11 @@ pub struct GpuRingConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GpuWritebackConfig {
     pub physical_address: u32,
+    /// RB_BLKSZ is log2 of the writeback block size in bytes.
     pub block_size_log2: u8,
+    /// Xenia's command-processor representation: bytes divided by 4.
+    /// The synchronous HLE currently commits after each completed packet.
+    pub update_frequency_dwords: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -985,6 +990,13 @@ impl GuestGpuState {
         physical_address: u32,
         block_size_log2: u32,
     ) -> Result<(), GpuConfigError> {
+        if physical_address & 3 != 0
+            || physical_address
+                .checked_add(4)
+                .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+        {
+            return Err(GpuConfigError::InvalidWritebackAddress);
+        }
         if !(1..=19).contains(&block_size_log2) {
             return Err(GpuConfigError::InvalidWritebackBlock);
         }
@@ -994,6 +1006,7 @@ impl GuestGpuState {
             .writeback = Some(GpuWritebackConfig {
             physical_address,
             block_size_log2: block_size_log2 as u8,
+            update_frequency_dwords: (1_u32 << block_size_log2) >> 2,
         });
         Ok(())
     }
@@ -3151,6 +3164,7 @@ mod tests {
             Some(GpuWritebackConfig {
                 physical_address: 0x10000,
                 block_size_log2: 6,
+                update_frequency_dwords: 16,
             })
         );
         assert_eq!(
@@ -3560,4 +3574,62 @@ mod tests {
         );
         assert_eq!(gpu.snapshot().ring.unwrap().physical_base, 0x1000);
     }
+
+    #[test]
+    fn rptr_writeback_configuration_validates_address_and_block_without_mutating_state() {
+        let gpu = GuestGpuState::default();
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(0x1000, 6),
+            Ok(())
+        );
+        let original = gpu.snapshot().writeback;
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(0x1002, 6),
+            Err(GpuConfigError::InvalidWritebackAddress)
+        );
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(
+                crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 2,
+                6
+            ),
+            Err(GpuConfigError::InvalidWritebackAddress)
+        );
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(
+                crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4,
+                6
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(0x2000, 20),
+            Err(GpuConfigError::InvalidWritebackBlock)
+        );
+        assert_eq!(
+            gpu.enable_read_pointer_writeback(0x2000, 0),
+            Err(GpuConfigError::InvalidWritebackBlock)
+        );
+        assert_eq!(
+            gpu.snapshot().writeback.unwrap().physical_address,
+            crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4
+        );
+        // The rejected address/block calls above never overwrite a valid
+        // configuration; the last valid call intentionally does.
+        assert_ne!(gpu.snapshot().writeback, original);
+    }
+
+    #[test]
+    fn rptr_writeback_block_size_matches_xenia_frequency_conversion() {
+        let gpu = GuestGpuState::default();
+        gpu.enable_read_pointer_writeback(0x1000, 6).unwrap();
+        let config = gpu.snapshot().writeback.unwrap();
+        assert_eq!(config.block_size_log2, 6);
+        assert_eq!(config.update_frequency_dwords, 16);
+        gpu.enable_read_pointer_writeback(0x1000, 19).unwrap();
+        assert_eq!(
+            gpu.snapshot().writeback.unwrap().update_frequency_dwords,
+            (1_u32 << 19) >> 2
+        );
+    }
+
 }
