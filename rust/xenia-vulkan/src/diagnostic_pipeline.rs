@@ -5,7 +5,7 @@
 use crate::{VulkanBackend, vertex_position_stream::POSITION_STRIDE_BYTES};
 use ash::{Device, vk};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticDrawError {
     MissingTarget,
     PixelTranslation(crate::pixel_spirv::PixelSpirvError),

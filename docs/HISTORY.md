@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Fix: erro de upload nao implementa Copy
+- **Commit:** parent `2c66e9a6`; correcao e historico no mesmo commit.
+- **Pacotes/frentes:** P26/P28 / B10 (parciais).
+- **Alteracoes:** remover derive Copy de DiagnosticDrawError por carregar VertexBufferUploadError nao-Copy.
+- **Validacao:** formatacao passou no run 49440320134; compilacao falhou em E0204, correcao submetida a nova CI.
+- **Bloqueios:** draw PM4 real, sincronizacao e GPU fisica.
+
+
 ### 2026-12-14 — Corrigir rustfmt na transacao Vulkan staged
 - **Commit:** parent `5d183efa`, documentacao no mesmo commit das correcoes.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10, parciais.
