@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P26/P24/P28/P29: primeiro pipeline Vulkan offscreen diagnóstico
+- **Commit:** parent `8efa8d8a`; registro está no mesmo commit que código e GPU.md.
+- **Pacotes/frentes:** P26/P24/P28/P29 / B10; nenhum pacote aceito ainda.
+- **Alterações:** SPIR-V restrito gerado em Rust (vertex passthrough, fragment branco), pipeline gráfico Vulkan com bind do buffer P26, render pass, draw de triângulo host-only e readback; casos negativos para recursos ausentes, contagem e SPIR-V malformado. PM4 continua recusando draws reais, sem fence fictício.
+- **Validação:** novos testes adicionados; CI Windows/Linux e workflows a conferir após push do SHA deste commit. Execução native Vulkan é condicional à disponibilidade do dispositivo.
+- **Bloqueios e próximos passos:** tradução Xenos -> SPIR-V P24, raster guest P28/P29, device-local/staging P26, P27 EDRAM e reexecução do boot real.
+
+
 ### 2026-12-14 — Clippy P26: helper antes do módulo de testes
 - **Commit:** parent `02a5dfdb`; correção registrada no próprio commit.
 - **Pacotes/frentes:** P26 / B10, sem aceite.

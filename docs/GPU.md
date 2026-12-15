@@ -25,6 +25,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - P26 (incremental): `VulkanBackend::upload_vertex_positions` agora converte os exports validados do VS em um buffer Vulkan `VERTEX_BUFFER` real com memória `HOST_VISIBLE | HOST_COHERENT`, cópia mapeada, preservação do buffer anterior em falhas de validação e destruição ordenada. A alocação é host-visible direta, não staging/device-local. Testes positivos/negativos e teste nativo condicional; ainda faltam vínculo ao draw, transferência para memória device-local quando exigida, pipeline SPIR-V e rasterização. Nenhum fence/RPTR é alterado.
 
+- **P24/P28/P29 diagnóstico incremental:** pipeline Vulkan 1.0 offscreen host-only com shader SPIR-V restrito (vertex passthrough e pixel branco), render pass, framebuffer, input `R32G32B32A32_SFLOAT`, bind do vertex buffer e `vkCmdDraw(3)`; teste de readback compara pixel central branco e canto preto quando o runner possui Vulkan. **Não** é tradução de microcódigo Xenos, nem implementação guest de `DRAW_INDX_2`; a API PM4 continua falhando explicitamente sem avançar RPTR/fence. Teste estrutural do SPIR-V não substitui `spirv-val` nem validação em GPU física Windows/Linux.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

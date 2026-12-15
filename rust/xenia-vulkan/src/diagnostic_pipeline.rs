@@ -1,0 +1,409 @@
+//! Vulkan 1.0 diagnostic graphics pipeline. This is NOT a Xenos shader translator:
+//! fixed-function passthrough of already-evaluated VS positions and opaque white
+//! pixel output provide a causal GPU draw/readback proof without retiring PM4.
+
+use crate::{VulkanBackend, vertex_position_stream::POSITION_STRIDE_BYTES};
+use ash::{Device, vk};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticDrawError {
+    MissingTarget,
+    MissingVertexBuffer,
+    UnsupportedVertexCount,
+    ShaderModule(vk::Result),
+    RenderPass(vk::Result),
+    Framebuffer(vk::Result),
+    PipelineLayout(vk::Result),
+    GraphicsPipeline(vk::Result),
+    CommandAllocation(vk::Result),
+    CommandBegin(vk::Result),
+    CommandEnd(vk::Result),
+    QueueSubmit(vk::Result),
+    QueueWait(vk::Result),
+}
+
+/// Emit one SPIR-V instruction with the standard (word_count << 16 | opcode)
+/// first word. This emitter is intentionally restricted to two known shaders.
+fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    words.push(((operands.len() as u32 + 1) << 16) | u32::from(opcode));
+    words.extend_from_slice(operands);
+}
+
+fn spirv_name(name: &str) -> Vec<u32> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+fn vertex_spirv() -> Vec<u32> {
+    // IDs: 1 void, 2 fn, 3 float, 4 vec4, 5 gl_PerVertex, 6 input ptr,
+    // 7 output-block ptr, 8 output-vec ptr, 9 input, 10 output,
+    // 11 uint, 12 zero, 13 main, 14 label, 15 access chain, 16 loaded.
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 17, 0];
+    emit(&mut w, 17, &[1]); // Shader capability
+    emit(&mut w, 14, &[0, 1]); // Logical / GLSL450
+    let mut ep = vec![0, 13];
+    ep.extend(spirv_name("main"));
+    ep.extend([9, 10]);
+    emit(&mut w, 15, &ep);
+    emit(&mut w, 71, &[9, 30, 0]); // input Location 0
+    emit(&mut w, 71, &[5, 2]); // Block
+    emit(&mut w, 72, &[5, 0, 11, 0]); // member 0 BuiltIn Position
+    emit(&mut w, 19, &[1]); // void
+    emit(&mut w, 33, &[2, 1]); // fn type
+    emit(&mut w, 22, &[3, 32]); // float
+    emit(&mut w, 23, &[4, 3, 4]); // vec4
+    emit(&mut w, 30, &[5, 4]); // gl_PerVertex struct
+    emit(&mut w, 32, &[6, 1, 4]); // ptr Input vec4
+    emit(&mut w, 32, &[7, 3, 5]); // ptr Output block
+    emit(&mut w, 32, &[8, 3, 4]); // ptr Output vec4
+    emit(&mut w, 59, &[6, 9, 1]); // input position
+    emit(&mut w, 59, &[7, 10, 3]); // output gl_PerVertex
+    emit(&mut w, 21, &[11, 32, 0]); // uint
+    emit(&mut w, 43, &[11, 12, 0]); // zero
+    emit(&mut w, 54, &[1, 13, 0, 2]); // main()
+    emit(&mut w, 248, &[14]); // label
+    emit(&mut w, 65, &[8, 15, 10, 12]); // output.Position ptr
+    emit(&mut w, 61, &[4, 16, 9]); // load input
+    emit(&mut w, 62, &[15, 16]); // store output
+    emit(&mut w, 253, &[]); // return
+    emit(&mut w, 56, &[]); // function end
+    w
+}
+
+fn fragment_spirv() -> Vec<u32> {
+    // IDs: 1 void, 2 fn, 3 float, 4 vec4, 5 ptr Output, 6 color,
+    // 7 one, 8 white vec4, 9 main, 10 label.
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 11, 0];
+    emit(&mut w, 17, &[1]);
+    emit(&mut w, 14, &[0, 1]);
+    let mut ep = vec![4, 9]; // Fragment
+    ep.extend(spirv_name("main"));
+    ep.push(6);
+    emit(&mut w, 15, &ep);
+    emit(&mut w, 16, &[9, 7]); // OriginUpperLeft
+    emit(&mut w, 71, &[6, 30, 0]); // Location 0
+    emit(&mut w, 19, &[1]);
+    emit(&mut w, 33, &[2, 1]);
+    emit(&mut w, 22, &[3, 32]);
+    emit(&mut w, 23, &[4, 3, 4]);
+    emit(&mut w, 32, &[5, 3, 4]);
+    emit(&mut w, 59, &[5, 6, 3]);
+    emit(&mut w, 43, &[3, 7, 1.0_f32.to_bits()]);
+    emit(&mut w, 44, &[4, 8, 7, 7, 7, 7]);
+    emit(&mut w, 54, &[1, 9, 0, 2]);
+    emit(&mut w, 248, &[10]);
+    emit(&mut w, 62, &[6, 8]);
+    emit(&mut w, 253, &[]);
+    emit(&mut w, 56, &[]);
+    w
+}
+
+fn valid_spirv_structure(words: &[u32]) -> bool {
+    if words.len() < 6 || words[0] != 0x0723_0203 || words[1] != 0x0001_0000
+        || words[3] == 0 || words[4] != 0
+    {
+        return false;
+    }
+    let mut i = 5;
+    while i < words.len() {
+        let len = (words[i] >> 16) as usize;
+        if len == 0 || len > words.len() - i {
+            return false;
+        }
+        i += len;
+    }
+    i == words.len()
+}
+
+struct DrawObjects<'a> {
+    device: &'a Device,
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    vs: vk::ShaderModule,
+    fs: vk::ShaderModule,
+    render_pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl<'a> DrawObjects<'a> {
+    fn new(device: &'a Device, pool: vk::CommandPool) -> Self {
+        Self {
+            device, pool,
+            command: vk::CommandBuffer::null(),
+            vs: vk::ShaderModule::null(), fs: vk::ShaderModule::null(),
+            render_pass: vk::RenderPass::null(),
+            framebuffer: vk::Framebuffer::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+        }
+    }
+}
+
+impl Drop for DrawObjects<'_> {
+    fn drop(&mut self) {
+        // SAFETY: all handles belong to this device. The caller waits for the
+        // submitted queue before this guard drops; on errors, wait for idle.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            if self.command != vk::CommandBuffer::null() {
+                self.device.free_command_buffers(self.pool, &[self.command]);
+            }
+            if self.pipeline != vk::Pipeline::null() {
+                self.device.destroy_pipeline(self.pipeline, None);
+            }
+            if self.layout != vk::PipelineLayout::null() {
+                self.device.destroy_pipeline_layout(self.layout, None);
+            }
+            if self.framebuffer != vk::Framebuffer::null() {
+                self.device.destroy_framebuffer(self.framebuffer, None);
+            }
+            if self.render_pass != vk::RenderPass::null() {
+                self.device.destroy_render_pass(self.render_pass, None);
+            }
+            if self.vs != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.vs, None);
+            }
+            if self.fs != vk::ShaderModule::null() {
+                self.device.destroy_shader_module(self.fs, None);
+            }
+        }
+    }
+}
+
+impl VulkanBackend {
+    /// Native host-only raster proof. Requires precisely three evaluated guest
+    /// positions already uploaded. This does not translate Xenos shaders and
+    /// MUST NOT be called by GpuDrawBackend/PM4 as guest draw completion.
+    pub fn draw_uploaded_triangle_diagnostic(&mut self) -> Result<(), DiagnosticDrawError> {
+        let buffer = self.vertex_position_buffer.as_ref()
+            .ok_or(DiagnosticDrawError::MissingVertexBuffer)?;
+        if buffer.byte_len != 3 * POSITION_STRIDE_BYTES {
+            return Err(DiagnosticDrawError::UnsupportedVertexCount);
+        }
+        let target = self.offscreen_target.as_mut()
+            .ok_or(DiagnosticDrawError::MissingTarget)?;
+        let device = self.device.as_ref().expect("Vulkan device initialized");
+        let pool = self.command_pool.expect("Vulkan pool initialized");
+        let mut objects = DrawObjects::new(device, pool);
+        let vs_words = vertex_spirv();
+        let fs_words = fragment_spirv();
+        debug_assert!(valid_spirv_structure(&vs_words));
+        debug_assert!(valid_spirv_structure(&fs_words));
+        let vs_info = vk::ShaderModuleCreateInfo::default().code(&vs_words);
+        let fs_info = vk::ShaderModuleCreateInfo::default().code(&fs_words);
+        // SAFETY: owned words remain alive for creation.
+        objects.vs = unsafe { device.create_shader_module(&vs_info, None) }
+            .map_err(DiagnosticDrawError::ShaderModule)?;
+        objects.fs = unsafe { device.create_shader_module(&fs_info, None) }
+            .map_err(DiagnosticDrawError::ShaderModule)?;
+        let attachment = vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(target.layout)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let color_ref = [vk::AttachmentReference {
+            attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        }];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)];
+        let dependencies = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let attachments = [attachment];
+        let rp_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        // SAFETY: the offscreen attachment format matches the render pass.
+        objects.render_pass = unsafe { device.create_render_pass(&rp_info, None) }
+            .map_err(DiagnosticDrawError::RenderPass)?;
+        let views = [target.view];
+        let fb_info = vk::FramebufferCreateInfo::default()
+            .render_pass(objects.render_pass)
+            .attachments(&views)
+            .width(target.width).height(target.height).layers(1);
+        objects.framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
+            .map_err(DiagnosticDrawError::Framebuffer)?;
+        objects.layout = unsafe {
+            device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+        }.map_err(DiagnosticDrawError::PipelineLayout)?;
+        let name = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(objects.vs).name(name),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(objects.fs).name(name),
+        ];
+        let binding = [vk::VertexInputBindingDescription {
+            binding: 0, stride: POSITION_STRIDE_BYTES as u32,
+            input_rate: vk::VertexInputRate::VERTEX
+        }];
+        let attribute = [vk::VertexInputAttributeDescription {
+            location: 0, binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT, offset: 0
+        }];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&binding)
+            .vertex_attribute_descriptions(&attribute);
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = [vk::Viewport {
+            x: 0.0, y: 0.0, width: target.width as f32,
+            height: target.height as f32, min_depth: 0.0, max_depth: 1.0
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width: target.width, height: target.height }
+        }];
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewports(&viewport).scissors(&scissor);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let color_attach = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&color_attach);
+        let info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .layout(objects.layout)
+            .render_pass(objects.render_pass)
+            .subpass(0)];
+        let pipelines = unsafe {
+            device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+        }.map_err(|(_, error)| DiagnosticDrawError::GraphicsPipeline(error))?;
+        objects.pipeline = pipelines[0];
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        objects.command = unsafe { device.allocate_command_buffers(&alloc) }
+            .map_err(DiagnosticDrawError::CommandAllocation)?[0];
+        // SAFETY: valid command buffer, framebuffer and compatible pipeline.
+        let submission = (|| {
+            unsafe {
+                device.begin_command_buffer(objects.command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            }.map_err(DiagnosticDrawError::CommandBegin)?;
+            let clear = [vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }
+            }];
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(objects.render_pass)
+                .framebuffer(objects.framebuffer)
+                .render_area(scissor[0]).clear_values(&clear);
+            unsafe {
+                device.cmd_begin_render_pass(objects.command, &begin, vk::SubpassContents::INLINE);
+                device.cmd_bind_pipeline(objects.command, vk::PipelineBindPoint::GRAPHICS, objects.pipeline);
+                device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
+                device.cmd_draw(objects.command, 3, 1, 0, 0);
+                device.cmd_end_render_pass(objects.command);
+                device.end_command_buffer(objects.command)
+            }.map_err(DiagnosticDrawError::CommandEnd)?;
+            let commands = [objects.command];
+            let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
+            unsafe { device.queue_submit(self.graphics_queue, &submit, vk::Fence::null()) }
+                .map_err(DiagnosticDrawError::QueueSubmit)?;
+            unsafe { device.queue_wait_idle(self.graphics_queue) }
+                .map_err(DiagnosticDrawError::QueueWait)?;
+            Ok(())
+        })();
+        if submission.is_ok() {
+            target.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+            target.layout = vk::ImageLayout::UNDEFINED;
+        }
+        submission
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar_alu::ScalarPredicate;
+    use crate::shader::ShaderRegisterFile;
+    use crate::shader_addressing::ShaderAddressRegisters;
+    use crate::shader_exports::VertexExportFile;
+    use crate::vertex_shader_reference::VertexReferenceResult;
+
+    fn vertex(index: u32, coords: [f32; 4]) -> VertexReferenceResult {
+        let mut exports = VertexExportFile::default();
+        exports.slots[62] = Some(coords);
+        VertexReferenceResult {
+            vertex_index: index, registers: ShaderRegisterFile::default(),
+            exports, predicate: ScalarPredicate::default(),
+            address: ShaderAddressRegisters::default()
+        }
+    }
+
+    #[test]
+    fn emitted_shader_streams_are_well_formed_and_stage_specific() {
+        let vertex = vertex_spirv();
+        let pixel = fragment_spirv();
+        assert!(valid_spirv_structure(&vertex));
+        assert!(valid_spirv_structure(&pixel));
+        assert_ne!(vertex, pixel);
+        assert!(!valid_spirv_structure(&[0x0723_0203, 0x0001_0000, 0, 1, 0, 0]));
+        let mut broken = vertex.clone();
+        broken[5] = 0;
+        assert!(!valid_spirv_structure(&broken));
+    }
+
+    #[test]
+    fn diagnostic_requires_resources_and_three_vertices() {
+        let Ok(mut backend) = VulkanBackend::new() else { return };
+        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::MissingVertexBuffer));
+        backend.upload_vertex_positions(&[vertex(0, [0.0, 0.0, 0.0, 1.0])]).unwrap();
+        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::UnsupportedVertexCount));
+        let triangle = [
+            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+            vertex(1, [0.8, -0.8, 0.0, 1.0]),
+            vertex(2, [0.0, 0.8, 0.0, 1.0]),
+        ];
+        backend.upload_vertex_positions(&triangle).unwrap();
+        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::MissingTarget));
+    }
+
+    #[test]
+    fn native_pipeline_draws_white_triangle_over_black_when_vulkan_available() {
+        let Ok(mut backend) = VulkanBackend::new() else { return };
+        backend.create_offscreen_target(32, 32).unwrap();
+        backend.upload_vertex_positions(&[
+            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+            vertex(1, [0.8, -0.8, 0.0, 1.0]),
+            vertex(2, [0.0, 0.8, 0.0, 1.0])
+        ]).unwrap();
+        backend.draw_uploaded_triangle_diagnostic().unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[center..center+4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
+    }
+}
