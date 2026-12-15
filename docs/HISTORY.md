@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt/Clippy após ponte de pré-flight guest
+- **Commit:** parent `e89730a0`; correções e histórico no mesmo commit.
+- **Pacotes/frentes:** P24/P29 / B10 (parciais).
+- **Alterações:** aplicar os diffs rustfmt do pré-flight e integração `GpuDrawBackend`, remover import não usado, restringir helper diagnóstico aos testes e retirar operação bitwise identitária do fixture VS.
+- **Validação:** SPIR-V Tools `spirv-val --target-env vulkan1.0` aprovou ambos os módulos no run 49436833238; Clippy do run anterior expôs avisos corrigidos. Nova CI exigida.
+- **Bloqueios:** recurso Vulkan físico não disponível nos runners e nenhuma conclusão de draw PM4/frame guest.
+
+
 ### 2026-12-14 — P29 pré-flight guest VS/PS/vertex buffer, fail-closed
 - **Commit:** parent `d9eb629d`; código e HISTORY/GPU.md no mesmo commit.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10 (sem novo aceite).

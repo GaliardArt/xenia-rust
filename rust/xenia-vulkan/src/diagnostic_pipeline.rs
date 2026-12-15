@@ -106,6 +106,7 @@ fn fragment_spirv() -> Vec<u32> {
     w
 }
 
+#[cfg(test)]
 fn valid_spirv_structure(words: &[u32]) -> bool {
     if words.len() < 6
         || words[0] != 0x0723_0203

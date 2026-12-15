@@ -150,7 +150,7 @@ mod tests {
     fn fails_closed_on_wrong_export_masks_predication_and_fetch() {
         let c = [[0.0_f32; 4]; 256];
         for w0 in [
-            0 | (1 << 15) | (15 << 16),
+            (1 << 15) | (15 << 16),
             62 | (1 << 15) | (7 << 16),
             62 | (1 << 15) | (15 << 16) | (1 << 20),
             62 | (15 << 16),

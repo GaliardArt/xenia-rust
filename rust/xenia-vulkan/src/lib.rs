@@ -762,20 +762,27 @@ impl GpuDrawBackend for VulkanBackend {
         use guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_triangle};
 
         match prepare_guest_triangle(
-            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
         ) {
             Err(GuestDrawPreflightError::Resource(
                 draw_resources::DrawPreparationError::MissingVertexShader
-                | draw_resources::DrawPreparationError::MissingPixelShader
+                | draw_resources::DrawPreparationError::MissingPixelShader,
             )) => Err(GpuDrawBackendError::MissingShader),
             Err(GuestDrawPreflightError::UnsupportedPrimitive) => {
                 Err(GpuDrawBackendError::UnsupportedPrimitive)
             }
-            Err(GuestDrawPreflightError::VertexReference(_)
+            Err(
+                GuestDrawPreflightError::VertexReference(_)
                 | GuestDrawPreflightError::InvalidVertexPositions(_)
                 | GuestDrawPreflightError::Resource(
-                    draw_resources::DrawPreparationError::FetchConstant(_)
-                )) => Err(GpuDrawBackendError::ResourceUnavailable),
+                    draw_resources::DrawPreparationError::FetchConstant(_),
+                ),
+            ) => Err(GpuDrawBackendError::ResourceUnavailable),
             // A positive preflight cannot retire PM4. The current GpuDrawBackend
             // contract uses &self, while buffer/target ownership and queue
             // synchronization require a per-draw mutable renderer transaction.

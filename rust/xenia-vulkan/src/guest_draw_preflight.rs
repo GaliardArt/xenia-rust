@@ -4,7 +4,6 @@
 
 use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
 use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
-use crate::shader::ShaderDecodeError;
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
 use crate::vertex_position_stream::{VertexPositionStreamError, encode_vertex_positions};
 use crate::vertex_shader_reference::{
@@ -50,13 +49,12 @@ pub fn prepare_guest_triangle(
     if indices.len() != 3 || draw.index_count != 3 {
         return Err(GuestDrawPreflightError::UnsupportedCount);
     }
-    let plan = prepare_draw_resources(
-        draw, vertex_microcode, pixel_microcode, indices, registers,
-    ).map_err(GuestDrawPreflightError::Resource)?;
+    let plan = prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers)
+        .map_err(GuestDrawPreflightError::Resource)?;
     let vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
         .map_err(GuestDrawPreflightError::VertexReference)?;
-    let position_bytes =
-        encode_vertex_positions(&vertices).map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
+    let position_bytes = encode_vertex_positions(&vertices)
+        .map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
 
     // The currently exposed PM4 c0..c255 bank is used for the restricted
     // diagnostic subset. This is NOT full stage-separated Xenos constant
@@ -68,12 +66,13 @@ pub fn prepare_guest_triangle(
         .map_err(GuestDrawPreflightError::VertexTranslation)?;
     let pixel_spirv = translate_pixel_add_export(pixel_microcode, &constants)
         .map_err(GuestDrawPreflightError::PixelTranslation)?;
-    validate_spirv_structure(&vertex_spirv)
-        .map_err(GuestDrawPreflightError::InvalidSpirv)?;
-    validate_spirv_structure(&pixel_spirv)
-        .map_err(GuestDrawPreflightError::InvalidSpirv)?;
+    validate_spirv_structure(&vertex_spirv).map_err(GuestDrawPreflightError::InvalidSpirv)?;
+    validate_spirv_structure(&pixel_spirv).map_err(GuestDrawPreflightError::InvalidSpirv)?;
     Ok(GuestTrianglePreparation {
-        vertices, position_bytes, vertex_spirv, pixel_spirv,
+        vertices,
+        position_bytes,
+        vertex_spirv,
+        pixel_spirv,
     })
 }
 
@@ -113,9 +112,14 @@ mod tests {
         registers[0x4000 + 3 * 4] = 0.25_f32.to_bits();
         registers[0x4000 + 7 * 4] = 0.5_f32.to_bits();
         let prep = prepare_guest_triangle(
-            &draw(), &shader(62), &shader(0), &[0, 1, 2],
-            &registers, &mut |_| None,
-        ).unwrap();
+            &draw(),
+            &shader(62),
+            &shader(0),
+            &[0, 1, 2],
+            &registers,
+            &mut |_| None,
+        )
+        .unwrap();
         assert_eq!(prep.vertices.len(), 3);
         assert_eq!(prep.position_bytes.len(), 48);
         assert_eq!(&prep.position_bytes[0..4], &0.75_f32.to_le_bytes());
@@ -129,22 +133,50 @@ mod tests {
         let mut d = draw();
         d.primitive_type = 1;
         assert!(matches!(
-            prepare_guest_triangle(&d, &shader(62), &shader(0), &[0, 1, 2], &registers, &mut |_| None),
+            prepare_guest_triangle(
+                &d,
+                &shader(62),
+                &shader(0),
+                &[0, 1, 2],
+                &registers,
+                &mut |_| None
+            ),
             Err(GuestDrawPreflightError::UnsupportedPrimitive)
         ));
         let d = draw();
         assert!(matches!(
-            prepare_guest_triangle(&d, &shader(62), &shader(0), &[0, 1], &registers, &mut |_| None),
+            prepare_guest_triangle(
+                &d,
+                &shader(62),
+                &shader(0),
+                &[0, 1],
+                &registers,
+                &mut |_| None
+            ),
             Err(GuestDrawPreflightError::UnsupportedCount)
         ));
         assert!(matches!(
-            prepare_guest_triangle(&d, &shader(0), &shader(0), &[0, 1, 2], &registers, &mut |_| None),
+            prepare_guest_triangle(
+                &d,
+                &shader(0),
+                &shader(0),
+                &[0, 1, 2],
+                &registers,
+                &mut |_| None
+            ),
             Err(GuestDrawPreflightError::VertexTranslation(
                 VertexSpirvError::UnsupportedInstruction
             ))
         ));
         assert!(matches!(
-            prepare_guest_triangle(&d, &shader(62), &shader(62), &[0, 1, 2], &registers, &mut |_| None),
+            prepare_guest_triangle(
+                &d,
+                &shader(62),
+                &shader(62),
+                &[0, 1, 2],
+                &registers,
+                &mut |_| None
+            ),
             Err(GuestDrawPreflightError::PixelTranslation(
                 PixelSpirvError::UnsupportedInstruction
             ))
