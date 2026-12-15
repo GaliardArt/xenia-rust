@@ -19,6 +19,7 @@ const XENON_GPU_MMIO_END: u64 = XENON_GPU_MMIO_BASE as u64 + XENON_GPU_MMIO_SIZE
 pub enum GpuConfigError {
     InvalidRingSize,
     MisalignedRingBase,
+    InvalidRingRange,
     InvalidWritebackBlock,
     InvalidMmioRange,
 }
@@ -941,8 +942,16 @@ impl GuestGpuState {
         // primary_buffer_size_ = 1 << (size_log2 + 3). The exponent is
         // in 8-byte units, not bytes. XSDK's log2=12 means 32 KiB.
         let size_bytes = 1_u32 << (size_log2 + 3);
-        if physical_base & (size_bytes - 1) != 0 {
+        // CP_RB_BASE stores address bits [31:2]; alignment is 4 bytes,
+        // not the full ring capacity. The physical aperture is 512 MiB.
+        if physical_base & 3 != 0 {
             return Err(GpuConfigError::MisalignedRingBase);
+        }
+        if physical_base
+            .checked_add(size_bytes)
+            .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+        {
+            return Err(GpuConfigError::InvalidRingRange);
         }
         self.inner.lock().expect("guest GPU state poisoned").ring = Some(GpuRingConfig {
             physical_base,
@@ -3533,5 +3542,24 @@ mod tests {
             space.read_u32_be(GuestAddress(0xA001_0000)),
             Ok(0xDEAD_BEEF)
         );
+    }
+
+    #[test]
+    fn ring_initialization_validates_physical_aperture_and_hardware_alignment() {
+        let gpu = GuestGpuState::default();
+        // CP_RB_BASE carries address bits [31:2], so 4-byte alignment is
+        // sufficient; the base need not be aligned to the ring capacity.
+        gpu.initialize_ring(0x1000, 12).unwrap();
+        assert_eq!(gpu.snapshot().ring.unwrap().size_bytes, 32 * 1024);
+
+        assert_eq!(
+            gpu.initialize_ring(0x1002, 12),
+            Err(GpuConfigError::MisalignedRingBase)
+        );
+        assert_eq!(
+            gpu.initialize_ring(0x1FFF_8000, 12),
+            Err(GpuConfigError::InvalidRingRange)
+        );
+        assert_eq!(gpu.snapshot().ring.unwrap().physical_base, 0x1000);
     }
 }
