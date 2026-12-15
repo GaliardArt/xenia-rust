@@ -69,6 +69,7 @@ pub enum VulkanInitError {
     ReadbackMemoryBinding(vk::Result),
     ReadbackMemoryMapping(vk::Result),
     NoHostVisibleReadbackMemory,
+    UploadLengthMismatch,
 }
 
 impl fmt::Display for VulkanInitError {
@@ -708,6 +709,203 @@ impl VulkanBackend {
         recording
     }
 
+    /// Upload tightly packed guest EDRAM RGBA8 samples into the existing
+    /// Vulkan color attachment, preserving them for an explicit LOAD draw.
+    /// A completed queue wait is required before this method returns.
+    /// This is a diagnostic attachment operation, NOT PM4 retirement.
+    pub fn upload_offscreen_rgba8(&mut self, rgba: &[u8]) -> Result<(), VulkanInitError> {
+        let target = self
+            .offscreen_target
+            .as_mut()
+            .ok_or(VulkanInitError::NoOffscreenTarget)?;
+        let bytes = u64::from(target.width)
+            .checked_mul(u64::from(target.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(VulkanInitError::ReadbackSizeOverflow)?;
+        if usize::try_from(bytes).ok() != Some(rgba.len()) {
+            return Err(VulkanInitError::UploadLengthMismatch);
+        }
+        let device = self.device.as_ref().expect("Vulkan device initialized");
+        let pool = self.command_pool.expect("Vulkan command pool initialized");
+        let info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: live Vulkan device, validated nonzero buffer length.
+        let buffer = unsafe { device.create_buffer(&info, None) }
+            .map_err(VulkanInitError::ReadbackBufferCreation)?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let properties = unsafe {
+            self.instance.get_physical_device_memory_properties(self.physical_device)
+        };
+        let Some(memory_type_index) = select_memory_type(
+            &properties,
+            requirements.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) else {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(VulkanInitError::NoHostVisibleReadbackMemory);
+        };
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index);
+        let memory = match unsafe { device.allocate_memory(&alloc, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return Err(VulkanInitError::ReadbackMemoryAllocation(error));
+            }
+        };
+        if let Err(error) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            }
+            return Err(VulkanInitError::ReadbackMemoryBinding(error));
+        }
+        let mapped = unsafe { device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty()) };
+        match mapped {
+            Ok(ptr) => unsafe {
+                std::ptr::copy_nonoverlapping(rgba.as_ptr(), ptr.cast::<u8>(), rgba.len());
+                device.unmap_memory(memory);
+            },
+            Err(error) => {
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(VulkanInitError::ReadbackMemoryMapping(error));
+            }
+        }
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let commands = match unsafe { device.allocate_command_buffers(&allocate) } {
+            Ok(commands) => commands,
+            Err(error) => {
+                unsafe {
+                    device.destroy_buffer(buffer, None);
+                    device.free_memory(memory, None);
+                }
+                return Err(VulkanInitError::CommandBufferAllocation(error));
+            }
+        };
+        let command = commands[0];
+        let upload = (|| {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe { device.begin_command_buffer(command, &begin) }
+                .map_err(VulkanInitError::CommandBufferBegin)?;
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1);
+            let old_layout = target.layout;
+            if old_layout != vk::ImageLayout::UNDEFINED
+                && old_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            {
+                return Err(VulkanInitError::NoOffscreenTarget);
+            }
+            let src_access = if old_layout == vk::ImageLayout::UNDEFINED {
+                vk::AccessFlags::empty()
+            } else {
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            };
+            let src_stage = if old_layout == vk::ImageLayout::UNDEFINED {
+                vk::PipelineStageFlags::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            };
+            let to_transfer = vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range);
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    src_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_transfer],
+                );
+            }
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: target.width,
+                    height: target.height,
+                    depth: 1,
+                });
+            unsafe {
+                device.cmd_copy_buffer_to_image(
+                    command,
+                    buffer,
+                    target.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            let to_attachment = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target.image)
+                .subresource_range(range);
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_attachment],
+                );
+                device.end_command_buffer(command)
+            }
+            .map_err(VulkanInitError::CommandBufferEnd)?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            unsafe { device.queue_submit(self.graphics_queue, &[submit], vk::Fence::null()) }
+                .map_err(VulkanInitError::QueueSubmit)?;
+            unsafe { device.queue_wait_idle(self.graphics_queue) }
+                .map_err(VulkanInitError::QueueWait)?;
+            Ok(())
+        })();
+        if upload.is_err() && unsafe { device.device_wait_idle() }.is_err() {
+            target.layout = vk::ImageLayout::UNDEFINED;
+            return upload;
+        }
+        unsafe {
+            device.free_command_buffers(pool, &commands);
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        target.layout = if upload.is_ok() {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        };
+        upload
+    }
+
     /// Resource allocation is not guest rasterization or presentation.
     pub fn offscreen_target_extent(&self) -> Option<(u32, u32)> {
         self.offscreen_target
@@ -832,6 +1030,26 @@ impl Drop for VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offscreen_upload_roundtrips_pixels_and_rejects_invalid_sizes() {
+        let Ok(mut gpu) = VulkanBackend::new() else {
+            return;
+        };
+        gpu.create_offscreen_target(2, 2).unwrap();
+        assert_eq!(
+            gpu.upload_offscreen_rgba8(&[0; 15]),
+            Err(VulkanInitError::UploadLengthMismatch)
+        );
+        let pixels = [
+            0_u8, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+        ];
+        gpu.upload_offscreen_rgba8(&pixels).unwrap();
+        assert_eq!(gpu.read_offscreen_rgba8().unwrap(), pixels);
+        let next = [9_u8; 16];
+        gpu.upload_offscreen_rgba8(&next).unwrap();
+        assert_eq!(gpu.read_offscreen_rgba8().unwrap(), next);
+    }
 
     #[test]
     fn hardware_device_selection_prefers_dedicated_graphics() {

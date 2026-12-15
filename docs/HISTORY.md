@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P28: upload sincronizado de pixels EDRAM para attachment Vulkan
+- **Commit:** parent `017ca31a`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28 parciais; 2/36 aceitos.
+- **Alteracoes:** `upload_offscreen_rgba8` copia RGBA8 por staging buffer host-coherent, transita a imagem Vulkan com barreiras e espera conclusao da queue. Erros de tamanho nao alteram a imagem. Teste de roundtrip e substituicao verifica readback de pixels reais.
+- **Limitacao:** attachment ainda diagnostico, sem traducao geral de pipeline Xenos; nao concede sucesso ao PM4 ou RPTR/fence.
+- **Validacao:** sete workflows do SHA a conferir.
+
+
 ### 2026-12-15 — P27: restaurar retangulo RGBA8 da EDRAM persistente
 - **Commit:** parent `52b18ec6`; codigo, teste, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28 parciais, 2/36 aceitos.
