@@ -69,7 +69,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 
 
-- **P29/P30 — 2026-12-15 (contrato de retire atômico PM4):** introduzido `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` fail-closed. Para PM4 físico com RPTR registrado, o executor chama exclusivamente esse contrato e fornece o próximo RPTR; `Ok(())` só é admissível se Vulkan, readback, EDRAM e os pixels físicos **e o RPTR** tiverem sido concluídos e gravados na mesma transação atômica guest. O executor não reescreve o RPTR depois de um `Ok` desse caminho. Backend legado que retorna `Ok` do método físico anterior é recusado; testes garantem RPTR imóvel. O mock de teste de sucesso publica RPTR por batch atômico. **A bridge Vulkan ainda não implementa esse contrato nem pode aceitar DRAW_INDX_2.**
+- **P29/P30 — 2026-12-15 (contrato de retire atômico PM4):** introduzido `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` fail-closed. Para PM4 físico com RPTR registrado, o executor chama exclusivamente esse contrato e fornece o próximo RPTR; `Ok(())` só é admissível se Vulkan, readback, EDRAM e os pixels físicos **e o RPTR** tiverem sido concluídos e gravados na mesma transação atômica guest. O executor não reescreve o RPTR depois de um `Ok` desse caminho. Backend legado que retorna `Ok` do método físico anterior é recusado; testes garantem RPTR imóvel. O mock de rejeição física foi adaptado ao novo contrato e a formatação foi corrigida. O mock de teste de sucesso publica RPTR por batch atômico. **A bridge Vulkan ainda não implementa esse contrato nem pode aceitar DRAW_INDX_2.**
 
 ## Problemas e entregas
 

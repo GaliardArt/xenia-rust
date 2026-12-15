@@ -1867,7 +1867,7 @@ mod tests {
             }
 
             #[allow(clippy::too_many_arguments)]
-            fn execute_draw_with_physical_memory(
+            fn execute_draw_with_physical_memory_and_rptr(
                 &self,
                 draw: &GpuDrawCommand,
                 _vertex_microcode: &[u32],
@@ -1876,7 +1876,9 @@ mod tests {
                 _registers: &[u32],
                 memory: &mut GuestPhysicalMemory<'_>,
                 snapshot: &GuestGpuSnapshot,
+                next_read_index: u32,
             ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(next_read_index, 2);
                 assert_eq!(draw.header_opcode, 0x36);
                 assert_eq!(memory.read_u32_be(0x30000), Ok(0x1122_3344));
                 assert_eq!(snapshot.writeback.unwrap().physical_address, 0x10000);
@@ -2079,7 +2081,11 @@ mod tests {
         gpu.set_draw_backend(Some(legacy.clone()));
         let mut space = GuestAddressSpace::new();
         space
-            .map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE)
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         space
             .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)

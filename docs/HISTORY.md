@@ -1,3 +1,8 @@
+### 2026-12-15 — Ajustar mocks ao contrato de retire físico e rustfmt
+- Base: 2ad3d50a. Corrigida a formatação assinalada pelo workflow e adaptado o mock PhysicalOnly para testar o novo método transacional `execute_draw_with_physical_memory_and_rptr`, preservando o assert de RPTR e a rejeição de draw.
+- Produção mantém default UnsupportedState; documentação incluída no mesmo commit.
+- Revalidar a matriz de sete workflows no SHA resultante.
+
 ### 2026-12-15 — P29/P30: contrato de conclusão atômica da transação PM4
 - **Base:** 8ddc74dc. Código e documentação atualizados no mesmo commit.
 - **Implementação:** `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` oferece o próximo RPTR ao backend; quando existe writeback PM4 físico, o executor exige o novo contrato e suprime escrita RPTR posterior. O default falha fechado.
