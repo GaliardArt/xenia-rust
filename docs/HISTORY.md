@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27 registro Xenos e mapeamento tiled RGBA8/1xMSAA
+- **Commit:** parent `729c45c5`; código/testes/GPU.md/HISTORY.md incluídos no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 B10 continuam parciais; aceites 2/36, 1/12, 0/8.
+- **Alterações:** decodificar RB_SURFACE_INFO(0x2000) e RB_COLOR_INFO(0x2001), pitch/base em tiles, offsets EDRAM 80x16 de 32bpp com endereçamento circular em 2048 tiles; roundtrip de readback para plano de resolve linear guest sem writeback. Bridge valida registradores antes de acessar guest, faz transação diagnóstica sincronizada, verifica amostras e retorna apenas plano de writes.
+- **Testes:** positivos/negativos para pitch, wrap, endian, MSAA/format/bias, alias e readback adulterado; CI Windows/Linux e sete workflows a validar no SHA final.
+- **Bloqueios:** formatos/MSAA/depth, persistência EDRAM guest, registro de destino resolve real, side effects transacionais, draw e fence/RPTR em hardware; sem frame guest.
+
+
 ### 2026-12-14 — Rustfmt de entrada de readback agrupada
 - **Commit:** parent `d422b166`; alteracao de formato e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 / B10 parciais.

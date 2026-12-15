@@ -41,6 +41,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P28/P29 plano de resolve e prova de pixels (incremental):** `guest_color_target.rs` implementa a validacao do descritor de superficie RGBA8 **linear** (pitch, extent, alinhamento, aperture fisica de 512 MiB), verificacao independente de dois pixels de readback e montagem de writes guest big-endian sem executar qualquer mutacao. `EdRamTiled` e rejeitado expressamente: ainda nao ha mapeamento real da EDRAM/tile/resolve Xenos. `SynchronizedVulkanDrawBackend::draw_guest_triangle_with_readback_diagnostic` mantem o mutex durante draw Vulkan, `queue_wait_idle`, readback e staging de writes, e nunca retorna sucesso PM4; testes positivos e negativos cobrem pitch, overflow, layout, prova falsa e readback condicional em GPU. Nao ha pixels guest/frame provados nos runners sem Vulkan.
 
+- **P27 registro RB_SURFACE_INFO/RB_COLOR_INFO + tiling real (recorte limitado):** `edram_tiled.rs` decodifica campos Xenos 0x2000/0x2001, pitch em pixels, base circular de 2048 tiles e formato RGBA8 32bpp; converte samples para offsets de EDRAM de tiles 80x16 (5120 bytes) em 1x MSAA e reconstrói o resolve linear para endereço guest com pitch e big-endian. Falha explicitamente para MSAA 2x/4x, formatos 64bpp/gamma, exponent bias, faixas inválidas e alias de tiles. `SynchronizedVulkanDrawBackend::draw_guest_triangle_edram_diagnostic` usa os registradores, um readback Vulkan validado e roundtrip de tiles antes de expor um plano de writes, **sem aplicar writes guest nem marcar sucesso PM4**. Isto não emula persistência EDRAM ou draw no render-target guest, nem prova efeito guest em Windows/Linux.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

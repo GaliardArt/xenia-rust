@@ -15,6 +15,7 @@ pub mod alu_pipeline;
 mod diagnostic_pipeline;
 pub mod draw_guest_memory;
 pub mod draw_resources;
+pub mod edram_tiled;
 pub use diagnostic_pipeline::DiagnosticDrawError;
 pub mod gpu_draw_bridge;
 pub mod guest_color_target;
