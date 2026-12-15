@@ -423,3 +423,16 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Referências diferenciais:** Canary `CommandProcessor::InitializeRingBuffer` reinicia os índices, calcula `1 << (size_log2 + 3)` e zera o ring; Xenia documenta `CP_RB_BASE` como endereço com bits [31:2]. XSDK chama a export com o endereço retornado por `MmGetPhysicalAddress` e `size_log2=12`.
 - **Estado:** implementação e validações Rust/Linux concluídas no commit `fb8fe32ac41165e43555524fc9c9df88d68c8853`. O workflow adicional de rebuild/execução do XEX autêntico (`49656512695`) é acompanhado separadamente como prova integrada do M3; não é confundido com o aceite unitário desta export.
 - **Próxima tarefa:** auditar `VdEnableRingBufferRPtrWriteBack` — endereço físico de writeback, alinhamento, semântica de `block_size_log2` e atualização causal do RPTR.
+
+
+
+## M3 Task 3 — VdEnableRingBufferRPtrWriteBack — CONCLUÍDO
+
+- **ABI e validação:** a export recebe endereço físico do destino RPTR e `block_size_log2`. O destino precisa estar alinhado a 4 bytes, permanecer integralmente dentro da GPU physical aperture e corresponder a uma palavra de 32 bits integralmente mapeada e gravável no processo guest. Endereço inválido, região somente leitura, região ausente ou expoente fora do intervalo aceito retornam `STATUS_INVALID_PARAMETER`, sem substituir a configuração válida anterior.
+- **Conversão:** a frequência derivada é `(1 << block_size_log2) >> 2`; para o valor usual 6, são 16 dwords. Esse valor fica registrado na configuração, em correspondência com a conversão de `CommandProcessor::EnableReadPointerWriteBack` do Canary. Não se afirma throttling por frequência: o executor Rust mantém sua publicação causal após aposentadoria de pacotes.
+- **Causalidade:** habilitar o writeback apenas registra o destino; não grava RPTR inicial nem simula progresso. O valor guest só muda após trabalho PM4 ser efetivamente aposentado. Falhas preservam a configuração anterior.
+- **Testes:** alinhamento, limite da aperture, palavra mapeada e gravável, região somente leitura, endereço não mapeado, expoente inválido, preservação da configuração anterior e sentinela que prova ausência de escrita na habilitação.
+- **Código:** SHA `2aacea5d9932ba8136bce8691a655b5ed865594d`. **CI Linux:** [run 49658355548](https://github.com/GaliardArt/xenia-rust/actions/runs/49658355548), success — branch purity, rustfmt, Clippy, workspace tests e SPIR-V validation.
+- **Prova complementar:** [probe de display run 49658086236](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086236), success, no commit funcional `cd84b720`. O workflow one-shot do `triangle.xex`, [run 49658086378](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086378), terminou em failure porque o XEX não apresentou um draw GPU pendente capturável; isso não invalida os testes da export, mas mantém o objetivo global de pixels guest M3 em aberto.
+- **Estado:** CONCLUÍDO para o comportamento HLE de `VdEnableRingBufferRPtrWriteBack`. Nenhuma escrita RPTR fictícia ou conclusão de GPU foi introduzida.
+- **Próxima tarefa:** auditar `VdSetGraphicsInterruptCallback`, incluindo ABI, registro/substituição do callback guest, argumento associado, condições de disparo, invocação por trampoline e limpeza/rundown seguro. Não disparar callback sem evento GPU causalmente concluído.
