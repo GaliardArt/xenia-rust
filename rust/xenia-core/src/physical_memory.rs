@@ -127,9 +127,7 @@ mod tests {
             .unwrap();
         let physical = GuestPhysicalMemory::new(&mut memory);
         assert_eq!(
-            physical.validate_u32_be_batch_writable(&[
-                0x3000, 0x3004, 0x3040, 0x3044
-            ]),
+            physical.validate_u32_be_batch_writable(&[0x3000, 0x3004, 0x3040, 0x3044]),
             Ok(())
         );
         assert_eq!(physical.read_u32_be(0x3000), Ok(0));

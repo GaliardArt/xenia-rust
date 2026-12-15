@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do preflight fisico P27/P29/P30
+- **Commit:** parent `910ada8a`; alteracoes Rust e HISTORY.md no mesmo commit.
+- **Alteracoes:** aplicar as duas correcoes exatas de rustfmt apontadas pelo workflow Rust rewrite checks run 49456509484 (array de enderecos e Vec::with_capacity).
+- **Validacao:** sete workflows a revalidar no novo SHA; sem afirmar prova de GPU fisica.
+
+
 ### 2026-12-15 — P27/P29/P30: preflight atomico do destino fisico antes do draw Vulkan
 - **Commit:** parent `b942604e`; codigo, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais; aceite 2/36, 1/12, 0/8.

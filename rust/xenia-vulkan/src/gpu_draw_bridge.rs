@@ -169,9 +169,8 @@ impl SynchronizedVulkanDrawBackend {
         // Validate every visible word of the actual physical destination
         // before uploading or submitting any work. Commit remains atomic and
         // is revalidated by GuestPhysicalMemory at the writeback boundary.
-        let mut addresses = Vec::with_capacity(
-            (checked.width as usize) * (checked.height as usize),
-        );
+        let mut addresses =
+            Vec::with_capacity((checked.width as usize) * (checked.height as usize));
         for y in 0..checked.height {
             for x in 0..checked.width {
                 let address = u64::from(checked.physical_base)
