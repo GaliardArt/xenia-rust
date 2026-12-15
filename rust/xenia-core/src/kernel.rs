@@ -9641,7 +9641,10 @@ impl KernelRuntime {
                 interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
                 interpreter.state.gpr[3] = interrupt.source as u64;
                 interpreter.state.gpr[4] = interrupt.user_data as u64;
-                if let Err(error) = self.scheduler.save_interpreter_state(thread_id, interpreter) {
+                if let Err(error) = self
+                    .scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                {
                     interpreter.state = saved_context;
                     let _ = update_guest_dpc_active(
                         &self.processes,
@@ -17577,10 +17580,7 @@ mod guest_apc_dpc_export_tests {
         }
 
         assert!(kernel.queue_graphics_interrupt(3, 2).unwrap());
-        assert_eq!(
-            kernel.pending_graphics_interrupts.lock().unwrap().len(),
-            1
-        );
+        assert_eq!(kernel.pending_graphics_interrupts.lock().unwrap().len(), 1);
         assert_eq!(
             call_export_result(
                 &kernel,
@@ -17592,7 +17592,13 @@ mod guest_apc_dpc_export_tests {
             Ok(0)
         );
         assert_eq!(kernel.gpu.snapshot().interrupt, None);
-        assert!(kernel.pending_graphics_interrupts.lock().unwrap().is_empty());
+        assert!(
+            kernel
+                .pending_graphics_interrupts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
         assert!(!kernel.queue_graphics_interrupt(3, 2).unwrap());
     }
 
@@ -17629,9 +17635,11 @@ mod guest_apc_dpc_export_tests {
         interpreter.state.gpr[10] = 0xCAFE;
 
         assert!(kernel.queue_graphics_interrupt(0x55, u32::MAX).unwrap());
-        assert!(kernel
-            .dispatch_next_dpc(&mut interpreter, thread_id, 2)
-            .unwrap());
+        assert!(
+            kernel
+                .dispatch_next_dpc(&mut interpreter, thread_id, 2)
+                .unwrap()
+        );
         assert_eq!(interpreter.state.pc, 0xB000);
         assert_eq!(interpreter.state.lr, DPC_RETURN_TRAMPOLINE as u64);
         assert_eq!(interpreter.state.gpr[3], 0x55);
@@ -17676,7 +17684,13 @@ mod guest_apc_dpc_export_tests {
         )
         .unwrap();
         assert_eq!(restored_kpcr.dpc_active(), 0);
-        assert!(kernel.pending_graphics_interrupts.lock().unwrap().is_empty());
+        assert!(
+            kernel
+                .pending_graphics_interrupts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
