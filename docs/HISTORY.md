@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Clippy: remover import redundante apos gate raster
+- **Commit:** parent `57c4ece8`; codigo Rust e HISTORY.md no mesmo commit.
+- **Alteracoes:** remover import nao utilizado validate_no_unhandled_raster_state; decode_supported_raster_subset ja executa essa validacao internamente.
+- **Validacao:** Rust rewrite checks 49470551980 passou 157 testes e falhou somente no unused import com -D warnings. Revalidar sete workflows no SHA atual.
+- **Pacotes:** P27/P28/P29/P30 permanecem abertos, 2/36 aceitos.
+
+
 ### 2026-12-15 — Atualizar fixture raster para novos registradores Xenos
 - **Commit:** parent `52011138`; pm4_raster_state.rs e HISTORY.md no mesmo commit.
 - **Alteracoes:** a fixture antiga usava a lista global de registradores aceitos; apos adicionar scissor/cull, o zip associou valor RB_COPY a PA_SU_SC_MODE_CNTL. Fixar indices originais e seus 7 valores independentes do novo conjunto permitido.

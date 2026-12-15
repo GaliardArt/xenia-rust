@@ -21,7 +21,7 @@ use crate::guest_color_target::{
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
 use crate::pm4_raster_state::{
-    decode_rt0_color_write_mask, decode_supported_raster_subset, validate_no_unhandled_raster_state,
+    decode_rt0_color_write_mask, decode_supported_raster_subset,
 };
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
