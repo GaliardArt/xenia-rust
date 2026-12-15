@@ -5334,18 +5334,48 @@ impl KernelRuntime {
             if !(12..=24).contains(&log2) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let Some(guest_address) = physical.checked_add(0xA000_0000) else {
+            // Canary's command processor stores the base as a 32-bit
+            // physical address and sizes it in 8-byte units.
+            let size_bytes = 1_u32 << (log2 + 3);
+            if physical & 3 != 0
+                || physical
+                    .checked_add(size_bytes)
+                    .is_none_or(|end| {
+                        end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE
+                    })
+            {
                 return Err(STATUS_INVALID_PARAMETER);
-            };
+            }
+            let guest_address = crate::physical_memory::gpu_physical_to_guest_address(physical)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .0;
             let region = processes
                 .query_memory(context.process_id, GuestAddress(guest_address))
                 .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
-            // Xenon RB_BUFSZ is log2 of 64-bit ring units, not bytes.
-            // Canary uses 1 << (size_log2 + 3) for the physical span.
-            let ring_end = u64::from(guest_address) + (1_u64 << (log2 + 3));
-            if ring_end > u64::from(region.base.0) + region.size as u64 {
+            let ring_end = u64::from(guest_address) + u64::from(size_bytes);
+            let region_end = u64::from(region.base.0) + region.size as u64;
+            if ring_end > region_end || !region.permissions.read || !region.permissions.write {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+
+            // Canary CommandProcessor::InitializeRingBuffer clears the full
+            // primary ring after resetting its pointers. Do the same only
+            // after the complete physical range and mapping have been checked.
+            const ZERO_CHUNK_BYTES: usize = 64 * 1024;
+            let zeroes = [0_u8; ZERO_CHUNK_BYTES];
+            let mut offset = 0_u32;
+            while offset < size_bytes {
+                let count = (size_bytes - offset).min(ZERO_CHUNK_BYTES as u32) as usize;
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(guest_address + offset),
+                        &zeroes[..count],
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                offset += count as u32;
+            }
+
             gpu.initialize_ring(physical, log2)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
@@ -10887,6 +10917,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(offset, 0);
+        // The reference command processor clears the complete primary ring
+        // on initialization; seed it first so the export's effect is tested.
+        runtime
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0xA000_0000),
+                &vec![0xA5; 32 * 1024],
+            )
+            .unwrap();
         assert_eq!(
             runtime.exports.dispatch_syscall_with_context(
                 context,
@@ -10895,6 +10935,11 @@ mod tests {
             ),
             Ok(0)
         );
+        let cleared = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0xA000_0000), 32 * 1024)
+            .unwrap();
+        assert!(cleared.iter().all(|byte| *byte == 0));
         let ring = runtime.guest_gpu_state().snapshot().ring.unwrap();
         assert_eq!(ring.physical_base, 0);
         assert_eq!(ring.size_bytes, 32768);
