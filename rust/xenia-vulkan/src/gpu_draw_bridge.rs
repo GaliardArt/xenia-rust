@@ -2021,12 +2021,7 @@ mod tests {
             let words: Vec<_> = values
                 .iter()
                 .enumerate()
-                .map(|(lane, value)| {
-                    (
-                        0x1000 + (vertex * 16 + lane * 4) as u32,
-                        value.to_bits(),
-                    )
-                })
+                .map(|(lane, value)| (0x1000 + (vertex * 16 + lane * 4) as u32, value.to_bits()))
                 .collect();
             physical.write_u32_be_batch_atomic(&words).unwrap();
         }
@@ -2034,7 +2029,14 @@ mod tests {
         regs[crate::pm4_color_clear::RB_MODECONTROL] = 0;
         assert_eq!(
             fresh.execute_draw_with_physical_memory_and_rptr(
-                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical, &snapshot, 5,
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                5,
             ),
             Err(GpuDrawBackendError::UnsupportedState)
         );
@@ -2044,7 +2046,14 @@ mod tests {
         regs[crate::pm4_color_clear::RB_MODECONTROL] = 4;
         assert_eq!(
             fresh.execute_draw_with_physical_memory_and_rptr(
-                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical, &snapshot, 5,
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                5,
             ),
             Ok(())
         );

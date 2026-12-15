@@ -1,3 +1,7 @@
+### 2026-12-15 — Formatar regressão Vulkan de primeiro RT autenticado
+- Base: 3737c568. Aplicadas 3 correções rustfmt no teste de primeiro RT, com GPU.md/HISTORY.md no mesmo commit.
+- Sem mudança de semântica ou redução dos gates. Revalidar sete workflows.
+
 ### 2026-12-15 — P27/P29/P30: regressão de bootstrap real sem EDRAM prévia
 - Base: 7515ac80. Na fixture de GPU, backend novo sem seed/binding recebe triângulo fullscreen gerado de vertex fetch guest.
 - Negativo: modo no-op 0 falha com RPTR e geração de EDRAM intactos. Positivo: modo 4 exige Vulkan draw/readback verificado e publica pixels+RPTR=5 atomicos, geração=1 e binding autenticado.
