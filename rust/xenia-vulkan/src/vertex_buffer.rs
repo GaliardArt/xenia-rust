@@ -1,9 +1,11 @@
 //! Host-visible coherent Vulkan vertex buffer for the reference Xenos position stream.
 //! Upload is not a guest draw and never completes PM4 or signals a guest fence.
 
-use crate::vertex_position_stream::{encode_vertex_positions, VertexPositionStreamError, POSITION_STRIDE_BYTES};
+use crate::vertex_position_stream::{
+    POSITION_STRIDE_BYTES, VertexPositionStreamError, encode_vertex_positions,
+};
 use crate::vertex_shader_reference::VertexReferenceResult;
-use crate::{select_memory_type, VulkanBackend};
+use crate::{VulkanBackend, select_memory_type};
 use ash::vk;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +34,8 @@ impl VulkanBackend {
         &mut self,
         vertices: &[VertexReferenceResult],
     ) -> Result<usize, VertexBufferUploadError> {
-        let bytes = encode_vertex_positions(vertices)
-            .map_err(VertexBufferUploadError::InvalidStream)?;
+        let bytes =
+            encode_vertex_positions(vertices).map_err(VertexBufferUploadError::InvalidStream)?;
         self.upload_position_bytes(&bytes)
     }
 
@@ -52,7 +54,8 @@ impl VulkanBackend {
         // SAFETY: buffer is owned by the same logical device.
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
         let properties = unsafe {
-            self.instance.get_physical_device_memory_properties(self.physical_device)
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
         };
         let Some(memory_type_index) = select_memory_type(
             &properties,
@@ -124,7 +127,9 @@ impl VulkanBackend {
 
     /// Metadata only; does not imply a vertex shader or draw was executed.
     pub fn uploaded_position_buffer_size(&self) -> Option<usize> {
-        self.vertex_position_buffer.as_ref().map(|resource| resource.byte_len)
+        self.vertex_position_buffer
+            .as_ref()
+            .map(|resource| resource.byte_len)
     }
 }
 
@@ -170,7 +175,10 @@ mod tests {
         );
         assert_eq!(
             encode_vertex_positions(&[vertex(7, Some([0.0, f32::INFINITY, 0.0, 1.0]))]),
-            Err(VertexPositionStreamError::NonFinitePosition { vertex_index: 7, component: 1 })
+            Err(VertexPositionStreamError::NonFinitePosition {
+                vertex_index: 7,
+                component: 1
+            })
         );
     }
 

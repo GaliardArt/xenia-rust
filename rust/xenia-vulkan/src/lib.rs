@@ -21,9 +21,9 @@ pub mod shader;
 pub mod shader_addressing;
 pub mod shader_exports;
 pub mod shader_loop;
+mod vertex_buffer;
 pub mod vertex_fetch;
 pub mod vertex_position_stream;
-mod vertex_buffer;
 pub use vertex_buffer::VertexBufferUploadError;
 pub mod vertex_shader_reference;
 

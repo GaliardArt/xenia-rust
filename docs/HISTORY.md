@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Ajuste rustfmt do upload Vulkan P26
+- **Commit:** parent `635fb87b`; este registro faz parte do commit de correção.
+- **Pacotes/frentes:** P26 / B10; aceite permanece parcial.
+- **Alterações:** ordenação de módulos/imports e formatação do vertex buffer conforme diff de `cargo fmt --check` no run 49427499515; nenhum comportamento gráfico alterado.
+- **Validação:** run anterior falhou exclusivamente na formatação; revalidação no novo SHA necessária.
+- **Próximos passos:** corrigir qualquer erro real de CI Windows/Linux; P24/P26/P29 permanecem abertos.
+
+
 ### 2026-12-14 — P26: materializar vertex buffer Vulkan a partir do VS
 - **Commit:** parent `a3c6f8a1`; SHA deste registro é o commit que contém esta entrada.
 - **Pacotes/frentes:** P21/P26 / B10; P24 segue pendente.
