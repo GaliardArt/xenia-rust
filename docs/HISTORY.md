@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Correção final rustfmt do teste EDRAM/Vulkan
+- **Commit:** parent `08e8704e`; gpu_draw_bridge.rs e HISTORY.md.
+- **Alteracoes:** aplicar formatacao exigida pelo workflow 49462374691, sem alterar semantica da restauracao de pixels.
+- **Validacao:** sete workflows do SHA final a revalidar; P27/P28 seguem parciais.
+
+
 ### 2026-12-15 — Testar restauracao persistente e preservacao do framebuffer
 - **Commit:** parent `79910026`; correcoes de estilo, assinatura do pipeline, testes Vulkan e GPU.md/HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28 parciais; 2/36 aceitos.

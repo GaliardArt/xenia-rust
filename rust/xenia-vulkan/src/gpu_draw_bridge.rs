@@ -694,7 +694,9 @@ mod tests {
         regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
         let target = validate_edram_target_extent(&regs, 2, 2).unwrap();
         let mut renderer = backend.renderer.lock().unwrap();
-        renderer.clear_offscreen_target([0.0, 0.0, 0.0, 1.0]).unwrap();
+        renderer
+            .clear_offscreen_target([0.0, 0.0, 0.0, 1.0])
+            .unwrap();
         let before = renderer.read_offscreen_rgba8().unwrap();
         assert_eq!(
             backend.restore_persistent_target_locked(&mut renderer, target, 2, 2),
