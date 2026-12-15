@@ -2571,6 +2571,26 @@ mod tests {
     }
 
     #[test]
+    fn xsdk_display_controller_remains_unconfigured_without_guest_or_host_evidence() {
+        // The authentic XSDK triangle reads D1MODE_VIEWPORT_SIZE (0x1961)
+        // before submitting a render-target draw. An unconfigured controller
+        // must not fabricate a 720p display or a GPU render target.
+        const VIEWPORT: u32 = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        let gpu = GuestGpuState::default();
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(), [0; 4]);
+        gpu.initialize_ring(0, 12).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(), [0; 4]);
+        // Positive: an explicit register write is observable byte-for-byte.
+        // This does not assert a real display controller exists.
+        gpu.write_mmio_bytes(VIEWPORT, &0x0500_02D0_u32.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(),
+            0x0500_02D0_u32.to_be_bytes()
+        );
+    }
+
+    #[test]
     fn video_ring_configuration_keeps_physical_pointer_and_size() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
