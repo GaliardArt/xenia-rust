@@ -383,6 +383,15 @@ pub trait GpuDrawBackend: Send + Sync {
     }
 }
 
+/// Read-only state observed at a blocked guest draw. Never completes PM4.
+#[derive(Clone, Debug)]
+pub struct GpuPendingDrawDiagnostic {
+    pub draw: GpuDrawCommand,
+    pub registers: Vec<u32>,
+    pub vertex_microcode: Vec<u32>,
+    pub pixel_microcode: Vec<u32>,
+}
+
 #[derive(Default)]
 struct GpuCommandEngine {
     progress: GpuCommandProgress,
@@ -1056,6 +1065,20 @@ impl GuestGpuState {
             .expect("GPU processor poisoned")
             .progress
             .clone()
+    }
+
+    /// Capture the unresolved first draw without interpreting a host-only
+    /// diagnostic as GPU completion. The lock order matches PM4 execution.
+    pub fn pending_draw_diagnostic(&self) -> Option<GpuPendingDrawDiagnostic> {
+        let engine = self.command_engine.lock().expect("GPU processor poisoned");
+        let draw = engine.progress.pending_draw?;
+        let registers = self.registers.lock().expect("GPU registers poisoned").clone();
+        Some(GpuPendingDrawDiagnostic {
+            draw,
+            registers,
+            vertex_microcode: engine.active_vertex_shader.clone(),
+            pixel_microcode: engine.active_pixel_shader.clone(),
+        })
     }
 
     pub fn snapshot(&self) -> GuestGpuSnapshot {

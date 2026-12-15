@@ -1,0 +1,43 @@
+name: M1 authentic XEX draw evidence (one-shot)
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - ".github/workflows/m1-draw-evidence.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  authentic-draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download public XSDK homebrew
+        run: python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/xenosworks/homebrew-app-store/releases/download/v0.1.0.0/Homebrew-App-Store-Xbox360-0.1.0.0.zip", "upstream-homebrew.zip")'
+      - name: Compile and extract XEX
+        run: |
+          cargo build --locked --release -p xenia-rust
+          python tools/probe_open_homebrew_xex.py --archive upstream-homebrew.zip --executable target/release/xenia-rust --xex-out upstream-homebrew.xex --report homebrew-xex-compatibility.json
+      - name: Capture unresolved first draw state without altering ring
+        run: |
+          target/release/xenia-rust probe-title upstream-homebrew.xex --diagnostic-instruction-limit 5000000 > m1-draw.log 2>&1
+          grep -E '^probe-title: gpu (ring physical|command read_index|pending draw|first-draw)' m1-draw.log > m1-state.txt
+          grep -q 'gpu pending draw type=1 index_count=1' m1-state.txt
+          grep -q 'gpu first-draw state raw=' m1-state.txt
+          cat m1-state.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-first-draw-linux
+          path: |
+            m1-state.txt
+            m1-draw.log
+            homebrew-xex-compatibility.json

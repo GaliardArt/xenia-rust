@@ -812,6 +812,37 @@ fn run() -> Result<(), Box<dyn Error>> {
                     progress.pixel_shader_dwords,
                     progress.stalled,
                 );
+                if let Some(state) = gpu.pending_draw_diagnostic() {
+                    let reg = |i: usize| state.registers.get(i).copied().unwrap_or(0);
+                    println!(
+                        "probe-title: gpu first-draw state raw=0x{:08X} mode=0x{:08X} surface=0x{:08X} color=0x{:08X} mask=0x{:08X} program=0x{:08X}",
+                        state.draw.raw_initiator,
+                        reg(0x2208), reg(0x2000), reg(0x2001), reg(0x2104), reg(0x2180),
+                    );
+                    for (stage, microcode) in [
+                        ("vs", &state.vertex_microcode),
+                        ("ps", &state.pixel_microcode),
+                    ] {
+                        println!("probe-title: gpu first-draw shader stage={stage} dwords={}", microcode.len());
+                        for (i, word) in microcode.iter().enumerate() {
+                            println!("probe-title: gpu first-draw shader {stage}[{i}]=0x{word:08X}");
+                        }
+                    }
+                    for (from, to) in [(0x2000, 0x2400), (0x4000, 0x5000)] {
+                        for i in from..to {
+                            let value = reg(i);
+                            if value != 0 {
+                                println!("probe-title: gpu first-draw reg[0x{i:04X}]=0x{value:08X}");
+                            }
+                        }
+                    }
+                    let start = progress.read_index.saturating_sub(8);
+                    let end = progress.read_index.saturating_add(8).min(ring.size_bytes / 4);
+                    for i in start..end {
+                        let word = ring.physical_base.checked_add(i * 4).and_then(read_phys_word);
+                        println!("probe-title: gpu first-draw ring[{i}]={word:08X?}");
+                    }
+                }
                 if let Some(draw) = progress.pending_draw {
                     println!(
                         "probe-title: gpu pending draw type={} index_count={} index_size_bytes={} source={:?} major_mode_explicit={} viz_token={:?}",
