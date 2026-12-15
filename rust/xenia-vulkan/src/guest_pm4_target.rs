@@ -43,7 +43,7 @@ pub fn validate_guest_pm4_copy_target(
         let rp = u64::from(wb.physical_address);
         (rp, rp + 4, rp + 0x20, rp + 0x24)
     });
-    if let Some((rp, rp_end, fence, fence_end)) = writeback {
+    if let Some((rp, rp_end, _, fence_end)) = writeback {
         if rp & 3 != 0 || fence_end > 0x2000_0000 || rp_end > 0x2000_0000 {
             return Err(GuestPm4TargetError::InvalidWriteback);
         }

@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Eliminar warning Clippy no guard de RPTR
+- **Commit:** parent `5117d5c3`; correcao e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Alteracoes:** descartar o campo de offset fence nao usado no primeiro ramo da validacao, mantendo a verificacao de fence em cada linha do destino.
+- **Validacao:** run 49451965197 falhou no Clippy com unused variable; revalidacao do SHA final requerida.
+
+
 ### 2026-12-15 — Rustfmt de protecao de destino PM4
 - **Commit:** parent `3a95fa69`; codigo e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 permanecem parciais.
