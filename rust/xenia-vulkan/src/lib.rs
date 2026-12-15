@@ -736,7 +736,8 @@ impl VulkanBackend {
             .map_err(VulkanInitError::ReadbackBufferCreation)?;
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
         let properties = unsafe {
-            self.instance.get_physical_device_memory_properties(self.physical_device)
+            self.instance
+                .get_physical_device_memory_properties(self.physical_device)
         };
         let Some(memory_type_index) = select_memory_type(
             &properties,

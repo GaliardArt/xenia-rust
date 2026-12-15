@@ -11,7 +11,8 @@ use crate::edram_persistence::{
     PersistentEdramError, PersistentEdramRgba8, decode_copy_destination,
 };
 use crate::edram_tiled::{
-    EdramColorError, stage_verified_edram_color_resolve, validate_edram_target_extent,
+    EdramColorError, EdramColorTarget, stage_verified_edram_color_resolve,
+    validate_edram_target_extent,
 };
 use crate::guest_color_target::{
     GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
@@ -270,15 +271,12 @@ impl SynchronizedVulkanDrawBackend {
             // The same locks serialize persistent samples, GPU submission,
             // readback and writeback. Missing previous samples fail before
             // mutating the Vulkan image or the guest physical destination.
-            let previous = self
-                .edram
-                .lock()
-                .map_err(|_| GuestDiagnosticError::Poisoned)?
-                .read_visible_rgba8(target, surface.width, surface.height)
-                .map_err(GuestDiagnosticError::PersistentEdram)?;
-            renderer
-                .upload_offscreen_rgba8(&previous)
-                .map_err(GuestDiagnosticError::Readback)?;
+            self.restore_persistent_target_locked(
+                &mut renderer,
+                target,
+                surface.width,
+                surface.height,
+            )?;
             renderer
                 .draw_guest_fetch_triangle_preserving_target_diagnostic(&prepared)
                 .map_err(GuestDiagnosticError::Vulkan)?;
@@ -309,6 +307,26 @@ impl SynchronizedVulkanDrawBackend {
                 memory,
             )
             .map_err(GuestDiagnosticError::PersistentEdram)
+    }
+
+    /// Requires the caller to hold the Vulkan mutex for the entire draw.
+    /// No missing EDRAM sample may be silently treated as a cleared pixel.
+    fn restore_persistent_target_locked(
+        &self,
+        renderer: &mut VulkanBackend,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GuestDiagnosticError> {
+        let previous = self
+            .edram
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?
+            .read_visible_rgba8(target, width, height)
+            .map_err(GuestDiagnosticError::PersistentEdram)?;
+        renderer
+            .upload_offscreen_rgba8(&previous)
+            .map_err(GuestDiagnosticError::Readback)
     }
 
     /// Same locked diagnostic submission as the linear proof path, followed by
@@ -664,6 +682,55 @@ mod tests {
             ))
         );
     }
+    #[test]
+    fn persistent_guest_edram_pixels_restore_into_real_vulkan_attachment() {
+        let Ok(mut vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        vulkan.create_offscreen_target(2, 2).unwrap();
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let mut regs = vec![0; crate::edram_tiled::RB_COLOR_INFO + 1];
+        regs[crate::edram_tiled::RB_SURFACE_INFO] = 80;
+        regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
+        let target = validate_edram_target_extent(&regs, 2, 2).unwrap();
+        let mut renderer = backend.renderer.lock().unwrap();
+        renderer.clear_offscreen_target([0.0, 0.0, 0.0, 1.0]).unwrap();
+        let before = renderer.read_offscreen_rgba8().unwrap();
+        assert_eq!(
+            backend.restore_persistent_target_locked(&mut renderer, target, 2, 2),
+            Err(GuestDiagnosticError::PersistentEdram(
+                PersistentEdramError::Edram(EdramColorError::MissingSample)
+            ))
+        );
+        assert_eq!(renderer.read_offscreen_rgba8().unwrap(), before);
+        let pixels = [
+            0_u8, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ];
+        let samples = [
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 1,
+                y: 0,
+                rgba: [255, 255, 255, 255],
+            },
+        ];
+        backend
+            .edram
+            .lock()
+            .unwrap()
+            .store_verified(target, 2, 2, &pixels, samples)
+            .unwrap();
+        backend
+            .restore_persistent_target_locked(&mut renderer, target, 2, 2)
+            .unwrap();
+        assert_eq!(renderer.read_offscreen_rgba8().unwrap(), pixels);
+        assert_eq!(backend.edram.lock().unwrap().generation(), 1);
+    }
+
     #[test]
     fn mapped_guest_memory_adapter_commits_real_bytes_and_rolls_back() {
         use crate::edram_persistence::{PersistentEdramError, writeback_guest_resolve};

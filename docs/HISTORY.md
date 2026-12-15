@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Testar restauracao persistente e preservacao do framebuffer
+- **Commit:** parent `79910026`; correcoes de estilo, assinatura do pipeline, testes Vulkan e GPU.md/HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28 parciais; 2/36 aceitos.
+- **Alteracoes:** corrigir rustfmt e draw diagnostic false, extrair restore_persistent_target_locked; testar estado ausente sem mutar attachment, upload de samples verificados e render pass LOAD preservando pixel de fundo apos rasterizacao.
+- **Validacao:** workflows do SHA final a monitorar; PM4 ainda rejeita DRAW_INDX_2.
+
+
 ### 2026-12-15 — P27/P28: restaurar EDRAM antes de segundo draw Vulkan
 - **Commit:** parent `1fe073f5`; codigo, GPU.md e HISTORY.md neste commit.
 - **Pacotes:** P27/P28 parciais; P29/P30 bloqueados; 2/36 aceitos.

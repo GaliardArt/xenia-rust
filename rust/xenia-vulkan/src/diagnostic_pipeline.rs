@@ -250,7 +250,7 @@ impl VulkanBackend {
             .map_err(DiagnosticDrawError::InvalidSpirv)?;
         self.upload_vertex_positions(&prepared.vertices)
             .map_err(DiagnosticDrawError::Upload)?;
-        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &prepared.pixel_spirv)
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &prepared.pixel_spirv, false)
     }
 
     /// Real host-only Vulkan transaction: uploads fetched RGBA32 vertices,
@@ -586,6 +586,30 @@ mod tests {
             backend.draw_uploaded_triangle_diagnostic(),
             Err(DiagnosticDrawError::MissingTarget)
         );
+    }
+
+    #[test]
+    fn preserved_attachment_keeps_background_after_real_vulkan_triangle() {
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
+        backend.create_offscreen_target(32, 32).unwrap();
+        let seeded = vec![33_u8; 32 * 32 * 4];
+        backend.upload_offscreen_rgba8(&seeded).unwrap();
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+                vertex(1, [0.8, -0.8, 0.0, 1.0]),
+                vertex(2, [0.0, 0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
+        backend
+            .draw_uploaded_triangle_with_shaders(&vertex_spirv(), &fragment_spirv(), true)
+            .unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[0..4], &[33, 33, 33, 33]);
     }
 
     #[test]

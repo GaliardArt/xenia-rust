@@ -63,7 +63,9 @@ impl PersistentEdramRgba8 {
         let mut seen = std::collections::BTreeSet::new();
         for y in 0..height {
             for x in 0..width {
-                let offset = target.sample_offset(x, y).map_err(PersistentEdramError::Edram)?;
+                let offset = target
+                    .sample_offset(x, y)
+                    .map_err(PersistentEdramError::Edram)?;
                 if !seen.insert(offset) {
                     return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
                 }
@@ -370,8 +372,16 @@ mod tests {
             0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
         ];
         let proof = [
-            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 1,
+                y: 0,
+                rgba: [255, 255, 255, 255],
+            },
         ];
         assert_eq!(
             state.read_visible_rgba8(target, 2, 2),
