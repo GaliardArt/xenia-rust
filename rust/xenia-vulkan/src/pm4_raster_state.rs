@@ -155,10 +155,17 @@ mod tests {
     #[test]
     fn permits_only_explicitly_decoded_render_target_and_copy_fields() {
         let mut registers = vec![0; RASTER_STATE_END];
-        for (index, value) in
-            VERIFIED_COLOR_REGISTERS
-                .into_iter()
-                .zip([80, 17, 0, 0x30, 32 | (32 << 16), 6 << 7])
+        for (index, value) in [
+            0x2000,
+            0x2001,
+            RB_COLOR_MASK,
+            0x2318,
+            0x2319,
+            0x231a,
+            0x231b,
+        ]
+        .into_iter()
+        .zip([80, 17, 0, 0, 0x30, 32 | (32 << 16), 6 << 7])
         {
             registers[index] = value;
         }

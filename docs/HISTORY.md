@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Atualizar fixture raster para novos registradores Xenos
+- **Commit:** parent `52011138`; pm4_raster_state.rs e HISTORY.md no mesmo commit.
+- **Alteracoes:** a fixture antiga usava a lista global de registradores aceitos; apos adicionar scissor/cull, o zip associou valor RB_COPY a PA_SU_SC_MODE_CNTL. Fixar indices originais e seus 7 valores independentes do novo conjunto permitido.
+- **Validacao:** run 49470456972 apontou 156 testes aprovados e esta fixture falhando; reexecutar sete workflows do SHA final.
+- **Status:** PM4 DRAW_INDX_2 permanece fail-closed; 2/36 pacotes aceitos.
+
+
 ### 2026-12-15 — Rustfmt do pipeline scissor/cull Xenos
 - **Commit:** parent `a8430370`; codigo Vulkan e HISTORY.md no mesmo commit.
 - **Alteracoes:** aplicar diferencas exatas do rustfmt do workflow 49470366945; nenhum efeito semantico.
