@@ -1,3 +1,7 @@
+### 2026-12-15 — Correção Clippy de índices no teste do oráculo
+- Base: eb77704e; corrigidos os índices constantes do teste segundo o erro `clippy::identity_op` do workflow 49564647577, sem alterar produção.
+- GPU.md e HISTORY.md atualizados no mesmo commit; teste completo e sete workflows devem terminar no SHA final.
+
 ### 2026-12-15 — Formatação e reserva explícita do verificador de pixels
 - Base: 1b29b6cf; rustfmt corrigido conforme o workflow. O verificador da referência CPU ainda não é invocado no PM4 nem no caminho diagnóstico para evitar selecionar coordenadas de prova não causais; a reserva está explícita.
 - Sem alteração do aceite, RPTR/fence ou comportamento Vulkan; GPU.md/HISTORY.md no mesmo commit.

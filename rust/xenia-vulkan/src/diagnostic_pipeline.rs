@@ -816,7 +816,7 @@ mod tests {
         for pixel in rgba.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        rgba[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+        rgba[20..20 + 4].copy_from_slice(&[255, 255, 255, 255]);
         let check = |bytes: &[u8]| {
             verify_guest_pixel_reference(
                 bytes,
@@ -829,9 +829,9 @@ mod tests {
             )
         };
         assert_eq!(check(&rgba), Ok(()));
-        rgba[(1 * 4 + 1) * 4] = 0;
+        rgba[20] = 0;
         assert_eq!(check(&rgba), Err(DiagnosticDrawError::InvalidPreparation));
-        rgba[(1 * 4 + 1) * 4] = 255;
+        rgba[20] = 255;
         rgba[3] = 0;
         assert_eq!(check(&rgba), Err(DiagnosticDrawError::InvalidPreparation));
         assert_eq!(
