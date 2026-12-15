@@ -647,8 +647,7 @@ impl VulkanBackend {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding)
             .vertex_attribute_descriptions(&attribute);
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(topology);
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
         let viewport = [if let Some(guest) = guest_raster {
             vk::Viewport {
                 x: guest.viewport_x as f32,
@@ -866,9 +865,7 @@ mod tests {
         );
         eprintln!(
             "XSDK physical GPU: {} vendor={:04x} device={:04x}",
-            device.name,
-            device.vendor_id,
-            device.device_id
+            device.name, device.vendor_id, device.device_id
         );
         backend.create_offscreen_target(32, 32).unwrap();
         let untouched = [37_u8, 53, 71, 89];
@@ -911,7 +908,9 @@ mod tests {
             }
         }
         assert_eq!(changed, 1, "VS point coverage or PS output unavailable");
-        eprintln!("XSDK physical differential PASS: one center pixel rgba=00000000; background intact");
+        eprintln!(
+            "XSDK physical differential PASS: one center pixel rgba=00000000; background intact"
+        );
     }
 
     #[test]
