@@ -1554,6 +1554,37 @@ mod tests {
             backend.edram.lock().unwrap().generation(),
             before_generation + 1
         );
+        // Even after an authenticated test-only RT setup and a successful
+        // Vulkan draw, a COPY-mode clear must not be executed as another
+        // ordinary color/depth triangle. It has different side effects:
+        // resolve old EDRAM, then clear the covered samples.
+        regs[crate::pm4_color_clear::RB_MODECONTROL] =
+            crate::pm4_color_clear::EDRAM_MODE_COPY;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] =
+            crate::pm4_color_clear::COLOR_CLEAR_ENABLE;
+        regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                3,
+            ),
+            Err(GpuDrawBackendError::UnsupportedState)
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(2));
+        assert_eq!(
+            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            Ok(0xffff_ffff)
+        );
+        assert_eq!(
+            backend.edram.lock().unwrap().generation(),
+            before_generation + 1
+        );
     }
 
     #[test]

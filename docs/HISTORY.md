@@ -1,3 +1,8 @@
+### 2026-12-15 — P29/P30: COPY-mode clear não pode usar conclusão de draw comum
+- Base: e76ee6df. Ampliado teste Vulkan transacional: após um draw positivo de fixture, um segundo comando com RB_MODECONTROL=COPY e color_clear_enable falha com UnsupportedState sem alterar centro de EDRAM, geração ou RPTR.
+- Sem autenticar clears reais. Documentos GPU.md e HISTORY.md atualizados no mesmo commit.
+- Validar sete workflows do SHA final.
+
 ### 2026-12-15 — Corrigir Clippy no teste de geometria PM4
 - Base: 19193528. Removida operação identity_op da fixture de endian inválido; produção inalterada.
 - GPU.md e HISTORY.md no mesmo commit. Validar sete workflows do novo SHA.
