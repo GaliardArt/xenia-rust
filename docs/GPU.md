@@ -470,3 +470,24 @@ A evidência física XSDK `docs/HARDWARE.md` (`probe-guide-2`) afirma que `VdIni
 Uma implementação aceita exige: **(1)** rotina de boot genuína identificável por código/reversão, ou trace de hardware capturado **antes do título**; **(2)** provas da seleção do modo de vídeo e origem do framebuffer físico; **(3)** ordem de escrita e leitura de D1GRPH (`0x1844/0x1848/0x184D/0x184E`), par `0x0A10/0x0A11`, viewport `0x1961`, scaler, flip e LUT; **(4)** conclusão causal verificável sem bits ou vblank inventados; **(5)** testes positivos e negativos de variação de modo e sequência; **(6)** execução do XEX original chegando a PM4 com RT válido, seguida de prova Vulkan/EDRAM/readback/writeback **antes** de confirmar draw e liberar RPTR/fence.
 
 **Não implementar pseudo-boot no kernel em substituição ao código ausente.** Não foi adicionada telemetria. As regressões positivas/negativas atuais, CI Linux e probe de XEX permanecem o gate. M3 **BLOQUEADO** enquanto não surgir a fonte que preenche os requisitos 1 a 4.
+
+
+## M3 — original kernel symbol map: actionable analysis target, not boot implementation
+
+**BLOQUEADO.** New source: [xkrnl-decomp, pinned 21256.18_D symbols](https://github.com/AleBello7276/xkrnl-decomp/blob/cfe7a00b6f785eb212f20591070eda9e7987fb28/config/21256.18_D/symbols.txt), kernel 17489.0 development build. The repository README requires an existing kernel image; it does not distribute the executable. Its source tree at this revision has no video driver implementation. Symbol names/addresses are evidence of function identity in that build, not call order or register effects.
+
+| Symbol | Address | Size |
+|---|---|---|
+| Phase1Initialization | 0x800815C8 | 0x55C |
+| VdDriverEntry | 0x801B1D68 | 0x2A4 |
+| VdpOneTimeDeviceInitialize | 0x801B1C20 | 0x144 |
+| VdpInitialStateRegisterConfig | 0x801B1840 | 0x108 |
+| VdpGetCurrentAVPack | 0x800EF2A0 | 0x2C |
+| VdpEDIDDiscovery | 0x800F5468 | 0x2E8 |
+| VdpInitializeCRTController | 0x800F5B58 | 0x190 |
+| VdpInitializePrimarySurface | 0x800F5CE8 | 0x1C0 |
+| VdpInitializeBlankGamma | 0x800F7430 | 0x160 |
+| VdSetDisplayMode | 0x800F7630 | 0x4C4 |
+| VdInitializeScaler | 0x80101F88 | 0x344 |
+
+Next evidence required: legally obtained matching kernel image or authorized disassembly/trace of these functions; verify build identity (README SHA-1 xboxkrnld.exe a303e3404e8dd0b9e9defd38aa6c37e04eb19101), establish actual call graph from Phase1Initialization and POST 0x70, derive mode inputs, framebuffer allocation and ordered MMIO operations, then compare to retail hardware observations. Do not assume this devkit build is retail-equivalent, or that table order is execution order. No kernel binary, proprietary assembly or snapshot added to repository. No further generic triangle instrumentation or GPU state changes. Existing positive/negative regressions and authenticated XEX probe remain mandatory; no RT/pixels or completion fabricated. Previous verified baseline: run 49638802889, SHA-256 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90. Until actual function bodies or a pre-title trace are available, do not repeat the same source audit as a new implementation milestone.
