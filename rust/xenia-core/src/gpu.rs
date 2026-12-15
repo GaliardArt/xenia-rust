@@ -92,6 +92,16 @@ pub enum GpuCommandBlocker {
     },
 }
 
+/// Physical side effects acknowledged by a successful atomic guest memory
+/// transaction. This is execution evidence, not diagnostic completion.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuIndirectCommit {
+    pub base: u32,
+    pub dwords: u32,
+    pub parent_rptr: u32,
+    pub event_words: Vec<(u32, u32)>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GpuCommandProgress {
     pub read_index: u32,
@@ -104,6 +114,7 @@ pub struct GpuCommandProgress {
     pub pending_draw: Option<GpuDrawCommand>,
     pub event_writes: u64,
     pub surface_less_draws: u64,
+    pub last_indirect_commit: Option<GpuIndirectCommit>,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -1023,10 +1034,12 @@ impl GuestGpuState {
                             }
                         };
                     let mut writes = prepared.physical;
+                    let committed_events = writes.clone();
+                    let next_rptr = (index + total_packet_dwords) % total_dwords;
                     if let Some(writeback) = snapshot.writeback {
                         writes.push((
                             writeback.physical_address,
-                            (index + total_packet_dwords) % total_dwords,
+                            next_rptr,
                         ));
                     }
                     // Event writes and the parent RPTR must be one transaction.
@@ -1054,6 +1067,12 @@ impl GuestGpuState {
                             registers[register] = value;
                         }
                     }
+                    engine.progress.last_indirect_commit = Some(GpuIndirectCommit {
+                        base: arguments[0],
+                        dwords: arguments[1],
+                        parent_rptr: next_rptr,
+                        event_words: committed_events,
+                    });
                     engine.progress.packets_executed += prepared.packets;
                     engine.progress.event_writes +=
                         writes.len() as u64 - u64::from(snapshot.writeback.is_some());
@@ -1497,6 +1516,15 @@ mod tests {
         assert_eq!(progress.packets_executed, 4);
         assert_eq!(progress.event_writes, 1);
         assert_eq!(progress.last_event_initiator, Some(3));
+        assert_eq!(
+            progress.last_indirect_commit,
+            Some(GpuIndirectCommit {
+                base: 0x0044_0000,
+                dwords: 8,
+                parent_rptr: 3,
+                event_words: vec![(0x0043_0020, 2)],
+            })
+        );
         assert_eq!(memory.read_u32_be(0x100), Ok(3));
         assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
         assert_eq!(
@@ -1554,6 +1582,7 @@ mod tests {
         assert_eq!(blocked.read_index, 0);
         assert_eq!(blocked.packets_executed, 0);
         assert_eq!(blocked.event_writes, 0);
+        assert_eq!(blocked.last_indirect_commit, None);
         assert_eq!(memory.read_u32_be(0x100), Ok(0));
         assert_eq!(
             u32::from_be_bytes(
