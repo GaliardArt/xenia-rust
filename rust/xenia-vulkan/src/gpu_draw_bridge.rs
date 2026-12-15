@@ -1623,6 +1623,7 @@ mod tests {
             writeback: Some(GpuWritebackConfig {
                 physical_address: 0x20000,
                 block_size_log2: 6,
+                update_frequency_dwords: 16,
             }),
             interrupt: None,
             command_processor_owner: Default::default(),
@@ -2157,6 +2158,7 @@ mod tests {
             writeback: Some(GpuWritebackConfig {
                 physical_address: 0x20000,
                 block_size_log2: 6,
+                update_frequency_dwords: 16,
             }),
             interrupt: None,
             command_processor_owner: Default::default(),
@@ -2248,6 +2250,7 @@ mod tests {
             writeback: Some(GpuWritebackConfig {
                 physical_address: 0x20000,
                 block_size_log2: 6,
+                update_frequency_dwords: 16,
             }),
             interrupt: None,
             command_processor_owner: Default::default(),
