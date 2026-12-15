@@ -2922,7 +2922,12 @@ mod tests {
         assert_eq!(samples[1].surface_pitch, 640);
         assert_eq!(samples[1].lut_autofill, 0);
         assert_eq!(samples[1].flip_control, 0);
-        assert_eq!(gpu.display_mmio_observations().len(), 1);
+        // Both explicitly written viewport and pitch are now tracked.
+        assert_eq!(gpu.display_mmio_observations().len(), 2);
+        assert!(gpu
+            .display_mmio_observations()
+            .iter()
+            .all(|entry| entry.writes == 1));
         assert_eq!(gpu.snapshot().ring, None);
         assert_eq!(gpu.snapshot().writeback, None);
     }
