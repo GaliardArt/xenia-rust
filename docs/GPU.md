@@ -199,3 +199,5 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 - P17/P27/P28/P29/P30 partial; formal total remains P01/P25 only (2/36). The next implementation must provide authentic point raster/RT behavior and guest shader evidence, not turn diagnostic pixels into completion.
 
 - O CI exigiu somente rustfmt no teste de MMIO fisico; nenhuma condicao de render, RPTR ou fence foi alterada.
+
+- Corrigida importacao do backend na CLI: a struct e exposta pelo modulo publico gpu_draw_bridge, nao pelo root do crate xenia-vulkan.

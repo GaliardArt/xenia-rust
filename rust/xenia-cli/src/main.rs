@@ -251,7 +251,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     device.name, device.vendor_id, device.device_id,
                 );
                 runtime.guest_gpu_state().set_draw_backend(Some(Arc::new(
-                    xenia_vulkan::SynchronizedVulkanDrawBackend::new(backend),
+                    xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new(backend),
                 )));
             }
             // Populate the backed xboxkrnl title globals before import patching.

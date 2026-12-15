@@ -1,3 +1,6 @@
+### 2026-12-15 — Corrigir caminho publico do backend Vulkan na CLI
+- Base 7122e45. Rust rewrite checks encontrou E0433: o tipo SynchronizedVulkanDrawBackend pertence a xenia_vulkan::gpu_draw_bridge. Corrigido import sem alterar criterios de draw. GPU.md/HISTORY.md atualizados no commit. Validar sete workflows novamente.
+
 ### 2026-12-15 — Formatar regressao de MMIO GPU fisico
 - Base ba04ac1. Aplicadas as quebras de rustfmt observadas no teste do ponto real rejeitado. Sem mudanca de semantica. GPU.md e HISTORY.md no mesmo commit; sete workflows no novo SHA.
 
