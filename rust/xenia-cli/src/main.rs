@@ -23,6 +23,18 @@ fn ash_api_patch(version: u32) -> u32 {
     version & 0xFFF
 }
 
+/// This shape check is independent of backend availability. It does not
+/// certify shader translation, RT residency, coverage or Vulkan readback.
+fn guest_triangle_shape_gate(draw: &xenia_core::GpuDrawCommand) -> &'static str {
+    if draw.primitive_type != 4 {
+        "unsupported-primitive"
+    } else if draw.index_count != 3 {
+        "unsupported-index-count"
+    } else {
+        "shape-eligible-only"
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("xenia-rust: {error}");
@@ -791,6 +803,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         draw.major_mode_explicit,
                         draw.viz_query_condition,
                     );
+                    println!(
+                        "probe-title: gpu first draw triangle_shape_gate={} (RT/VS/PS/coverage/readback not proven)",
+                        guest_triangle_shape_gate(&draw),
+                    );
                 }
                 if let Some(write_index) = write_pointer {
                     let dwords = ring.size_bytes / 4;
@@ -967,5 +983,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             format!("unknown command '{command}'; use --help"),
         )
         .into()),
+    }
+}
+
+#[cfg(test)]
+mod guest_draw_probe_tests {
+    use super::*;
+    use xenia_core::gpu::decode_gpu_draw_packet;
+
+    #[test]
+    fn authentic_one_point_autoindex_does_not_pass_triangle_gate() {
+        // Public XSDK homebrew first DRAW_INDX_2 initiator (PM4 offset 769).
+        let point = decode_gpu_draw_packet(0x36, &[0x0001_0081]).unwrap();
+        assert_eq!(point.primitive_type, 1);
+        assert_eq!(point.index_count, 1);
+        assert_eq!(guest_triangle_shape_gate(&point), "unsupported-primitive");
+        let triangle = decode_gpu_draw_packet(0x36, &[0x0003_0084]).unwrap();
+        assert_eq!(guest_triangle_shape_gate(&triangle), "shape-eligible-only");
+        let short_triangle = decode_gpu_draw_packet(0x36, &[0x0002_0084]).unwrap();
+        assert_eq!(guest_triangle_shape_gate(&short_triangle), "unsupported-index-count");
     }
 }

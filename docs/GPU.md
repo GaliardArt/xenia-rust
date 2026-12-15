@@ -182,3 +182,9 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 - [Critérios completos da Etapa 5](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/ETAPA_5_EXIT_CRITERIA.md).
 - [Diferencial Canary](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CANARY_DIFFERENTIAL.md).
 - [Auditoria técnica inicial](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/TECHNICAL_AUDIT_PHASE_1.md).
+
+## 2026-12-15 — Prova do primeiro DRAW do homebrew em 0189ca5a
+
+- Logs dos jobs Linux e Windows do workflow de homebrew no SHA 0189ca5a: ring 32 KiB, 179 pacotes, RPTR=769, WPTR=876 (probe normal), fence=0, VS=24 DWORDs, PS=9 DWORDs. Primeiro DRAW_INDX_2: primitiva 1, count 1, AutoIndex; bloqueio imediato DrawBackendUnavailable. A fixture Vulkan de primeiro overwrite aceita somente triangle-list (primitiva 4) com tres indices. Portanto o primeiro draw real nao chega aos gates de RT, VS/PS, cobertura ou readback; o probe atual nao possui backend para essa execucao.
+- O probe agora relata o gate geometrico de forma separada, com regressao positiva/negativa. O workflow autentico exige o resultado observado em ambos os SOs. Nao se deve contornar o pacote de ponto como triangle-list, clear, draw completado ou RPTR/fence artificial.
+- Proximo bloqueio: conectar o executor PM4 de producao a GuestPhysicalMemory e a um backend Vulkan real, implementar semantica de ponto com RT/estado Xenos comprovados; autenticar bootstrap de EDRAM apenas quando houver overwrite completo ou origem guest valida. Sem frame/boot comprovado; P29/P30 continuam abertos.

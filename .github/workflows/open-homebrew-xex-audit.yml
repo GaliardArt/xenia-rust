@@ -69,6 +69,8 @@ jobs:
           grep -E '^probe-title: gpu (ring physical|command read_index|pending draw|pm4 decoded_packets|pm4 decode blocked)' homebrew-guest-probe.log || true
           grep -E 'probe-title: (guest log path|guest log line|gpu ring|gpu pm4|gpu command|gpu pending draw|guest requested title termination|termination lead-in)' homebrew-guest-probe.log | tail -100 || true
           grep -q 'probe-title: bounded continuation;' homebrew-guest-probe.log
+          # This is the genuine first guest draw, not the 3-vertex synthetic fixture.
+          grep -q 'probe-title: gpu first draw triangle_shape_gate=unsupported-primitive' homebrew-guest-probe.log
       - name: Diagnose XSDK sbrk bootstrap reentry (guest-only experimental bypass)
         shell: bash
         run: |
