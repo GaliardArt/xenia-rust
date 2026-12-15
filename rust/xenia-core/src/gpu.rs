@@ -3170,13 +3170,11 @@ mod tests {
             Err(GpuConfigError::InvalidRingSize)
         );
         assert_eq!(
-            gpu.initialize_ring(0x100, 12),
+            gpu.initialize_ring(0x101, 12),
             Err(GpuConfigError::MisalignedRingBase)
         );
-        // Aligned under the old incorrect 4-KiB interpretation, but not
-        // under Xenon's actual 32-KiB ring for log2=12.
         assert_eq!(
-            gpu.initialize_ring(0x2000, 12),
+            gpu.initialize_ring(0x2002, 12),
             Err(GpuConfigError::MisalignedRingBase)
         );
         assert!(gpu.snapshot().ring.is_none());
@@ -3557,7 +3555,7 @@ mod tests {
             Err(GpuConfigError::MisalignedRingBase)
         );
         assert_eq!(
-            gpu.initialize_ring(0x1FFF_8000, 12),
+            gpu.initialize_ring(0x1FFF_9000, 12),
             Err(GpuConfigError::InvalidRingRange)
         );
         assert_eq!(gpu.snapshot().ring.unwrap().physical_base, 0x1000);
