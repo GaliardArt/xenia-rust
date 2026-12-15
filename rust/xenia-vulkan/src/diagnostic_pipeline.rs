@@ -224,7 +224,7 @@ impl VulkanBackend {
         let vs_words = vertex_spirv();
         let fs_words = pixel_words;
         debug_assert!(valid_spirv_structure(&vs_words));
-        debug_assert!(valid_spirv_structure(&fs_words));
+        debug_assert!(valid_spirv_structure(fs_words));
         let vs_info = vk::ShaderModuleCreateInfo::default().code(&vs_words);
         let fs_info = vk::ShaderModuleCreateInfo::default().code(fs_words);
         // SAFETY: owned words remain alive for creation.

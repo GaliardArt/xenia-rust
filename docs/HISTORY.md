@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Clippy: remover borrow redundante na integração P24
+- **Commit:** parent `99c5849b`; correção e histórico no mesmo commit.
+- **Pacotes/frentes:** P24/P28 / B10, sem novo aceite.
+- **Alterações:** passar fatia de SPIR-V sem empréstimo redundante a `valid_spirv_structure`, conforme lint `needless_borrow`.
+- **Validação:** testes passaram no run 49429381290; Clippy falhou no diagnóstico da linha 227. Revalidar workflows no SHA corrigido.
+- **Bloqueios:** SPIR-V sem prova `spirv-val` ou GPU física; PM4 e primeiro frame pendentes.
+
+
 ### 2026-12-14 — Correção rustfmt e fixture CF do tradutor P24
 - **Commit:** parent `1b38ede6`, mesmo commit da alteração e HISTORY.md.
 - **Pacotes/frentes:** P24 / B10, sem novo aceite.
