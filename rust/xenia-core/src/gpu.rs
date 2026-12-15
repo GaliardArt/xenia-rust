@@ -1821,7 +1821,7 @@ mod tests {
             }
 
             #[allow(clippy::too_many_arguments)]
-    fn execute_draw_with_physical_memory(
+            fn execute_draw_with_physical_memory(
                 &self,
                 draw: &GpuDrawCommand,
                 _vertex_microcode: &[u32],
@@ -1917,7 +1917,7 @@ mod tests {
             }
 
             #[allow(clippy::too_many_arguments)]
-    fn execute_draw_with_physical_memory(
+            fn execute_draw_with_physical_memory(
                 &self,
                 draw: &GpuDrawCommand,
                 vertex_microcode: &[u32],

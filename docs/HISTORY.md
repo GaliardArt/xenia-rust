@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt das duas fixtures de backend fisico
+- **Commit:** parent `c3087af1`; correcoes Rust e HISTORY.md no mesmo commit.
+- **Alteracoes:** restaurar indentacao rustfmt de dois metodos de teste com clippy::too_many_arguments, sem modificar semantica.
+- **Validacao:** run 49459131664 falhou em formatacao, revalidar sete workflows no novo SHA.
+- **Pacotes:** P27/P29/P30 parciais.
+
+
 ### 2026-12-15 — Clippy do contrato exclusivo GuestPhysicalMemory
 - **Commit:** parent `a5c0dc00`; codigo e HISTORY.md no mesmo commit.
 - **Alteracoes:** explicitar excecao localizada de Clippy para o contrato PM4 que transporta contexto completo de draw e remover deref redundante; nenhuma liberacao de RPTR/fence.
