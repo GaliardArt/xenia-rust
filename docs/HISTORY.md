@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27/P29/P30: atomicidade real no GuestAddressSpace e ponte Vulkan
+- **Commit:** parent `5567a079`; codigo, testes, GPU.md e HISTORY.md neste commit.
+- **Pacotes/frentes:** P27/P29/P30 em B10 parciais; criterios formais 2/36, 1/12, 0/8.
+- **Alteracoes:** inserir escrita batch transacional no GuestAddressSpace, prevalidar todas regioes/backing, enderecos, permissao e duplicatas; adaptador AtomicGuestColorMemory de memoria mapeada real; caminho diagnostico integrado Vulkan -> readback -> EDRAM persistente -> commit atomico, sem PM4 Ok.
+- **Testes positivos/negativos:** cross-region big-endian, unmapped, readonly, decommitted, limite parcial, duplicata, rollback sem escrita, shader/EDRAM anteriores.
+- **Pendencias:** validacao GitHub Actions nos sete workflows Windows/Linux; alias fisico real e porta de writeback PM4 nao conectados, dispositivo Vulkan ausente nos runners anteriores, nenhum frame guest.
+
+
 ### 2026-12-14 — P29: blindar plano de writeback contra prova forjada
 - **Commit:** parent `c22a4493`; código/testes/HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.

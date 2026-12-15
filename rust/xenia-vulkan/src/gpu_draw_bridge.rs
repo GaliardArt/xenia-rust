@@ -3,6 +3,8 @@
 //! until guest EDRAM target mappings and completion semantics are implemented.
 
 use crate::VulkanBackend;
+use xenia_core::{GuestAddress, GuestAddressSpace};
+use crate::edram_persistence::{AtomicGuestColorMemory, AtomicGuestWriteError, GuestColorCommitRequest};
 use crate::diagnostic_pipeline::DiagnosticDrawError;
 use crate::edram_persistence::{
     PersistentEdramError, PersistentEdramRgba8, decode_copy_destination,
@@ -126,6 +128,61 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(GuestDiagnosticError::Readback)?;
         stage_guest_color_resolve(surface, &pixels, samples).map_err(GuestDiagnosticError::Surface)
     }
+
+    /// Diagnostic-only GPU submission, verified readback, EDRAM persistence
+    /// and atomic writeback to explicitly mapped core GuestAddressSpace.
+    /// Does not imply physical guest aliasing and never retires PM4/RPTR/fence.
+    /// The renderer and EDRAM locks cover the full transaction, preventing
+    /// another diagnostic draw from racing the readback and commit.
+    pub fn draw_guest_edram_to_mapped_memory_diagnostic(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut GuestAddressSpace,
+    ) -> Result<u64, GuestDiagnosticError> {
+        let GuestDrawReadbackRequest {
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
+            surface,
+            samples,
+        } = request;
+        let target = crate::edram_tiled::decode_edram_color_target(registers)
+            .map_err(GuestDiagnosticError::Edram)?;
+        let destination = decode_copy_destination(registers, surface.width, surface.height)
+            .map_err(GuestDiagnosticError::PersistentEdram)?;
+        if destination != surface {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+        ).map_err(GuestDiagnosticError::Preflight)?;
+        let mut renderer = self.renderer.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
+        if renderer.offscreen_target_extent() != Some((surface.width, surface.height)) {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        renderer.draw_guest_fetch_triangle_diagnostic(&prepared)
+            .map_err(GuestDiagnosticError::Vulkan)?;
+        let pixels = renderer.read_offscreen_rgba8()
+            .map_err(GuestDiagnosticError::Readback)?;
+        // Complete the atomic memory transaction under the persistent state
+        // lock; commit failure leaves the previous EDRAM generation intact.
+        let mut edram = self.edram.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
+        edram.persist_resolve_and_commit(
+            GuestColorCommitRequest {
+                target,
+                registers,
+                width: surface.width,
+                height: surface.height,
+                readback: &pixels,
+                proof: samples,
+            },
+            memory,
+        ).map_err(GuestDiagnosticError::PersistentEdram)
+    }
+
     /// Same locked diagnostic submission as the linear proof path, followed by
     /// an independent 80x16 EDRAM tile roundtrip using actual RB_* registers.
     /// The resulting writes are a plan only. No write_physical, PM4 progress
@@ -177,6 +234,21 @@ impl SynchronizedVulkanDrawBackend {
         edram
             .resolve_persistent(decoded, destination, linear.verified_samples)
             .map_err(GuestDiagnosticError::PersistentEdram)
+    }
+}
+
+
+impl AtomicGuestColorMemory for GuestAddressSpace {
+    fn commit_words_atomically(
+        &mut self,
+        writes: &[crate::guest_color_target::GuestColorWrite],
+    ) -> Result<(), AtomicGuestWriteError> {
+        let batch: Vec<_> = writes
+            .iter()
+            .map(|word| (GuestAddress(word.physical_address), word.value))
+            .collect();
+        self.write_u32_be_batch_atomic(&batch)
+            .map_err(|_| AtomicGuestWriteError::Rejected)
     }
 }
 
