@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Prova integrada de duas rasterizacoes com EDRAM e writeback fisico
+- **Commit:** parent `bd1f65ed`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28 parciais; P29/P30 bloqueados; 2/36 aceitos.
+- **Alteracoes:** teste Vulkan opcional com shader fetch real em memoria fisica mapeada, writeback batch atomico em superficie guest 32x32, persistencia EDRAM e segundo draw clipped com attachment LOAD. Prova centro e background restaurados; caso negativo sem samples existentes nao modifica guest.
+- **Validacao:** sete workflows do SHA a monitorar, sem generalizacao para boot em hardware Xenos.
+- **Proibicao:** diagnostico nao retorna `Ok` de `GpuDrawBackend::execute_draw_with_physical_memory`; RPTR/fence continuam bloqueados.
+
+
 ### 2026-12-15 — Correção final rustfmt do teste EDRAM/Vulkan
 - **Commit:** parent `08e8704e`; gpu_draw_bridge.rs e HISTORY.md.
 - **Alteracoes:** aplicar formatacao exigida pelo workflow 49462374691, sem alterar semantica da restauracao de pixels.

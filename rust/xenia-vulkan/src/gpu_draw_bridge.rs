@@ -796,6 +796,201 @@ mod tests {
         assert_eq!(memory.read_u32_be(GuestAddress(0x1010)), Ok(0x0a14_1eff));
     }
     #[test]
+    fn two_physical_guest_draws_preserve_edram_and_commit_real_pixels() {
+        use crate::edram_persistence::{RB_COPY_DEST_BASE, RB_COPY_DEST_INFO, RB_COPY_DEST_PITCH};
+        use crate::edram_tiled::{RB_COLOR_INFO, RB_SURFACE_INFO};
+        use crate::guest_color_target::GuestColorLayout;
+        use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::{GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT};
+
+        let Ok(mut vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        vulkan.create_offscreen_target(32, 32).unwrap();
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: GpuDrawIndexSource::AutoIndex,
+        };
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
+        let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
+        vs.extend_from_slice(&[
+            (2 << 12) | (1 << 20) | (1 << 25),
+            (38 << 16) | 0b011_010_001_000,
+            4,
+        ]);
+        vs.extend_from_slice(&[
+            3 | (15 << 16),
+            0,
+            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        vs.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        let pixel_cf = (2_u64 << 44) | 1 | (1 << 12);
+        let ps = vec![
+            pixel_cf as u32,
+            (pixel_cf >> 32) as u32,
+            0,
+            (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (7 << 8),
+        ];
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let f = 0x4800 + 4 * 2;
+        regs[f] = 0x1003;
+        regs[f + 1] = (16 << 2) | 2;
+        for c in 0..4 {
+            regs[0x4000 + 3 * 4 + c] = 0.25_f32.to_bits();
+            regs[0x4000 + 7 * 4 + c] = 0.75_f32.to_bits();
+        }
+        regs[RB_SURFACE_INFO] = 80;
+        regs[RB_COLOR_INFO] = 17;
+        regs[RB_COPY_DEST_BASE] = 0x30;
+        regs[RB_COPY_DEST_PITCH] = 32 | (32 << 16);
+        regs[RB_COPY_DEST_INFO] = 6 << 7;
+        let surface = GuestColorSurface {
+            physical_base: 0x30000,
+            width: 32,
+            height: 32,
+            pitch_bytes: 128,
+            layout: GuestColorLayout::LinearRgba8,
+        };
+        let snapshot = GuestGpuSnapshot {
+            ring: Some(GpuRingConfig {
+                physical_base: 0x10000,
+                size_bytes: 0x8000,
+                size_log2: 12,
+            }),
+            writeback: Some(GpuWritebackConfig {
+                physical_address: 0x20000,
+                block_size_log2: 6,
+            }),
+            interrupt: None,
+        };
+        let proof = [
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 16,
+                y: 16,
+                rgba: [255, 255, 255, 255],
+            },
+        ];
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(GuestAddress(0xA000_1000), 48, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        space
+            .map(GuestAddress(0xA003_0000), 4096, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let vertices = [
+            [-0.20_f32, -0.20, 0.0, 0.25],
+            [0.20, -0.20, 0.0, 0.25],
+            [0.0, 0.20, 0.0, 0.25],
+        ];
+        for (vertex, words) in vertices.iter().enumerate() {
+            for (component, value) in words.iter().enumerate() {
+                space
+                    .write_u32_be(
+                        GuestAddress(0xA000_1000 + (vertex * 16 + component * 4) as u32),
+                        value.to_bits(),
+                    )
+                    .unwrap();
+            }
+        }
+        // A separate immutable snapshot supplies physical fetch callbacks;
+        // the actual writable GPU physical alias is owned exclusively for
+        // atomic resolves by the diagnostic transaction.
+        let mut source = space.clone();
+        let mut reader = |address| GuestPhysicalMemory::new(&mut source).read_u32_be(address).ok();
+        let mut physical = GuestPhysicalMemory::new(&mut space);
+        let request = GuestDrawReadbackRequest {
+            draw: &draw,
+            vertex_microcode: &vs,
+            pixel_microcode: &ps,
+            indices: &[0, 1, 2],
+            registers: &regs,
+            read_physical: &mut reader,
+            surface,
+            samples: proof,
+        };
+        assert_eq!(
+            backend.draw_guest_edram_continuation_to_physical_memory_diagnostic(
+                request,
+                &mut physical,
+                &snapshot
+            ),
+            Err(GuestDiagnosticError::PersistentEdram(
+                PersistentEdramError::Edram(EdramColorError::MissingSample)
+            ))
+        );
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+
+        let first = backend.draw_guest_edram_to_physical_memory_diagnostic(
+            GuestDrawReadbackRequest {
+                draw: &draw,
+                vertex_microcode: &vs,
+                pixel_microcode: &ps,
+                indices: &[0, 1, 2],
+                registers: &regs,
+                read_physical: &mut reader,
+                surface,
+                samples: proof,
+            },
+            &mut physical,
+            &snapshot,
+        );
+        assert_eq!(first, Ok(1));
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
+        assert_eq!(physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4), Ok(0xffff_ffff));
+
+        let offscreen = [[0.75_f32, 0.75, 0.0, 0.25]; 3];
+        for (vertex, words) in offscreen.iter().enumerate() {
+            for (component, value) in words.iter().enumerate() {
+                source
+                    .write_u32_be(
+                        GuestAddress(0xA000_1000 + (vertex * 16 + component * 4) as u32),
+                        value.to_bits(),
+                    )
+                    .unwrap();
+            }
+        }
+        let continuation = backend.draw_guest_edram_continuation_to_physical_memory_diagnostic(
+            GuestDrawReadbackRequest {
+                draw: &draw,
+                vertex_microcode: &vs,
+                pixel_microcode: &ps,
+                indices: &[0, 1, 2],
+                registers: &regs,
+                read_physical: &mut reader,
+                surface,
+                samples: proof,
+            },
+            &mut physical,
+            &snapshot,
+        );
+        assert_eq!(continuation, Ok(2));
+        // The second triangle is completely clipped. A CLEAR render pass
+        // would discard the white first-frame center; LOAD preserves it.
+        assert_eq!(physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4), Ok(0xffff_ffff));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 2);
+    }
+
+    #[test]
     fn physical_pm4_target_guard_rejects_rptr_alias_before_shader_or_read() {
         use xenia_core::gpu::{GpuRingConfig, GpuWritebackConfig};
         let Ok(vulkan) = VulkanBackend::new() else {
