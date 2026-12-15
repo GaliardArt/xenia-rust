@@ -1,4 +1,4 @@
-name: Indirect XEX contents (one-shot)
+name: Real indirect PM4 commit (one-shot)
 on:
   push:
     branches: [rust-rewrite]
@@ -38,13 +38,16 @@ jobs:
           noop = re.search(r'gpu surface-less completed_draws=(\d+)', log)
           ring = re.search(r'gpu ring physical=.*read_index=Some\((\d+)\) fence=Some\((\d+)\)', log)
           assert match and noop and ring, "missing guest completion proof"
-          assert int(match.group(1)) == 873, "unexpected indirect entry RPTR"
+          assert int(match.group(1)) == 876, "parent indirect packet not completed"
           assert int(noop.group(1)) > 0, "no surface-less draw completed"
-          assert int(ring.group(1)) == 873, "guest writeback not at indirect"
+          assert int(ring.group(1)) == 876, "guest RPTR did not commit"
           # Subsequent real guest packets may write a fence. This test only
           # proves wait retirement; the unit regression proves the wait
           # itself writes RPTR only, not an invented fence.
-          print(f"WAIT_REG_MEM passed: engine RPTR={match.group(1)} guest RPTR={ring.group(1)} surface-less={noop.group(1)} final_fence={ring.group(2)}")
+          assert "gpu command read_index=876" in log
+          event = re.search(r'indirect event physical=0x00430020 value=Some\((\d+)\)', log)
+          assert event and int(event.group(1)) == 2, "guest EVENT_WRITE_SHD not committed"
+          print(f"INDIRECT_BUFFER passed: engine RPTR={match.group(1)} guest RPTR={ring.group(1)} event={event.group(1)} fence={ring.group(2)}")
           assert int(match.group(1)) == int(ring.group(1)), "inconsistent RPTR"
           PY
           grep '^probe-title: indirect ' m1-draw.log

@@ -804,6 +804,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
                 let progress = gpu.command_progress();
                 println!(
+                    "probe-title: indirect event physical=0x00430020 value={:?}",
+                    read_phys_word(0x0043_0020)
+                );
+                println!(
                     "probe-title: gpu command read_index={} executed_packets={} me_init_words={} vertex_shader_dwords={} pixel_shader_dwords={} stalled={:?}",
                     progress.read_index,
                     progress.packets_executed,
@@ -839,7 +843,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     for i in 0..112_u32 {
                         let at = 0x0044_0000_u32 + i * 4;
                         let value = read_phys_word(at);
-                        println!("probe-title: indirect word={i:03} addr=0x{at:08X} value={value:08X?}");
+                        println!(
+                            "probe-title: indirect word={i:03} addr=0x{at:08X} value={value:08X?}"
+                        );
                         if let Some(value) = value {
                             words.push(value);
                         }
@@ -848,7 +854,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                         match decode_pm4_packets(&words) {
                             Ok(packets) => {
                                 for packet in packets {
-                                    println!("probe-title: indirect pm4 offset={} payload={} kind={:?} header=0x{:08X}", packet.offset_dwords, packet.payload_dwords, packet.kind, packet.header);
+                                    println!(
+                                        "probe-title: indirect pm4 offset={} payload={} kind={:?} header=0x{:08X}",
+                                        packet.offset_dwords,
+                                        packet.payload_dwords,
+                                        packet.kind,
+                                        packet.header
+                                    );
                                 }
                             }
                             Err(error) => println!("probe-title: indirect decode={error:?}"),
