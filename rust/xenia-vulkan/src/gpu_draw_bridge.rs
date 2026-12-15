@@ -211,12 +211,8 @@ impl SynchronizedVulkanDrawBackend {
             surface,
             samples,
         } = request;
-        let target = validate_edram_target_extent(
-            registers,
-            surface.width,
-            surface.height,
-        )
-        .map_err(GuestDiagnosticError::Edram)?;
+        let target = validate_edram_target_extent(registers, surface.width, surface.height)
+            .map_err(GuestDiagnosticError::Edram)?;
         let destination = decode_copy_destination(registers, surface.width, surface.height)
             .map_err(GuestDiagnosticError::PersistentEdram)?;
         if destination != surface {

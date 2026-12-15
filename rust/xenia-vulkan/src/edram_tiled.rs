@@ -205,11 +205,7 @@ pub fn stage_verified_edram_color_resolve(
 ) -> Result<StagedGuestColorResolve, EdramColorError> {
     let reference = stage_guest_color_resolve(destination, source_rgba, proof)
         .map_err(EdramColorError::Readback)?;
-    let target = validate_edram_target_extent(
-        registers,
-        destination.width,
-        destination.height,
-    )?;
+    let target = validate_edram_target_extent(registers, destination.width, destination.height)?;
     let tile_image =
         stage_edram_tile_image(target, destination.width, destination.height, source_rgba)?;
     let resolved = resolve_edram_tiles_to_guest(&tile_image, destination, proof)?;

@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do preflight tiled EDRAM P27
+- **Commit:** parent `d7d8af6e`; codigo e HISTORY.md neste mesmo commit.
+- **Alteracoes:** corrigir dois pontos de formatação no preflight do resolve EDRAM, conforme run 49461098495.
+- **Validacao:** sete workflows do SHA final a revalidar; sem prova de GPU fisica.
+- **Pacotes:** P27/P28/P29 ainda parciais; 2/36 pacotes.
+
+
 ### 2026-12-15 — P27/P28/P29: verificar colisao de tiles EDRAM antes do Vulkan
 - **Commit:** parent `7b4c6749`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28/P29 parciais, P30 bloqueado; 2/36 pacotes, 1/12 frentes, 0/8 objetivos formalmente aceitos.
