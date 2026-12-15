@@ -254,10 +254,18 @@ impl SynchronizedVulkanDrawBackend {
                 }
             }
         }
-        // The destination was checked against the live PM4 ring, RPTR and
-        // fence addresses before touching Vulkan or guest memory. This is
-        // still a diagnostic, not a successful draw returned to PM4.
-        self.draw_guest_edram_to_memory_with_load(request, memory, preserve)
+        // All physical draws (including the first one) must honor the guest
+        // RT0 write mask. Previously the first draw silently wrote RGBA even
+        // for a masked-out target, allowing a false pixel proof.
+        validate_no_unhandled_raster_state(request.registers).map_err(|_| {
+            GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
+        })?;
+        let write_mask = decode_rt0_color_write_mask(request.registers).map_err(|_| {
+            GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
+        })?;
+        // A verified physical address is only a precondition, not proof of
+        // PM4 completion. Readback/commit remain inside the diagnostic API.
+        self.draw_guest_edram_to_memory_with_load(request, memory, preserve, Some(write_mask))
     }
 
     fn draw_guest_edram_to_memory_diagnostic<M: AtomicGuestColorMemory>(
@@ -265,7 +273,7 @@ impl SynchronizedVulkanDrawBackend {
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut M,
     ) -> Result<u64, GuestDiagnosticError> {
-        self.draw_guest_edram_to_memory_with_load(request, memory, false)
+        self.draw_guest_edram_to_memory_with_load(request, memory, false, None)
     }
 
     fn draw_guest_edram_to_memory_with_load<M: AtomicGuestColorMemory>(
@@ -273,6 +281,7 @@ impl SynchronizedVulkanDrawBackend {
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut M,
         preserve: bool,
+        physical_write_mask: Option<u8>,
     ) -> Result<u64, GuestDiagnosticError> {
         let GuestDrawReadbackRequest {
             draw,
@@ -311,12 +320,9 @@ impl SynchronizedVulkanDrawBackend {
             // A continuation must interpret the same RT0 channel mask that
             // was programmed by the guest, rather than overwriting RGBA.
             // Unknown raster state fails before upload or guest writeback.
-            validate_no_unhandled_raster_state(registers).map_err(|_| {
-                GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
-            })?;
-            let write_mask = decode_rt0_color_write_mask(registers).map_err(|_| {
-                GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
-            })?;
+            let write_mask = physical_write_mask.ok_or(
+                GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation),
+            )?;
             // The same locks serialize persistent samples, GPU submission,
             // readback and writeback. Missing previous samples fail before
             // mutating the Vulkan image or the guest physical destination.
@@ -330,9 +336,15 @@ impl SynchronizedVulkanDrawBackend {
                 .draw_guest_fetch_triangle_preserving_color_mask_diagnostic(&prepared, write_mask)
                 .map_err(GuestDiagnosticError::Vulkan)?;
         } else {
-            renderer
-                .draw_guest_fetch_triangle_diagnostic(&prepared)
-                .map_err(GuestDiagnosticError::Vulkan)?;
+            if let Some(write_mask) = physical_write_mask {
+                renderer
+                    .draw_guest_fetch_triangle_color_mask_diagnostic(&prepared, write_mask)
+                    .map_err(GuestDiagnosticError::Vulkan)?;
+            } else {
+                renderer
+                    .draw_guest_fetch_triangle_diagnostic(&prepared)
+                    .map_err(GuestDiagnosticError::Vulkan)?;
+            }
         }
         let pixels = renderer
             .read_offscreen_rgba8()
@@ -922,6 +934,8 @@ mod tests {
         regs[RB_COPY_DEST_BASE] = 0x30;
         regs[RB_COPY_DEST_PITCH] = 32 | (32 << 16);
         regs[RB_COPY_DEST_INFO] = 6 << 7;
+        // First guest draw must explicitly allow all four RT0 channels.
+        regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0xf;
         let surface = GuestColorSurface {
             physical_base: 0x30000,
             width: 32,
@@ -1012,6 +1026,28 @@ mod tests {
         assert_eq!(physical.read_u32_be(0x30000), Ok(0));
         assert_eq!(backend.edram.lock().unwrap().generation(), 0);
 
+        // A zero guest mask cannot satisfy a proof expecting a white pixel.
+        // No physical writeback or EDRAM generation is permitted on failure.
+        regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0;
+        let masked = backend.draw_guest_edram_to_physical_memory_diagnostic(
+            GuestDrawReadbackRequest {
+                draw: &draw,
+                vertex_microcode: &vs,
+                pixel_microcode: &ps,
+                indices: &[0, 1, 2],
+                registers: &regs,
+                read_physical: &mut reader,
+                surface,
+                samples: proof,
+            },
+            &mut physical,
+            &snapshot,
+        );
+        assert!(masked.is_err());
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+        regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0xf;
+
         let first = backend.draw_guest_edram_to_physical_memory_diagnostic(
             GuestDrawReadbackRequest {
                 draw: &draw,
@@ -1075,6 +1111,8 @@ mod tests {
                     .unwrap();
             }
         }
+        // Disable all channels for the second draw: no color may be lost.
+        regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0;
         let continuation = backend.draw_guest_edram_continuation_to_physical_memory_diagnostic(
             GuestDrawReadbackRequest {
                 draw: &draw,

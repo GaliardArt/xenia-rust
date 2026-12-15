@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P28/P29: impedir primeiro draw fisico ignorar RB_COLOR_MASK
+- **Commit:** parent `4b173b6c`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28/P29/P30 parciais; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** aplicar write mask RT0 Vulkan tanto no primeiro draw fisico CLEAR quanto na continuacao LOAD. Validar estado raster antes de qualquer submissao. Teste negativo mostra mascara zero rejeitada pela prova de pixels sem alterar EDRAM ou memoria; positivo habilita RGBA e efetua primeiro resolve fisico.
+- **Validacao:** sete workflows SHA atual a conferir. Nao equivale a primeira rasterizacao de titulo real nem libera RPTR/fence.
+- **Bloqueio:** viewport, scissor, depth, blend e cull Xenos nao traduzidos completamente; PM4 continua fail-closed.
+
+
 ### 2026-12-15 — Rustfmt do path RB_COLOR_MASK guest EDRAM
 - **Commit:** parent `d16dabac`; codigo e HISTORY.md juntos.
 - **Alteracoes:** aplicar os dois diffs de formato exigidos por Rust rewrite checks 49466683624, sem mudar comportamento.

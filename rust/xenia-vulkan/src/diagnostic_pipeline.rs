@@ -263,6 +263,20 @@ impl VulkanBackend {
         self.draw_guest_fetch_triangle_with_load(prepared, false, None)
     }
 
+    /// Clear the attachment and apply the RT0 channel mask to the first
+    /// guest-fetched draw. Disabled components retain clear color values.
+    /// This is a diagnostic rendering path and cannot retire a PM4 packet.
+    pub fn draw_guest_fetch_triangle_color_mask_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+        rgba_mask: u8,
+    ) -> Result<(), DiagnosticDrawError> {
+        if rgba_mask & !0xf != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        self.draw_guest_fetch_triangle_with_load(prepared, false, Some(rgba_mask))
+    }
+
     /// Draw into the already uploaded EDRAM color attachment without
     /// clearing untouched pixels. Requires upload_offscreen_rgba8 to have
     /// initialized the image and synchronized it with COLOR_ATTACHMENT usage.
