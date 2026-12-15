@@ -1,0 +1,41 @@
+name: M2 authentic first vertex shader (one-shot)
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - ".github/workflows/m2-first-vertex-evidence.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  authentic-vertex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Download public homebrew XEX
+        run: python -c 'import urllib.request; urllib.request.urlretrieve("https://github.com/xenosworks/homebrew-app-store/releases/download/v0.1.0.0/Homebrew-App-Store-Xbox360-0.1.0.0.zip", "upstream-homebrew.zip")'
+      - name: Build and reproduce original XEX
+        run: |
+          cargo build --locked --release -p xenia-rust
+          python tools/probe_open_homebrew_xex.py --archive upstream-homebrew.zip --executable target/release/xenia-rust --xex-out upstream-homebrew.xex --report homebrew-xex-compatibility.json
+          target/release/xenia-rust probe-title upstream-homebrew.xex --diagnostic-instruction-limit 5000000 > m2-xex.log 2>&1
+          grep '^probe-title: M2 first-vertex' m2-xex.log
+          grep -q 'M2 first-vertex translated guest_dwords=24' m2-xex.log
+          grep -q 'structure=Ok(()) canary_position=Ok(\[0.0, 0.0, 0.0, 1.0\])' m2-xex.log
+      - name: Official SPIR-V validator on authentic shader
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y spirv-tools
+          XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan xsdk_first_vertex::tests::validates_spirv_1_0_with_spirv_val_when_ci_requires -- --nocapture
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2-first-vertex-xex-linux
+          path: |
+            m2-xex.log
+            homebrew-xex-compatibility.json
