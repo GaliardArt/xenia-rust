@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28/P29: viewport XY Xenos limitado para Vulkan
+- **Commit:** parent `a4c5ca79`; codigo, testes, GPU.md e HISTORY.md juntos.
+- **Pacotes:** P27/P28/P29/P30 parciais, aceite formal 2/36, 1/12, 0/8.
+- **Alteracoes:** aceitar viewport em XY com PA_CL_VTE_CNTL 0x0f, escala/offset floats validados em limites inteiros, traducao para vk::Viewport e fail-closed para campos Z/formato, estados nao finitos e out-of-bounds. Testar decoder positivo/negativo e rasterizacao Vulkan com viewport deslocado.
+- **Validacao:** sete workflows SHA a validar; nenhum aceite PM4 ou prova de boot.
+- **Bloqueios:** sem semantica geral de depth/blend e sem prova causal DRAW_INDX_2, RPTR/fence imoveis.
+
+
 ### 2026-12-15 — Rustfmt da importacao do decoder raster
 - **Commit:** parent `74444b66`; codigo GPU e HISTORY.md juntos.
 - **Alteracoes:** aplicar unica linha de importacao exigida por Rust rewrite checks 49470730494.

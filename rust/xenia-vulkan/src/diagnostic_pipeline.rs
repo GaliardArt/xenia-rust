@@ -568,13 +568,24 @@ impl VulkanBackend {
             .vertex_attribute_descriptions(&attribute);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = [vk::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: target.width as f32,
-            height: target.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
+        let viewport = [if let Some(guest) = guest_raster {
+            vk::Viewport {
+                x: guest.viewport_x as f32,
+                y: guest.viewport_y as f32,
+                width: guest.viewport_width as f32,
+                height: guest.viewport_height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }
+        } else {
+            vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: target.width as f32,
+                height: target.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }
         }];
         let scissor = [if let Some(guest) = guest_raster {
             vk::Rect2D {
@@ -807,11 +818,37 @@ mod tests {
             y: 0,
             width: 32,
             height: 32,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 32,
+            viewport_height: 32,
             cull_front: false,
             cull_back: false,
             front_clockwise: false,
         };
         let base = [21_u8; 32 * 32 * 4];
+        backend.upload_offscreen_rgba8(&base).unwrap();
+        // The viewport shifts rasterization into the lower-right region.
+        // A pixel in the original center must remain untouched.
+        let shifted = SupportedRasterSubset {
+            viewport_x: 20,
+            viewport_y: 20,
+            viewport_width: 12,
+            viewport_height: 12,
+            ..full
+        };
+        backend
+            .draw_uploaded_triangle_with_raster(
+                &vertex_spirv(),
+                &fragment_spirv(),
+                true,
+                vk::ColorComponentFlags::RGBA,
+                Some(shifted),
+            )
+            .unwrap();
+        let shifted_pixels = backend.read_offscreen_rgba8().unwrap();
+        let center_before = (16 * 32 + 16) * 4;
+        assert_eq!(&shifted_pixels[center_before..center_before + 4], &[21, 21, 21, 21]);
         backend.upload_offscreen_rgba8(&base).unwrap();
         let clipped = SupportedRasterSubset {
             x: 24,

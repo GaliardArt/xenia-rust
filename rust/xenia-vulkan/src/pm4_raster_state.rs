@@ -17,6 +17,10 @@ pub const PA_SC_WINDOW_SCISSOR_TL: usize = 0x2081;
 pub const PA_SC_WINDOW_SCISSOR_BR: usize = 0x2082;
 pub const PA_SU_SC_MODE_CNTL: usize = 0x2205;
 pub const PA_CL_VTE_CNTL: usize = 0x2206;
+pub const PA_CL_VPORT_XSCALE: usize = 0x210f;
+pub const PA_CL_VPORT_XOFFSET: usize = 0x2110;
+pub const PA_CL_VPORT_YSCALE: usize = 0x2111;
+pub const PA_CL_VPORT_YOFFSET: usize = 0x2112;
 
 /// The only Xenos raster subset for which the host diagnostic has a
 /// corresponding viewport/scissor/cull pipeline representation. This is not
@@ -27,6 +31,10 @@ pub struct SupportedRasterSubset {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    pub viewport_x: u32,
+    pub viewport_y: u32,
+    pub viewport_width: u32,
+    pub viewport_height: u32,
     pub cull_front: bool,
     pub cull_back: bool,
     pub front_clockwise: bool,
@@ -48,15 +56,43 @@ pub fn decode_supported_raster_subset(
             value: mode,
         });
     }
-    // A nonzero VTE transform requires translating scale/offset registers,
-    // and must never silently inherit the host full-surface viewport.
+    // Only untransformed NDC and the four explicitly enabled XY scale/
+    // offset fields are accepted. Z transforms and format conversion require
+    // separate depth and shader translation and remain fail-closed.
     let vte = registers[PA_CL_VTE_CNTL];
-    if vte != 0 {
+    if vte != 0 && vte != 0xf {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_CL_VTE_CNTL,
             value: vte,
         });
     }
+    let (viewport_x, viewport_y, viewport_width, viewport_height) = if vte == 0 {
+        (0, 0, width, height)
+    } else {
+        let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
+        let xo = f32::from_bits(registers[PA_CL_VPORT_XOFFSET]);
+        let ys = f32::from_bits(registers[PA_CL_VPORT_YSCALE]);
+        let yo = f32::from_bits(registers[PA_CL_VPORT_YOFFSET]);
+        let x0 = xo - xs;
+        let y0 = yo - ys;
+        let w = 2.0 * xs;
+        let h = 2.0 * ys;
+        if ![xs, xo, ys, yo, x0, y0, w, h].iter().all(|v| v.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+            || x0 < 0.0
+            || y0 < 0.0
+            || x0 + w > width as f32
+            || y0 + h > height as f32
+            || x0.fract() != 0.0
+            || y0.fract() != 0.0
+            || w.fract() != 0.0
+            || h.fract() != 0.0
+        {
+            return Err(RasterStateError::InvalidViewport);
+        }
+        (x0 as u32, y0 as u32, w as u32, h as u32)
+    };
     let tl = registers[PA_SC_WINDOW_SCISSOR_TL];
     let br = registers[PA_SC_WINDOW_SCISSOR_BR];
     let (x, y, right, bottom) = if tl == 0 && br == 0 {
@@ -80,16 +116,25 @@ pub fn decode_supported_raster_subset(
         y,
         width: right - x,
         height: bottom - y,
+        viewport_x,
+        viewport_y,
+        viewport_width,
+        viewport_height,
         cull_front: mode & 1 != 0,
         cull_back: mode & 2 != 0,
         front_clockwise: mode & 4 != 0,
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 10] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 15] = [
     0x2000,
     0x2001,
     RB_COLOR_MASK,
+    PA_CL_VPORT_XSCALE,
+    PA_CL_VPORT_XOFFSET,
+    PA_CL_VPORT_YSCALE,
+    PA_CL_VPORT_YOFFSET,
+    PA_CL_VTE_CNTL,
     PA_SC_WINDOW_SCISSOR_TL,
     PA_SC_WINDOW_SCISSOR_BR,
     PA_SU_SC_MODE_CNTL,
@@ -103,6 +148,7 @@ const VERIFIED_COLOR_REGISTERS: [usize; 10] = [
 pub enum RasterStateError {
     MissingStateBank,
     InvalidScissor,
+    InvalidViewport,
     UnsupportedColorTargets(u32),
     UnsupportedRegister { index: usize, value: u32 },
 }
@@ -131,6 +177,28 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
     for &index in &[PA_SC_WINDOW_SCISSOR_TL, PA_SC_WINDOW_SCISSOR_BR] {
         if registers[index] & 0xc000_c000 != 0 {
             return Err(RasterStateError::InvalidScissor);
+        }
+    }
+    let vte = registers[PA_CL_VTE_CNTL];
+    if vte != 0 && vte != 0xf {
+        return Err(RasterStateError::UnsupportedRegister {
+            index: PA_CL_VTE_CNTL,
+            value: vte,
+        });
+    }
+    if vte == 0 {
+        for &index in &[
+            PA_CL_VPORT_XSCALE,
+            PA_CL_VPORT_XOFFSET,
+            PA_CL_VPORT_YSCALE,
+            PA_CL_VPORT_YOFFSET,
+        ] {
+            if registers[index] != 0 {
+                return Err(RasterStateError::UnsupportedRegister {
+                    index,
+                    value: registers[index],
+                });
+            }
         }
     }
     if registers[PA_SU_SC_MODE_CNTL] & !0x7 != 0 {
@@ -230,6 +298,38 @@ mod tests {
     }
 
     #[test]
+    fn translates_bounded_integer_xy_viewport_without_guessing_depth() {
+        let mut regs = vec![0; RASTER_STATE_END];
+        regs[PA_CL_VTE_CNTL] = 0xf;
+        regs[PA_CL_VPORT_XSCALE] = 8.0_f32.to_bits();
+        regs[PA_CL_VPORT_XOFFSET] = 12.0_f32.to_bits();
+        regs[PA_CL_VPORT_YSCALE] = 6.0_f32.to_bits();
+        regs[PA_CL_VPORT_YOFFSET] = 10.0_f32.to_bits();
+        let viewport = decode_supported_raster_subset(&regs, 64, 32).unwrap();
+        assert_eq!(
+            (
+                viewport.viewport_x,
+                viewport.viewport_y,
+                viewport.viewport_width,
+                viewport.viewport_height
+            ),
+            (4, 4, 16, 12)
+        );
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 50.0, 1.25] {
+            regs[PA_CL_VPORT_XSCALE] = bad.to_bits();
+            assert_eq!(
+                decode_supported_raster_subset(&regs, 64, 32),
+                Err(RasterStateError::InvalidViewport)
+            );
+        }
+        regs[PA_CL_VPORT_XSCALE] = 8.0_f32.to_bits();
+        regs[PA_CL_VTE_CNTL] = 0x1f;
+        assert!(decode_supported_raster_subset(&regs, 64, 32).is_err());
+        regs[PA_CL_VTE_CNTL] = 0;
+        assert!(decode_supported_raster_subset(&regs, 64, 32).is_err());
+    }
+
+    #[test]
     fn rejects_scissor_overflow_and_unimplemented_depth_blend_viewport() {
         let mut regs = vec![0; RASTER_STATE_END];
         regs[PA_SC_WINDOW_SCISSOR_BR] = 65 | (32 << 16);
@@ -244,7 +344,7 @@ mod tests {
             Err(RasterStateError::InvalidScissor)
         );
         regs[PA_SC_WINDOW_SCISSOR_TL] = 0;
-        for index in [PA_CL_VTE_CNTL, 0x2200, 0x2201, 0x2202] {
+        for index in [0x2200, 0x2201, 0x2202] {
             regs[index] = 1;
             assert!(decode_supported_raster_subset(&regs, 64, 32).is_err());
             regs[index] = 0;
