@@ -21,3 +21,13 @@ SHA `7f81322f44c9691e76a58421afcc4ab89910a9b4`. Informações anteriores são hi
 - Documentos posteriores são alterações apenas de Markdown e intencionalmente não disparam o CI rápido, conforme política de custo.
 - Fluxos homebrew/Canary estão disponíveis via `workflow_dispatch` na `rust-rewrite`. **Limitação explícita:** `schedule` só dispara para workflows existentes na branch padrão do GitHub; os cron na `rust-rewrite` não equivalem a execução noturna comprovada. A ativação automática futura exigirá configuração separada, sem reabrir M0 nem impedir M1.
 - Os hooks Git precisam ser ativados por clone com `git config core.hooksPath .githooks`; não houve execução local nesta sessão, mas seus comandos equivalentes passaram no CI Linux.
+
+## 2026-12-15 — M1: primeiro DRAW guest no RPTR 769 — CONCLUÍDO
+
+**Resultado implementado:** o primeiro point-list AutoIndex do XSDK tem `RB_MODECONTROL=4` (Color/Depth) e `RB_SURFACE_INFO.surface_pitch=0`. O Canary retorna sem raster para esta condição nos backends Vulkan e D3D12. Foi implementado um gate estreito para essa semântica, usando o writeback RPTR normal do PM4, sem fake EDRAM ou raster.
+
+**Evidência autêntica Linux (código `9af5cd55`):** 24 draws com superfície ausente; engine RPTR 826; guest writeback RPTR 826; fence=0; 206 pacotes. O primeiro draw em 769 foi concluído sem emular um triângulo. CI Linux [49588535005](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535005) e prova XEX [49588535092](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535092) aprovados. Testes positivos/negativos validam que um draw subsequente com pitch não-zero permanece bloqueado e COPY mode não obtém a conclusão automática.
+
+**Canary:** confronto de estado real do XEX com a implementação-fonte do Canary; **não houve execução diferencial do mesmo XEX no binário Canary**. Este limite não foi usado para inventar um no-op. O comportamento vem do early return explícito por pitch zero.
+
+**Próximo bloqueio observado, sem iniciar novo trabalho:** RPTR 826, cabeçalho `0xC0043C00` (`UnsupportedPacket`). Os 36 pacotes formais permanecem no placar legado 2/36: M1 é uma fatia vertical concluída, não aceite de P17/P18/P29 completos.

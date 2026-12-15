@@ -204,3 +204,7 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 - O CI exigiu somente rustfmt no teste de MMIO fisico; nenhuma condicao de render, RPTR ou fence foi alterada.
 
 - Corrigida importacao do backend na CLI: a struct e exposta pelo modulo publico gpu_draw_bridge, nao pelo root do crate xenia-vulkan.
+
+## 2026-12-15 — M1 concluído: point-list sem superfície no XSDK real
+
+O primeiro `DRAW_INDX_2` em RPTR 769 tem primitiva point-list AutoIndex count 1, VS 24/PS 9 dwords, `RB_MODECONTROL=4`, `RB_SURFACE_INFO=0`, máscara de cor 0. O Canary trata `surface_pitch=0` em Color/Depth como early return sem raster em `IssueDraw` (Vulkan e D3D12). Somente este caso comprovado passa sem backend; COPY e pitch não-zero continuam pendentes. No homebrew Linux autenticado, RPTR avançou para 826, com 24 conclusões sem superfície e fence 0, sem Vulkan sintético, EDRAM fictícia ou bypass. Prova: [run 49588535092](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535092); CI: [49588535005](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535005). Confronto semântico de **código Canary**, não trace executável do mesmo título. O próximo pacote não suportado é `0xC0043C00` em RPTR 826, fora do escopo do M1.

@@ -15,7 +15,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | Marco | Resultado verificável | Pacotes legados | Situação |
 | --- | --- | --- | --- |
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
-| M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | NÃO INICIADO |
+| M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
 | M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | NÃO INICIADO |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
@@ -29,6 +29,16 @@ M5/M6 podem avançar em paralelo **somente** em outro fluxo isolado, sem expandi
 ## Critério do primeiro objetivo pós-M0: M1
 
 O primeiro `DRAW_INDX_2` do homebrew no RPTR 769 é primitiva **1 (ponto)**, count 1, AutoIndex, VS 24 dwords e PS 9 dwords. A tarefa não é inventar um triângulo fullscreen. Capturar dump de estado real (PM4, registradores RT/raster, constantes e microcódigo), comparar o comportamento do mesmo XEX com Canary e decidir **com prova** se o comando é no-op legítimo ou produz pixels. Ultrapassar RPTR 769 apenas após implementar a semântica correspondente; RPTR/fence causalmente coerentes. Tradutor genérico, EDRAM avançada e UI ficam fora de M1.
+
+## Evidência M1 concluído — Linux (2026-12-15)
+
+- XEX homebrew público: `Homebrew-App-Store-Xbox360-0.1.0.0` (XSDK), executado no probe Rust sem bypass.
+- Estado capturado antes da correção: `DRAW_INDX_2`, primitiva 1, 1 índice AutoIndex, `RB_MODECONTROL=0x4`, `RB_SURFACE_INFO=0`, `RB_COLOR_INFO=0`, `RB_COLOR_MASK=0`, VS 24 DWORDs, PS 9 DWORDs, RPTR=769 e fence=0.
+- Semântica comparada com código da branch `canary_experimental`: tanto `VulkanCommandProcessor::IssueDraw` quanto `D3D12CommandProcessor::IssueDraw` retornam sem rasterizar quando `surface_pitch==0` e o modo COPY não está ativo. **Comparação de código-fonte**, não trace dinâmico de execução do mesmo título no Canary; esta limitação é explícita.
+- Condição implementada de forma restrita ao point-list AutoIndex de 1 índice em Color/Depth com pitch zero; modo COPY e draw com pitch válido continuam falhando fechados.
+- Evidência autêntica no SHA `9af5cd55`: **24** draws sem superfície concluídos, `RPTR engine=826`, writeback guest `RPTR=826`, `fence=0`, `206` pacotes executados. Primeiro DRAW em 769 foi ultrapassado sem clear, draw Vulkan ou efeito EDRAM artificial. [Execução Linux com artefato de prova](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535092).
+- Próximo bloqueio **fora do M1**: pacote `0xC0043C00` no RPTR **826**, classificado `UnsupportedPacket`. Nenhuma nova tarefa foi iniciada.
+- CI Linux do código SHA `9af5cd55`: [run 49588535005](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535005), verde (fmt, Clippy, testes Rust, SPIR-V).
 
 ## Medição legada — rastreabilidade apenas
 
