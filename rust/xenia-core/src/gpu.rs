@@ -918,6 +918,28 @@ impl GuestGpuState {
         engine.progress.clone()
     }
 
+    /// Execute PM4 against explicitly mapped GPU physical aliases rather
+    /// than synthetic per-word callbacks. The memory view is held exclusively
+    /// during packet processing; unsupported guest draws remain fail-closed.
+    /// This does not convert a diagnostic Vulkan draw into a completed packet.
+    pub fn execute_known_pm4_prefix_with_physical_memory(
+        &self,
+        write_index: u32,
+        physical_memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+    ) -> GpuCommandProgress {
+        let memory = std::cell::RefCell::new(physical_memory);
+        self.execute_known_pm4_prefix(
+            write_index,
+            |physical| memory.borrow().read_u32_be(physical).ok(),
+            |physical, word| {
+                memory
+                    .borrow_mut()
+                    .write_u32_be_batch_atomic(&[(physical, word)])
+                    .is_ok()
+            },
+        )
+    }
+
     pub fn command_progress(&self) -> GpuCommandProgress {
         self.command_engine
             .lock()
@@ -1678,4 +1700,57 @@ mod tests {
         );
         assert!(gpu.snapshot().ring.is_none());
     }
+    #[test]
+    fn pm4_physical_guest_memory_executes_nop_and_causal_rptr_writeback() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let mut space = GuestAddressSpace::new();
+        space.map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE).unwrap();
+        space.map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE).unwrap();
+        space.write_u32_be(GuestAddress(0xA000_0000), 0xC000_1000).unwrap();
+        space.write_u32_be(GuestAddress(0xA000_0004), 0).unwrap();
+        space.write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF).unwrap();
+        let progress = gpu.execute_known_pm4_prefix_with_physical_memory(
+            2, &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(progress.read_index, 2);
+        assert_eq!(progress.packets_executed, 1);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(2));
+    }
+
+    #[test]
+    fn pm4_physical_guest_memory_never_signals_rptr_after_unverified_draw() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let mut space = GuestAddressSpace::new();
+        space.map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE).unwrap();
+        space.map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE).unwrap();
+        for (index, word) in [0xC000_3600_u32, 0x0003_0084, 0xC002_5800, 7, 0x1000, 1].into_iter().enumerate() {
+            space.write_u32_be(GuestAddress(0xA000_0000 + index as u32 * 4), word).unwrap();
+        }
+        space.write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF).unwrap();
+        let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(
+            6, &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(blocked.packets_executed, 0);
+        assert_eq!(blocked.event_writes, 0);
+        assert!(blocked.pending_draw.is_some());
+        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(0xDEAD_BEEF));
+        let retried = gpu.execute_known_pm4_prefix_with_physical_memory(
+            6, &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(retried.read_index, 0);
+        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(0xDEAD_BEEF));
+    }
+
 }

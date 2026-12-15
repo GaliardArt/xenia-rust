@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P29/P30: PM4 usando aliases fisicos reais sem liberar draw
+- **Commit:** parent `fdc09ca0`; codigo, testes, GPU.md e HISTORY.md neste commit.
+- **Pacotes/frentes:** P29/P30 ainda parciais.
+- **Alteracoes:** `execute_known_pm4_prefix_with_physical_memory` compartilha GuestPhysicalMemory exclusivo nas leituras e escritas PM4; testes positivos de NOP e RPTR causal, negativos de DRAW_INDX_2 bloqueado sem writeback mesmo em retry.
+- **Limite:** comandos grafico Vulkan continuam nao comprovados e retornam erro antes de RPTR/fence.
+
+
 ### 2026-12-14 — Rustfmt do adaptador GPU physical aperture
 - **Commit:** parent `10617114`; arquivo Rust e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 continuam parciais.

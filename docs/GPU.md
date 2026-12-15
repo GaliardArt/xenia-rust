@@ -51,6 +51,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — alias fisico de GPU (incremental):** `xenia-core::physical_memory` oferece `GuestPhysicalMemory` para o aperture 0..0x1fffffff mapeado estritamente para aliases CPU 0xA0000000..0xBfffffff (convenção usada no probe de XEX). Leitura e commit de dwords BE usam o `GuestAddressSpace` real, exigem mapeamento explicito e rejeitam acesso nao alinhado, fora do aperture, readonly ou unmapped antes de alterar o batch. `AtomicGuestColorMemory` foi implementado para o adaptador fisico e `SynchronizedVulkanDrawBackend::draw_guest_edram_to_physical_memory_diagnostic` conecta leitura GPU/EDRAM a este commit atomico *apenas em diagnostico*. Testes comprovam dois mapeamentos, rollback, bytes e validação de range. O caminho de `execute_draw_with_guest_memory` ainda nao recebe contrato de writeback atomico nem garante registradores/render target completos; permanece `Err(UnsupportedState)` e nenhum RPTR/fence/frame é aceito. GPU real continua sem prova.
 
+- **P29/P30 — PM4 em memoria fisica mapeada (incremental):** `GuestGpuState::execute_known_pm4_prefix_with_physical_memory` roteia leitura de ring, indices e writeback de RPTR pelo adaptador real de alias GPU fisico, com emprestimo exclusivo e rollback de validacao de memoria. Testes positivos comprovam NOP e RPTR em memoria real mapeada; negativos comprovam `DRAW_INDX_2` nao comprovado sem RPTR/fence/event posterior, inclusive reexecucao. O backend de draw Vulkan ainda recusa guest draw sem render target/EDRAM e readback fisico verificados, portanto **nao foi liberada conclusao PM4**.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |
