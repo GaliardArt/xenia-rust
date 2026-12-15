@@ -1,5 +1,8 @@
 # GPU Xenos — estado, problemas e critérios
 
+> **Política vigente (M0, 2026-12-15):** somente Linux. Os critérios de aceite atuais estão em [TRACKER.md](TRACKER.md) e [CONTRATO_EXECUCAO.md](CONTRATO_EXECUCAO.md). Referências anteriores a Windows e gates incrementais abaixo documentam o histórico técnico, **não** definem tarefas do ciclo atual. O primeiro objetivo gráfico posterior ao M0 é reproduzir fielmente a semântica do comando real em RPTR=769, sem expansão de escopo.
+
+
 > Xenia Rust | `rust-rewrite` | Revisão documental: 2026-12-14
 > Fonte operacional: [TRACKER.md](TRACKER.md). Cobre B10 e a dependência gráfica de B12.
 

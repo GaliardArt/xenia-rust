@@ -17,3 +17,7 @@
 3. Antes de integrar: `sh scripts/check.sh`; CI e provas apenas Linux.
 4. CI verde não equivale a boot; sem efeito Vulkan/EDRAM guest real não há frame.
 5. Referências Windows nos documentos técnicos legados são informações históricas, fora do ciclo atual.
+
+## Ativar verificações locais
+
+Após clonar no Linux, execute `git config core.hooksPath .githooks`. O pre-commit verifica formatação e o pre-push executa `sh scripts/check.sh` (fmt, Clippy e testes). Os hooks não substituem CI; precisam ser habilitados por clone. Na falta de toolchain local, declarar a limitação e corrigir falhas no CI, sem declarar validação local inexistente.
