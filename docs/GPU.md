@@ -235,10 +235,18 @@ O primeiro `DRAW_INDX_2` em RPTR 769 tem primitiva point-list AutoIndex count 1,
 - **Limite explícito da comparação Canary:** diferencial baseado em regras e fórmulas do **código-fonte do Canary**, não trace dinâmico do mesmo shader executado no Canary. Validar SPIR-V via `spirv-val` não é validar saída de raster Vulkan.
 - Esta **entrega única está CONCLUÍDA**. O **marco M2 completo permanece EM ANDAMENTO**, pois exige outros shaders VS/PS e diferencial CPU×GPU. Checklist formal de pacotes permanece **2/36**. Não incluir PS, EDRAM ou outras frentes neste escopo.
 
-## 2026-12-15 — M2: primeiro Pixel Shader XSDK (entrega em validação)
+## 2026-12-15 — M2: primeiro Pixel Shader XSDK — CONCLUÍDO
 
 - Escopo: microcódigo PS autêntico de **9 DWORDs** capturado no homebrew XEX, RPTR 769, [run 49587952076](https://github.com/GaliardArt/xenia-rust/actions/runs/49587952076): `00000000 1001C400 22000000 C80F8000 00000000 C2000000 00000000 00000000 00000000`.
 - Diferencial do código Canary `ucode.h`: CF `ALLOC, EXEC_END`; cláusula ALU `MAXv=2` / `RETAIN_PREV=50`, exportação de 4 lanes para PS color0, fontes temporárias **r0 e r0**, swizzle identidade. `MAXv(x,x)` seleciona um operando idêntico, inclusive para NaN ou zero com sinal; o resultado é o interpolador r0, **não** uma cor fixa.
 - Novo módulo `xsdk_first_pixel.rs`: tradução estrita dos 9 DWORDs para SPIR-V 1.0 Fragment, `Location 0` de entrada e saída, carga e gravação do vetor sem reinterpretar seus bits. Microcódigo alterado é rejeitado; o caminho não executa renderização, nem modifica EDRAM, RPTR ou fence.
-- Testes: caso positivo com bits IEEE-754 (incluindo NaN payload e -0.0); negativos de CF, máscaras, fonte, opcode e tamanho; verificação do módulo com `spirv-val --target-env vulkan1.0`; prova direta no XEX Linux e CI obrigatório antes de declarar conclusão.
+- Testes: caso positivo com bits IEEE-754 (incluindo NaN payload e -0.0); negativos de CF, máscaras, fonte, opcode e tamanho; verificação do módulo com `spirv-val --target-env vulkan1.0`; prova do XEX Linux e CI **concluídos**.
 - Limite: comparação **semântica baseada no código-fonte Canary**, não execução diferencial do shader no binário Canary; o M2 completo requer ainda outras traduções e diferencial CPU×GPU. O placar formal de 36 pacotes não muda.
+
+### Resultado verificado do primeiro PS
+
+- **XEX real Linux:** [Actions 49599323142](https://github.com/GaliardArt/xenia-rust/actions/runs/49599323142) concluiu `probe-title: M2 first-pixel translated guest_dwords=9 spirv_dwords=72 checksum=0x950364CA46EC525E structure=Ok(()) canary_max_bits=Ok([1065353216, 2147483648, 2143294004, 3204448256])`. No mesmo workflow, o `spirv-val --target-env vulkan1.0` aceitou o módulo gerado.
+- **CI Rust Linux:** [run 49599434800](https://github.com/GaliardArt/xenia-rust/actions/runs/49599434800), SHA `2048a16a`: rustfmt, Clippy, testes workspace e validação SPIR-V **aprovados**. Testes negativos recusam alteração de CF, máscara, fonte e microcódigo incompleto.
+- **Semântica:** `MAXv(r0,r0)` equivale à cópia exata do interpolador 0 para o color export 0; caso NaN, a comparação seleciona a segunda entrada, que contém o mesmo padrão binário, e `-0.0` também é preservado. O módulo SPIR-V usa `OpLoad` seguido de `OpStore`; não inventa cor.
+- **Ressalvas:** não houve execução diferencial binária no Canary, execução gráfica em GPU física, rasterização ou pixel lido da EDRAM. A saída foi validada por semântica do código-fonte, referência CPU bit-exata e pelo validador SPIR-V, não por captura de pixels.
+- **Status da entrega: CONCLUÍDO.** M2 completo **permanece EM ANDAMENTO** até diferencial CPU×GPU e cobertura dos demais shaders. Nenhum pacote legado adicional foi aceito; **2/36**.
