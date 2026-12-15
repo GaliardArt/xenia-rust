@@ -321,6 +321,51 @@ impl VulkanBackend {
         pixel_words: &[u32],
         preserve: bool,
     ) -> Result<(), DiagnosticDrawError> {
+        self.draw_uploaded_triangle_with_color_mask(
+            vertex_words,
+            pixel_words,
+            preserve,
+            vk::ColorComponentFlags::RGBA,
+        )
+    }
+
+    /// GPU-side pixel write-mask verification for the supported RT0 path.
+    /// PM4 retirement remains disabled until the other Xenos states and the
+    /// independent readback proof are supported.
+    pub fn draw_uploaded_triangle_color_mask_diagnostic(
+        &mut self,
+        rgba_mask: u8,
+    ) -> Result<(), DiagnosticDrawError> {
+        if rgba_mask & !0xf != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        let channels = [
+            vk::ColorComponentFlags::R,
+            vk::ColorComponentFlags::G,
+            vk::ColorComponentFlags::B,
+            vk::ColorComponentFlags::A,
+        ];
+        let mut mask = vk::ColorComponentFlags::empty();
+        for (index, channel) in channels.iter().enumerate() {
+            if rgba_mask & (1 << index) != 0 {
+                mask |= *channel;
+            }
+        }
+        self.draw_uploaded_triangle_with_color_mask(
+            &vertex_spirv(),
+            &fragment_spirv(),
+            true,
+            mask,
+        )
+    }
+
+    fn draw_uploaded_triangle_with_color_mask(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        preserve: bool,
+        color_mask: vk::ColorComponentFlags,
+    ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
             .as_ref()
@@ -445,7 +490,7 @@ impl VulkanBackend {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let color_attach = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            .color_write_mask(color_mask)];
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attach);
         let info = [vk::GraphicsPipelineCreateInfo::default()
@@ -610,6 +655,37 @@ mod tests {
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[0..4], &[33, 33, 33, 33]);
+    }
+
+    #[test]
+    fn color_write_mask_preserves_disabled_rgba_channels_on_vulkan() {
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
+        backend.create_offscreen_target(32, 32).unwrap();
+        let mut base = vec![0_u8; 32 * 32 * 4];
+        for pixel in base.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[17, 31, 47, 63]);
+        }
+        backend.upload_offscreen_rgba8(&base).unwrap();
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+                vertex(1, [0.8, -0.8, 0.0, 1.0]),
+                vertex(2, [0.0, 0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
+        assert_eq!(
+            backend.draw_uploaded_triangle_color_mask_diagnostic(0x10),
+            Err(DiagnosticDrawError::InvalidPreparation)
+        );
+        assert_eq!(backend.read_offscreen_rgba8().unwrap(), base);
+        // Only R and B are writable in RT0.
+        backend.draw_uploaded_triangle_color_mask_diagnostic(0b0101).unwrap();
+        let image = backend.read_offscreen_rgba8().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&image[center..center + 4], &[255, 31, 255, 63]);
+        assert_eq!(&image[0..4], &[17, 31, 47, 63]);
     }
 
     #[test]

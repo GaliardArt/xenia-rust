@@ -20,7 +20,7 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
-use crate::pm4_raster_state::validate_no_unhandled_raster_state;
+use crate::pm4_raster_state::{decode_rt0_color_write_mask, validate_no_unhandled_raster_state};
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
@@ -509,6 +509,10 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // fixed Vulkan triangle pipeline. This is necessary but not sufficient
         // to demonstrate Xenos raster-state equivalence.
         validate_no_unhandled_raster_state(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        // Decode RT0 write enables even though the full PM4 state is not
+        // yet eligible for completion. RT1-RT3 masks reject in the guard.
+        let _write_mask = decode_rt0_color_write_mask(registers)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;

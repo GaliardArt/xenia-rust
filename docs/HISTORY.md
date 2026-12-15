@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28/P29: RT0 RB_COLOR_MASK convertido para Vulkan
+- **Commit:** parent `2f979a19`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P28/P29 parciais; P27/P30 ainda abertos; aceite formal 2/36, 1/12, 0/8.
+- **Alteracoes:** validar 4 bits RGBA de RT0 em 0x2104 e rejeitar masks RT1–RT3; converter a mascara para Vulkan color_write_mask em uma rota diagnostica com LOAD. Testar mascara R|B no readback, conservando G/A e fundo, mais rejeicao de bits invalidos.
+- **Validacao:** sete workflows Windows/Linux no SHA a observar, sem declarar evidencias de GPU fisica.
+- **Bloqueios:** PM4 `execute_draw_with_physical_memory` continua fail-closed ate traduzir viewport/scissor/cull/depth e prova causal do resolve; RPTR/fence inalterados.
+
+
 ### 2026-12-15 — Rustfmt da regressao de estado grafico PM4
 - **Commit:** parent `c86e4449`; codigo e HISTORY.md neste commit.
 - **Alteracoes:** dois diffs de formato do run 49465196672 no teste de memoria fisica, sem alterar logica.
