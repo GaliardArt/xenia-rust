@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P29/P30: proteger side effects PM4 quando RPTR fisico nao pode ser gravado
+- **Commit:** parent `b06fabc3`; codigo GPU, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P29/P30 parciais; P27/P28 ainda em aberto; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** preflight do dword de RPTR usando GuestPhysicalMemory antes de executar qualquer pacote PM4 com memoria fisica. Testes simulam RPTR ausente, readonly, e destino liberado; rejeicoes nao executam DRAW_INDX_2, nao alteram progresso nem disparam efeitos.
+- **Validacao:** sete workflows no novo SHA a executar e observar, sem prova Vulkan fisica.
+- **Bloqueio:** interface de draw PM4 ainda so recebe callback de leitura; nao existe contrato para vincular readback/resolve EDRAM ao writeback fisico e a conclusao causal geral.
+
+
 ### 2026-12-15 — Rustfmt do preflight fisico P27/P29/P30
 - **Commit:** parent `910ada8a`; alteracoes Rust e HISTORY.md no mesmo commit.
 - **Alteracoes:** aplicar as duas correcoes exatas de rustfmt apontadas pelo workflow Rust rewrite checks run 49456509484 (array de enderecos e Vec::with_capacity).

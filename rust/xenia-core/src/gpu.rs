@@ -927,6 +927,22 @@ impl GuestGpuState {
         write_index: u32,
         physical_memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
     ) -> GpuCommandProgress {
+        // A successfully executed packet must not become visible before its
+        // RPTR writeback can be committed. Reject a missing or read-only
+        // physical destination before executing any command (including draws
+        // and event writes), not after their side effects have happened.
+        if let Some(writeback) = self.snapshot().writeback {
+            if physical_memory
+                .validate_u32_be_batch_writable(&[writeback.physical_address])
+                .is_err()
+            {
+                let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
+                engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(
+                    writeback.physical_address,
+                ));
+                return engine.progress.clone();
+            }
+        }
         let memory = std::cell::RefCell::new(physical_memory);
         self.execute_known_pm4_prefix(
             write_index,
@@ -1733,6 +1749,78 @@ mod tests {
         assert_eq!(progress.read_index, 2);
         assert_eq!(progress.packets_executed, 1);
         assert_eq!(progress.stalled, None);
+        assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(2));
+    }
+
+    #[test]
+    fn pm4_physical_memory_blocks_side_effects_when_rptr_is_unwritable() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRenderer(AtomicUsize);
+        impl GpuDrawBackend for CountingRenderer {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let renderer = Arc::new(CountingRenderer(AtomicUsize::new(0)));
+        gpu.set_draw_backend(Some(renderer.clone()));
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        for (index, word) in [0xC000_3600_u32, 0x0003_0084]
+            .into_iter()
+            .enumerate()
+        {
+            space
+                .write_u32_be(GuestAddress(index as u32 * 4 + 0xA000_0000), word)
+                .unwrap();
+        }
+
+        for permissions in [None, Some(MemoryPermissions::READ_ONLY)] {
+            if let Some(permissions) = permissions {
+                space
+                    .map(GuestAddress(0xA001_0000), 4, permissions)
+                    .unwrap();
+            }
+            let stalled = gpu.execute_known_pm4_prefix_with_physical_memory(
+                2,
+                &mut GuestPhysicalMemory::new(&mut space),
+            );
+            assert_eq!(stalled.read_index, 0);
+            assert_eq!(stalled.packets_executed, 0);
+            assert_eq!(stalled.pending_draw, None);
+            assert_eq!(
+                stalled.stalled,
+                Some(GpuCommandBlocker::InvalidPhysicalAddress(0x10000))
+            );
+            assert_eq!(renderer.0.load(Ordering::SeqCst), 0);
+        }
+        space
+            .protect(GuestAddress(0xA001_0000), MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let completed = gpu.execute_known_pm4_prefix_with_physical_memory(
+            2,
+            &mut GuestPhysicalMemory::new(&mut space),
+        );
+        assert_eq!(completed.stalled, None);
+        assert_eq!(completed.read_index, 2);
+        assert_eq!(renderer.0.load(Ordering::SeqCst), 1);
         assert_eq!(space.read_u32_be(GuestAddress(0xA001_0000)), Ok(2));
     }
 
