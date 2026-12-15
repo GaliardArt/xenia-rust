@@ -40,7 +40,7 @@ jobs:
         run: |
           set -euxo pipefail
           cd upstream-xsdk
-          tools/toolchain/build.sh
+          bash tools/toolchain/build.sh
           "${PREFIX}/bin/powerpc-xsdk-elf-gcc" --version
       - name: Compile genuine upstream XSDK triangle XEX
         timeout-minutes: 10
@@ -68,7 +68,7 @@ jobs:
           cargo build --locked --release -p xenia-rust
           target/release/xenia-rust inspect-xex upstream-xsdk/build/samples/triangle/triangle.xex > triangle-inspect.log 2>&1
           inspection=$?
-          target/release/xenia-rust probe-title upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 5000000 --diagnostic-gpu-vulkan > triangle-probe.log 2>&1
+          target/release/xenia-rust probe-title upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 5000000 > triangle-probe.log 2>&1
           probe=$?
           echo "M3 triangle inspection exit=${inspection}, probe exit=${probe}"
           grep -E '^probe-title: (gpu |M3 |indirect )' triangle-probe.log | tail -100 || true
