@@ -13,7 +13,15 @@
 pub const RASTER_STATE_START: usize = 0x2000;
 pub const RASTER_STATE_END: usize = 0x2400;
 pub const RB_COLOR_MASK: usize = 0x2104;
-const VERIFIED_COLOR_REGISTERS: [usize; 7] = [0x2000, 0x2001, RB_COLOR_MASK, 0x2318, 0x2319, 0x231a, 0x231b];
+const VERIFIED_COLOR_REGISTERS: [usize; 7] = [
+    0x2000,
+    0x2001,
+    RB_COLOR_MASK,
+    0x2318,
+    0x2319,
+    0x231a,
+    0x231b,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RasterStateError {

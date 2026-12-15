@@ -351,12 +351,7 @@ impl VulkanBackend {
                 mask |= *channel;
             }
         }
-        self.draw_uploaded_triangle_with_color_mask(
-            &vertex_spirv(),
-            &fragment_spirv(),
-            true,
-            mask,
-        )
+        self.draw_uploaded_triangle_with_color_mask(&vertex_spirv(), &fragment_spirv(), true, mask)
     }
 
     fn draw_uploaded_triangle_with_color_mask(
@@ -489,8 +484,8 @@ impl VulkanBackend {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let color_attach = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(color_mask)];
+        let color_attach =
+            [vk::PipelineColorBlendAttachmentState::default().color_write_mask(color_mask)];
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attach);
         let info = [vk::GraphicsPipelineCreateInfo::default()
@@ -681,7 +676,9 @@ mod tests {
         );
         assert_eq!(backend.read_offscreen_rgba8().unwrap(), base);
         // Only R and B are writable in RT0.
-        backend.draw_uploaded_triangle_color_mask_diagnostic(0b0101).unwrap();
+        backend
+            .draw_uploaded_triangle_color_mask_diagnostic(0b0101)
+            .unwrap();
         let image = backend.read_offscreen_rgba8().unwrap();
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&image[center..center + 4], &[255, 31, 255, 63]);

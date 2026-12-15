@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do RT0 RB_COLOR_MASK
+- **Commit:** parent `5d0473a2`; codigo e HISTORY.md no mesmo commit.
+- **Alteracoes:** formatacao literal apontada pelo Rust rewrite checks 49465904793, sem alterar a traducao de mascara nem a seguranca PM4.
+- **Validacao:** sete workflows a verificar no novo SHA; P28/P29 permanecem parciais.
+
+
 ### 2026-12-15 — P28/P29: RT0 RB_COLOR_MASK convertido para Vulkan
 - **Commit:** parent `2f979a19`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P28/P29 parciais; P27/P30 ainda abertos; aceite formal 2/36, 1/12, 0/8.
