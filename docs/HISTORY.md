@@ -1,3 +1,8 @@
+### 2026-12-15 — Correção rustfmt da regressão de coerência física
+- Base: 9d72e64f; ajuste apenas da formatação do array na regressão, conforme diff de cargo fmt --check no job 152576602007.
+- GPU.md e HISTORY.md acompanham a correção neste mesmo commit. Sem alteração de aceite, PM4 continua bloqueado.
+- Validação: executar novamente os sete workflows neste SHA.
+
 ### 2026-12-15 — P27/P29/P30: guard de coerência física pré-PM4
 - Base: b41abe80; esta entrada acompanha o código e GPU.md no mesmo commit.
 - Implementação: preflight PM4 serializado, comparação de EDRAM persistente com todos os pixels guest físicos resolvidos; reutilização do guard na continuação diagnóstica.

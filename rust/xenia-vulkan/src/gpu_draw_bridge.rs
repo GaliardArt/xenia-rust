@@ -687,7 +687,9 @@ mod tests {
     #[test]
     fn physical_resolve_coherency_checks_all_pixels_and_rejects_bad_reads() {
         let addresses = [0x30000, 0x30004, 0x30008];
-        let pixels = [0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0xff];
+        let pixels = [
+            0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0xff,
+        ];
         let words = [0x1234_5678, 0xaabb_ccdd, 0x0000_00ff];
         let mut reads = 0;
         assert_eq!(
