@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt teste de commit atomico guest
+- **Commit:** parent `fc68696c`; alteracoes e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Alteracoes:** formatar fixtures de adapter de memoria guest com diffs exatos do cargo fmt.
+- **Validacao:** check de formatacao falhou no run 49447204035; nova rodada no SHA resultante.
+
+
 ### 2026-12-14 — Teste integrado AtomicGuestColorMemory / GuestAddressSpace
 - **Commit:** parent `f3ad5422`; teste e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30, parciais.
