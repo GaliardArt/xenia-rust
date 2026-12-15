@@ -16,7 +16,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | --- | --- | --- | --- |
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
-| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — primeiro par VS/PS validado em RX 580 física; cobertura geral pendente** |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **CONCLUÍDO para o XEX homebrew observado** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
@@ -165,3 +165,13 @@ EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu
 - **A entrega previamente BLOQUEADA está agora CONCLUÍDA** com base no transcript real recebido. O runner GitHub permanece sem GPU física; [bloqueio original](https://github.com/GaliardArt/xenia-rust/actions/runs/49600365738) é histórico, não o estado atual desta entrega.
 - CI de código no SHA `237923dc`: [Linux CI 49600641128](https://github.com/GaliardArt/xenia-rust/actions/runs/49600641128) **verde**, independentemente do teste físico local. A edição atual apenas documenta a prova do hardware.
 - **Limite mantido:** a prova física é do par de shaders no **pipeline diagnóstico isolado**, não é execução PM4 do DRAW do homebrew, frame real, EDRAM guest ou trace dinâmico do binário Canary. O marco M2 geral permanece **EM ANDAMENTO** para cobertura de outros microcódigos e diferencial abrangente; nenhum pacote legado inteiro adicional foi aceito (**2/36**).
+
+## 2026-12-15 — M2: inventário de microcódigos reais do XEX — CONCLUÍDO
+
+**Objetivo fechado:** determinar se o percurso real do XEX Homebrew App Store carrega outros VS/PS além dos dois já traduzidos e validados na RX 580. A execução PM4 agora preserva, em histórico limitado a 64 registros, os `IM_LOAD_IMMEDIATE` **somente após commit de RPTR**. Cada registro contém estágio, endereço físico do ring, RPTR do pacote e todos os DWORDs de microcódigo. Os registros persistem à reinicialização do ring; truncamento é sinalizado e não pode ser confundido com cobertura completa. Esse diagnóstico não modifica o efeito dos shaders, RPTR, fence nem EDRAM.
+
+**Prova no XEX original:** [Actions 49602828368](https://github.com/GaliardArt/xenia-rust/actions/runs/49602828368) — **4 uploads PM4, 4 capturados, 2 shaders únicos, 0 não suportados, nenhum truncamento**. A sequência real foi VS 24 DWORDs, PS 9 DWORDs, VS 24 DWORDs repetido, PS 9 DWORDs repetido. Ambos traduzem pelos módulos já testados: VS para 110 DWORDs SPIR-V, PS para 72 DWORDs SPIR-V. O inventário percorreu o probe de 5.000.000 de instruções e **não demonstra que outros títulos ou outros percursos do XEX não usem shaders adicionais**.
+
+**Regressões:** teste positivo confirma estágios, DWORDs e provenance dos dois uploads, RPTR associado e preservação após reinicialização do ring; testes negativos recusam uploads inválidos e não registram efeitos sem writeback. [CI Linux 49603119804](https://github.com/GaliardArt/xenia-rust/actions/runs/49603119804), código `965421cc`: rustfmt, Clippy, testes do workspace e validação SPIR-V verdes. O workflow temporário do XEX foi retirado após aprovação, mantendo seus logs no Actions.
+
+**Aceite do marco:** **M2 CONCLUÍDO estritamente para os shaders observados neste percurso do homebrew**: os dois microcódigos distintos foram traduzidos, o par foi executado na RX 580 RADV com readback e confronto com a referência CPU (transcript fornecido pelo desenvolvedor, registrado anteriormente), e o inventário não encontrou outras variantes. **Não alegar** tradutor Xenos genérico, diferencial binário com Canary, EDRAM/raster guest ou primeiro frame. Novos shaders em outros percursos/títulos ficam fora deste escopo. Checklist histórica de 36 pacotes permanece **2/36**, sem somar pacotes completos fictícios.

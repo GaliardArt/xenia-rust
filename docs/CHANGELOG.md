@@ -31,3 +31,11 @@ SHA `7f81322f44c9691e76a58421afcc4ab89910a9b4`. Informações anteriores são hi
 **Canary:** confronto de estado real do XEX com a implementação-fonte do Canary; **não houve execução diferencial do mesmo XEX no binário Canary**. Este limite não foi usado para inventar um no-op. O comportamento vem do early return explícito por pitch zero.
 
 **Próximo bloqueio observado, sem iniciar novo trabalho:** RPTR 826, cabeçalho `0xC0043C00` (`UnsupportedPacket`). Os 36 pacotes formais permanecem no placar legado 2/36: M1 é uma fatia vertical concluída, não aceite de P17/P18/P29 completos.
+
+## 2026-12-15 — M2: shaders reais do XSDK homebrew observado — CONCLUÍDO
+
+- Vertex shader real de 24 DWORDs traduzido para SPIR-V (110 DWORDs) e pixel shader real de 9 DWORDs traduzido para SPIR-V (72 DWORDs), com máscaras/exportações comparadas ao código-fonte Canary e aceitas pelo validador Vulkan 1.0.
+- O desenvolvedor executou ambos na GPU física AMD RX 580 (RADV POLARIS10) com readback de um pixel central RGBA zero e fundo preservado. Resultado do teste: 1 aprovado, 0 falhas; evidência fornecida na conversa, não no runner CI.
+- **Fechamento do escopo real:** instrumentação de `IM_LOAD_IMMEDIATE` registra só uploads PM4 com RPTR concluído. [Prova XEX Linux 49602828368](https://github.com/GaliardArt/xenia-rust/actions/runs/49602828368): **4 uploads, 2 microcódigos únicos (VS/PS já traduzidos), 0 não suportados, sem truncamento**.
+- [CI Linux 49603119804](https://github.com/GaliardArt/xenia-rust/actions/runs/49603119804) verde no SHA de código `965421cc` (format, Clippy, workspace, SPIR-V). Logs do XEX preservados no Actions, workflow temporário retirado.
+- **Limite de aceitação:** marco concluído **para esse percurso do homebrew**, não para todas as possibilidades Xenos; não implica frame guest, EDRAM ou diferencial binário Canary. P01–P36 permanece 2/36. Próximo marco M3 só começa com comando guest real de render target e efeito rastreável, sem desenhar um frame artificial para melhorar métricas.
