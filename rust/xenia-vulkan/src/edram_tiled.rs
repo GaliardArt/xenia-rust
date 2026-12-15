@@ -92,6 +92,40 @@ impl EdramColorTarget {
     }
 }
 
+/// Preflight the complete visible render target before recording Vulkan work.
+/// Restricting the visible rectangle to unique 80x16 tiles prevents the
+/// periodic 2048-tile EDRAM address space from aliasing unrelated pixels.
+/// This is a conservative 1x RGBA8 subset, not arbitrary Xenos tiling.
+pub fn validate_edram_target_extent(
+    registers: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<EdramColorTarget, EdramColorError> {
+    let target = decode_edram_color_target(registers)?;
+    if width == 0 || height == 0 || width > target.pitch_pixels {
+        return Err(EdramColorError::InvalidExtent);
+    }
+    let cols = width.div_ceil(EDRAM_TILE_WIDTH);
+    let rows = height.div_ceil(EDRAM_TILE_HEIGHT);
+    let total_tiles = u64::from(cols) * u64::from(rows);
+    if total_tiles > u64::from(EDRAM_TILE_COUNT) {
+        return Err(EdramColorError::AliasingTiles);
+    }
+    let mut occupied = std::collections::BTreeSet::new();
+    for tile_y in 0..rows {
+        for tile_x in 0..cols {
+            let index = (u64::from(target.base_tile)
+                + u64::from(tile_y) * u64::from(target.pitch_tiles)
+                + u64::from(tile_x))
+                % u64::from(EDRAM_TILE_COUNT);
+            if !occupied.insert(index as u32) {
+                return Err(EdramColorError::AliasingTiles);
+            }
+        }
+    }
+    Ok(target)
+}
+
 /// A sparse, fully bounded EDRAM tile image staged from RGBA8 readback.
 /// Entries have EDRAM byte offsets, not guest physical addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,7 +205,11 @@ pub fn stage_verified_edram_color_resolve(
 ) -> Result<StagedGuestColorResolve, EdramColorError> {
     let reference = stage_guest_color_resolve(destination, source_rgba, proof)
         .map_err(EdramColorError::Readback)?;
-    let target = decode_edram_color_target(registers)?;
+    let target = validate_edram_target_extent(
+        registers,
+        destination.width,
+        destination.height,
+    )?;
     let tile_image =
         stage_edram_tile_image(target, destination.width, destination.height, source_rgba)?;
     let resolved = resolve_edram_tiles_to_guest(&tile_image, destination, proof)?;
@@ -236,6 +274,41 @@ mod tests {
         assert_eq!(
             target.sample_offset(161, 0),
             Err(EdramColorError::InvalidExtent)
+        );
+    }
+
+    #[test]
+    fn preflight_accepts_wraparound_with_unique_tiles_and_validates_extent() {
+        let registers = regs(160, 2047);
+        let target = validate_edram_target_extent(&registers, 160, 16).unwrap();
+        assert_eq!(target.sample_offset(0, 0), Ok(2047 * EDRAM_TILE_BYTES));
+        assert_eq!(target.sample_offset(80, 0), Ok(0));
+        assert_eq!(
+            validate_edram_target_extent(&registers, 161, 16),
+            Err(EdramColorError::InvalidExtent)
+        );
+        assert_eq!(
+            validate_edram_target_extent(&registers, 0, 16),
+            Err(EdramColorError::InvalidExtent)
+        );
+    }
+
+    #[test]
+    fn preflight_blocks_repeated_tiles_before_allocating_or_reading_pixels() {
+        assert_eq!(
+            validate_edram_target_extent(&regs(80, 0), 80, 16 * (EDRAM_TILE_COUNT + 1)),
+            Err(EdramColorError::AliasingTiles)
+        );
+        // Pitch of 3 tiles: 2048 tiles is not divisible by 3, so an
+        // intermediate row can wrap and hit another visible tile even
+        // when the visible tile count is less than the capacity.
+        assert_eq!(
+            validate_edram_target_extent(&regs(240, 0), 160, 16 * 684),
+            Err(EdramColorError::AliasingTiles)
+        );
+        assert_eq!(
+            validate_edram_target_extent(&regs(80 | (1 << 16), 0), 80, 16),
+            Err(EdramColorError::UnsupportedMsaa)
         );
     }
 

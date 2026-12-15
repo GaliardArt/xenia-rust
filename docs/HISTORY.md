@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P28/P29: verificar colisao de tiles EDRAM antes do Vulkan
+- **Commit:** parent `7b4c6749`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28/P29 parciais, P30 bloqueado; 2/36 pacotes, 1/12 frentes, 0/8 objetivos formalmente aceitos.
+- **Alteracoes:** novo preflight do layout tiled 1x RGBA8, capacidade dos 2048 tiles e unicidade no enderecamento circular; integracao no entrypoint PM4 fisico e diagnosticos readback/resolve. Testes positivos e negativos.
+- **Validacao:** 7 workflows do SHA atual a observar; sem prova de GPU fisica Windows/Linux.
+- **Bloqueio:** render target Vulkan host ainda nao corresponde a EDRAM guest com estado grafico completo, e DRAW_INDX_2 permanece fail-closed com RPTR/fence retidos.
+
+
 ### 2026-12-15 — Rustfmt das duas fixtures de backend fisico
 - **Commit:** parent `c3087af1`; correcoes Rust e HISTORY.md no mesmo commit.
 - **Alteracoes:** restaurar indentacao rustfmt de dois metodos de teste com clippy::too_many_arguments, sem modificar semantica.

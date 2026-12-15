@@ -10,7 +10,9 @@ use crate::edram_persistence::{
 use crate::edram_persistence::{
     PersistentEdramError, PersistentEdramRgba8, decode_copy_destination,
 };
-use crate::edram_tiled::{EdramColorError, stage_verified_edram_color_resolve};
+use crate::edram_tiled::{
+    EdramColorError, stage_verified_edram_color_resolve, validate_edram_target_extent,
+};
 use crate::guest_color_target::{
     GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
     stage_guest_color_resolve, validate_guest_color_surface,
@@ -209,8 +211,12 @@ impl SynchronizedVulkanDrawBackend {
             surface,
             samples,
         } = request;
-        let target = crate::edram_tiled::decode_edram_color_target(registers)
-            .map_err(GuestDiagnosticError::Edram)?;
+        let target = validate_edram_target_extent(
+            registers,
+            surface.width,
+            surface.height,
+        )
+        .map_err(GuestDiagnosticError::Edram)?;
         let destination = decode_copy_destination(registers, surface.width, surface.height)
             .map_err(GuestDiagnosticError::PersistentEdram)?;
         if destination != surface {
@@ -269,7 +275,7 @@ impl SynchronizedVulkanDrawBackend {
     ) -> Result<StagedGuestColorResolve, GuestDiagnosticError> {
         let registers = request.registers;
         // Reject unsupported color register configurations before any draw.
-        crate::edram_tiled::decode_edram_color_target(registers)
+        validate_edram_target_extent(registers, request.surface.width, request.surface.height)
             .map_err(GuestDiagnosticError::Edram)?;
         let linear = self.draw_guest_triangle_with_readback_diagnostic(request)?;
         let mut rgba = Vec::with_capacity(linear.writes.len() * 4);
@@ -391,7 +397,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .offscreen_target_extent()
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
-        crate::edram_tiled::decode_edram_color_target(registers)
+        validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
