@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Aplicar rustfmt ao estado EDRAM persistente
+- **Commit:** parent `e897d3cb`; alterações e histórico neste commit.
+- **Pacotes:** P27/P29/P30 permanecem parciais.
+- **Alterações:** formatação estrita de persistência EDRAM, decoder PM4 copy e fixtures de teste.
+- **Validação:** workflow 49445315721 falhou no cargo fmt; reexecutar sete workflows após esta correção.
+- **Sem mudança de aceite:** nenhum draw guest, RPTR ou fence comprovado.
+
+
 ### 2026-12-14 — P27/P29/P30: persistencia EDRAM e contrato de writeback atomico
 - **Commit:** parent `2a3a7b09`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P29/P30 em B10, parciais; 2/36 pacotes, 1/12 frentes, 0/8 objetivos aceitos.

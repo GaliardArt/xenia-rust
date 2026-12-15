@@ -3,15 +3,14 @@
 //! lacks an atomic batch-write contract; only an explicitly transactional
 //! guest-memory implementation may receive resolved words.
 
-use std::collections::BTreeMap;
 use crate::edram_tiled::{
-    EdramColorError, EdramColorTarget, EdramTileImage, stage_edram_tile_image,
-    resolve_edram_tiles_to_guest,
+    EdramColorError, EdramColorTarget, EdramTileImage, resolve_edram_tiles_to_guest,
+    stage_edram_tile_image,
 };
 use crate::guest_color_target::{
-    GuestColorLayout, GuestColorSurface, GuestColorWrite, PixelSample,
-    StagedGuestColorResolve,
+    GuestColorLayout, GuestColorSurface, GuestColorWrite, PixelSample, StagedGuestColorResolve,
 };
+use std::collections::BTreeMap;
 
 pub const RB_COPY_CONTROL: usize = 0x2318;
 pub const RB_COPY_DEST_BASE: usize = 0x2319;
@@ -55,9 +54,7 @@ impl PersistentEdramRgba8 {
         pixels: &[u8],
         proof: [PixelSample; 2],
     ) -> Result<u64, PersistentEdramError> {
-        if proof[0].x == proof[1].x && proof[0].y == proof[1].y
-            || proof[0].rgba == proof[1].rgba
-        {
+        if proof[0].x == proof[1].x && proof[0].y == proof[1].y || proof[0].rgba == proof[1].rgba {
             return Err(PersistentEdramError::UnverifiedReadback);
         }
         for sample in proof {
@@ -71,7 +68,9 @@ impl PersistentEdramRgba8 {
         }
         let staged = stage_edram_tile_image(target, width, height, pixels)
             .map_err(PersistentEdramError::Edram)?;
-        let next = self.generation.checked_add(1)
+        let next = self
+            .generation
+            .checked_add(1)
             .ok_or(PersistentEdramError::InvalidDestination)?;
         let mut replacement = self.samples.clone();
         replacement.extend(staged.samples);
@@ -91,8 +90,12 @@ impl PersistentEdramRgba8 {
         let mut samples = BTreeMap::new();
         for y in 0..destination.height {
             for x in 0..destination.width {
-                let offset = target.sample_offset(x, y).map_err(PersistentEdramError::Edram)?;
-                let value = self.samples.get(&offset)
+                let offset = target
+                    .sample_offset(x, y)
+                    .map_err(PersistentEdramError::Edram)?;
+                let value = self
+                    .samples
+                    .get(&offset)
                     .ok_or(PersistentEdramError::Edram(EdramColorError::MissingSample))?;
                 if samples.insert(offset, *value).is_some() {
                     return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
@@ -108,7 +111,8 @@ impl PersistentEdramRgba8 {
             },
             destination,
             proof,
-        ).map_err(PersistentEdramError::Edram)
+        )
+        .map_err(PersistentEdramError::Edram)
     }
 }
 
@@ -120,13 +124,17 @@ pub fn decode_copy_destination(
     width: u32,
     height: u32,
 ) -> Result<GuestColorSurface, PersistentEdramError> {
-    let control = *registers.get(RB_COPY_CONTROL)
+    let control = *registers
+        .get(RB_COPY_CONTROL)
         .ok_or(PersistentEdramError::InvalidDestination)?;
-    let base = *registers.get(RB_COPY_DEST_BASE)
+    let base = *registers
+        .get(RB_COPY_DEST_BASE)
         .ok_or(PersistentEdramError::InvalidDestination)?;
-    let pitch = *registers.get(RB_COPY_DEST_PITCH)
+    let pitch = *registers
+        .get(RB_COPY_DEST_PITCH)
         .ok_or(PersistentEdramError::InvalidDestination)?;
-    let info = *registers.get(RB_COPY_DEST_INFO)
+    let info = *registers
+        .get(RB_COPY_DEST_INFO)
         .ok_or(PersistentEdramError::InvalidDestination)?;
     // Copy command must be raw resolve (0) with source RT0, sample 0,
     // no clears. All unknown / reserved control bits fail closed.
@@ -149,12 +157,18 @@ pub fn decode_copy_destination(
     if width == 0 || height == 0 || pitch_pixels < width || height_pixels < height {
         return Err(PersistentEdramError::InvalidDestination);
     }
-    let physical_base = base.checked_mul(4096)
+    let physical_base = base
+        .checked_mul(4096)
         .ok_or(PersistentEdramError::InvalidDestination)?;
-    let pitch_bytes = pitch_pixels.checked_mul(4)
+    let pitch_bytes = pitch_pixels
+        .checked_mul(4)
         .ok_or(PersistentEdramError::InvalidDestination)?;
     let result = GuestColorSurface {
-        physical_base, width, height, pitch_bytes, layout: GuestColorLayout::LinearRgba8,
+        physical_base,
+        width,
+        height,
+        pitch_bytes,
+        layout: GuestColorLayout::LinearRgba8,
     };
     crate::guest_color_target::validate_guest_color_surface(result)
         .map_err(|_| PersistentEdramError::InvalidDestination)?;
@@ -178,8 +192,7 @@ pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
     // lies at exactly the expected pitches before letting memory see it.
     crate::guest_color_target::validate_guest_color_surface(resolve.surface)
         .map_err(|_| PersistentEdramError::InvalidDestination)?;
-    if resolve.writes.len() != (resolve.surface.width as usize)
-        * (resolve.surface.height as usize)
+    if resolve.writes.len() != (resolve.surface.width as usize) * (resolve.surface.height as usize)
     {
         return Err(PersistentEdramError::InvalidDestination);
     }
@@ -193,7 +206,8 @@ pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
             return Err(PersistentEdramError::InvalidDestination);
         }
     }
-    memory.commit_words_atomically(&resolve.writes)
+    memory
+        .commit_words_atomically(&resolve.writes)
         .map_err(|_| PersistentEdramError::AtomicWriteRejected)
 }
 
@@ -209,7 +223,9 @@ mod tests {
     }
     impl AtomicGuestColorMemory for Memory {
         fn commit_words_atomically(&mut self, writes: &[GuestColorWrite]) -> Result<(), ()> {
-            if self.reject { return Err(()); }
+            if self.reject {
+                return Err(());
+            }
             let mut next = self.words.clone();
             for write in writes {
                 next.insert(write.physical_address, write.value);
@@ -229,12 +245,22 @@ mod tests {
     }
     fn proof() -> [PixelSample; 2] {
         [
-            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 1,
+                y: 0,
+                rgba: [255, 255, 255, 255],
+            },
         ]
     }
     fn pixels() -> [u8; 16] {
-        [0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255]
+        [
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ]
     }
 
     #[test]
@@ -243,8 +269,10 @@ mod tests {
         let t = decode_edram_color_target(&r).unwrap();
         let mut state = PersistentEdramRgba8::default();
         assert_eq!(state.store_verified(t, 2, 2, &pixels(), proof()), Ok(1));
-        assert_eq!(state.sample_at_offset(t.sample_offset(1, 0).unwrap()),
-            Some([255, 255, 255, 255]));
+        assert_eq!(
+            state.sample_at_offset(t.sample_offset(1, 0).unwrap()),
+            Some([255, 255, 255, 255])
+        );
         let dst = decode_copy_destination(&r, 2, 2).unwrap();
         assert_eq!(dst.physical_base, 0x2000);
         assert_eq!(dst.pitch_bytes, 64);
@@ -254,13 +282,22 @@ mod tests {
         assert_eq!(mem.words[&0x2000], 0x0000_00ff);
         assert_eq!(mem.words[&0x2004], 0xffff_ffff);
         assert_eq!(mem.words[&0x2040], 0x0a14_1eff);
-        let updated = [1, 2, 3, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255];
+        let updated = [
+            1, 2, 3, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ];
         let new_proof = [
-            PixelSample { x: 0, y: 0, rgba: [1, 2, 3, 255] }, proof()[1],
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [1, 2, 3, 255],
+            },
+            proof()[1],
         ];
         assert_eq!(state.store_verified(t, 2, 2, &updated, new_proof), Ok(2));
-        assert_eq!(state.sample_at_offset(t.sample_offset(0, 0).unwrap()),
-            Some([1, 2, 3, 255]));
+        assert_eq!(
+            state.sample_at_offset(t.sample_offset(0, 0).unwrap()),
+            Some([1, 2, 3, 255])
+        );
     }
 
     #[test]
@@ -272,14 +309,23 @@ mod tests {
         let before = state.samples.clone();
         let mut corrupted = pixels();
         corrupted[4] = 0;
-        assert_eq!(state.store_verified(t, 2, 2, &corrupted, proof()),
-            Err(PersistentEdramError::UnverifiedReadback));
+        assert_eq!(
+            state.store_verified(t, 2, 2, &corrupted, proof()),
+            Err(PersistentEdramError::UnverifiedReadback)
+        );
         assert_eq!(state.generation(), 1);
         assert_eq!(state.samples, before);
         let big = vec![0; 80 * 16 * (crate::edram_tiled::EDRAM_TILE_COUNT as usize + 1) * 4];
-        assert_eq!(state.store_verified(t, 80,
-            16 * (crate::edram_tiled::EDRAM_TILE_COUNT + 1), &big, proof()),
-            Err(PersistentEdramError::UnverifiedReadback));
+        assert_eq!(
+            state.store_verified(
+                t,
+                80,
+                16 * (crate::edram_tiled::EDRAM_TILE_COUNT + 1),
+                &big,
+                proof()
+            ),
+            Err(PersistentEdramError::UnverifiedReadback)
+        );
         assert_eq!(state.samples, before);
     }
 
@@ -289,19 +335,26 @@ mod tests {
         let t = decode_edram_color_target(&r).unwrap();
         let mut state = PersistentEdramRgba8::default();
         state.store_verified(t, 2, 2, &pixels(), proof()).unwrap();
-        let mut plan = state.resolve_persistent(
-            t, decode_copy_destination(&r, 2, 2).unwrap(), proof()
-        ).unwrap();
-        let mut mem = Memory { reject: true, ..Memory::default() };
+        let mut plan = state
+            .resolve_persistent(t, decode_copy_destination(&r, 2, 2).unwrap(), proof())
+            .unwrap();
+        let mut mem = Memory {
+            reject: true,
+            ..Memory::default()
+        };
         mem.words.insert(0x2000, 0x1234_5678);
-        assert_eq!(writeback_guest_resolve(&plan, &mut mem),
-            Err(PersistentEdramError::AtomicWriteRejected));
+        assert_eq!(
+            writeback_guest_resolve(&plan, &mut mem),
+            Err(PersistentEdramError::AtomicWriteRejected)
+        );
         assert_eq!(mem.words.len(), 1);
         assert_eq!(mem.words[&0x2000], 0x1234_5678);
         plan.writes[1].physical_address += 4;
         mem.reject = false;
-        assert_eq!(writeback_guest_resolve(&plan, &mut mem),
-            Err(PersistentEdramError::InvalidDestination));
+        assert_eq!(
+            writeback_guest_resolve(&plan, &mut mem),
+            Err(PersistentEdramError::InvalidDestination)
+        );
         assert_eq!(mem.words.len(), 1);
     }
 
@@ -309,23 +362,36 @@ mod tests {
     fn rejects_unsupported_register_modes_and_nonresident_tiles() {
         let mut r = registers();
         r[RB_COPY_DEST_INFO] = (7 << 7);
-        assert_eq!(decode_copy_destination(&r, 2, 2),
-            Err(PersistentEdramError::UnsupportedCopyFormat));
+        assert_eq!(
+            decode_copy_destination(&r, 2, 2),
+            Err(PersistentEdramError::UnsupportedCopyFormat)
+        );
         r[RB_COPY_DEST_INFO] = (6 << 7) | 1;
-        assert_eq!(decode_copy_destination(&r, 2, 2),
-            Err(PersistentEdramError::UnsupportedCopyEndian));
+        assert_eq!(
+            decode_copy_destination(&r, 2, 2),
+            Err(PersistentEdramError::UnsupportedCopyEndian)
+        );
         r[RB_COPY_DEST_INFO] = 6 << 7;
         r[RB_COPY_CONTROL] = 1;
-        assert_eq!(decode_copy_destination(&r, 2, 2),
-            Err(PersistentEdramError::UnsupportedCopyCommand));
+        assert_eq!(
+            decode_copy_destination(&r, 2, 2),
+            Err(PersistentEdramError::UnsupportedCopyCommand)
+        );
         r[RB_COPY_CONTROL] = 0;
         r[RB_COPY_DEST_BASE] = 0x20000;
-        assert_eq!(decode_copy_destination(&r, 2, 2),
-            Err(PersistentEdramError::InvalidDestination));
+        assert_eq!(
+            decode_copy_destination(&r, 2, 2),
+            Err(PersistentEdramError::InvalidDestination)
+        );
         r[RB_COPY_DEST_BASE] = 2;
         let t = decode_edram_color_target(&r).unwrap();
-        assert_eq!(PersistentEdramRgba8::default().resolve_persistent(
-            t, decode_copy_destination(&r, 2, 2).unwrap(), proof()),
-            Err(PersistentEdramError::Edram(EdramColorError::MissingSample)));
+        assert_eq!(
+            PersistentEdramRgba8::default().resolve_persistent(
+                t,
+                decode_copy_destination(&r, 2, 2).unwrap(),
+                proof()
+            ),
+            Err(PersistentEdramError::Edram(EdramColorError::MissingSample))
+        );
     }
 }
