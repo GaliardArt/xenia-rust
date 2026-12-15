@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do teste de viewport deslocado
+- **Commit:** parent `6c0e1c5b`; codigo e HISTORY.md no mesmo commit.
+- **Alteracoes:** corrigir quebra de linha do assert no run 49549850069, sem alterar comportamento.
+- **Validacao:** sete workflows a reexecutar no SHA final; PM4 permanece fail-closed.
+
+
 ### 2026-12-15 — P28/P29: viewport XY Xenos limitado para Vulkan
 - **Commit:** parent `a4c5ca79`; codigo, testes, GPU.md e HISTORY.md juntos.
 - **Pacotes:** P27/P28/P29/P30 parciais, aceite formal 2/36, 1/12, 0/8.

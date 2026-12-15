@@ -848,7 +848,10 @@ mod tests {
             .unwrap();
         let shifted_pixels = backend.read_offscreen_rgba8().unwrap();
         let center_before = (16 * 32 + 16) * 4;
-        assert_eq!(&shifted_pixels[center_before..center_before + 4], &[21, 21, 21, 21]);
+        assert_eq!(
+            &shifted_pixels[center_before..center_before + 4],
+            &[21, 21, 21, 21]
+        );
         backend.upload_offscreen_rgba8(&base).unwrap();
         let clipped = SupportedRasterSubset {
             x: 24,
