@@ -92,6 +92,18 @@ pub enum GpuCommandBlocker {
     },
 }
 
+/// Causal evidence of a guest draw which had no rasterizable surface.
+/// Captured only after the normal PM4 RPTR writeback has succeeded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuSurfaceLessDrawEvidence {
+    pub ring_physical_base: u32,
+    pub read_index: u32,
+    pub raw_initiator: u32,
+    pub mode: u32,
+    pub surface_info: u32,
+    pub color_info: u32,
+}
+
 /// Provenance of a PM4 IM_LOAD_IMMEDIATE packet whose RPTR was committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuShaderStage {
@@ -135,6 +147,9 @@ pub struct GpuCommandProgress {
     pub pending_draw: Option<GpuDrawCommand>,
     pub event_writes: u64,
     pub surface_less_draws: u64,
+    /// First 64 no-surface draws whose PM4 writeback has completed.
+    pub surface_less_draw_history: Vec<GpuSurfaceLessDrawEvidence>,
+    pub surface_less_draw_history_truncated: bool,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
@@ -709,7 +724,13 @@ impl GuestGpuState {
         let shader_upload_history = std::mem::take(&mut engine.progress.shader_upload_history);
         let shader_uploads_total = engine.progress.shader_uploads_total;
         let shader_uploads_truncated = engine.progress.shader_uploads_truncated;
+        let surface_less_draw_history = std::mem::take(&mut engine.progress.surface_less_draw_history);
+        let surface_less_draw_history_truncated = engine.progress.surface_less_draw_history_truncated;
+        let surface_less_draws = engine.progress.surface_less_draws;
         *engine = GpuCommandEngine::default();
+        engine.progress.surface_less_draw_history = surface_less_draw_history;
+        engine.progress.surface_less_draw_history_truncated = surface_less_draw_history_truncated;
+        engine.progress.surface_less_draws = surface_less_draws;
         engine.progress.indirect_commit_history = history;
         engine.progress.shader_upload_history = shader_upload_history;
         engine.progress.shader_uploads_total = shader_uploads_total;
@@ -853,6 +874,7 @@ impl GuestGpuState {
             // Only publish an upload to the M2 inventory after the normal
             // per-packet RPTR writeback has succeeded.
             let mut uploaded_shader = None;
+            let mut surface_less_evidence = None;
             match packet.kind {
                 GpuPm4PacketKind::Nop => {}
                 GpuPm4PacketKind::RegisterWrite {
@@ -1172,7 +1194,15 @@ impl GuestGpuState {
                                 // The standard PM4 completion writes RPTR, never
                                 // Vulkan or a fabricated color/EDRAM generation.
                                 engine.progress.pending_draw = None;
-                                engine.progress.surface_less_draws += 1;
+                                let regs = self.registers.lock().expect("GPU registers poisoned");
+                                surface_less_evidence = Some(GpuSurfaceLessDrawEvidence {
+                                    ring_physical_base: ring.physical_base,
+                                    read_index: index,
+                                    raw_initiator: draw.raw_initiator,
+                                    mode: regs[0x2208],
+                                    surface_info: regs[0x2000],
+                                    color_info: regs[0x2001],
+                                });
                             } else if let Some(renderer) = backend.as_ref() {
                                 let register_values = self
                                     .registers
@@ -1280,6 +1310,14 @@ impl GuestGpuState {
                         writeback.physical_address,
                     ));
                     break;
+                }
+            }
+            if let Some(evidence) = surface_less_evidence {
+                engine.progress.surface_less_draws += 1;
+                if engine.progress.surface_less_draw_history.len() < 64 {
+                    engine.progress.surface_less_draw_history.push(evidence);
+                } else {
+                    engine.progress.surface_less_draw_history_truncated = true;
                 }
             }
             if let Some(upload) = uploaded_shader {
@@ -1998,6 +2036,11 @@ mod tests {
             },
         );
         assert_eq!(progress.surface_less_draws, 1);
+        assert_eq!(progress.surface_less_draw_history.len(), 1);
+        assert_eq!(progress.surface_less_draw_history[0].read_index, 0);
+        assert_eq!(progress.surface_less_draw_history[0].surface_info & 0x3fff, 0);
+        assert_eq!(progress.surface_less_draw_history[0].mode, 4);
+        assert!(!progress.surface_less_draw_history_truncated);
         assert_eq!(progress.read_index, 4);
         assert_eq!(progress.packets_executed, 2);
         assert_eq!(*writes.borrow(), vec![(0x100, 2), (0x100, 4)]);
@@ -2021,6 +2064,7 @@ mod tests {
         );
         assert_eq!(blocked.read_index, 0);
         assert_eq!(blocked.surface_less_draws, 0);
+        assert!(blocked.surface_less_draw_history.is_empty());
         assert_eq!(
             blocked.stalled,
             Some(GpuCommandBlocker::DrawBackendUnavailable {
@@ -2028,6 +2072,46 @@ mod tests {
                 header: 0xC000_3600,
             })
         );
+    }
+
+    #[test]
+    fn m3_no_surface_proof_is_not_committed_without_rptr_writeback() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
+            .unwrap();
+        let ring = [0xC000_3600, 0x0001_0001];
+        let outcome = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| false,
+        );
+        assert_eq!(outcome.surface_less_draws, 0);
+        assert!(outcome.surface_less_draw_history.is_empty());
+        assert!(outcome.stalled.is_some());
+    }
+
+    #[test]
+    fn m3_surface_less_evidence_survives_ring_reset_without_claiming_pixels() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
+            .unwrap();
+        let ring = [0xC000_3600, 0x0001_0001];
+        let result = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(result.surface_less_draws, 1);
+        assert_eq!(result.surface_less_draw_history.len(), 1);
+        gpu.initialize_ring(0x10000, 12).unwrap();
+        let after = gpu.command_progress();
+        assert_eq!(after.surface_less_draws, 1);
+        assert_eq!(after.surface_less_draw_history, result.surface_less_draw_history);
+        assert_eq!(after.read_index, 0);
     }
 
     #[test]

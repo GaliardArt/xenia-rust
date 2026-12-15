@@ -927,6 +927,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu surface-less completed_draws={}",
                     progress.surface_less_draws
                 );
+                for (sequence, draw) in progress.surface_less_draw_history.iter().enumerate() {
+                    println!(
+                        "probe-title: M3 surface-less draw={} ring=0x{:08X} rptr={} initiator=0x{:08X} mode=0x{:08X} surface=0x{:08X} color=0x{:08X} pitch={}",
+                        sequence,
+                        draw.ring_physical_base,
+                        draw.read_index,
+                        draw.raw_initiator,
+                        draw.mode,
+                        draw.surface_info,
+                        draw.color_info,
+                        draw.surface_info & 0x3fff,
+                    );
+                }
+                println!(
+                    "probe-title: M3 surface-less summary count={} captured={} truncated={} stalled={:?}",
+                    progress.surface_less_draws,
+                    progress.surface_less_draw_history.len(),
+                    progress.surface_less_draw_history_truncated,
+                    progress.stalled,
+                );
                 if matches!(
                     progress.stalled,
                     Some(xenia_core::GpuCommandBlocker::UnsupportedPacket { .. })
