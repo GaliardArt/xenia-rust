@@ -816,10 +816,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 println!(
-                    "probe-title: indirect event physical=0x00430020 value={:?}",
-                    read_phys_word(0x0043_0020)
-                );
-                println!(
                     "probe-title: gpu command read_index={} executed_packets={} me_init_words={} vertex_shader_dwords={} pixel_shader_dwords={} stalled={:?}",
                     progress.read_index,
                     progress.packets_executed,
@@ -848,36 +844,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                         "probe-title: gpu coher_status_host=0x{:08X?}",
                         gpu.read_mmio_bytes(xenia_core::gpu::XENON_GPU_MMIO_BASE + 0x0A31 * 4, 4)
                     );
-                }
-                if progress.read_index == 873 {
-                    println!("probe-title: indirect ptr=0x00440000 count=112");
-                    let mut words = Vec::with_capacity(112);
-                    for i in 0..112_u32 {
-                        let at = 0x0044_0000_u32 + i * 4;
-                        let value = read_phys_word(at);
-                        println!(
-                            "probe-title: indirect word={i:03} addr=0x{at:08X} value={value:08X?}"
-                        );
-                        if let Some(value) = value {
-                            words.push(value);
-                        }
-                    }
-                    if words.len() == 112 {
-                        match decode_pm4_packets(&words) {
-                            Ok(packets) => {
-                                for packet in packets {
-                                    println!(
-                                        "probe-title: indirect pm4 offset={} payload={} kind={:?} header=0x{:08X}",
-                                        packet.offset_dwords,
-                                        packet.payload_dwords,
-                                        packet.kind,
-                                        packet.header
-                                    );
-                                }
-                            }
-                            Err(error) => println!("probe-title: indirect decode={error:?}"),
-                        }
-                    }
                 }
                 if let Some(state) = gpu.pending_draw_diagnostic() {
                     let reg = |i: usize| state.registers.get(i).copied().unwrap_or(0);

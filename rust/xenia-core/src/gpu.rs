@@ -1528,6 +1528,8 @@ mod tests {
         assert_eq!(completed.event_writes, 1);
         assert_eq!(memory.read_u32_be(0x0041_0000), Ok(876));
         assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
+        // A physical event does not authorize an unrelated guest fence.
+        assert_eq!(memory.read_u32_be(0x0041_0020), Ok(0));
         let commit = completed.last_indirect_commit.unwrap();
         assert_eq!(commit.base, 0x0044_0000);
         assert_eq!(commit.dwords, 112);
