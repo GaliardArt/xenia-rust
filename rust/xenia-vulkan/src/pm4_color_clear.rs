@@ -99,6 +99,33 @@ pub fn inspect_guest_color_clear_rectangle(
     if fetch.endian != 2 || fetch.size_dwords != 6 || fetch.base_address & 3 != 0 {
         return Err(GuestColorClearGeometryError::UnsupportedFetch);
     }
+    let positions = read_guest_copy_triangle_positions(registers, read_physical)?;
+    let min_x = positions.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let min_y = positions.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_x = positions
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let max_y = positions
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if min_x != 0.0 || min_y != 0.0 || max_x != width as f32 || max_y != height as f32 {
+        return Err(GuestColorClearGeometryError::PartialCoverage);
+    }
+    Ok(GuestColorClearRectangle { width, height })
+}
+
+fn read_guest_copy_triangle_positions(
+    registers: &[u32],
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<[(f32, f32); 3], GuestColorClearGeometryError> {
+    use crate::guest_vertex_fetch::read_vertex_fetch_constant_from_registers;
+    let fetch = read_vertex_fetch_constant_from_registers(registers, 0)
+        .map_err(|_| GuestColorClearGeometryError::MissingFetch)?;
+    if fetch.endian != 2 || fetch.size_dwords != 6 || fetch.base_address & 3 != 0 {
+        return Err(GuestColorClearGeometryError::UnsupportedFetch);
+    }
     let mut positions = [(0.0_f32, 0.0_f32); 3];
     for (vertex_index, vertex) in positions.iter_mut().enumerate() {
         let address = u64::from(fetch.base_address) + vertex_index as u64 * 8;
@@ -118,18 +145,55 @@ pub fn inspect_guest_color_clear_rectangle(
         }
         *vertex = (x, y);
     }
-    let min_x = positions.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let min_y = positions.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let max_x = positions
-        .iter()
-        .map(|p| p.0)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let max_y = positions
-        .iter()
-        .map(|p| p.1)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if min_x != 0.0 || min_y != 0.0 || max_x != width as f32 || max_y != height as f32 {
+    Ok(positions)
+}
+
+
+/// Independently prove that *every* pixel center is covered by the guest
+/// triangle, not merely enclosed by its bounding box. This is intentionally
+/// stricter than GPU edge rules: the four extreme pixel centers must lie
+/// at least one pixel inside all three edges, so no sample relies on
+/// top-left tie-breaking or fractional boundary rounding.
+///
+/// A passing result still does NOT authenticate the clear: scissor, primitive
+/// decoding, the previous EDRAM source and ordered COPY+clear retirement
+/// must be independently proven by the future PM4 resolve executor.
+pub fn prove_guest_copy_clear_full_coverage(
+    registers: &[u32],
+    width: u32,
+    height: u32,
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<GuestColorClearRectangle, GuestColorClearGeometryError> {
+    if width < 3 || height < 3 || width > 4096 || height > 4096 {
         return Err(GuestColorClearGeometryError::PartialCoverage);
+    }
+    let vertices = read_guest_copy_triangle_positions(registers, read_physical)?;
+    let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| {
+        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+    };
+    let area = edge(vertices[0], vertices[1], vertices[2]);
+    if !area.is_finite() || area.abs() < 1.0 {
+        return Err(GuestColorClearGeometryError::PartialCoverage);
+    }
+    let corners = [
+        (0.5_f32, 0.5_f32),
+        (width as f32 - 0.5, 0.5),
+        (0.5, height as f32 - 0.5),
+        (width as f32 - 0.5, height as f32 - 0.5),
+    ];
+    for index in 0..3 {
+        let a = vertices[index];
+        let b = vertices[(index + 1) % 3];
+        let edge_length = (b.0 - a.0).hypot(b.1 - a.1);
+        if !edge_length.is_finite() || edge_length <= 0.0 {
+            return Err(GuestColorClearGeometryError::PartialCoverage);
+        }
+        for corner in corners {
+            let signed_distance = edge(a, b, corner) * area.signum() / edge_length;
+            if !signed_distance.is_finite() || signed_distance < 1.0 {
+                return Err(GuestColorClearGeometryError::PartialCoverage);
+            }
+        }
     }
     Ok(GuestColorClearRectangle { width, height })
 }
@@ -140,6 +204,63 @@ mod tests {
 
     fn registers() -> Vec<u32> {
         vec![0_u32; RB_COLOR_CLEAR + 1]
+    }
+
+    #[test]
+    fn triangle_bounding_box_does_not_prove_full_surface_clear() {
+        let mut regs = registers();
+        regs.resize(0x4802, 0);
+        regs[0x4800] = 0x1003;
+        regs[0x4801] = (6 << 2) | 2;
+        // Its bounding box covers the entire 32x16 RT, but the triangle
+        // only covers approximately half the image. Never certify a clear.
+        let half_triangle = [0.0_f32, 0.0, 32.0, 0.0, 0.0, 16.0];
+        let mut half_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            half_triangle.get(index).map(|f| f.to_bits())
+        };
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut half_read),
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 16,
+            })
+        );
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 16, &mut half_read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
+        // Oversized triangle safely encloses *all* pixel centers, including
+        // the upper-right. This is geometry evidence, not a PM4 commit.
+        let full_triangle = [-64.0_f32, -64.0, 128.0, -64.0, -64.0, 128.0];
+        let mut full_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            full_triangle.get(index).map(|f| f.to_bits())
+        };
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 16, &mut full_read),
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 16,
+            })
+        );
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 2, 16, &mut full_read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 16, &mut |_| None),
+            Err(GuestColorClearGeometryError::MissingVertex)
+        );
+        let degenerate = [0.0_f32, 0.0, 32.0, 0.0, 16.0, 0.0];
+        let mut degenerate_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            degenerate.get(index).map(|f| f.to_bits())
+        };
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 16, &mut degenerate_read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
     }
 
     #[test]

@@ -99,6 +99,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29 — leitura real da geometria de resolve (2026-12-15):** `pm4_color_clear::inspect_guest_color_clear_rectangle` lê o fetch constant 0 programado por PM4, exige stream de seis dwords float2 big-endian, busca os três vértices via memória física guest e comprova apenas o bounding box `(0,0)..(width,height)` sem confiar no pitch ou em prova externa. Rejeita recurso sem backing, endian/size incompatível, NaN e cobertura parcial. O resultado é **observação geométrica, não prova da operação de resolve**: clip/scissor, arredondamento de cobertura, leitura de EDRAM anterior e execução de copy+clear ainda devem ser verificados antes de autenticar o RT. Testes positivos/negativos adicionados, com correções de rustfmt e Clippy (identity_op) após os checks iniciais, sem liberação de RPTR/fence.
 
+
+
+- **P27/P29/P30 — 2026-12-15 (prova de cobertura de COPY-clear sem falso positivo por bounding box):** `inspect_guest_color_clear_rectangle` apenas observa extremos; isso pode descrever um triângulo que cobre somente **metade** do RT. A nova `prove_guest_copy_clear_full_coverage` lê novamente os três vértices diretamente da memória física guest e comprova, de forma conservadora, que os quatro centros extremos do RT ficam pelo menos um pixel dentro de todas as arestas. Testes distinguem bbox completo falso (rejeitado), triângulo oversized que contém a superfície, triângulo degenerado, backing ausente e extent incompatível. **Ainda não executa copy+clear nem autentica binding.** O modelo atual de coerência iguala destino físico e EDRAM presente; após um resolve-clear legítimo o destino físico contém o estado *anterior* e a EDRAM o *novo*, exigindo transição explícita de geração/proveniência antes de liberar draw, RPTR ou fence.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29/P30: cobertura real do COPY-clear, sem inferência por bounding box
+- **Base:** 943c63f7. Novo `prove_guest_copy_clear_full_coverage` verifica todas as arestas contra quatro centros extremos e margem interior de um pixel, derivando os vértices do fetch físico guest.
+- **Regressões:** triângulo com bbox completo mas cobertura de meia superfície é rejeitado; oversized com cobertura completa é aceito apenas como observação geométrica; degenerate, backing ausente, extent inválido são rejeitados.
+- **Limite estrutural:** resolve copia EDRAM antiga para destino físico e depois limpa a EDRAM; o preflight de draw posterior não pode exigir igualdade desses dois estados após o clear sem gerenciar a geração separada. Não há produtor de `GuestRenderTargetBinding` de produção nem conclusão causal COPY+clear nesta entrega.
+- **Documentos:** GPU.md e HISTORY.md no mesmo commit. Validar 7 workflows no SHA final.
+
 ### 2026-12-15 — Formatar regressão COPY-clear vs RPTR
 - Base: fbaaea50. Aplicada correção rustfmt às duas atribuições de registradores na regressão de clear.
 - Sem alteração de lógica ou de aceitação de DRAW_INDX_2; GPU.md/HISTORY.md no mesmo commit.
