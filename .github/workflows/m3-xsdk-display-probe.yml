@@ -41,6 +41,13 @@ jobs:
           grep -Eq '^probe-title: M3 causal timeline count=[0-9]+ truncated=false firmware_boot_verified=false$' m3-display-probe.log
           grep -Eq '^probe-title: M3 causal event index=[0-9]+ kind=mmio register=0x1961 write=false value=0x00000000$' m3-display-probe.log
           test "$(grep -c '^probe-title: M3 causal event index=.*kind=engine export=' m3-display-probe.log)" -eq 4
+          grep -Fqx 'probe-title: M3 causal timeline count=6 truncated=false firmware_boot_verified=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=0 kind=engine export=VdInitializeEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=1 kind=mmio register=0x1961 write=false value=0x00000000' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=2 kind=engine export=VdShutdownEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=3 kind=engine export=VdInitializeEngines verified_handoff=false' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=4 kind=mmio register=0x1961 write=false value=0x00000000' m3-display-probe.log
+          grep -Fqx 'probe-title: M3 causal event index=5 kind=engine export=VdShutdownEngines verified_handoff=false' m3-display-probe.log
           if grep -Eq '^probe-title: M3 causal event index=.*kind=mmio .*write=true' m3-display-probe.log; then
             echo 'M3_BOOT_PROVENANCE_CHANGED: unexpected guest MMIO write; inspect before accepting'
             exit 1
