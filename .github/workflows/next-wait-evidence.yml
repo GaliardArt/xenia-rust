@@ -45,6 +45,7 @@ jobs:
           print(f"M1 first draw passed: engine RPTR={match.group(1)} guest RPTR={ring.group(1)} noops={noop.group(1)} fence=0")
           PY
           cat m1-state.txt
+          grep -E '^probe-title: gpu (blocked packet|coher_status_host)' m1-draw.log
       - if: always()
         uses: actions/upload-artifact@v4
         with:
