@@ -2081,7 +2081,7 @@ mod tests {
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
             .unwrap();
-        let ring = [0xC000_3600, 0x0001_0001];
+        let ring = [0xC000_3600, 0x0001_0081];
         let outcome = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |physical| ring.get((physical / 4) as usize).copied(),
@@ -2099,7 +2099,7 @@ mod tests {
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
             .unwrap();
-        let ring = [0xC000_3600, 0x0001_0001];
+        let ring = [0xC000_3600, 0x0001_0081];
         let result = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |physical| ring.get((physical / 4) as usize).copied(),
