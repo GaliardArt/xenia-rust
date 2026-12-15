@@ -136,6 +136,7 @@ mod tests {
         state.writeback = Some(GpuWritebackConfig {
             physical_address: 0x20000 - 0x20,
             block_size_log2: 6,
+            update_frequency_dwords: 16,
         });
         assert_eq!(
             validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &state,),
