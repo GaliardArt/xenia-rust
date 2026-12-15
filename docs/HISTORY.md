@@ -1,3 +1,8 @@
+### 2026-12-15 — Formatar teste de isolamento ring/writeback
+- Base: bce2aa27. Corrigido o único hunk de rustfmt informado no workflow Rust rewrite checks (run 49557457515).
+- Sem mudança na semântica de proteção; GPU.md e HISTORY.md no mesmo commit.
+- Validar novamente os sete workflows no SHA final.
+
 ### 2026-12-15 — P27/P29/P30: geometria física e isolamento de ring/writeback
 - **Base:** bb0ba016; esta entrada está no mesmo commit de guest_pm4_target.rs e GPU.md.
 - **Alterações:** pré-flight do destino RB_COPY valida size_log2 e alinhamento real do ring, block_size_log2 do RPTR e proíbe que ring sobreponha RPTR/fence; protege os metadados de comando antes de qualquer operação gráfica.

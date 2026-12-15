@@ -61,7 +61,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 
 
-- **P27/P29/P30 — 2026-12-15 (pré-flight ring/writeback):** a validação `validate_guest_pm4_copy_target` exige geometria de ring consistente com `size_log2`, alinhamento ao comprimento e faixa física válida; recusa configurações do writeback fora de 1..=19 e interseção entre ring e armazenamento de RPTR/fence, além da proteção existente contra colisão com o resolve de cor. Testes positivos/negativos cobrem size_log2 inconsistente, base desalinhada, sobreposição direta e via fence e log2 de writeback inválido. Não valida draw real nem autoriza RPTR/fence; o PM4 permanece fail-closed.
+- **P27/P29/P30 — 2026-12-15 (pré-flight ring/writeback):** a validação `validate_guest_pm4_copy_target` exige geometria de ring consistente com `size_log2`, alinhamento ao comprimento e faixa física válida; recusa configurações do writeback fora de 1..=19 e interseção entre ring e armazenamento de RPTR/fence, além da proteção existente contra colisão com o resolve de cor. Correção de rustfmt adicionada após falha no primeiro CI; testes positivos/negativos cobrem size_log2 inconsistente, base desalinhada, sobreposição direta e via fence e log2 de writeback inválido. Não valida draw real nem autoriza RPTR/fence; o PM4 permanece fail-closed.
 
 ## Problemas e entregas
 

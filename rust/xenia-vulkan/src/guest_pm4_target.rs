@@ -188,7 +188,9 @@ mod tests {
             validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidWriteback)
         );
-        assert!(validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).is_ok());
+        assert!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).is_ok()
+        );
     }
 
     #[test]
