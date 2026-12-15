@@ -724,8 +724,10 @@ impl GuestGpuState {
         let shader_upload_history = std::mem::take(&mut engine.progress.shader_upload_history);
         let shader_uploads_total = engine.progress.shader_uploads_total;
         let shader_uploads_truncated = engine.progress.shader_uploads_truncated;
-        let surface_less_draw_history = std::mem::take(&mut engine.progress.surface_less_draw_history);
-        let surface_less_draw_history_truncated = engine.progress.surface_less_draw_history_truncated;
+        let surface_less_draw_history =
+            std::mem::take(&mut engine.progress.surface_less_draw_history);
+        let surface_less_draw_history_truncated =
+            engine.progress.surface_less_draw_history_truncated;
         let surface_less_draws = engine.progress.surface_less_draws;
         *engine = GpuCommandEngine::default();
         engine.progress.surface_less_draw_history = surface_less_draw_history;
@@ -2038,7 +2040,10 @@ mod tests {
         assert_eq!(progress.surface_less_draws, 1);
         assert_eq!(progress.surface_less_draw_history.len(), 1);
         assert_eq!(progress.surface_less_draw_history[0].read_index, 0);
-        assert_eq!(progress.surface_less_draw_history[0].surface_info & 0x3fff, 0);
+        assert_eq!(
+            progress.surface_less_draw_history[0].surface_info & 0x3fff,
+            0
+        );
         assert_eq!(progress.surface_less_draw_history[0].mode, 4);
         assert!(!progress.surface_less_draw_history_truncated);
         assert_eq!(progress.read_index, 4);
@@ -2110,7 +2115,10 @@ mod tests {
         gpu.initialize_ring(0x10000, 12).unwrap();
         let after = gpu.command_progress();
         assert_eq!(after.surface_less_draws, 1);
-        assert_eq!(after.surface_less_draw_history, result.surface_less_draw_history);
+        assert_eq!(
+            after.surface_less_draw_history,
+            result.surface_less_draw_history
+        );
         assert_eq!(after.read_index, 0);
     }
 
