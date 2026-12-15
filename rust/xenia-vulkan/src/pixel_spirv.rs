@@ -123,7 +123,11 @@ mod tests {
     fn shader(src0: u8, src1: u8, alu_word0: u32) -> Vec<u32> {
         let cf = (2_u64 << 44) | 1 | (1 << 12);
         let mut code = pack(cf, 0).to_vec();
-        code.extend_from_slice(&[alu_word0, 0, (u32::from(src0) << 16) | (u32::from(src1) << 8)]);
+        code.extend_from_slice(&[
+            alu_word0,
+            0,
+            (u32::from(src0) << 16) | (u32::from(src1) << 8),
+        ]);
         code
     }
 
@@ -135,9 +139,21 @@ mod tests {
         let code = shader(2, 7, (0b1111 << 16) | (1 << 15));
         let words = translate_pixel_add_export(&code, &constants).unwrap();
         assert_eq!(&words[..5], &[0x0723_0203, 0x0001_0000, 0, 20, 0]);
-        assert!(words.windows(5).any(|window| window == [0x0005_0081, 4, 17, 15, 16]));
-        assert!(words.windows(4).any(|window| window == [0x0004_002b, 3, 7, 0.1_f32.to_bits()]));
-        assert!(words.windows(4).any(|window| window == [0x0004_002b, 3, 11, 0.5_f32.to_bits()]));
+        assert!(
+            words
+                .windows(5)
+                .any(|window| window == [0x0005_0081, 4, 17, 15, 16])
+        );
+        assert!(
+            words
+                .windows(4)
+                .any(|window| window == [0x0004_002b, 3, 7, 0.1_f32.to_bits()])
+        );
+        assert!(
+            words
+                .windows(4)
+                .any(|window| window == [0x0004_002b, 3, 11, 0.5_f32.to_bits()])
+        );
     }
 
     #[test]
@@ -163,7 +179,10 @@ mod tests {
         let code = shader(2, 7, (0b1111 << 16) | (1 << 15));
         assert_eq!(
             translate_pixel_add_export(&code, &constants),
-            Err(PixelSpirvError::NonFiniteConstant { register: 2, component: 3 })
+            Err(PixelSpirvError::NonFiniteConstant {
+                register: 2,
+                component: 3
+            })
         );
         constants[2][3] = 0.0;
         assert_eq!(
@@ -171,8 +190,8 @@ mod tests {
             Err(PixelSpirvError::Decode(ShaderDecodeError::Empty))
         );
         let mut different_cf = code;
-        different_cf[1] &= !(0xf000_0000);
-        different_cf[1] |= 1 << 29;
+        // CF opcode lives in raw bits 44..47 (high nibble of word 1 low half).
+        different_cf[1] ^= 1 << 12;
         assert!(translate_pixel_add_export(&different_cf, &constants).is_err());
     }
 }

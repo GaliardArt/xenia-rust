@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Correção rustfmt e fixture CF do tradutor P24
+- **Commit:** parent `1b38ede6`, mesmo commit da alteração e HISTORY.md.
+- **Pacotes/frentes:** P24 / B10, sem novo aceite.
+- **Alterações:** corrigir formatação exigida por cargo fmt e tornar negativo de CF realmente alterar o opcode da primeira instrução em vez da segunda palavra CF.
+- **Validação:** primeira rodada falhou em formatação, execução da nova rodada deve ser confirmada no SHA final.
+- **Bloqueios:** compilação, teste/spirv-val e GPU física, tradução VS completa e draw PM4 guest.
+
+
 ### 2026-12-14 — P24: traduzir ADDv/export pixel Xenos para OpFAdd SPIR-V
 - **Commit:** parent `5eb3a6f6`; este registro pertence ao commit com código e GPU.md.
 - **Pacotes/frentes:** P24/P26/P28/P29, B10 (todos parciais).

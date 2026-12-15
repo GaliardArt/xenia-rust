@@ -203,7 +203,10 @@ impl VulkanBackend {
         self.draw_uploaded_triangle_with_fragment(&shader)
     }
 
-    fn draw_uploaded_triangle_with_fragment(&mut self, pixel_words: &[u32]) -> Result<(), DiagnosticDrawError> {
+    fn draw_uploaded_triangle_with_fragment(
+        &mut self,
+        pixel_words: &[u32],
+    ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
             .as_ref()
