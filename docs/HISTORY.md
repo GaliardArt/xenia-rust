@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27/P29: bridge persistente e duas fases EDRAM+writeback
+- **Commit:** parent `5af0b6b7`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29/P30 em B10, parciais.
+- **Alteracoes:** bridge de readback diagnostico agora atualiza state EDRAM persistente apos prova tiled/linear e validacao do destino registrado, mutex para estado. API `persist_resolve_and_commit` usa copia candidata e `AtomicGuestColorMemory` para garantir rollback simultaneo em commit negado.
+- **Testes:** commit positivo, commit injetado com falha, registrador destino invalido sem efeitos; Windows/Linux CI a validar no SHA final.
+- **Limites:** PM4 ainda so possui read/write por palavra, sem transacao; nenhum writeback guest do titulo, RPTR/fence inalterados e 0 frame guest.
+
+
 ### 2026-12-14 — Aplicar rustfmt ao estado EDRAM persistente
 - **Commit:** parent `e897d3cb`; alterações e histórico neste commit.
 - **Pacotes:** P27/P29/P30 permanecem parciais.

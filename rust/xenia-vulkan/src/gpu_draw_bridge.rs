@@ -5,6 +5,7 @@
 use crate::VulkanBackend;
 use crate::diagnostic_pipeline::DiagnosticDrawError;
 use crate::edram_tiled::{EdramColorError, stage_verified_edram_color_resolve};
+use crate::edram_persistence::{PersistentEdramRgba8, PersistentEdramError, decode_copy_destination};
 use crate::guest_color_target::{
     GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
     stage_guest_color_resolve, validate_guest_color_surface,
@@ -22,6 +23,7 @@ pub enum GuestDiagnosticError {
     MismatchedTargetExtent,
     Readback(crate::VulkanInitError),
     Edram(EdramColorError),
+    PersistentEdram(PersistentEdramError),
 }
 
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
@@ -42,12 +44,14 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// queue submission and the wait; no second guest command can interleave.
 pub struct SynchronizedVulkanDrawBackend {
     renderer: Mutex<VulkanBackend>,
+    edram: Mutex<PersistentEdramRgba8>,
 }
 
 impl SynchronizedVulkanDrawBackend {
     pub fn new(backend: VulkanBackend) -> Self {
         Self {
             renderer: Mutex::new(backend),
+            edram: Mutex::new(PersistentEdramRgba8::default()),
         }
     }
 
@@ -137,13 +141,27 @@ impl SynchronizedVulkanDrawBackend {
         for write in &linear.writes {
             rgba.extend_from_slice(&write.value.to_be_bytes());
         }
+        let decoded = crate::edram_tiled::decode_edram_color_target(registers)
+            .map_err(GuestDiagnosticError::Edram)?;
+        // Also require the destination PM4 register description to match the
+        // requested surface before storing any persistent samples.
+        let destination = decode_copy_destination(
+            registers, linear.surface.width, linear.surface.height,
+        ).map_err(GuestDiagnosticError::PersistentEdram)?;
+        if destination != linear.surface {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        // This is an independent reference comparison of tiled/linear words.
         stage_verified_edram_color_resolve(
-            registers,
-            &rgba,
-            linear.surface,
-            linear.verified_samples,
-        )
-        .map_err(GuestDiagnosticError::Edram)
+            registers, &rgba, linear.surface, linear.verified_samples,
+        ).map_err(GuestDiagnosticError::Edram)?;
+        let mut edram = self.edram.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
+        edram.store_verified(
+            decoded, linear.surface.width, linear.surface.height,
+            &rgba, linear.verified_samples,
+        ).map_err(GuestDiagnosticError::PersistentEdram)?;
+        edram.resolve_persistent(decoded, destination, linear.verified_samples)
+            .map_err(GuestDiagnosticError::PersistentEdram)
     }
 }
 

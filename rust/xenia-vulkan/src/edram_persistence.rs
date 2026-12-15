@@ -114,6 +114,29 @@ impl PersistentEdramRgba8 {
         )
         .map_err(PersistentEdramError::Edram)
     }
+
+    /// Single all-or-nothing operation for an explicitly transactional guest
+    /// memory backend. Both persistent EDRAM and guest memory remain unchanged
+    /// if proof, copy registers, surface resolve or batch commit fails.
+    /// This method is diagnostic and does not retire any PM4 packet.
+    pub fn persist_resolve_and_commit<M: AtomicGuestColorMemory>(
+        &mut self,
+        target: EdramColorTarget,
+        registers: &[u32],
+        width: u32,
+        height: u32,
+        readback: &[u8],
+        proof: [PixelSample; 2],
+        memory: &mut M,
+    ) -> Result<u64, PersistentEdramError> {
+        let destination = decode_copy_destination(registers, width, height)?;
+        let mut candidate = self.clone();
+        let generation = candidate.store_verified(target, width, height, readback, proof)?;
+        let plan = candidate.resolve_persistent(target, destination, proof)?;
+        writeback_guest_resolve(&plan, memory)?;
+        *self = candidate;
+        Ok(generation)
+    }
 }
 
 /// The Xenos destination base register is in 4 KiB pages. Only a single
@@ -394,4 +417,46 @@ mod tests {
             Err(PersistentEdramError::Edram(EdramColorError::MissingSample))
         );
     }
+    #[test]
+    fn atomic_guest_rejection_rolls_back_both_state_and_memory() {
+        let r = registers();
+        let target = decode_edram_color_target(&r).unwrap();
+        let mut state = PersistentEdramRgba8::default();
+        let mut memory = Memory { reject: true, ..Memory::default() };
+        memory.words.insert(0x2000, 0xdead_beef);
+        assert_eq!(
+            state.persist_resolve_and_commit(target, &r, 2, 2, &pixels(), proof(), &mut memory),
+            Err(PersistentEdramError::AtomicWriteRejected)
+        );
+        assert_eq!(state.generation(), 0);
+        assert!(state.samples.is_empty());
+        assert_eq!(memory.words.len(), 1);
+        assert_eq!(memory.words[&0x2000], 0xdead_beef);
+        memory.reject = false;
+        assert_eq!(
+            state.persist_resolve_and_commit(target, &r, 2, 2, &pixels(), proof(), &mut memory),
+            Ok(1)
+        );
+        assert_eq!(state.generation(), 1);
+        assert_eq!(memory.words[&0x2000], 0x0000_00ff);
+        assert_eq!(memory.words[&0x2040], 0x0a14_1eff);
+    }
+
+    #[test]
+    fn invalid_copy_registers_reject_before_modifying_edram() {
+        let mut registers = registers();
+        let target = decode_edram_color_target(&registers).unwrap();
+        let mut state = PersistentEdramRgba8::default();
+        let mut memory = Memory::default();
+        registers[RB_COPY_DEST_INFO] |= 1;
+        assert_eq!(
+            state.persist_resolve_and_commit(
+                target, &registers, 2, 2, &pixels(), proof(), &mut memory
+            ),
+            Err(PersistentEdramError::UnsupportedCopyEndian)
+        );
+        assert_eq!(state.generation(), 0);
+        assert!(memory.words.is_empty());
+    }
+
 }
