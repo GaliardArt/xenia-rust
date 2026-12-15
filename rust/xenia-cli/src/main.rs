@@ -853,6 +853,58 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 let progress = gpu.command_progress();
+                let mut shader_fingerprints = std::collections::BTreeSet::new();
+                let mut unsupported_shaders = 0_usize;
+                for (sequence, upload) in progress.shader_upload_history.iter().enumerate() {
+                    let (stage, words) = match upload.stage {
+                        xenia_core::gpu::GpuShaderStage::Vertex => (
+                            "vertex",
+                            xenia_vulkan::xsdk_first_vertex::translate_first_xsdk_vertex(
+                                &upload.microcode,
+                            )
+                            .ok(),
+                        ),
+                        xenia_core::gpu::GpuShaderStage::Pixel => (
+                            "pixel",
+                            xenia_vulkan::xsdk_first_pixel::translate_first_xsdk_pixel(
+                                &upload.microcode,
+                            )
+                            .ok(),
+                        ),
+                    };
+                    let unique = shader_fingerprints.insert((
+                        stage,
+                        upload.microcode.clone(),
+                    ));
+                    if words.is_none() {
+                        unsupported_shaders += 1;
+                    }
+                    println!(
+                        "probe-title: M2 shader-upload sequence={} stage={} ring=0x{:08X} rptr={} dwords={} unique={} translated_spirv_dwords={:?}",
+                        sequence,
+                        stage,
+                        upload.ring_physical_base,
+                        upload.read_index,
+                        upload.microcode.len(),
+                        unique,
+                        words.as_ref().map(Vec::len)
+                    );
+                    if words.is_none() {
+                        for (i, word) in upload.microcode.iter().enumerate() {
+                            println!(
+                                "probe-title: M2 unsupported-shader stage={stage} sequence={sequence} word={i} value=0x{word:08X}"
+                            );
+                        }
+                    }
+                }
+                println!(
+                    "probe-title: M2 shader-inventory uploads={} captured={} unique={} unsupported={} truncated={}",
+                    progress.shader_uploads_total,
+                    progress.shader_upload_history.len(),
+                    shader_fingerprints.len(),
+                    unsupported_shaders,
+                    progress.shader_uploads_truncated
+                );
                 for commit in &progress.indirect_commit_history {
                     println!(
                         "probe-title: indirect commit base=0x{:08X} dwords={} parent_rptr={}",

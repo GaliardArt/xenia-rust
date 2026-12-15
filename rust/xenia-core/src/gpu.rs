@@ -92,6 +92,21 @@ pub enum GpuCommandBlocker {
     },
 }
 
+/// Provenance of a PM4 IM_LOAD_IMMEDIATE packet whose RPTR was committed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuShaderStage {
+    Vertex,
+    Pixel,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuShaderUpload {
+    pub stage: GpuShaderStage,
+    pub ring_physical_base: u32,
+    pub read_index: u32,
+    pub microcode: Vec<u32>,
+}
+
 /// Physical side effects acknowledged by a successful atomic guest memory
 /// transaction. This is execution evidence, not diagnostic completion.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,6 +126,12 @@ pub struct GpuCommandProgress {
     pub last_invalidation_mask: Option<u32>,
     pub vertex_shader_dwords: usize,
     pub pixel_shader_dwords: usize,
+    /// Count of PM4 shader uploads with completed RPTR, across ring resets.
+    pub shader_uploads_total: u64,
+    /// First 64 committed uploads, preserving full microcode for M2 analysis.
+    pub shader_upload_history: Vec<GpuShaderUpload>,
+    /// Some committed uploads were omitted from the bounded diagnostic history.
+    pub shader_uploads_truncated: bool,
     pub pending_draw: Option<GpuDrawCommand>,
     pub event_writes: u64,
     pub surface_less_draws: u64,
@@ -685,8 +706,14 @@ impl GuestGpuState {
         });
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         let history = std::mem::take(&mut engine.progress.indirect_commit_history);
+        let shader_upload_history = std::mem::take(&mut engine.progress.shader_upload_history);
+        let shader_uploads_total = engine.progress.shader_uploads_total;
+        let shader_uploads_truncated = engine.progress.shader_uploads_truncated;
         *engine = GpuCommandEngine::default();
         engine.progress.indirect_commit_history = history;
+        engine.progress.shader_upload_history = shader_upload_history;
+        engine.progress.shader_uploads_total = shader_uploads_total;
+        engine.progress.shader_uploads_truncated = shader_uploads_truncated;
         Ok(())
     }
 
@@ -823,6 +850,9 @@ impl GuestGpuState {
             // The physical draw transaction owns RPTR writeback when present.
             // The generic per-packet path must not write it a second time.
             let mut draw_committed_rptr = false;
+            // Only publish an upload to the M2 inventory after the normal
+            // per-packet RPTR writeback has succeeded.
+            let mut uploaded_shader = None;
             match packet.kind {
                 GpuPm4PacketKind::Nop => {}
                 GpuPm4PacketKind::RegisterWrite {
@@ -912,13 +942,21 @@ impl GuestGpuState {
                         break;
                     }
                     let code = arguments[2..].to_vec();
-                    if shader_type == 0 {
-                        engine.active_vertex_shader = code;
+                    let stage = if shader_type == 0 {
+                        engine.active_vertex_shader = code.clone();
                         engine.progress.vertex_shader_dwords = size;
+                        GpuShaderStage::Vertex
                     } else {
-                        engine.active_pixel_shader = code;
+                        engine.active_pixel_shader = code.clone();
                         engine.progress.pixel_shader_dwords = size;
-                    }
+                        GpuShaderStage::Pixel
+                    };
+                    uploaded_shader = Some(GpuShaderUpload {
+                        stage,
+                        ring_physical_base: ring.physical_base,
+                        read_index: index,
+                        microcode: code,
+                    });
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x3B,
@@ -1242,6 +1280,14 @@ impl GuestGpuState {
                         writeback.physical_address,
                     ));
                     break;
+                }
+            }
+            if let Some(upload) = uploaded_shader {
+                engine.progress.shader_uploads_total += 1;
+                if engine.progress.shader_upload_history.len() < 64 {
+                    engine.progress.shader_upload_history.push(upload);
+                } else {
+                    engine.progress.shader_uploads_truncated = true;
                 }
             }
         }
@@ -2193,6 +2239,68 @@ mod tests {
         let state = gpu.command_engine.lock().unwrap();
         assert_eq!(state.active_vertex_shader, [0xDEAD_BEEF, 0xABCD_0123]);
         assert_eq!(state.active_pixel_shader, [0x1020_3040]);
+    }
+
+    #[test]
+    fn m2_inventory_records_only_committed_uploads_across_ring_reinitialization() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let ring = [
+            0xC003_2B00, 0, 2, 0xDEAD_BEEF, 0xABCD_0123,
+            0xC002_2B00, 1, 1, 0x1020_3040,
+        ];
+        let writes = std::cell::RefCell::new(Vec::new());
+        let completed = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |address, word| {
+                writes.borrow_mut().push((address, word));
+                true
+            },
+        );
+        assert_eq!(completed.read_index, 9);
+        assert_eq!(completed.shader_uploads_total, 2);
+        assert!(!completed.shader_uploads_truncated);
+        assert_eq!(completed.shader_upload_history.len(), 2);
+        assert_eq!(completed.shader_upload_history[0].stage, GpuShaderStage::Vertex);
+        assert_eq!(completed.shader_upload_history[0].microcode, [0xDEAD_BEEF, 0xABCD_0123]);
+        assert_eq!(completed.shader_upload_history[0].read_index, 0);
+        assert_eq!(completed.shader_upload_history[1].stage, GpuShaderStage::Pixel);
+        assert_eq!(completed.shader_upload_history[1].microcode, [0x1020_3040]);
+        assert_eq!(completed.shader_upload_history[1].read_index, 5);
+        assert_eq!(*writes.borrow(), vec![(0x100, 5), (0x100, 9)]);
+        gpu.initialize_ring(0x2000, 12).unwrap();
+        let after_reset = gpu.command_progress();
+        assert_eq!(after_reset.read_index, 0);
+        assert_eq!(after_reset.shader_upload_history, completed.shader_upload_history);
+        assert_eq!(after_reset.shader_uploads_total, 2);
+    }
+
+    #[test]
+    fn m2_inventory_never_records_invalid_or_uncommitted_upload() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let valid = [0xC002_2B00, 1, 1, 0x1020_3040];
+        let blocked = gpu.execute_known_pm4_prefix(
+            valid.len() as u32,
+            |address| valid.get((address / 4) as usize).copied(),
+            |_, _| false,
+        );
+        assert_eq!(blocked.shader_uploads_total, 0);
+        assert!(blocked.shader_upload_history.is_empty());
+        let invalid = [0xC002_2B00, 2, 1, 0x1020_3040];
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let rejected = gpu.execute_known_pm4_prefix(
+            invalid.len() as u32,
+            |address| invalid.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(rejected.read_index, 0);
+        assert_eq!(rejected.shader_uploads_total, 0);
+        assert!(rejected.shader_upload_history.is_empty());
     }
 
     #[test]
