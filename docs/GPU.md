@@ -119,6 +119,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (bootstrap do primeiro RT via overwrite integral guest):** uma alternativa legítima ao COPY sem EDRAM de origem é um draw que sobrescreve integralmente o RT. Nova `verify_guest_full_overwrite_readback` demonstra cobertura de cada pixel a partir das saídas VS calculadas do guest, com margem nas quatro extremidades, sem cull, mask RGBA total, w=1/z=0 e shader de cor uniforme derivada das constantes guest. Compara **todos** os pixels lidos do Vulkan com a cor esperada, rejeitando diferenças. `execute_guest_first_full_overwrite` só para EDRAM geração zero prepara RT a partir de registradores, executa Vulkan guest e aguarda readback, stage da EDRAM, commit físico pixels+RPTR atômico e só então publica o `GuestRenderTargetBinding`. O clear do attachment host é uma sentinela invertida canal a canal em relação à cor guest esperada, impedindo falso positivo por attachment inalterado; **não** é prova de clear guest: a aprovação exige overwrite completo. COPY `kNull` permanece sem aceite. Testes unitários cobrem cobertura positiva, alteração de pixel, máscara parcial, geometria incompleta e readback truncado. O primeiro DRAW_INDX_2 real do título segue condicionado aos registradores e provas produzidas, não foi demonstrado pelo probe documentado.
 
+
+
+- **P27/P29/P30 — 2026-12-15 (formatação do bootstrap guest Vulkan):** aplicadas as 17 diferenças de rustfmt identificadas em `gpu_draw_bridge.rs` e `pm4_raster_proof.rs` na primeira rodada de CI do primeiro RT por overwrite integral. Sem modificação no contrato fail-closed, na sentinela host inversa ao shader, no batch atômico ou no binding. Revalidar os sete workflows após o SHA corrigido.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

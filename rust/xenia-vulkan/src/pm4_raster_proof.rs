@@ -33,14 +33,25 @@ pub fn verify_guest_full_overwrite_readback(
     height: u32,
     pixels: &[u8],
 ) -> Result<[u8; 4], GuestRasterProofError> {
-    let color = prepared.reference_pixel_rgba8
+    let color = prepared
+        .reference_pixel_rgba8
         .ok_or(GuestRasterProofError::UnsupportedRaster)?;
-    if width < 3 || height < 3 || width > 1024 || height > 1024
-        || mask != 0xf || raster.cull_front || raster.cull_back
-        || raster.front_clockwise || raster.x != 0 || raster.y != 0
-        || raster.width != width || raster.height != height
-        || raster.viewport_x != 0 || raster.viewport_y != 0
-        || raster.viewport_width != width || raster.viewport_height != height
+    if width < 3
+        || height < 3
+        || width > 1024
+        || height > 1024
+        || mask != 0xf
+        || raster.cull_front
+        || raster.cull_back
+        || raster.front_clockwise
+        || raster.x != 0
+        || raster.y != 0
+        || raster.width != width
+        || raster.height != height
+        || raster.viewport_x != 0
+        || raster.viewport_y != 0
+        || raster.viewport_width != width
+        || raster.viewport_height != height
     {
         return Err(GuestRasterProofError::UnsupportedRaster);
     }
@@ -58,14 +69,18 @@ pub fn verify_guest_full_overwrite_readback(
             .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
             .collect();
         let (x, y, z, w) = (values[0], values[1], values[2], values[3]);
-        if ![x,y,z,w].iter().all(|v| v.is_finite())
-            || w != 1.0 || z != 0.0
+        if ![x, y, z, w].iter().all(|v| v.is_finite())
+            || w != 1.0
+            || z != 0.0
             || !(-8.0..=8.0).contains(&x)
             || !(-8.0..=8.0).contains(&y)
         {
             return Err(GuestRasterProofError::InvalidVertexReference);
         }
-        *output = ((x + 1.0) * width as f32 * 0.5, (y + 1.0) * height as f32 * 0.5);
+        *output = (
+            (x + 1.0) * width as f32 * 0.5,
+            (y + 1.0) * height as f32 * 0.5,
+        );
     }
     let area = signed_edge(triangle[0], triangle[1], triangle[2]);
     if !area.is_finite() || area.abs() < 1.0 {
@@ -285,7 +300,9 @@ mod tests {
             [-4.0, 8.0, 0.0, 1.0],
         ] {
             for value in vertex {
-                prepared.expected_position_bytes.extend_from_slice(&value.to_le_bytes());
+                prepared
+                    .expected_position_bytes
+                    .extend_from_slice(&value.to_le_bytes());
             }
         }
         pixels.fill(255);

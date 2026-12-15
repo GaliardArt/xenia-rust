@@ -1,3 +1,8 @@
+### 2026-12-15 — Formatação da prova Vulkan de primeiro overwrite guest
+- Base: acd2cfaa. Aplicadas 17 correções rustfmt a gpu_draw_bridge.rs e pm4_raster_proof.rs a partir dos diffs do Rust rewrite checks.
+- Sem liberação de amostras externas nem retirada de gates de EDRAM/RPTR/fence. GPU.md e HISTORY.md no mesmo commit.
+- Revalidar sete workflows.
+
 ### 2026-12-15 — Sentinela anti-falso-positivo no bootstrap de RT
 - **Base:** 087928b1. O attachment temporário Vulkan recebe uma cor de sentinela distinta em cada canal do resultado guest; readback idêntico a um attachment inalterado não satisfaz a prova integral.
 - O sentinel é host-only e nunca cria EDRAM guest. GPU.md/HISTORY.md no mesmo commit, manter fail-closed.
