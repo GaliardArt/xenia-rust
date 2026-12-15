@@ -10959,6 +10959,7 @@ mod tests {
         assert_eq!(ring.physical_base, 0);
         assert_eq!(ring.size_bytes, 32768);
     }
+
     #[test]
     fn video_rptr_writeback_export_requires_mapped_writable_physical_word() {
         let runtime = KernelRuntime::new().unwrap();
