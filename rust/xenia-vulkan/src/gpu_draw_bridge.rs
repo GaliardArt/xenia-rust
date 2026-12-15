@@ -1625,6 +1625,7 @@ mod tests {
                 block_size_log2: 6,
             }),
             interrupt: None,
+            command_processor_owner: Default::default(),
         };
         let proof = [
             PixelSample {
@@ -2158,6 +2159,7 @@ mod tests {
                 block_size_log2: 6,
             }),
             interrupt: None,
+            command_processor_owner: Default::default(),
         };
         let mut space = GuestAddressSpace::new();
         space
@@ -2248,6 +2250,7 @@ mod tests {
                 block_size_log2: 6,
             }),
             interrupt: None,
+            command_processor_owner: Default::default(),
         };
         let mut space = GuestAddressSpace::new();
         let mut memory = GuestPhysicalMemory::new(&mut space);
