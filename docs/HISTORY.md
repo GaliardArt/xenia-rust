@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Formatar bridge EDRAM e testes de commit atomico
+- **Commit:** parent `8fe707f8`; correcoes rustfmt e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28/P29/P30 ainda parciais.
+- **Alteracoes:** aplicar diffs de formatacao do readback integrado, contrato de escrita atomica e testes de rollback.
+- **Validação:** primeira CI falhou no fmt; revalidar SHA resultante.
+- **RPTR/fence:** sem alteracao.
+
+
 ### 2026-12-14 — P27/P29: bridge persistente e duas fases EDRAM+writeback
 - **Commit:** parent `5af0b6b7`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29/P30 em B10, parciais.

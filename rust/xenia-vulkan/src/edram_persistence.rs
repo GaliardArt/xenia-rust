@@ -422,7 +422,10 @@ mod tests {
         let r = registers();
         let target = decode_edram_color_target(&r).unwrap();
         let mut state = PersistentEdramRgba8::default();
-        let mut memory = Memory { reject: true, ..Memory::default() };
+        let mut memory = Memory {
+            reject: true,
+            ..Memory::default()
+        };
         memory.words.insert(0x2000, 0xdead_beef);
         assert_eq!(
             state.persist_resolve_and_commit(target, &r, 2, 2, &pixels(), proof(), &mut memory),
@@ -451,12 +454,17 @@ mod tests {
         registers[RB_COPY_DEST_INFO] |= 1;
         assert_eq!(
             state.persist_resolve_and_commit(
-                target, &registers, 2, 2, &pixels(), proof(), &mut memory
+                target,
+                &registers,
+                2,
+                2,
+                &pixels(),
+                proof(),
+                &mut memory
             ),
             Err(PersistentEdramError::UnsupportedCopyEndian)
         );
         assert_eq!(state.generation(), 0);
         assert!(memory.words.is_empty());
     }
-
 }
