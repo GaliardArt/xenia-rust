@@ -40,6 +40,28 @@ pub enum GuestDiagnosticError {
     StalePhysicalResolve { physical_address: u32 },
 }
 
+// A missing physical word is a stale resolve, never an implicit clear.
+// This is a coherency guard, not independent proof of completed PM4 pixels.
+fn first_stale_physical_resolve(
+    addresses: &[u32],
+    previous: &[u8],
+    mut read: impl FnMut(u32) -> Option<u32>,
+) -> Option<u32> {
+    for (index, &address) in addresses.iter().enumerate() {
+        let Some(offset) = index.checked_mul(4) else {
+            return Some(address);
+        };
+        let pixel = previous.get(offset..offset.saturating_add(4));
+        let Some(&[r, g, b, a]) = pixel else {
+            return Some(address);
+        };
+        if read(address) != Some(u32::from_be_bytes([r, g, b, a])) {
+            return Some(address);
+        }
+    }
+    None
+}
+
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
 /// This is not a PM4 submission or guest EDRAM mapping.
 pub struct GuestDrawReadbackRequest<'a> {
@@ -242,16 +264,12 @@ impl SynchronizedVulkanDrawBackend {
                 .map_err(|_| GuestDiagnosticError::Poisoned)?
                 .read_visible_rgba8(target, checked.width, checked.height)
                 .map_err(GuestDiagnosticError::PersistentEdram)?;
-            for (index, &physical_address) in addresses.iter().enumerate() {
-                let offset = index * 4;
-                let expected = u32::from_be_bytes(
-                    previous[offset..offset + 4]
-                        .try_into()
-                        .expect("validated RGBA8 pixel extent"),
-                );
-                if memory.read_u32_be(physical_address) != Ok(expected) {
-                    return Err(GuestDiagnosticError::StalePhysicalResolve { physical_address });
-                }
+            if let Some(physical_address) =
+                first_stale_physical_resolve(&addresses, &previous, |address| {
+                    memory.read_u32_be(address).ok()
+                })
+            {
+                return Err(GuestDiagnosticError::StalePhysicalResolve { physical_address });
             }
         }
         // All physical draws (including the first one) must honor the guest
@@ -543,6 +561,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         memory: &mut GuestPhysicalMemory<'_>,
         snapshot: &GuestGpuSnapshot,
     ) -> Result<(), GpuDrawBackendError> {
+        // No PM4 preflight can race the EDRAM/physical diagnostic commit.
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         // Read actual mapped physical inputs and require supported RB_COLOR,
         // RB_COPY and PM4-protected destination before considering submission.
         // Never treat the host-only diagnostic framebuffer as guest EDRAM.
@@ -579,6 +602,27 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         memory
             .validate_u32_be_batch_writable(&destinations)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        // Verify previous guest physical resolve before any vertex fetch.
+        // A passing check is NOT sufficient to retire DRAW_INDX_2.
+        let edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        if edram.generation() != 0 {
+            let target = validate_edram_target_extent(registers, width, height)
+                .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            let previous = edram
+                .read_visible_rgba8(target, width, height)
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+            if first_stale_physical_resolve(&destinations, &previous, |address| {
+                memory.read_u32_be(address).ok()
+            })
+            .is_some()
+            {
+                return Err(GpuDrawBackendError::ResourceUnavailable);
+            }
+        }
+        drop(edram);
         let mut reader = |address| memory.read_u32_be(address).ok();
         prepare_guest_gpu_fetch_triangle(
             draw,
@@ -637,6 +681,46 @@ mod tests {
         assert_eq!(
             map_preflight_error(GuestDrawPreflightError::UnsupportedCount),
             GpuDrawBackendError::UnsupportedState
+        );
+    }
+
+    #[test]
+    fn physical_resolve_coherency_checks_all_pixels_and_rejects_bad_reads() {
+        let addresses = [0x30000, 0x30004, 0x30008];
+        let pixels = [0x12, 0x34, 0x56, 0x78, 0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0xff];
+        let words = [0x1234_5678, 0xaabb_ccdd, 0x0000_00ff];
+        let mut reads = 0;
+        assert_eq!(
+            first_stale_physical_resolve(&addresses, &pixels, |address| {
+                reads += 1;
+                Some(words[((address - 0x30000) / 4) as usize])
+            }),
+            None
+        );
+        assert_eq!(reads, 3);
+        assert_eq!(
+            first_stale_physical_resolve(&addresses, &pixels, |address| {
+                if address == 0x30004 {
+                    None
+                } else {
+                    Some(words[((address - 0x30000) / 4) as usize])
+                }
+            }),
+            Some(0x30004)
+        );
+        assert_eq!(
+            first_stale_physical_resolve(&addresses, &pixels, |address| {
+                if address == 0x30008 {
+                    Some(0)
+                } else {
+                    Some(words[((address - 0x30000) / 4) as usize])
+                }
+            }),
+            Some(0x30008)
+        );
+        assert_eq!(
+            first_stale_physical_resolve(&addresses, &pixels[..4], |_| Some(0)),
+            Some(0x30004)
         );
     }
 

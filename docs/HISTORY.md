@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: guard de coerência física pré-PM4
+- Base: b41abe80; esta entrada acompanha o código e GPU.md no mesmo commit.
+- Implementação: preflight PM4 serializado, comparação de EDRAM persistente com todos os pixels guest físicos resolvidos; reutilização do guard na continuação diagnóstica.
+- Testes: comparação positiva e negativos para leitura ausente, divergência e backing truncado.
+- Limite: PM4 DRAW_INDX_2 permanece bloqueado em UnsupportedState; RPTR, fence e frame não são liberados.
+- CI: verificar os sete workflows do novo SHA, inclusive Windows/Linux.
+
 # HISTORY — Xenia Rust
 
 > Branch: `rust-rewrite` | Histórico operacional de alterações mantido pelo assistente.
