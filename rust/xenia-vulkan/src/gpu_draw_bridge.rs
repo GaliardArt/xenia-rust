@@ -3,6 +3,7 @@
 //! until guest EDRAM target mappings and completion semantics are implemented.
 
 use crate::VulkanBackend;
+use crate::edram_tiled::EdramColorTarget;
 use crate::diagnostic_pipeline::DiagnosticDrawError;
 use crate::edram_persistence::{
     AtomicGuestColorMemory, AtomicGuestWriteError, GuestColorCommitRequest,
@@ -88,11 +89,23 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// A synchronized ownership boundary suitable for sharing with PM4.
 /// VulkanBackend remains exclusively borrowed during upload, recording,
 /// queue submission and the wait; no second guest command can interleave.
+/// A PM4 render target must have an established guest-side initial content
+/// state. Diagnostic draws cannot create this binding or enable retire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GuestRenderTargetBinding {
+    target: EdramColorTarget,
+    surface: GuestColorSurface,
+}
+
 pub struct SynchronizedVulkanDrawBackend {
     // Serialize physical-coherence validation, GPU work and EDRAM commit.
     transaction: Mutex<()>,
     renderer: Mutex<VulkanBackend>,
     edram: Mutex<PersistentEdramRgba8>,
+    // Only an independently verified *guest PM4* target initialization may
+    // populate this field. No guest clear/init command is implemented yet;
+    // therefore the first DRAW_INDX_2 must continue failing closed.
+    guest_render_target: Mutex<Option<GuestRenderTargetBinding>>,
 }
 
 impl SynchronizedVulkanDrawBackend {
@@ -101,6 +114,7 @@ impl SynchronizedVulkanDrawBackend {
             transaction: Mutex::new(()),
             renderer: Mutex::new(backend),
             edram: Mutex::new(PersistentEdramRgba8::default()),
+            guest_render_target: Mutex::new(None),
         }
     }
 
@@ -708,18 +722,141 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
-        // This performs the existing Xenos RT, raster, shader and physical
-        // coherence guards, then fails closed. Never use a host diagnostic
-        // sample pair as the missing independent guest color proof.
-        self.execute_draw_with_physical_memory(
+        // A private, guest-authenticated RT binding is mandatory. The
+        // diagnostic API never creates one; its EDRAM samples are NOT PM4
+        // initialization evidence. Without guest RT contents a Vulkan
+        // attachment CLEAR would invent background pixels.
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let width = binding.surface.width;
+        let height = binding.surface.height;
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if binding.target != target || binding.surface != surface {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let raster = decode_supported_raster_subset(registers, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let mask = decode_rt0_color_write_mask(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if mask != 0xf {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut destinations = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                destinations.push(
+                    surface.physical_base + y * surface.pitch_bytes + x * 4,
+                );
+            }
+        }
+        let mut all_writes = destinations.clone();
+        all_writes.push(writeback.physical_address);
+        memory
+            .validate_u32_be_batch_writable(&all_writes)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let initial = edram
+            .read_visible_rgba8(target, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if first_stale_physical_resolve(&destinations, &initial, |address| {
+            memory.read_u32_be(address).ok()
+        })
+        .is_some()
+        {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        // The independent raster reference currently knows only an opaque
+        // black initial attachment. Do not treat arbitrary prior EDRAM as
+        // Vulkan clear black or silently lose its contents.
+        if !initial
+            .chunks_exact(4)
+            .all(|pixel| pixel == [0, 0, 0, 255])
+        {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut aliased_fetch = false;
+        let mut reader = |address| {
+            if guest_fetch_overlaps_resolve(address, &destinations) {
+                aliased_fetch = true;
+                None
+            } else {
+                memory.read_u32_be(address).ok()
+            }
+        };
+        let prepared = prepare_guest_gpu_fetch_triangle(
             draw,
             vertex_microcode,
             pixel_microcode,
             indices,
             registers,
-            memory,
-            snapshot,
+            &mut reader,
+        );
+        if aliased_fetch {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        let prepared = prepared.map_err(map_preflight_error)?;
+        // A defined, guest-authored background plus the CPU-predicted
+        // shader/coverage are required BEFORE making any Vulkan writes.
+        if prepared.reference_pixel_rgba8.is_none() {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        // Allocate an attachment from the validated guest RT extent, not
+        // from a preexisting host diagnostic framebuffer.
+        renderer
+            .create_offscreen_target(width, height)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer
+            .upload_offscreen_rgba8(&initial)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer
+            .draw_guest_fetch_triangle_with_raster_diagnostic(
+                &prepared, true, mask, raster,
+            )
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let readback = renderer
+            .read_offscreen_rgba8()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        // The two sample coordinates and the expected shader color come
+        // from guest VS/PS CPU reference, never from diagnostic callbacks.
+        let proof = verify_guest_first_triangle_readback(
+            &prepared, raster, mask, width, height, &readback,
         )
+        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        // Publish pixels and the next RPTR in one atomic batch; persist
+        // EDRAM only after that batch succeeds. No separate RPTR write.
+        edram
+            .persist_resolve_and_commit_with_rptr(
+                GuestColorCommitRequest {
+                    target,
+                    registers,
+                    width,
+                    height,
+                    readback: &readback,
+                    proof,
+                },
+                memory,
+                writeback.physical_address,
+                next_read_index,
+            )
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        Ok(())
     }
 
     fn execute_draw_with_guest_memory(
@@ -1354,6 +1491,30 @@ mod tests {
     }
 
     #[test]
+    fn guest_render_target_identity_requires_both_edram_and_physical_surface() {
+        let registers = {
+            let mut regs = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+            regs[crate::edram_tiled::RB_SURFACE_INFO] = 80;
+            regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
+            regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30;
+            regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 32 | (32 << 16);
+            regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
+            regs
+        };
+        let target = validate_edram_target_extent(&registers, 32, 32).unwrap();
+        let surface = decode_copy_destination(&registers, 32, 32).unwrap();
+        let binding = GuestRenderTargetBinding { target, surface };
+        assert_eq!(binding.target, target);
+        assert_eq!(binding.surface, surface);
+        let mut changed = binding;
+        changed.target.base_tile += 1;
+        assert_ne!(changed, binding);
+        let mut changed = binding;
+        changed.surface.physical_base += 4096;
+        assert_ne!(changed, binding);
+    }
+
+    #[test]
     fn physical_pm4_rejects_unhandled_raster_state_without_guest_writeback() {
         use xenia_core::MemoryPermissions;
         use xenia_core::gpu::{
@@ -1448,6 +1609,7 @@ mod tests {
         );
         assert_eq!(memory.read_u32_be(0x30000), Ok(0));
         assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+        assert!(backend.guest_render_target.lock().unwrap().is_none());
     }
 
     #[test]

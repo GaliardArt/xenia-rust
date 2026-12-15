@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: caminho Vulkan guest vinculado ao RT autenticado
+- Base: 85a4d1dc; código, regressões, GPU.md e HISTORY.md no mesmo commit.
+- Backend físico transacional agora exige RT guest autenticado que corresponda ao EDRAM RT0 e ao RB_COPY destino; sem inicialização comprovada falha antes de submeter.
+- Com vínculo: valida destino e RPTR, restaura conteúdo EDRAM físico coerente, prepara VS/PS de microcódigo guest, cria attachment no tamanho RT, submete Vulkan, verifica readback por raster oracle independente e faz commit atômico pixels+RPTR e EDRAM.
+- Segurança: nenhum comando PM4 de inicialização do RT está implementado e o caminho diagnóstico não pode produzir o vínculo; a produção continua fail-closed sem liberação artificial de DRAW_INDX_2, RPTR/fence.
+- Testes: vínculo de EDRAM e destino físico, ausência de RT inicializado e readbacks/cobertura negativos existentes. Validar sete workflows no SHA final.
+
 ### 2026-12-15 — Formatar prova raster e integração no readback
 - Base: 45b0003a; correção exata das cinco diferenças reportadas por cargo fmt --check no workflow Rust rewrite checks.
 - Código e GPU.md/HISTORY.md no mesmo commit; aguardar sete workflows de Windows/Linux antes de aceitar regressões.
