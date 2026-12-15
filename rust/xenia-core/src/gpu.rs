@@ -654,6 +654,22 @@ const DISPLAY_MMIO_INDICES: [u32; 11] = [
     0x1961, 0x1928, 0x183B, 0x1951, 0x194C, 0x1844, 0x1848, 0x184D, 0x184E, 0x0A10, 0x0A11,
 ];
 
+/// Ordered evidence of MMIO access and engine export dispatch. Events do not
+/// assert the origin of a register value or a completed hardware transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayCausalEvent {
+    Mmio { register: u32, value: u32, write: bool },
+    EngineExport(&'static str),
+}
+
+const MAX_DISPLAY_CAUSAL_EVENTS: usize = 256;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DisplayCausalTrace {
+    pub events: Vec<DisplayCausalEvent>,
+    pub truncated: bool,
+}
+
 /// Register-bank evidence at the instant an Xenos video export is called.
 /// A nonzero register is not proof of a scanout or ownership transfer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -677,11 +693,33 @@ pub struct GuestGpuState {
     // Direct export dispatch observations, not proof of physical ownership.
     video_engine_requests: Arc<Mutex<Vec<&'static str>>>,
     video_engine_register_samples: Arc<Mutex<Vec<VideoEngineRegisterSample>>>,
+    display_causal_trace: Arc<Mutex<DisplayCausalTrace>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
 }
 
 impl GuestGpuState {
+    fn record_display_causal_event(&self, event: DisplayCausalEvent) {
+        let mut trace = self
+            .display_causal_trace
+            .lock()
+            .expect("GPU display causal trace poisoned");
+        if trace.events.len() < MAX_DISPLAY_CAUSAL_EVENTS {
+            trace.events.push(event);
+        } else {
+            trace.truncated = true;
+        }
+    }
+
+    /// Ordered, bounded diagnostics only; this cannot prove a firmware/XAM
+    /// bootstrap that the emulator has not run.
+    pub fn display_causal_trace(&self) -> DisplayCausalTrace {
+        self.display_causal_trace
+            .lock()
+            .expect("GPU display causal trace poisoned")
+            .clone()
+    }
+
     /// A kernel export was dispatched. This does not claim that XAM released
     /// hardware, that a display controller was initialized, or that a fence
     /// was completed.
@@ -709,6 +747,7 @@ impl GuestGpuState {
             .lock()
             .expect("GPU engine register samples poisoned")
             .push(sample);
+        self.record_display_causal_event(DisplayCausalEvent::EngineExport(export));
     }
 
     pub fn video_engine_register_samples(&self) -> Vec<VideoEngineRegisterSample> {
@@ -753,6 +792,12 @@ impl GuestGpuState {
             entry.reads = entry.reads.saturating_add(1);
             entry.last_read = Some(value);
         }
+        drop(observations);
+        self.record_display_causal_event(DisplayCausalEvent::Mmio {
+            register: index,
+            value,
+            write,
+        });
     }
 
     /// Observed direct guest MMIO reads/writes only. Read-only, no hardware
@@ -2930,6 +2975,80 @@ mod tests {
                 .all(|entry| entry.writes == 1)
         );
         assert_eq!(gpu.snapshot().ring, None);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
+    fn display_causal_timeline_records_order_without_creating_boot_state() {
+        let gpu = GuestGpuState::default();
+        assert!(gpu.display_causal_trace().events.is_empty());
+        let viewport = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        assert_eq!(gpu.read_mmio_bytes(viewport, 4), Ok(vec![0; 4]));
+        gpu.record_video_engine_request("VdInitializeEngines");
+        gpu.write_mmio_bytes(viewport, &0x0280_01E0_u32.to_be_bytes())
+            .unwrap();
+        gpu.record_video_engine_request("VdShutdownEngines");
+        assert_eq!(
+            gpu.display_causal_trace(),
+            DisplayCausalTrace {
+                events: vec![
+                    DisplayCausalEvent::Mmio {
+                        register: 0x1961,
+                        value: 0,
+                        write: false,
+                    },
+                    DisplayCausalEvent::EngineExport("VdInitializeEngines"),
+                    DisplayCausalEvent::Mmio {
+                        register: 0x1961,
+                        value: 0x0280_01E0,
+                        write: true,
+                    },
+                    DisplayCausalEvent::EngineExport("VdShutdownEngines"),
+                ],
+                truncated: false,
+            }
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes(viewport, 4),
+            Ok(0x0280_01E0_u32.to_be_bytes().to_vec())
+        );
+        assert_eq!(gpu.snapshot().writeback, None);
+        assert_eq!(gpu.snapshot().ring, None);
+    }
+
+    #[test]
+    fn display_causal_timeline_bounds_events_and_excludes_invalid_accesses() {
+        let gpu = GuestGpuState::default();
+        let viewport = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        assert_eq!(
+            gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + XENON_GPU_MMIO_SIZE - 1, 4),
+            Err(GpuConfigError::InvalidMmioRange)
+        );
+        assert!(gpu.display_causal_trace().events.is_empty());
+        for _ in 0..(MAX_DISPLAY_CAUSAL_EVENTS + 2) {
+            gpu.read_mmio_bytes(viewport, 4).unwrap();
+        }
+        let trace = gpu.display_causal_trace();
+        assert_eq!(trace.events.len(), MAX_DISPLAY_CAUSAL_EVENTS);
+        assert!(trace.truncated);
+        assert!(trace.events.iter().all(|event| {
+            matches!(
+                event,
+                DisplayCausalEvent::Mmio {
+                    register: 0x1961,
+                    value: 0,
+                    write: false,
+                }
+            )
+        }));
+        assert_eq!(
+            gpu.display_mmio_observations()
+                .iter()
+                .find(|entry| entry.register == 0x1961)
+                .unwrap()
+                .reads,
+            (MAX_DISPLAY_CAUSAL_EVENTS + 2) as u64
+        );
         assert_eq!(gpu.snapshot().writeback, None);
     }
 

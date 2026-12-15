@@ -776,6 +776,26 @@ fn run() -> Result<(), Box<dyn Error>> {
             let display_observations = gpu.display_mmio_observations();
             let engine_requests = gpu.video_engine_requests();
             let engine_samples = gpu.video_engine_register_samples();
+            let causal_trace = gpu.display_causal_trace();
+            println!(
+                "probe-title: M3 causal timeline count={} truncated={} firmware_boot_verified=false",
+                causal_trace.events.len(),
+                causal_trace.truncated
+            );
+            for (index, event) in causal_trace.events.iter().enumerate() {
+                match event {
+                    xenia_core::gpu::DisplayCausalEvent::Mmio {
+                        register,
+                        value,
+                        write,
+                    } => println!(
+                        "probe-title: M3 causal event index={index} kind=mmio register=0x{register:04X} write={write} value=0x{value:08X}"
+                    ),
+                    xenia_core::gpu::DisplayCausalEvent::EngineExport(name) => println!(
+                        "probe-title: M3 causal event index={index} kind=engine export={name} verified_handoff=false"
+                    ),
+                }
+            }
             println!(
                 "probe-title: M3 engine handoff export requests count={} ordered={engine_requests:?} verified_handoff=false",
                 engine_requests.len()
