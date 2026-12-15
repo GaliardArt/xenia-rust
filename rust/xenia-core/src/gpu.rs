@@ -215,6 +215,99 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
             .is_some_and(|surface| surface & 0x3FFF == 0)
 }
 
+/// Validate a complete guest indirect list before applying any effects.
+/// This deliberately accepts only register writes and EVENT_WRITE_SHD: the
+/// actual XSDK 112-DWORD list contains exactly those packet shapes. Unknown
+/// operations (including nested indirect buffers and draws) fail closed.
+struct PreparedIndirect {
+    registers: Vec<(usize, u32)>,
+    physical: Vec<(u32, u32)>,
+    packets: u64,
+    last_event: Option<u8>,
+}
+
+enum IndirectDecodeFailure {
+    Unsupported,
+    Physical(u32),
+}
+
+fn prepare_indirect_list<R>(
+    base: u32,
+    count: u32,
+    read_physical: &mut R,
+) -> Result<PreparedIndirect, IndirectDecodeFailure>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
+    // Canary's length field has 20 bits. Bound our supported subset to
+    // prevent enormous allocations on malformed guest PM4.
+    if base & 3 != 0 || count == 0 || count > 4096 {
+        return Err(IndirectDecodeFailure::Unsupported);
+    }
+    let byte_count = count
+        .checked_mul(4)
+        .ok_or(IndirectDecodeFailure::Unsupported)?;
+    if base
+        .checked_add(byte_count)
+        .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+    {
+        return Err(IndirectDecodeFailure::Unsupported);
+    }
+    let mut words = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let address = base + i * 4;
+        words.push(
+            read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?,
+        );
+    }
+    let packets = decode_pm4_packets(&words).map_err(|_| IndirectDecodeFailure::Unsupported)?;
+    let mut prepared = PreparedIndirect {
+        registers: Vec::new(),
+        physical: Vec::new(),
+        packets: packets.len() as u64,
+        last_event: None,
+    };
+    for packet in packets {
+        let start = packet.offset_dwords + 1;
+        let args = &words[start..start + packet.payload_dwords];
+        match packet.kind {
+            GpuPm4PacketKind::RegisterWrite {
+                base_index,
+                repeated,
+            } => {
+                let index = base_index as usize;
+                if index >= XENON_GPU_REGISTER_COUNT
+                    || (!repeated && args.len() > XENON_GPU_REGISTER_COUNT - index)
+                {
+                    return Err(IndirectDecodeFailure::Unsupported);
+                }
+                for (offset, value) in args.iter().copied().enumerate() {
+                    prepared
+                        .registers
+                        .push((index + if repeated { 0 } else { offset }, value));
+                }
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x58,
+                predicated: false,
+            } if args.len() == 3 && args[0] & 0x8000_0000 == 0 => {
+                let physical = args[1] & !3;
+                if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
+                    return Err(IndirectDecodeFailure::Physical(physical));
+                }
+                prepared.physical.push((
+                    physical,
+                    event_word_for_guest_memory(args[2], args[1] & 3),
+                ));
+                prepared.last_event = Some((args[0] & 0x3F) as u8);
+            }
+            GpuPm4PacketKind::Nop => {}
+            _ => return Err(IndirectDecodeFailure::Unsupported),
+        }
+    }
+    Ok(prepared)
+}
+
 /// Materialize the vertex index sequence visible to a Xenos draw. Canary
 /// supplies generated indices for auto-index draws and reads DMA indices
 /// through the GPU physical aperture with an endian mode from VGT_DMA_SIZE.
@@ -899,6 +992,80 @@ impl GuestGpuState {
                     }
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x3F,
+                    predicated: false,
+                } if arguments.len() == 2 && arguments[1] & !0x000F_FFFF == 0 => {
+                    // Canary synchronously enters the supplied guest physical
+                    // PM4 stream then returns to the parent ring. The actual
+                    // XSDK list has 54 Type-0 writes plus EVENT_WRITE_SHD.
+                    // Validate the *entire* list before changing any register
+                    // or memory location; unknown nested commands stall.
+                    let Some(context) = physical_context else {
+                        engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    };
+                    let prepared =
+                        match prepare_indirect_list(arguments[0], arguments[1], &mut read_physical) {
+                            Ok(prepared) => prepared,
+                            Err(IndirectDecodeFailure::Physical(address)) => {
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(address));
+                                break;
+                            }
+                            Err(IndirectDecodeFailure::Unsupported) => {
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::UnsupportedPacket {
+                                        read_index: index,
+                                        header,
+                                    });
+                                break;
+                            }
+                        };
+                    let mut writes = prepared.physical;
+                    if let Some(writeback) = snapshot.writeback {
+                        writes.push((
+                            writeback.physical_address,
+                            (index + total_packet_dwords) % total_dwords,
+                        ));
+                    }
+                    // Event writes and the parent RPTR must be one transaction.
+                    // A missing event destination leaves the parent packet and
+                    // all GPU registers untouched. Do not publish event or
+                    // advance RPTR just because the list decoded successfully.
+                    if !writes.is_empty()
+                        && context
+                            .borrow_mut()
+                            .write_u32_be_batch_atomic(&writes)
+                            .is_err()
+                    {
+                        engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    }
+                    {
+                        let mut registers = self.registers.lock().expect("GPU registers poisoned");
+                        if registers.is_empty() {
+                            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+                        }
+                        for (register, value) in prepared.registers {
+                            registers[register] = value;
+                        }
+                    }
+                    engine.progress.packets_executed += prepared.packets;
+                    engine.progress.event_writes +=
+                        writes.len() as u64 - u64::from(snapshot.writeback.is_some());
+                    if let Some(event) = prepared.last_event {
+                        engine.progress.last_event_initiator = Some(event);
+                    }
+                    // Batch above has already committed parent writeback.
+                    draw_committed_rptr = snapshot.writeback.is_some();
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x58,
                     predicated: false,
                 } if arguments.len() == 3 && arguments[0] & 0x8000_0000 == 0 => {
@@ -1289,6 +1456,80 @@ mod tests {
         // Endian=kNone stores little-endian host bytes, represented as a
         // big-endian guest word by the memory callback.
         assert_eq!(*writes.borrow(), vec![(0x1000, 0x0100_0000)]);
+    }
+
+    #[test]
+    fn indirect_xsdk_registers_event_and_parent_rptr_commit_together() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+
+        let mut space = GuestAddressSpace::new();
+        for (address, size) in [(0xA000_0000, 0x1000), (0xA044_0000, 0x1000),
+                                (0xA043_0000, 0x1000)] {
+            space.map(GuestAddress(address), size, MemoryPermissions::READ_WRITE).unwrap();
+        }
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        memory.write_u32_be_batch_atomic(&[
+            (0, 0xC001_3F00), (4, 0x0044_0000), (8, 8),
+            (0x0044_0000, 0x0000_2000), (0x0044_0004, 0),
+            (0x0044_0008, 0x0000_2208), (0x0044_000C, 4),
+            (0x0044_0010, 0xC002_5800), (0x0044_0014, 3),
+            (0x0044_0018, 0x0043_0022), (0x0044_001C, 2),
+        ]).unwrap();
+        let progress = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert_eq!(progress.read_index, 3);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.packets_executed, 4);
+        assert_eq!(progress.event_writes, 1);
+        assert_eq!(progress.last_event_initiator, Some(3));
+        assert_eq!(memory.read_u32_be(0x100), Ok(3));
+        assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
+        assert_eq!(u32::from_be_bytes(gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4).unwrap().try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn indirect_unwritable_event_and_unknown_nested_packet_are_fail_closed() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+
+        let mut space = GuestAddressSpace::new();
+        space.map(GuestAddress(0xA000_0000), 0x1000, MemoryPermissions::READ_WRITE).unwrap();
+        space.map(GuestAddress(0xA044_0000), 0x1000, MemoryPermissions::READ_WRITE).unwrap();
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        memory.write_u32_be_batch_atomic(&[
+            (0, 0xC001_3F00), (4, 0x0044_0000), (8, 8),
+            (0x0044_0000, 0x0000_2208), (0x0044_0004, 4),
+            (0x0044_0008, 0x0000_2104), (0x0044_000C, 0xFF),
+            (0x0044_0010, 0xC002_5800), (0x0044_0014, 3),
+            (0x0044_0018, 0x0043_0022), (0x0044_001C, 2),
+        ]).unwrap();
+        let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert_eq!(blocked.read_index, 0);
+        assert_eq!(blocked.packets_executed, 0);
+        assert_eq!(blocked.event_writes, 0);
+        assert_eq!(memory.read_u32_be(0x100), Ok(0));
+        assert_eq!(u32::from_be_bytes(gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4).unwrap().try_into().unwrap()), 0);
+        assert_eq!(blocked.stalled, Some(GpuCommandBlocker::UnsupportedPacket {
+            read_index: 0, header: 0xC001_3F00,
+        }));
+
+        // Valid mapped event destination still cannot license a nested
+        // indirect buffer. Do not publish preceding register writes.
+        memory.write_u32_be_batch_atomic(&[(0x0044_0010, 0xC001_3F00)]).unwrap();
+        let nested = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert_eq!(nested.read_index, 0);
+        assert_eq!(memory.read_u32_be(0x100), Ok(0));
+        assert_eq!(nested.stalled, Some(GpuCommandBlocker::UnsupportedPacket {
+            read_index: 0, header: 0xC001_3F00,
+        }));
     }
 
     #[test]
