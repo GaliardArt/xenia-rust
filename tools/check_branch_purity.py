@@ -6,7 +6,8 @@ import sys
 
 ALLOWED_TOP = {
     ".github", ".gitignore", "Cargo.lock", "Cargo.toml",
-    "LICENSE", "README.md", "docs", "rust", "tools",
+    "LICENSE", "README.md", "AGENTS.md", "rust-toolchain.toml",
+    ".githooks", "scripts", "docs", "rust", "tools",
 }
 CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"}
 LEGACY_TOP = {"src", "third_party", "build", "test", "tools/gyp", "xenia-build.py",
