@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Teste integrado AtomicGuestColorMemory / GuestAddressSpace
+- **Commit:** parent `f3ad5422`; teste e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30, parciais.
+- **Alteracoes:** teste do adaptador real com resolve linear em duas regioes, bytes big-endian, bloqueio por protecao readonly e verificacao de rollback total.
+- **Limite:** diagnostico com GuestAddressSpace virtual, sem provar alias fisico guest nem operacao PM4/Vulkan no hardware.
+
+
 ### 2026-12-14 — Rustfmt do batch guest mapeado e bridge
 - **Commit:** parent `40bf42b0`; código e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30, parciais.

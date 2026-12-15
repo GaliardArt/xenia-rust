@@ -487,4 +487,46 @@ mod tests {
             ))
         );
     }
+    #[test]
+    fn mapped_guest_memory_adapter_commits_real_bytes_and_rolls_back() {
+        use crate::edram_persistence::{PersistentEdramError, writeback_guest_resolve};
+        use crate::guest_color_target::{GuestColorLayout, stage_guest_color_resolve};
+        use xenia_core::MemoryPermissions;
+
+        let surface = GuestColorSurface {
+            physical_base: 0x1000,
+            width: 2,
+            height: 2,
+            pitch_bytes: 16,
+            layout: GuestColorLayout::LinearRgba8,
+        };
+        let data = [
+            0, 0, 0, 255, 255, 255, 255, 255,
+            10, 20, 30, 255, 50, 60, 70, 255,
+        ];
+        let samples = [
+            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
+            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+        ];
+        let plan = stage_guest_color_resolve(surface, &data, samples).unwrap();
+        let mut memory = GuestAddressSpace::new();
+        memory.map(GuestAddress(0x1000), 8, MemoryPermissions::READ_WRITE).unwrap();
+        memory.map(GuestAddress(0x1010), 8, MemoryPermissions::READ_WRITE).unwrap();
+        writeback_guest_resolve(&plan, &mut memory).unwrap();
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1000)), Ok(0x0000_00ff));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1004)), Ok(0xffff_ffff));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1010)), Ok(0x0a14_1eff));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1014)), Ok(0x323c_46ff));
+
+        memory.protect(GuestAddress(0x1010), MemoryPermissions::READ_ONLY).unwrap();
+        let mut changed = plan.clone();
+        changed.writes[0].value = 0x1111_1111;
+        assert_eq!(
+            writeback_guest_resolve(&changed, &mut memory),
+            Err(PersistentEdramError::AtomicWriteRejected)
+        );
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1000)), Ok(0x0000_00ff));
+        assert_eq!(memory.read_u32_be(GuestAddress(0x1010)), Ok(0x0a14_1eff));
+    }
+
 }
