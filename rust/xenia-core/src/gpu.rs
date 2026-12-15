@@ -882,11 +882,10 @@ impl GuestGpuState {
                             .copied()
                             .unwrap_or(0);
                         if register_index == 0x0A31 && observed & 0x8000_0000 != 0 {
-                            engine.progress.stalled =
-                                Some(GpuCommandBlocker::UnsupportedPacket {
-                                    read_index: index,
-                                    header,
-                                });
+                            engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            });
                             break;
                         }
                         observed
@@ -1354,11 +1353,19 @@ mod tests {
         gpu.write_mmio_bytes(register, &0x0100_0000_u32.to_be_bytes())
             .unwrap();
         let coherence_wait = [0xC004_3C00, 3, 0x0A31, 0, 0x8000_0000, 8];
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let writes = std::cell::RefCell::new(Vec::new());
         let completed = gpu.execute_known_pm4_prefix(
             coherence_wait.len() as u32,
             |physical| coherence_wait.get((physical / 4) as usize).copied(),
-            |_, _| true,
+            |address, value| {
+                writes.borrow_mut().push((address, value));
+                true
+            },
         );
+        // The wait only writes the completed RPTR. It must never invent a
+        // fence or mutate the COHER_STATUS_HOST register itself.
+        assert_eq!(*writes.borrow(), vec![(0x100, 6)]);
         assert_eq!(completed.read_index, 6);
         assert_eq!(completed.packets_executed, 1);
         assert_eq!(completed.stalled, None);
