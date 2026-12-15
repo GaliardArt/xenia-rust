@@ -104,8 +104,11 @@ fn fragment_spirv() -> Vec<u32> {
 }
 
 fn valid_spirv_structure(words: &[u32]) -> bool {
-    if words.len() < 6 || words[0] != 0x0723_0203 || words[1] != 0x0001_0000
-        || words[3] == 0 || words[4] != 0
+    if words.len() < 6
+        || words[0] != 0x0723_0203
+        || words[1] != 0x0001_0000
+        || words[3] == 0
+        || words[4] != 0
     {
         return false;
     }
@@ -135,9 +138,11 @@ struct DrawObjects<'a> {
 impl<'a> DrawObjects<'a> {
     fn new(device: &'a Device, pool: vk::CommandPool) -> Self {
         Self {
-            device, pool,
+            device,
+            pool,
             command: vk::CommandBuffer::null(),
-            vs: vk::ShaderModule::null(), fs: vk::ShaderModule::null(),
+            vs: vk::ShaderModule::null(),
+            fs: vk::ShaderModule::null(),
             render_pass: vk::RenderPass::null(),
             framebuffer: vk::Framebuffer::null(),
             layout: vk::PipelineLayout::null(),
@@ -182,12 +187,16 @@ impl VulkanBackend {
     /// positions already uploaded. This does not translate Xenos shaders and
     /// MUST NOT be called by GpuDrawBackend/PM4 as guest draw completion.
     pub fn draw_uploaded_triangle_diagnostic(&mut self) -> Result<(), DiagnosticDrawError> {
-        let buffer = self.vertex_position_buffer.as_ref()
+        let buffer = self
+            .vertex_position_buffer
+            .as_ref()
             .ok_or(DiagnosticDrawError::MissingVertexBuffer)?;
         if buffer.byte_len != 3 * POSITION_STRIDE_BYTES {
             return Err(DiagnosticDrawError::UnsupportedVertexCount);
         }
-        let target = self.offscreen_target.as_mut()
+        let target = self
+            .offscreen_target
+            .as_mut()
             .ok_or(DiagnosticDrawError::MissingTarget)?;
         let device = self.device.as_ref().expect("Vulkan device initialized");
         let pool = self.command_pool.expect("Vulkan pool initialized");
@@ -211,7 +220,8 @@ impl VulkanBackend {
             .initial_layout(target.layout)
             .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         let color_ref = [vk::AttachmentReference {
-            attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
         }];
         let subpasses = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
@@ -235,28 +245,36 @@ impl VulkanBackend {
         let fb_info = vk::FramebufferCreateInfo::default()
             .render_pass(objects.render_pass)
             .attachments(&views)
-            .width(target.width).height(target.height).layers(1);
+            .width(target.width)
+            .height(target.height)
+            .layers(1);
         objects.framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
             .map_err(DiagnosticDrawError::Framebuffer)?;
         objects.layout = unsafe {
             device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
-        }.map_err(DiagnosticDrawError::PipelineLayout)?;
+        }
+        .map_err(DiagnosticDrawError::PipelineLayout)?;
         let name = c"main";
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
-                .module(objects.vs).name(name),
+                .module(objects.vs)
+                .name(name),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(objects.fs).name(name),
+                .module(objects.fs)
+                .name(name),
         ];
         let binding = [vk::VertexInputBindingDescription {
-            binding: 0, stride: POSITION_STRIDE_BYTES as u32,
-            input_rate: vk::VertexInputRate::VERTEX
+            binding: 0,
+            stride: POSITION_STRIDE_BYTES as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
         }];
         let attribute = [vk::VertexInputAttributeDescription {
-            location: 0, binding: 0,
-            format: vk::Format::R32G32B32A32_SFLOAT, offset: 0
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 0,
         }];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding)
@@ -264,15 +282,23 @@ impl VulkanBackend {
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport = [vk::Viewport {
-            x: 0.0, y: 0.0, width: target.width as f32,
-            height: target.height as f32, min_depth: 0.0, max_depth: 1.0
+            x: 0.0,
+            y: 0.0,
+            width: target.width as f32,
+            height: target.height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
         }];
         let scissor = [vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D { width: target.width, height: target.height }
+            extent: vk::Extent2D {
+                width: target.width,
+                height: target.height,
+            },
         }];
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-            .viewports(&viewport).scissors(&scissor);
+            .viewports(&viewport)
+            .scissors(&scissor);
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(vk::CullModeFlags::NONE)
@@ -282,8 +308,8 @@ impl VulkanBackend {
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let color_attach = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
-            .attachments(&color_attach);
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attach);
         let info = [vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&vertex_input)
@@ -295,9 +321,9 @@ impl VulkanBackend {
             .layout(objects.layout)
             .render_pass(objects.render_pass)
             .subpass(0)];
-        let pipelines = unsafe {
-            device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
-        }.map_err(|(_, error)| DiagnosticDrawError::GraphicsPipeline(error))?;
+        let pipelines =
+            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }
+                .map_err(|(_, error)| DiagnosticDrawError::GraphicsPipeline(error))?;
         objects.pipeline = pipelines[0];
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
@@ -308,25 +334,36 @@ impl VulkanBackend {
         // SAFETY: valid command buffer, framebuffer and compatible pipeline.
         let submission = (|| {
             unsafe {
-                device.begin_command_buffer(objects.command,
+                device.begin_command_buffer(
+                    objects.command,
                     &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-            }.map_err(DiagnosticDrawError::CommandBegin)?;
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+            }
+            .map_err(DiagnosticDrawError::CommandBegin)?;
             let clear = [vk::ClearValue {
-                color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] }
+                color: vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                },
             }];
             let begin = vk::RenderPassBeginInfo::default()
                 .render_pass(objects.render_pass)
                 .framebuffer(objects.framebuffer)
-                .render_area(scissor[0]).clear_values(&clear);
+                .render_area(scissor[0])
+                .clear_values(&clear);
             unsafe {
                 device.cmd_begin_render_pass(objects.command, &begin, vk::SubpassContents::INLINE);
-                device.cmd_bind_pipeline(objects.command, vk::PipelineBindPoint::GRAPHICS, objects.pipeline);
+                device.cmd_bind_pipeline(
+                    objects.command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    objects.pipeline,
+                );
                 device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
                 device.cmd_draw(objects.command, 3, 1, 0, 0);
                 device.cmd_end_render_pass(objects.command);
                 device.end_command_buffer(objects.command)
-            }.map_err(DiagnosticDrawError::CommandEnd)?;
+            }
+            .map_err(DiagnosticDrawError::CommandEnd)?;
             let commands = [objects.command];
             let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
             unsafe { device.queue_submit(self.graphics_queue, &submit, vk::Fence::null()) }
@@ -357,9 +394,11 @@ mod tests {
         let mut exports = VertexExportFile::default();
         exports.slots[62] = Some(coords);
         VertexReferenceResult {
-            vertex_index: index, registers: ShaderRegisterFile::default(),
-            exports, predicate: ScalarPredicate::default(),
-            address: ShaderAddressRegisters::default()
+            vertex_index: index,
+            registers: ShaderRegisterFile::default(),
+            exports,
+            predicate: ScalarPredicate::default(),
+            address: ShaderAddressRegisters::default(),
         }
     }
 
@@ -370,7 +409,14 @@ mod tests {
         assert!(valid_spirv_structure(&vertex));
         assert!(valid_spirv_structure(&pixel));
         assert_ne!(vertex, pixel);
-        assert!(!valid_spirv_structure(&[0x0723_0203, 0x0001_0000, 0, 1, 0, 0]));
+        assert!(!valid_spirv_structure(&[
+            0x0723_0203,
+            0x0001_0000,
+            0,
+            1,
+            0,
+            0
+        ]));
         let mut broken = vertex.clone();
         broken[5] = 0;
         assert!(!valid_spirv_structure(&broken));
@@ -378,32 +424,49 @@ mod tests {
 
     #[test]
     fn diagnostic_requires_resources_and_three_vertices() {
-        let Ok(mut backend) = VulkanBackend::new() else { return };
-        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::MissingVertexBuffer));
-        backend.upload_vertex_positions(&[vertex(0, [0.0, 0.0, 0.0, 1.0])]).unwrap();
-        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::UnsupportedVertexCount));
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
+        assert_eq!(
+            backend.draw_uploaded_triangle_diagnostic(),
+            Err(DiagnosticDrawError::MissingVertexBuffer)
+        );
+        backend
+            .upload_vertex_positions(&[vertex(0, [0.0, 0.0, 0.0, 1.0])])
+            .unwrap();
+        assert_eq!(
+            backend.draw_uploaded_triangle_diagnostic(),
+            Err(DiagnosticDrawError::UnsupportedVertexCount)
+        );
         let triangle = [
             vertex(0, [-0.8, -0.8, 0.0, 1.0]),
             vertex(1, [0.8, -0.8, 0.0, 1.0]),
             vertex(2, [0.0, 0.8, 0.0, 1.0]),
         ];
         backend.upload_vertex_positions(&triangle).unwrap();
-        assert_eq!(backend.draw_uploaded_triangle_diagnostic(), Err(DiagnosticDrawError::MissingTarget));
+        assert_eq!(
+            backend.draw_uploaded_triangle_diagnostic(),
+            Err(DiagnosticDrawError::MissingTarget)
+        );
     }
 
     #[test]
     fn native_pipeline_draws_white_triangle_over_black_when_vulkan_available() {
-        let Ok(mut backend) = VulkanBackend::new() else { return };
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
         backend.create_offscreen_target(32, 32).unwrap();
-        backend.upload_vertex_positions(&[
-            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
-            vertex(1, [0.8, -0.8, 0.0, 1.0]),
-            vertex(2, [0.0, 0.8, 0.0, 1.0])
-        ]).unwrap();
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+                vertex(1, [0.8, -0.8, 0.0, 1.0]),
+                vertex(2, [0.0, 0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
         backend.draw_uploaded_triangle_diagnostic().unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
         let center = (16 * 32 + 16) * 4;
-        assert_eq!(&pixels[center..center+4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
     }
 }

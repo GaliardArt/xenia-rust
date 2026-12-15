@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — rustfmt do primeiro pipeline gráfico diagnóstico
+- **Commit:** parent `c19cb618`; correção no próprio commit junto a HISTORY.md.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10, sem novo aceite.
+- **Alterações:** aplicar os 22 hunks de formatação indicados por rustfmt nos arquivos `diagnostic_pipeline.rs` e `lib.rs`; sem alterações de semântica pretendidas.
+- **Validação:** check de formatação falhou no run 49428407953; reexecutar CI no SHA da correção.
+- **Bloqueios:** P24 tradução de Xenos, P28/P29 draw guest e frame real.
+
+
 ### 2026-12-14 — P26/P24/P28/P29: primeiro pipeline Vulkan offscreen diagnóstico
 - **Commit:** parent `8efa8d8a`; registro está no mesmo commit que código e GPU.md.
 - **Pacotes/frentes:** P26/P24/P28/P29 / B10; nenhum pacote aceito ainda.

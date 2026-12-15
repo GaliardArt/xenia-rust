@@ -12,9 +12,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod alu_pipeline;
+mod diagnostic_pipeline;
 pub mod draw_guest_memory;
 pub mod draw_resources;
-mod diagnostic_pipeline;
 pub use diagnostic_pipeline::DiagnosticDrawError;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
