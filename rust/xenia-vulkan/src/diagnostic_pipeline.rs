@@ -28,6 +28,40 @@ pub enum DiagnosticDrawError {
     QueueWait(vk::Result),
 }
 
+/// Validate two CPU-predicted pixels against a synchronized GPU readback.
+/// This is a diagnostic prerequisite, NOT PM4 retirement: the positions and
+/// the render target must still be causally bound to the guest draw.
+fn verify_guest_pixel_reference(
+    readback: &[u8],
+    width: u32,
+    height: u32,
+    foreground: (u32, u32),
+    background: (u32, u32),
+    expected_foreground: [u8; 4],
+    expected_background: [u8; 4],
+) -> Result<(), DiagnosticDrawError> {
+    if foreground == background || expected_foreground == expected_background {
+        return Err(DiagnosticDrawError::InvalidPreparation);
+    }
+    let size = u64::from(width) * u64::from(height) * 4;
+    if size != readback.len() as u64 {
+        return Err(DiagnosticDrawError::InvalidPreparation);
+    }
+    for (x, y, expected) in [
+        (foreground.0, foreground.1, expected_foreground),
+        (background.0, background.1, expected_background),
+    ] {
+        if x >= width || y >= height {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        let index = (y as usize * width as usize + x as usize) * 4;
+        if readback[index..index + 4] != expected {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+    }
+    Ok(())
+}
+
 /// Emit one SPIR-V instruction with the standard (word_count << 16 | opcode)
 /// first word. This emitter is intentionally restricted to two known shaders.
 fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
@@ -776,6 +810,41 @@ mod tests {
     }
 
     #[test]
+    fn internal_pixel_reference_rejects_stale_or_forged_readback() {
+        let mut rgba = vec![0_u8; 4 * 4 * 4];
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        rgba[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4]
+            .copy_from_slice(&[255, 255, 255, 255]);
+        let check = |bytes: &[u8]| {
+            verify_guest_pixel_reference(
+                bytes,
+                4,
+                4,
+                (1, 1),
+                (0, 0),
+                [255, 255, 255, 255],
+                [0, 0, 0, 255],
+            )
+        };
+        assert_eq!(check(&rgba), Ok(()));
+        rgba[(1 * 4 + 1) * 4] = 0;
+        assert_eq!(check(&rgba), Err(DiagnosticDrawError::InvalidPreparation));
+        rgba[(1 * 4 + 1) * 4] = 255;
+        rgba[3] = 0;
+        assert_eq!(check(&rgba), Err(DiagnosticDrawError::InvalidPreparation));
+        assert_eq!(check(&rgba[..8]), Err(DiagnosticDrawError::InvalidPreparation));
+        assert_eq!(
+            verify_guest_pixel_reference(
+                &rgba, 4, 4, (1, 1), (1, 1),
+                [255, 255, 255, 255], [0, 0, 0, 255],
+            ),
+            Err(DiagnosticDrawError::InvalidPreparation)
+        );
+    }
+
+    #[test]
     fn preserved_attachment_keeps_background_after_real_vulkan_triangle() {
         let Ok(mut backend) = VulkanBackend::new() else {
             return;
@@ -969,6 +1038,7 @@ mod tests {
             vertices,
             position_bytes,
             pixel_spirv: fragment_spirv(),
+            reference_pixel_rgba8: None,
         };
         assert_eq!(
             backend.draw_staged_guest_triangle_diagnostic(&prep),
@@ -993,6 +1063,7 @@ mod tests {
                 .unwrap(),
             vertices,
             pixel_spirv: fragment_spirv(),
+            reference_pixel_rgba8: None,
         };
         backend
             .draw_staged_guest_triangle_diagnostic(&prep)

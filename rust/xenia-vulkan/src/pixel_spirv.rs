@@ -108,6 +108,33 @@ pub fn translate_pixel_add_export(
     Ok(words)
 }
 
+/// CPU reference for the *already accepted* one-ADD guest PS subset.
+/// This does not read Vulkan pixels, and never accepts host-supplied samples.
+/// Restrict the reference to exactly representable UNORM8 endpoints to avoid
+/// floating-point rounding and color-conversion differences across GPUs.
+pub fn reference_pixel_add_export_rgba8(
+    microcode: &[u32],
+    constants: &[[f32; 4]; 256],
+) -> Option<[u8; 4]> {
+    translate_pixel_add_export(microcode, constants).ok()?;
+    let ir = decode_shader_inspection_ir(ShaderStage::Pixel, microcode).ok()?;
+    let alu = decode_alu_operands(ir.clauses.first()?.words);
+    let lhs = constants.get(usize::from(alu.sources[0].register))?;
+    let rhs = constants.get(usize::from(alu.sources[1].register))?;
+    let mut color = [0_u8; 4];
+    for component in 0..4 {
+        // NaN, infinity and arbitrary fractional values are not eligible
+        // for independent byte-exact pixel verification.
+        let result = lhs[component] + rhs[component];
+        color[component] = match result {
+            0.0 => 0,
+            1.0 => 255,
+            _ => return None,
+        };
+    }
+    Some(color)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +156,23 @@ mod tests {
             (u32::from(src0) << 16) | (u32::from(src1) << 8),
         ]);
         code
+    }
+
+    #[test]
+    fn independent_pixel_reference_accepts_only_exact_unorm_endpoints() {
+        let mut constants = [[0.0_f32; 4]; 256];
+        constants[2] = [1.0, 0.0, 1.0, 0.0];
+        constants[7] = [0.0, 1.0, 0.0, 1.0];
+        let shader = shader(2, 7, (0b1111 << 16) | (1 << 15));
+        assert_eq!(
+            reference_pixel_add_export_rgba8(&shader, &constants),
+            Some([255, 255, 255, 255])
+        );
+        constants[7][1] = 0.5;
+        assert_eq!(reference_pixel_add_export_rgba8(&shader, &constants), None);
+        constants[7][1] = f32::NAN;
+        assert_eq!(reference_pixel_add_export_rgba8(&shader, &constants), None);
+        assert_eq!(reference_pixel_add_export_rgba8(&[], &constants), None);
     }
 
     #[test]

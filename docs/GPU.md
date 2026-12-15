@@ -75,6 +75,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (commit conjunto de pixels e RPTR):** `PersistentEdramRgba8::persist_resolve_and_commit_with_rptr` prepara um candidato de EDRAM e grava **todas as palavras de cor e o próximo RPTR no mesmo batch atômico**; instala a nova geração somente após confirmação do backend de memória. A validação rejeita RPTR desalinhado, fora do aperture e sobreposto a pixels. Ajustes rustfmt incluídos após a primeira rodada de CI. Testes positivos/negativos cobrem falha de batch, validação de prova, alias e rollback de EDRAM/RPTR. O `SynchronizedVulkanDrawBackend` agora implementa explicitamente `execute_draw_with_physical_memory_and_rptr` com pré-flight de RPTR e guards guest, mas **ainda retorna `UnsupportedState` por faltar prova interna da rasterização Vulkan e do RT guest**. Os samples externos permanecem confinados ao método diagnóstico e jamais legitimam RPTR/fence. 
 
+
+
+- **P24/P27/P29 — 2026-12-15 (oráculo de pixels guest independente do readback):** `reference_pixel_add_export_rgba8` calcula na CPU a cor de saída de um pixel shader Xenos de ADDv restrito usando somente microcódigo e constantes guest; aceita apenas canais exatamente 0/1 (UNORM8 = 0/255), retornando `None` para valores fracionários, NaN, modos ou código não suportados. A preparação do triângulo carrega essa referência separadamente do SPIR-V. Uma verificação independente dos bytes de foreground/background após readback recebeu testes positivos/negativos de corrupção, tamanho e duplicação; **não foi conectada à aposentadoria PM4** porque ainda faltam coordenadas de amostra derivadas e RT Vulkan guest associado causalmente. Não foram construídas amostras a partir do próprio readback nem liberados DRAW_INDX_2, RPTR ou fences.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

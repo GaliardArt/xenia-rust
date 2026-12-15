@@ -88,6 +88,9 @@ pub struct StagedGuestTriangle {
     pub vertices: Vec<VertexReferenceResult>,
     pub position_bytes: Vec<u8>,
     pub pixel_spirv: Vec<u32>,
+    /// Independent CPU reference derived from guest PS constants, never a
+    /// sample lifted from the Vulkan readback. None means no pixel proof.
+    pub reference_pixel_rgba8: Option<[u8; 4]>,
 }
 
 pub fn prepare_guest_triangle_staged(
@@ -117,10 +120,13 @@ pub fn prepare_guest_triangle_staged(
         .map_err(GuestDrawPreflightError::VertexReference)?;
     let position_bytes = encode_vertex_positions(&vertices)
         .map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
+    let reference_pixel_rgba8 =
+        crate::pixel_spirv::reference_pixel_add_export_rgba8(pixel_microcode, &constants);
     Ok(StagedGuestTriangle {
         vertices,
         position_bytes,
         pixel_spirv,
+        reference_pixel_rgba8,
     })
 }
 
@@ -130,6 +136,7 @@ pub struct GuestGpuFetchTriangle {
     pub expected_position_bytes: Vec<u8>,
     pub vertex_spirv: Vec<u32>,
     pub pixel_spirv: Vec<u32>,
+    pub reference_pixel_rgba8: Option<[u8; 4]>,
 }
 
 /// Strict guest-fetch path: stage only the decoded float4 fetch in the input
@@ -173,6 +180,7 @@ pub fn prepare_guest_gpu_fetch_triangle(
         expected_position_bytes: staged.position_bytes,
         vertex_spirv: shader,
         pixel_spirv: staged.pixel_spirv,
+        reference_pixel_rgba8: staged.reference_pixel_rgba8,
     })
 }
 

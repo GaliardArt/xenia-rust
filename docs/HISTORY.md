@@ -1,3 +1,10 @@
+### 2026-12-15 — P24/P27/P29: referência interna para prova de pixels
+- **Base:** 9748f661; o oráculo CPU deriva a saída constante do shader Xenos real e não depende do readback; aceita somente o subconjunto UNORM8 exato (0 ou 255).
+- **Código:** referência transportada pela preparação do shader e função de verificação de foreground/background com tamanho e posições válidos. Não há ligação prematura ao retire de PM4.
+- **Regressões:** positivos para 0/1 e leitura consistente; negativos para constantes fracionárias/NaN, código inválido, pixels alterados, background incorreto, truncamento e amostras duplicadas.
+- **Segurança:** nenhum acesso do chamador pode fabricar prova a partir dos pixels lidos; bridge Vulkan permanece fail-closed enquanto não houver rasterização/RT guest e posicionamento de provas causais.
+- **CI:** validar sete workflows após o commit e corrigir falhas.
+
 ### 2026-12-15 — Corrigir rustfmt do batch físico e contrato PM4
 - Base: 1ce3936c; duas correções identificadas pelo job Format, test, and lint. Sem mudança semântica.
 - GPU.md e HISTORY.md atualizados no mesmo commit; revalidar sete workflows do SHA final.
