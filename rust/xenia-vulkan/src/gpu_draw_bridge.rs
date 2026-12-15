@@ -20,7 +20,10 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
-use crate::pm4_color_clear::decode_guest_color_clear_candidate;
+use crate::pm4_color_clear::{
+    GuestColorClearCandidate, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_MODECONTROL,
+    decode_guest_color_clear_candidate, prove_guest_copy_clear_full_coverage,
+};
 use crate::pm4_raster_proof::verify_guest_first_triangle_readback;
 use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
 use std::sync::Mutex;
@@ -91,10 +94,14 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// queue submission and the wait; no second guest command can interleave.
 /// A PM4 render target must have an established guest-side initial content
 /// state. Diagnostic draws cannot create this binding or enable retire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GuestRenderTargetBinding {
     target: EdramColorTarget,
     surface: GuestColorSurface,
+    // COPY-mode writes the PRE-clear EDRAM to guest physical memory and
+    // only then clears EDRAM. Until the next color draw's commit, these
+    // two versions must NOT be assumed equal.
+    last_resolved_physical: Option<Vec<u8>>,
 }
 
 pub struct SynchronizedVulkanDrawBackend {
@@ -109,6 +116,119 @@ pub struct SynchronizedVulkanDrawBackend {
 }
 
 impl SynchronizedVulkanDrawBackend {
+    /// Execute the narrow RT0 COPY-mode raw resolve + opaque-black clear.
+    /// The previous EDRAM source must already be guest-authenticated and
+    /// fully readable. No implicit first-boot initialization is permitted.
+    /// All physical old-color words and RPTR are committed atomically
+    /// before the candidate post-clear EDRAM generation becomes visible.
+    fn execute_guest_copy_clear(
+        &self,
+        candidate: GuestColorClearCandidate,
+        draw: &GpuDrawCommand,
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        next_read_index: u32,
+    ) -> Result<(), GpuDrawBackendError> {
+        if candidate.raw_clear_color != 0x0000_00ff
+            || draw.primitive_type != 4
+            || draw.index_count != 3
+            || indices != [0, 1, 2]
+        {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let rptr = snapshot
+            .writeback
+            .ok_or(GpuDrawBackendError::UnsupportedState)?
+            .physical_address;
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let mut binding_guard = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = binding_guard
+            .as_ref()
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let width = binding.surface.width;
+        let height = binding.surface.height;
+        let mut copy_regs = registers.to_vec();
+        // The existing surface/overlap decoder supports raw non-clear
+        // copies. Mask only the copy-clear-only fields for the *preflight*,
+        // after strict COPY-mode validation by the caller.
+        copy_regs[RB_MODECONTROL] = 0;
+        copy_regs[RB_COPY_CONTROL] = 0;
+        copy_regs[RB_COLOR_CLEAR] = 0;
+        let raster = decode_supported_raster_subset(&copy_regs, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if raster.x != 0
+            || raster.y != 0
+            || raster.width != width
+            || raster.height != height
+            || raster.viewport_x != 0
+            || raster.viewport_y != 0
+            || raster.viewport_width != width
+            || raster.viewport_height != height
+            || raster.cull_front
+            || raster.cull_back
+            || raster.front_clockwise
+        {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        prove_guest_copy_clear_full_coverage(registers, width, height, &mut |at| {
+            memory.read_u32_be(at).ok()
+        })
+        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let surface = validate_guest_pm4_copy_target(&copy_regs, width, height, snapshot)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if target != binding.target || surface != binding.surface {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        // Resolve the OLD EDRAM source; no diagnostic pixel proof can
+        // substitute missing authenticated samples.
+        let previous = edram
+            .read_visible_rgba8(target, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let cleared = edram
+            .staged_full_black_clear(target, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let mut writes = Vec::with_capacity(width as usize * height as usize + 1);
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y as usize * width as usize + x as usize) * 4;
+                let value = u32::from_be_bytes(
+                    previous[offset..offset + 4].try_into().expect("RGBA8"),
+                );
+                let address = u64::from(surface.physical_base)
+                    + u64::from(y) * u64::from(surface.pitch_bytes)
+                    + u64::from(x) * 4;
+                let address = u32::try_from(address)
+                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+                writes.push((address, value));
+            }
+        }
+        writes.push((rptr, next_read_index));
+        memory
+            .write_u32_be_batch_atomic(&writes)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        *edram = cleared;
+        *binding_guard = Some(GuestRenderTargetBinding {
+            target,
+            surface,
+            last_resolved_physical: Some(previous),
+        });
+        Ok(())
+    }
+
     pub fn new(backend: VulkanBackend) -> Self {
         Self {
             transaction: Mutex::new(()),
@@ -728,7 +848,18 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // do not authenticate the RT or advance RPTR by interpreting this
         // packet as an ordinary DRAW_INDX_2.
         match decode_guest_color_clear_candidate(registers) {
-            Ok(Some(_)) | Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
+            Ok(Some(candidate)) => {
+                return self.execute_guest_copy_clear(
+                    candidate,
+                    draw,
+                    indices,
+                    registers,
+                    memory,
+                    snapshot,
+                    next_read_index,
+                );
+            }
+            Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
             Ok(None) => {}
         }
         // A private, guest-authenticated RT binding is mandatory. The
@@ -743,6 +874,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .clone()
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
         let width = binding.surface.width;
         let height = binding.surface.height;
@@ -778,7 +910,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let initial = edram
             .read_visible_rgba8(target, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        if first_stale_physical_resolve(&destinations, &initial, |address| {
+        let expected_physical = binding
+            .last_resolved_physical
+            .as_deref()
+            .unwrap_or(&initial);
+        if first_stale_physical_resolve(&destinations, expected_physical, |address| {
             memory.read_u32_be(address).ok()
         })
         .is_some()
@@ -857,6 +993,14 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 next_read_index,
             )
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        // The new physical resolve is identical to the post-draw EDRAM.
+        // The previous COPY-mode version must not shadow future checks.
+        self.guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .as_mut()
+            .ok_or(GpuDrawBackendError::UnsupportedState)?
+            .last_resolved_physical = None;
         Ok(())
     }
 
@@ -1504,7 +1648,7 @@ mod tests {
             .unwrap()
             .seed_authenticated_black_clear_for_test(target, 32, 32);
         *backend.guest_render_target.lock().unwrap() =
-            Some(GuestRenderTargetBinding { target, surface });
+            Some(GuestRenderTargetBinding { target, surface, last_resolved_physical: None });
         let clear_words: Vec<_> = (0..32 * 32)
             .map(|pixel| (0x30000 + pixel * 4, 0x0000_00ff))
             .collect();
@@ -1617,10 +1761,10 @@ mod tests {
         };
         let target = validate_edram_target_extent(&registers, 32, 32).unwrap();
         let surface = decode_copy_destination(&registers, 32, 32).unwrap();
-        let binding = GuestRenderTargetBinding { target, surface };
+        let binding = GuestRenderTargetBinding { target, surface, last_resolved_physical: None };
         assert_eq!(binding.target, target);
         assert_eq!(binding.surface, surface);
-        let mut changed = binding;
+        let mut changed = binding.clone();
         changed.target.base_tile += 1;
         assert_ne!(changed, binding);
         let mut changed = binding;

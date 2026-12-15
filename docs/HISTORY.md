@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29/P30: COPY+clear transacional sobre EDRAM pré-existente e autenticada
+- **Base:** 55f7878e. Novo executor conservador COPY-mode RT0 raw para clear preto opaco; exige origem EDRAM já autenticada e geometria guest completa, scissor/viewport completos, sem cull.
+- **Ordem causal:** stage de EDRAM pós-clear; commit físico atômico de EDRAM *anterior* e próximo RPTR; só depois instalar novo estado EDRAM. O binding registra a versão anterior escrita em físico, e o próximo draw valida essa versão antes de promover seu próprio resolve.
+- **Limites:** não cria binding para primeiro RT desconhecido; não aceita comandos COPY com outras cores, clipping, depth, MSAA, outros formatos ou sem backing. Nenhum frame real demonstrado.
+- **CI:** validar sete workflows no SHA final, corrigir regressões. Código, GPU.md e HISTORY.md no mesmo commit.
+
 ### 2026-12-15 — Ajustar rustfmt e deduplicar o fetch do inspector COPY
 - **Base:** 7c85b415. Removida a validação redundante do fetch no inspector de bounding box, delegando ao leitor comum. Removida linha em branco reportada por rustfmt.
 - **Efeitos:** mantém provas conservadoras e nenhum commit de CLEAR, RT, RPTR ou fence. GPU.md e HISTORY.md neste mesmo commit.

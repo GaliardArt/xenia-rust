@@ -56,6 +56,36 @@ impl PersistentEdramRgba8 {
         self.generation += 1;
     }
 
+    /// Prepare an EDRAM color clear without publishing it. The caller
+    /// must prove a genuine COPY-mode clear draw, commit the *previous*
+    /// samples to physical memory plus RPTR atomically, then install this
+    /// candidate. This method alone does not authenticate any PM4 operation.
+    pub(crate) fn staged_full_black_clear(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PersistentEdramError> {
+        let size = usize::try_from(u64::from(width) * u64::from(height) * 4)
+            .map_err(|_| PersistentEdramError::InvalidDestination)?;
+        if size > 16 * 1024 * 1024 {
+            return Err(PersistentEdramError::InvalidDestination);
+        }
+        let mut black = vec![0_u8; size];
+        for rgba in black.chunks_exact_mut(4) {
+            rgba[3] = 255;
+        }
+        let staged =
+            stage_edram_tile_image(target, width, height, &black).map_err(PersistentEdramError::Edram)?;
+        let mut candidate = self.clone();
+        candidate.samples.extend(staged.samples);
+        candidate.generation = candidate
+            .generation
+            .checked_add(1)
+            .ok_or(PersistentEdramError::InvalidDestination)?;
+        Ok(candidate)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
