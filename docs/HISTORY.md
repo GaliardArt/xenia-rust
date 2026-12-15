@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27/P29/P30: persistencia EDRAM e contrato de writeback atomico
+- **Commit:** parent `2a3a7b09`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P29/P30 em B10, parciais; 2/36 pacotes, 1/12 frentes, 0/8 objetivos aceitos.
+- **Alteracoes:** persistir samples EDRAM RGBA8 1x num mapa de tiles com substituicao atomica e geracoes; decodificar RB_COPY_CONTROL/DEST_BASE/PITCH/INFO usando cadastro Xenia; construir writeback linear por pitch atraves de interface com commit em lote atomico e validacao de enderecos. Rejeitar modos nao mapeados.
+- **Testes positivos e negativos:** persistencia entre submissoes, pitch, endian, erro de amostra, endereco incorreto e rollback sem mutacao no commit injetado.
+- **Limitacoes:** writeback so provado em memoria simulada transacional; interface PM4 real ainda nao expoe transacao, falta ligacao ao Vulkan e estados completos Xenos, RPTR/fence permanecem bloqueados, 0 frame guest. CI 7/7 a confirmar no SHA publicado.
+
+
 ### 2026-12-14 — Clippy: div_ceil no pitch EDRAM
 - **Commit:** parent `5e404e04`; correcao e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27 B10 parcial.
