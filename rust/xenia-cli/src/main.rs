@@ -816,6 +816,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu surface-less completed_draws={}",
                     progress.surface_less_draws
                 );
+                if matches!(
+                    progress.stalled,
+                    Some(xenia_core::GpuCommandBlocker::UnsupportedPacket { .. })
+                ) {
+                    for delta in 0..6_u32 {
+                        let at = (progress.read_index + delta) % (ring.size_bytes / 4);
+                        let word = ring
+                            .physical_base
+                            .checked_add(at * 4)
+                            .and_then(read_phys_word);
+                        println!("probe-title: gpu blocked packet word={at} value={word:08X?}");
+                    }
+                    println!(
+                        "probe-title: gpu coher_status_host=0x{:08X?}",
+                        gpu.read_mmio_bytes(
+                            xenia_core::gpu::XENON_GPU_MMIO_BASE + 0x0A31 * 4,
+                            4
+                        )
+                    );
+                }
                 if let Some(state) = gpu.pending_draw_diagnostic() {
                     let reg = |i: usize| state.registers.get(i).copied().unwrap_or(0);
                     println!(
