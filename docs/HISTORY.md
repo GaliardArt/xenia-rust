@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Teste integrado: snapshot de vertex fetch com borrow controlado
+- **Commit:** parent `b04a21e8`; codigo e HISTORY.md no mesmo commit.
+- **Alteracoes:** usar RefCell na copia de GuestAddressSpace do teste para modificar vertices entre draws sem reter borrow mutavel pelo closure de leitura.
+- **Validacao:** matriz do SHA final a acompanhar; nenhuma mudanca de semantica de producao.
+
+
 ### 2026-12-15 — Prova integrada de duas rasterizacoes com EDRAM e writeback fisico
 - **Commit:** parent `bd1f65ed`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28 parciais; P29/P30 bloqueados; 2/36 aceitos.

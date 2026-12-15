@@ -914,8 +914,12 @@ mod tests {
         // A separate immutable snapshot supplies physical fetch callbacks;
         // the actual writable GPU physical alias is owned exclusively for
         // atomic resolves by the diagnostic transaction.
-        let mut source = space.clone();
-        let mut reader = |address| GuestPhysicalMemory::new(&mut source).read_u32_be(address).ok();
+        let source = std::cell::RefCell::new(space.clone());
+        let mut reader = |address| {
+            GuestPhysicalMemory::new(&mut source.borrow_mut())
+                .read_u32_be(address)
+                .ok()
+        };
         let mut physical = GuestPhysicalMemory::new(&mut space);
         let request = GuestDrawReadbackRequest {
             draw: &draw,
@@ -962,6 +966,7 @@ mod tests {
         for (vertex, words) in offscreen.iter().enumerate() {
             for (component, value) in words.iter().enumerate() {
                 source
+                    .borrow_mut()
                     .write_u32_be(
                         GuestAddress(0xA000_1000 + (vertex * 16 + component * 4) as u32),
                         value.to_bits(),
