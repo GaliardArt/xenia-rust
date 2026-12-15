@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29/P30: regressão de bootstrap real sem EDRAM prévia
+- Base: 7515ac80. Na fixture de GPU, backend novo sem seed/binding recebe triângulo fullscreen gerado de vertex fetch guest.
+- Negativo: modo no-op 0 falha com RPTR e geração de EDRAM intactos. Positivo: modo 4 exige Vulkan draw/readback verificado e publica pixels+RPTR=5 atomicos, geração=1 e binding autenticado.
+- O teste executa a GPU quando Vulkan está disponível; CI sem Vulkan pode ignorar esse trecho. Não equivale a boot real.
+- Código e GPU.md/HISTORY.md no mesmo commit; validar sete workflows.
+
 ### 2026-12-15 — P28/P29: RB_MODECONTROL color/depth explícito antes do PM4 retire
 - **Base:** accb735d. Rejeitar draw físico em modo no-op 0 ou COPY 6 sem clear. Exigir modo 4 (color/depth) para primeiro overwrite e draws posteriores.
 - **Regressões:** raster aceita modo color/depth 4 e recusa modo COPY 6; fixture Vulkan física marca seus draws como modo 4. Sem alteração de RPTR/fence sem prova.

@@ -127,6 +127,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P28/P29 — 2026-12-15 (gating explícito do modo color/depth Xenos):** a via PM4 de `DRAW_INDX_2` passou a exigir `RB_MODECONTROL=4`, modo **color/depth**. Modo 0 é no-op e não pode ser aposentado como draw; modo COPY=6 sem clear tampouco pode entrar no pipeline comum. `pm4_raster_state` traduz somente estados 0 e 4 na validação de raster (0 apenas para inspeções diagnósticas e preflight de COPY) e rejeita 6. O teste Vulkan de sequência autenticada agora configura modo 4 nos draws reais. Não há mudança de aceite sem prova de pixels/readback e batch RPTR atômico.
 
+
+
+- **P27/P29/P30 — 2026-12-15 (regressão integrada do primeiro RT sem seed):** a fixture Vulkan agora cria um backend totalmente novo, com EDRAM geração zero e `guest_render_target=None`, e alimenta um triângulo fullscreen com vértices guest físicos. Verifica primeiro a rejeição de `RB_MODECONTROL=0` sem alteração de RPTR/geração/binding e depois o aceite de modo color/depth=4, condicionado a execução Vulkan/readback uniforme totalmente verificado e commit físico atômico com RPTR=5 e binding inicial. Não usa `seed_authenticated_black_clear_for_test` nesse novo backend. Se o runner não fornecer dispositivo Vulkan, a execução deste trecho é ignorada; CI verde isoladamente não prova rasterização física. Sem mudanças no estado formal P29/P30 até prova de título real.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

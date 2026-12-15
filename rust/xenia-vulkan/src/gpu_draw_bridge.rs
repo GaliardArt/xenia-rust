@@ -2003,6 +2003,55 @@ mod tests {
             backend.edram.lock().unwrap().generation(),
             before_generation + 3
         );
+
+        // Independently bootstrap a FRESH guest RT by a real full-screen
+        // VS/PS draw. No test-only EDRAM seed or preauthenticated binding.
+        // This checks the production first-overwrite transaction end-to-end
+        // on runners with a working Vulkan device.
+        let Ok(fresh_vk) = VulkanBackend::new() else {
+            return;
+        };
+        let fresh = SynchronizedVulkanDrawBackend::new(fresh_vk);
+        let triangle = [
+            [-4.0_f32, -4.0, 0.0, 1.0],
+            [8.0, -4.0, 0.0, 1.0],
+            [-4.0, 8.0, 0.0, 1.0],
+        ];
+        for (vertex, values) in triangle.iter().enumerate() {
+            let words: Vec<_> = values
+                .iter()
+                .enumerate()
+                .map(|(lane, value)| {
+                    (
+                        0x1000 + (vertex * 16 + lane * 4) as u32,
+                        value.to_bits(),
+                    )
+                })
+                .collect();
+            physical.write_u32_be_batch_atomic(&words).unwrap();
+        }
+        // Mode 0 is no operation, not a valid full-screen guest draw.
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = 0;
+        assert_eq!(
+            fresh.execute_draw_with_physical_memory_and_rptr(
+                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical, &snapshot, 5,
+            ),
+            Err(GpuDrawBackendError::UnsupportedState)
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(4));
+        assert_eq!(fresh.edram.lock().unwrap().generation(), 0);
+        assert!(fresh.guest_render_target.lock().unwrap().is_none());
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = 4;
+        assert_eq!(
+            fresh.execute_draw_with_physical_memory_and_rptr(
+                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical, &snapshot, 5,
+            ),
+            Ok(())
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(5));
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0xffff_ffff));
+        assert_eq!(fresh.edram.lock().unwrap().generation(), 1);
+        assert!(fresh.guest_render_target.lock().unwrap().is_some());
     }
 
     #[test]
