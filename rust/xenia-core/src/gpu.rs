@@ -1913,6 +1913,19 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
+
+            fn execute_draw_with_physical_memory(
+                &self,
+                draw: &GpuDrawCommand,
+                vertex_microcode: &[u32],
+                pixel_microcode: &[u32],
+                indices: &[u32],
+                registers: &[u32],
+                _memory: &mut GuestPhysicalMemory<'_>,
+                _snapshot: &GuestGpuSnapshot,
+            ) -> Result<(), GpuDrawBackendError> {
+                self.execute_draw(draw, vertex_microcode, pixel_microcode, indices, registers)
+            }
         }
 
         let gpu = GuestGpuState::default();

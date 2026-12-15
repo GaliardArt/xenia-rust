@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Ajustar fixture de renderer ao contrato PM4 fisico
+- **Commit:** parent `39acb742`; codigo e HISTORY.md no mesmo commit.
+- **Alteracoes:** fixture CountingRenderer do teste de RPTR passa a implementar explicitamente execute_draw_with_physical_memory, sem reativar fallback do backend real.
+- **Validacao:** run 49458840054 falhou no teste antigo apos o default fail-closed. Retestar sete workflows no SHA desta correcao.
+- **Pacotes:** P27/P29/P30 parciais; 2/36 permanece.
+
+
 ### 2026-12-15 — P27/P29/P30: entregar contexto fisico exclusivo ao backend PM4
 - **Commit:** parent `24588775`; codigo, regressao, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais; P28 ainda em aberto; aceite 2/36, 1/12, 0/8.
