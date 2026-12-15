@@ -456,6 +456,31 @@ impl VulkanBackend {
         )
     }
 
+    /// Run only the two previously translated authentic XSDK shaders through
+    /// the existing Vulkan diagnostic pipeline. Their guest VS produces the
+    /// same clip-space position for every input; a POINT_LIST is required to
+    /// avoid an artificial triangle with zero area. This does not complete PM4,
+    /// modify guest memory, or prove a frame from the real XEX.
+    pub fn draw_first_xsdk_shader_pair_diagnostic(
+        &mut self,
+        vertex: &[u32],
+        pixel: &[u32],
+    ) -> Result<(), DiagnosticDrawError> {
+        let vs = crate::xsdk_first_vertex::translate_first_xsdk_vertex(vertex)
+            .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        let fs = crate::xsdk_first_pixel::translate_first_xsdk_pixel(pixel)
+            .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        self.draw_uploaded_with_raster(
+            &vs,
+            &fs,
+            true,
+            vk::ColorComponentFlags::RGBA,
+            None,
+            vk::PrimitiveTopology::POINT_LIST,
+            1,
+        )
+    }
+
     /// GPU-side pixel write-mask verification for the supported RT0 path.
     /// PM4 retirement remains disabled until the other Xenos states and the
     /// independent readback proof are supported.
@@ -504,6 +529,27 @@ impl VulkanBackend {
         preserve: bool,
         color_mask: vk::ColorComponentFlags,
         guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+    ) -> Result<(), DiagnosticDrawError> {
+        self.draw_uploaded_with_raster(
+            vertex_words,
+            pixel_words,
+            preserve,
+            color_mask,
+            guest_raster,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            3,
+        )
+    }
+
+    fn draw_uploaded_with_raster(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        preserve: bool,
+        color_mask: vk::ColorComponentFlags,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+        topology: vk::PrimitiveTopology,
+        vertex_count: u32,
     ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
@@ -602,7 +648,7 @@ impl VulkanBackend {
             .vertex_binding_descriptions(&binding)
             .vertex_attribute_descriptions(&attribute);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            .topology(topology);
         let viewport = [if let Some(guest) = guest_raster {
             vk::Viewport {
                 x: guest.viewport_x as f32,
@@ -719,7 +765,7 @@ impl VulkanBackend {
                     objects.pipeline,
                 );
                 device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
-                device.cmd_draw(objects.command, 3, 1, 0, 0);
+                device.cmd_draw(objects.command, vertex_count, 1, 0, 0);
                 device.cmd_end_render_pass(objects.command);
                 device.end_command_buffer(objects.command)
             }
@@ -780,6 +826,92 @@ mod tests {
         let mut broken = vertex.clone();
         broken[5] = 0;
         assert!(!valid_spirv_structure(&broken));
+    }
+
+    #[test]
+    fn authentic_xsdk_shader_pair_rejects_mutated_microcode_without_gpu_work() {
+        let vertex = crate::xsdk_first_vertex::XSDK_FIRST_VERTEX_SHADER;
+        let pixel = crate::xsdk_first_pixel::XSDK_FIRST_PIXEL_SHADER;
+        assert!(crate::xsdk_first_vertex::translate_first_xsdk_vertex(&vertex).is_ok());
+        assert!(crate::xsdk_first_pixel::translate_first_xsdk_pixel(&pixel).is_ok());
+        let mut changed = pixel;
+        changed[3] ^= 1 << 20;
+        assert!(crate::xsdk_first_pixel::translate_first_xsdk_pixel(&changed).is_err());
+        let mut changed_vertex = vertex;
+        changed_vertex[15] ^= 1 << 20;
+        assert!(crate::xsdk_first_vertex::translate_first_xsdk_vertex(&changed_vertex).is_err());
+    }
+
+    #[test]
+    fn authentic_xsdk_pair_requires_physical_vulkan_and_readback() {
+        // Explicit opt-in. CI without a discrete/integrated device does not
+        // silently count as a hardware differential. Run on the Linux GPU:
+        // XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL=1 cargo test -p xenia-vulkan
+        // authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture
+        if std::env::var_os("XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL").is_none() {
+            eprintln!("BLOCKED: physical XSDK Vulkan differential not requested");
+            return;
+        }
+        let mut backend = VulkanBackend::new()
+            .expect("BLOCKED: no Vulkan graphics device available for physical differential");
+        let device = backend.device_info();
+        assert!(
+            matches!(
+                device.device_type,
+                vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
+            ),
+            "BLOCKED: Vulkan device is not a physical discrete/integrated GPU: {} ({:?})",
+            device.name,
+            device.device_type
+        );
+        eprintln!(
+            "XSDK physical GPU: {} vendor={:04x} device={:04x}",
+            device.name,
+            device.vendor_id,
+            device.device_id
+        );
+        backend.create_offscreen_target(32, 32).unwrap();
+        let untouched = [37_u8, 53, 71, 89];
+        let seed = untouched.repeat(32 * 32);
+        backend.upload_offscreen_rgba8(&seed).unwrap();
+        // Uploaded host vertices only satisfy the common graphics pipeline's
+        // vertex buffer binding. The genuine XSDK VS ignores these coordinates
+        // and exports fixed gl_Position=(0,0,0,1).
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [0.8, 0.8, 0.0, 1.0]),
+                vertex(1, [-0.8, 0.8, 0.0, 1.0]),
+                vertex(2, [0.0, -0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
+        backend
+            .draw_first_xsdk_shader_pair_diagnostic(
+                &crate::xsdk_first_vertex::XSDK_FIRST_VERTEX_SHADER,
+                &crate::xsdk_first_pixel::XSDK_FIRST_PIXEL_SHADER,
+            )
+            .unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let expected = crate::xsdk_first_pixel::first_pixel_export_reference(
+            &crate::xsdk_first_pixel::XSDK_FIRST_PIXEL_SHADER,
+            [0_u32; 4],
+        )
+        .unwrap();
+        assert_eq!(expected, [0; 4]);
+        let mut changed = 0;
+        for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            if pixel != untouched {
+                changed += 1;
+                assert_eq!(pixel, &[0, 0, 0, 0], "CPU/GPU color divergence at {index}");
+                let x = index % 32;
+                let y = index / 32;
+                assert!(
+                    (15..=16).contains(&x) && (15..=16).contains(&y),
+                    "VS position divergence: pixel ({x},{y})"
+                );
+            }
+        }
+        assert_eq!(changed, 1, "VS point coverage or PS output unavailable");
+        eprintln!("XSDK physical differential PASS: one center pixel rgba=00000000; background intact");
     }
 
     #[test]
