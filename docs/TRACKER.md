@@ -16,7 +16,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | --- | --- | --- | --- |
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
-| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — diferencial físico BLOQUEADO por ausência de GPU** |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — primeiro par VS/PS validado em RX 580 física; cobertura geral pendente** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
@@ -156,3 +156,12 @@ EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu
 - **Resultado real:** **BLOQUEADO**, sem execução GPU física, readback físico ou prova de saída rasterizada. O resultado não encerra o marco M2 nem aceita pacote extra; placar legado permanece 2/36.
 - **Reprodução em Linux com GPU física:** `XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL=1 cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture`. Exigir o nome/tipo da GPU no log e leitura sincronizada verificável, não somente compilação ou `spirv-val`. Se o dispositivo físico falhar na rasterização, tratar o erro real no mesmo objetivo, sem ampliar escopo.
 - **Referência diferencial:** `MAXv(r0,r0)` do PS copia os bits do interpolador 0; `gl_Position=(0,0,0,1)` e export0 zero vêm dos masks Canary do primeiro VS. Isso é uma referência derivada do código Canary, **não** uma captura diferencial do binário Canary.
+
+## 2026-12-15 — Atualização: primeiro diferencial VS/PS em GPU física Linux — CONCLUÍDO
+
+- **Evidência fornecida pelo desenvolvedor**, executada localmente na máquina Linux com `XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL=1 cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture`. Transcript publicado na conversa; não é log de GitHub Actions nem execução remotamente atestada pelo agente.
+- Dispositivo identificado pelo próprio teste Vulkan: `AMD Radeon RX 580 2048SP (RADV POLARIS10)`, `vendor=1002`, `device=6fdf`, GPU discreta real (diferente do `llvmpipe` da CI).
+- Resultado reportado: `XSDK physical differential PASS: one center pixel rgba=00000000; background intact` e `test diagnostic_pipeline::tests::authentic_xsdk_pair_requires_physical_vulkan_and_readback ... ok`, **1 passed, 0 failed**, em 0.55 s de execução do teste. O teste submete o **primeiro VS real de 24 DWORDs** e o **primeiro PS real de 9 DWORDs** como SPIR-V no pipeline diagnóstico `POINT_LIST`, sincroniza Vulkan e compara readback RGBA8 com as saídas CPU esperadas (posição central, cor zero e fundo inalterado).
+- **A entrega previamente BLOQUEADA está agora CONCLUÍDA** com base no transcript real recebido. O runner GitHub permanece sem GPU física; [bloqueio original](https://github.com/GaliardArt/xenia-rust/actions/runs/49600365738) é histórico, não o estado atual desta entrega.
+- CI de código no SHA `237923dc`: [Linux CI 49600641128](https://github.com/GaliardArt/xenia-rust/actions/runs/49600641128) **verde**, independentemente do teste físico local. A edição atual apenas documenta a prova do hardware.
+- **Limite mantido:** a prova física é do par de shaders no **pipeline diagnóstico isolado**, não é execução PM4 do DRAW do homebrew, frame real, EDRAM guest ou trace dinâmico do binário Canary. O marco M2 geral permanece **EM ANDAMENTO** para cobertura de outros microcódigos e diferencial abrangente; nenhum pacote legado inteiro adicional foi aceito (**2/36**).
