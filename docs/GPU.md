@@ -107,6 +107,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (execução conservadora COPY/clear de EDRAM anterior autenticada):** `execute_guest_copy_clear` agora possui uma via de execução CPU para *COPY-mode raw RT0 + color_clear_enable* com clear preto opaco (`RB_COLOR_CLEAR=0x000000ff`), triângulo lista 3 índices, fetch de geometria física cobrindo todos os pixels e scissor/viewport completos, sem culling, destinos alinhados e protegidos contra ring/RPTR/fence. Exige `GuestRenderTargetBinding` previamente autenticado e todas as amostras da EDRAM anterior disponíveis; sem isso retorna `UnsupportedState`. Staging da **nova EDRAM limpa** é feito antes do commit; em seguida a EDRAM **antiga** é copiada para o destino guest junto com RPTR num batch físico atômico. Só depois confirma a geração limpa e preserva o snapshot do resolve físico anterior para não comparar erroneamente memória guest com EDRAM pós-clear. A bridge Vulkan consome esse estado no próximo draw e limpa o snapshot após writeback. A operação COPY emula efeitos de EDRAM em CPU, não requer fake Vulkan clear. **Não inicializa o primeiro RT a partir de estado indefinido nem prova o boot**, pois nenhuma fonte autêntica anterior de EDRAM pode ser inventada.
 
+
+
+- **P27/P29/P30 — 2026-12-15 (teste integrado COPY-clear entre dois draws guest):** o teste Vulkan com RT autenticado exclusivamente em fixture passa a exercer um resolve-clear CPU real com triângulo de cobertura total; confirma que o pixel branco **da EDRAM anterior** continua branco na memória física após COPY, que o pixel da **EDRAM nova** torna-se preto opaco, que o RPTR muda apenas no batch atômico e que a geração avança. Em seguida, o shader guest e fetch físico são restaurados e um draw Vulkan com LOAD/readback/oráculo de raster comprova uso da nova EDRAM junto com a versão física anterior, novo commit de pixels e RPTR. A ausência de fetch válido mantém teste negativo, sem escrita de memória. Fixture ainda não comprova boot real de XEX.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

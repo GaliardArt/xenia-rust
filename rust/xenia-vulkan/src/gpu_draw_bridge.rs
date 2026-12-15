@@ -1727,6 +1727,102 @@ mod tests {
             backend.edram.lock().unwrap().generation(),
             before_generation + 1
         );
+
+        // Now provide an actual oversized Xenos COPY triangle in physical
+        // fetch constant zero. The earlier attempt was blocked because the
+        // COPY fetch was missing. The old center is white and MUST be
+        // resolved before EDRAM is cleared to opaque black.
+        let clear_vertices = [-64.0_f32, -64.0, 128.0, -64.0, -64.0, 128.0];
+        let clear_words: Vec<_> = clear_vertices
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (0x1000 + (i as u32) * 4, value.to_bits()))
+            .collect();
+        physical.write_u32_be_batch_atomic(&clear_words).unwrap();
+        regs[0x4800] = 0x1003;
+        regs[0x4801] = (6 << 2) | 2;
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                3,
+            ),
+            Ok(())
+        );
+        let center = 0x30000 + (16 * 32 + 16) * 4;
+        assert_eq!(physical.read_u32_be(center), Ok(0xffff_ffff));
+        assert_eq!(physical.read_u32_be(0x20000), Ok(3));
+        assert_eq!(
+            backend
+                .edram
+                .lock()
+                .unwrap()
+                .read_visible_rgba8(target, 32, 32)
+                .unwrap()[((16 * 32 + 16) * 4)..((16 * 32 + 16) * 4 + 4)],
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            backend.edram.lock().unwrap().generation(),
+            before_generation + 2
+        );
+        assert!(backend
+            .guest_render_target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .last_resolved_physical
+            .is_some());
+
+        // Revert to color/depth mode and restore the shader's original
+        // physical float4 input. The physical copy still holds OLD white
+        // pixels, but the current EDRAM starts black. The next verified
+        // Vulkan draw must compare against the copied old generation,
+        // then publish the newly rendered generation with RPTR=4.
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = 0;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = 0;
+        for (vertex_index, vertex) in vertices.iter().enumerate() {
+            let words: Vec<_> = vertex
+                .iter()
+                .enumerate()
+                .map(|(component, value)| {
+                    (0x1000 + (vertex_index * 16 + component * 4) as u32, value.to_bits())
+                })
+                .collect();
+            physical.write_u32_be_batch_atomic(&words).unwrap();
+        }
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                4,
+            ),
+            Ok(())
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(4));
+        assert_eq!(physical.read_u32_be(center), Ok(0xffff_ffff));
+        assert!(backend
+            .guest_render_target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .last_resolved_physical
+            .is_none());
+        assert_eq!(
+            backend.edram.lock().unwrap().generation(),
+            before_generation + 3
+        );
     }
 
     #[test]

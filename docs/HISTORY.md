@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29/P30: regressão guest COPY-clear -> Vulkan DRAW -> commit físico
+- **Base:** b2fac3ac. A fixture Vulkan valida a sequência positiva autenticada: EDRAM antiga branca é resolvida ao guest físico, EDRAM nova recebe clear opaco, RPTR=3 é atômico; o draw seguinte restaura attachment preto, renderiza o PS guest, prova readback e publica RPTR=4.
+- **Negativos:** COPY sem fetch válido, RPTR fora de ring, estados não suportados permanecem bloqueados. A inicialização sintética de RT permanece estritamente sob cfg(test).
+- **Proveniência:** o primeiro clear autêntico partindo de EDRAM desconhecida ainda não pode ser certificado; não há frame real comprovado.
+- **Documentação:** GPU.md e HISTORY.md no commit. Validar sete workflows completos.
+
 ### 2026-12-15 — P27/P29/P30: COPY+clear transacional sobre EDRAM pré-existente e autenticada
 - **Base:** 55f7878e. Novo executor conservador COPY-mode RT0 raw para clear preto opaco; exige origem EDRAM já autenticada e geometria guest completa, scissor/viewport completos, sem cull.
 - **Ordem causal:** stage de EDRAM pós-clear; commit físico atômico de EDRAM *anterior* e próximo RPTR; só depois instalar novo estado EDRAM. O binding registra a versão anterior escrita em físico, e o próximo draw valida essa versão antes de promover seu próprio resolve.
