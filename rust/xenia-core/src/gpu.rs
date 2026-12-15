@@ -3044,11 +3044,8 @@ mod tests {
         gpu.record_video_engine_request("VdInitializeEngines");
         assert_eq!(gpu.scanout_register_baseline(), [0; 6]);
         assert_eq!(gpu.display_causal_trace().events.len(), 1);
-        gpu.write_mmio_bytes(
-            XENON_GPU_MMIO_BASE + 0x1848 * 4,
-            &640_u32.to_be_bytes(),
-        )
-        .unwrap();
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1848 * 4, &640_u32.to_be_bytes())
+            .unwrap();
         assert_eq!(gpu.scanout_register_baseline(), [0, 0, 640, 0, 0, 0]);
         // A deliberate guest write is not evidence of XAM boot or a valid RT.
         assert_eq!(gpu.snapshot().writeback, None);
