@@ -158,6 +158,29 @@ impl SynchronizedVulkanDrawBackend {
         memory: &mut GuestPhysicalMemory<'_>,
         snapshot: &GuestGpuSnapshot,
     ) -> Result<u64, GuestDiagnosticError> {
+        self.draw_guest_edram_physical_transaction(request, memory, snapshot, false)
+    }
+
+    /// Reuse a previously verified EDRAM rectangle as the Vulkan color
+    /// attachment's initial contents. A LOAD render pass preserves untouched
+    /// samples. The final readback/resolve/atomic commit still requires the
+    /// caller's independent pixel proof and never retires PM4.
+    pub fn draw_guest_edram_continuation_to_physical_memory_diagnostic(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+    ) -> Result<u64, GuestDiagnosticError> {
+        self.draw_guest_edram_physical_transaction(request, memory, snapshot, true)
+    }
+
+    fn draw_guest_edram_physical_transaction(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        preserve: bool,
+    ) -> Result<u64, GuestDiagnosticError> {
         let checked = validate_guest_pm4_copy_target(
             request.registers,
             request.surface.width,
@@ -193,13 +216,22 @@ impl SynchronizedVulkanDrawBackend {
         // The destination was checked against the live PM4 ring, RPTR and
         // fence addresses before touching Vulkan or guest memory. This is
         // still a diagnostic, not a successful draw returned to PM4.
-        self.draw_guest_edram_to_memory_diagnostic(request, memory)
+        self.draw_guest_edram_to_memory_with_load(request, memory, preserve)
     }
 
     fn draw_guest_edram_to_memory_diagnostic<M: AtomicGuestColorMemory>(
         &self,
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut M,
+    ) -> Result<u64, GuestDiagnosticError> {
+        self.draw_guest_edram_to_memory_with_load(request, memory, false)
+    }
+
+    fn draw_guest_edram_to_memory_with_load<M: AtomicGuestColorMemory>(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut M,
+        preserve: bool,
     ) -> Result<u64, GuestDiagnosticError> {
         let GuestDrawReadbackRequest {
             draw,
@@ -234,9 +266,27 @@ impl SynchronizedVulkanDrawBackend {
         if renderer.offscreen_target_extent() != Some((surface.width, surface.height)) {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
-        renderer
-            .draw_guest_fetch_triangle_diagnostic(&prepared)
-            .map_err(GuestDiagnosticError::Vulkan)?;
+        if preserve {
+            // The same locks serialize persistent samples, GPU submission,
+            // readback and writeback. Missing previous samples fail before
+            // mutating the Vulkan image or the guest physical destination.
+            let previous = self
+                .edram
+                .lock()
+                .map_err(|_| GuestDiagnosticError::Poisoned)?
+                .read_visible_rgba8(target, surface.width, surface.height)
+                .map_err(GuestDiagnosticError::PersistentEdram)?;
+            renderer
+                .upload_offscreen_rgba8(&previous)
+                .map_err(GuestDiagnosticError::Readback)?;
+            renderer
+                .draw_guest_fetch_triangle_preserving_target_diagnostic(&prepared)
+                .map_err(GuestDiagnosticError::Vulkan)?;
+        } else {
+            renderer
+                .draw_guest_fetch_triangle_diagnostic(&prepared)
+                .map_err(GuestDiagnosticError::Vulkan)?;
+        }
         let pixels = renderer
             .read_offscreen_rgba8()
             .map_err(GuestDiagnosticError::Readback)?;

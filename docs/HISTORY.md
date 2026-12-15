@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P27/P28: restaurar EDRAM antes de segundo draw Vulkan
+- **Commit:** parent `1fe073f5`; codigo, GPU.md e HISTORY.md neste commit.
+- **Pacotes:** P27/P28 parciais; P29/P30 bloqueados; 2/36 aceitos.
+- **Alteracoes:** novo caminho de continuacao fisico diagnostico usa samples EDRAM persistentes para upload Vulkan, render pass LOAD, readback e persist_resolve_and_commit atomico. Serializacao de renderer/EDRAM mantida. Fail-closed para pixels persistentes ausentes.
+- **Validacao:** novo SHA requer sete workflows; teste de upload/readback em Vulkan continua a prova instrumental.
+- **Limite:** shaders/raster state ainda subset diagnostico e prova de dois pixels fornecida externamente; PM4 execute_draw_with_physical_memory continua rejeitando DRAW_INDX_2, RPTR/fence inalterados.
+
+
 ### 2026-12-15 — P27/P28: upload sincronizado de pixels EDRAM para attachment Vulkan
 - **Commit:** parent `017ca31a`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28 parciais; 2/36 aceitos.

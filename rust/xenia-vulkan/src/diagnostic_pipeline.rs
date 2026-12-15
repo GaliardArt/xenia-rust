@@ -194,7 +194,7 @@ impl VulkanBackend {
     /// positions already uploaded. This does not translate Xenos shaders and
     /// MUST NOT be called by GpuDrawBackend/PM4 as guest draw completion.
     pub fn draw_uploaded_triangle_diagnostic(&mut self) -> Result<(), DiagnosticDrawError> {
-        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &fragment_spirv())
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &fragment_spirv(), false)
     }
 
     /// Uses an explicitly validated Xenos pixel ADDv export while keeping the
@@ -206,7 +206,7 @@ impl VulkanBackend {
     ) -> Result<(), DiagnosticDrawError> {
         let shader = crate::pixel_spirv::translate_pixel_add_export(microcode, constants)
             .map_err(DiagnosticDrawError::PixelTranslation)?;
-        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &shader)
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &shader, false)
     }
 
     /// Only the restrictive constant+constant Xenos vertex export subset is
@@ -224,7 +224,7 @@ impl VulkanBackend {
         let pixel =
             crate::pixel_spirv::translate_pixel_add_export(pixel_microcode, pixel_constants)
                 .map_err(DiagnosticDrawError::PixelTranslation)?;
-        self.draw_uploaded_triangle_with_shaders(&vertex, &pixel)
+        self.draw_uploaded_triangle_with_shaders(&vertex, &pixel, false)
     }
 
     /// Execute a synchronous host-only Vulkan transaction from staged guest
@@ -260,6 +260,32 @@ impl VulkanBackend {
         &mut self,
         prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
     ) -> Result<(), DiagnosticDrawError> {
+        self.draw_guest_fetch_triangle_with_load(prepared, false)
+    }
+
+    /// Draw into the already uploaded EDRAM color attachment without
+    /// clearing untouched pixels. Requires upload_offscreen_rgba8 to have
+    /// initialized the image and synchronized it with COLOR_ATTACHMENT usage.
+    /// Host diagnostic only; PM4 must not treat this as guest completion.
+    pub fn draw_guest_fetch_triangle_preserving_target_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+    ) -> Result<(), DiagnosticDrawError> {
+        if self
+            .offscreen_target
+            .as_ref()
+            .is_none_or(|target| target.layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        {
+            return Err(DiagnosticDrawError::MissingTarget);
+        }
+        self.draw_guest_fetch_triangle_with_load(prepared, true)
+    }
+
+    fn draw_guest_fetch_triangle_with_load(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+        preserve: bool,
+    ) -> Result<(), DiagnosticDrawError> {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
         }
@@ -282,13 +308,18 @@ impl VulkanBackend {
         // position. Both OpFAdd operations must be performed by the VS.
         self.upload_position_bytes(&prepared.input_bytes)
             .map_err(DiagnosticDrawError::Upload)?;
-        self.draw_uploaded_triangle_with_shaders(&prepared.vertex_spirv, &prepared.pixel_spirv)
+        self.draw_uploaded_triangle_with_shaders(
+            &prepared.vertex_spirv,
+            &prepared.pixel_spirv,
+            preserve,
+        )
     }
 
     fn draw_uploaded_triangle_with_shaders(
         &mut self,
         vertex_words: &[u32],
         pixel_words: &[u32],
+        preserve: bool,
     ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
@@ -318,7 +349,11 @@ impl VulkanBackend {
         let attachment = vk::AttachmentDescription::default()
             .format(vk::Format::R8G8B8A8_UNORM)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(if preserve {
+                vk::AttachmentLoadOp::LOAD
+            } else {
+                vk::AttachmentLoadOp::CLEAR
+            })
             .store_op(vk::AttachmentStoreOp::STORE)
             .initial_layout(target.layout)
             .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
