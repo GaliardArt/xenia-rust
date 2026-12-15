@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P29: blindar plano de writeback contra prova forjada
+- **Commit:** parent `c22a4493`; código/testes/HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Alterações:** revalidar ambos pixels e coordenadas do plano de resolve contra os valores BE exatos antes de entregar lote para AtomicGuestColorMemory. Inclui teste negativo em que pixel do plano é adulterado, sem mudar memoria.
+- **Validação:** workflows a revalidar no SHA final.
+- **Sem efeito PM4:** writeback apenas em implementador transacional e fixture; nenhum sucesso falso, RPTR/fence sem alteração.
+
+
 ### 2026-12-14 — Formatar request e erro de commit atomico
 - **Commit:** parent `5dab9898`, com HISTORY.md e codigo no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.

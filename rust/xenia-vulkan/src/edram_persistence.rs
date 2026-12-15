@@ -250,6 +250,24 @@ pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
             return Err(PersistentEdramError::InvalidDestination);
         }
     }
+    // A write plan is not proof by itself: recheck both independently
+    // identified foreground/background samples against the exact BE words
+    // that the batch will commit. Forged/stale sample proofs fail closed.
+    let samples = resolve.verified_samples;
+    if (samples[0].x == samples[1].x && samples[0].y == samples[1].y)
+        || samples[0].rgba == samples[1].rgba
+    {
+        return Err(PersistentEdramError::UnverifiedReadback);
+    }
+    for sample in samples {
+        if sample.x >= resolve.surface.width || sample.y >= resolve.surface.height {
+            return Err(PersistentEdramError::UnverifiedReadback);
+        }
+        let index = sample.y as usize * resolve.surface.width as usize + sample.x as usize;
+        if resolve.writes[index].value.to_be_bytes() != sample.rgba {
+            return Err(PersistentEdramError::UnverifiedReadback);
+        }
+    }
     memory
         .commit_words_atomically(&resolve.writes)
         .map_err(|_| PersistentEdramError::AtomicWriteRejected)
@@ -403,6 +421,15 @@ mod tests {
             Err(PersistentEdramError::InvalidDestination)
         );
         assert_eq!(mem.words.len(), 1);
+        let mut forged = state
+            .resolve_persistent(t, decode_copy_destination(&r, 2, 2).unwrap(), proof())
+            .unwrap();
+        forged.writes[1].value ^= 0x0100_0000;
+        assert_eq!(
+            writeback_guest_resolve(&forged, &mut mem),
+            Err(PersistentEdramError::UnverifiedReadback)
+        );
+        assert_eq!(mem.words[&0x2000], 0x1234_5678);
     }
 
     #[test]
