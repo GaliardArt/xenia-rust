@@ -133,6 +133,14 @@ impl VulkanBackend {
     }
 }
 
+fn validate_position_stream(bytes: &[u8]) -> Result<usize, VertexBufferUploadError> {
+    if bytes.is_empty() || bytes.len() % POSITION_STRIDE_BYTES != 0 {
+        Err(VertexBufferUploadError::EmptyStream)
+    } else {
+        Ok(bytes.len() / POSITION_STRIDE_BYTES)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,13 +214,5 @@ mod tests {
             Ok(1)
         );
         assert_eq!(backend.uploaded_position_buffer_size(), Some(16));
-    }
-}
-
-fn validate_position_stream(bytes: &[u8]) -> Result<usize, VertexBufferUploadError> {
-    if bytes.is_empty() || bytes.len() % POSITION_STRIDE_BYTES != 0 {
-        Err(VertexBufferUploadError::EmptyStream)
-    } else {
-        Ok(bytes.len() / POSITION_STRIDE_BYTES)
     }
 }

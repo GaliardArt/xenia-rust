@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Clippy P26: helper antes do módulo de testes
+- **Commit:** parent `02a5dfdb`; correção registrada no próprio commit.
+- **Pacotes/frentes:** P26 / B10, sem aceite.
+- **Alterações:** mover `validate_position_stream` antes de `#[cfg(test)]` para resolver `clippy::items_after_test_module` sem alterar a implementação.
+- **Validação:** `cargo fmt` e testes passaram no run 49427585636; Clippy falhou com a regra citada. Novo CI disparado para correção.
+- **Próximos passos:** revalidar todos os workflows no SHA novo; P24/P26/P29 abertos.
+
+
 ### 2026-12-14 — Ajuste rustfmt do upload Vulkan P26
 - **Commit:** parent `635fb87b`; este registro faz parte do commit de correção.
 - **Pacotes/frentes:** P26 / B10; aceite permanece parcial.
