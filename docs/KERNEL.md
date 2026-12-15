@@ -17,7 +17,7 @@ Sustentar execução de títulos Xbox 360 com processos, threads Xenon, escalona
 - Memória com reserva/commit/release e algumas operações de decommit/protect, MMIO e física; VFS em memória e operações NT básicas.
 - Integração sintética XEX/loader/traps/kernel encerrada com sucesso em Linux e Windows; runtime real e boot ainda não comprovados.
 
-## Lacunas por frente
+- **P07/P08 — estabilidade do teste de timestamp no Windows (incremental):** o teste `timestamp_bundle_refreshes_without_guest_quanta` agora aguarda, por ate 1 segundo, a atualizacao autonoma dos dois contadores pelo worker de clock, exigindo crescimento e monotonicidade e sem forcar ticks. Evita a suposicao incorreta de que `sleep(5 ms)` obrigatoriamente agenda o worker. Isso nao modifica o clock de producao nem fecha fidelidade temporal.\n\n## Lacunas por frente
 
 | Frente | Problema | Pacotes |
 | --- | --- | --- |

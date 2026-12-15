@@ -14283,18 +14283,30 @@ mod tests {
             .processes
             .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
             .unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        let after = kernel
-            .processes
-            .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
-            .unwrap();
-
         let before_interrupt = u64::from_be_bytes(before[0..8].try_into().unwrap());
-        let after_interrupt = u64::from_be_bytes(after[0..8].try_into().unwrap());
         let before_system = u64::from_be_bytes(before[8..16].try_into().unwrap());
-        let after_system = u64::from_be_bytes(after[8..16].try_into().unwrap());
-        assert!(after_interrupt > before_interrupt);
-        assert!(after_system > before_system);
+        // The clock worker is scheduled by the host; a fixed 5 ms sleep
+        // does not guarantee it was dispatched on a loaded Windows runner.
+        // Bound the wait while still requiring genuine autonomous progress.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let after = kernel
+                .processes
+                .read_shared_kernel_bytes(KE_TIMESTAMP_BUNDLE_ADDRESS, KE_TIMESTAMP_BUNDLE_SIZE)
+                .unwrap();
+            let after_interrupt = u64::from_be_bytes(after[0..8].try_into().unwrap());
+            let after_system = u64::from_be_bytes(after[8..16].try_into().unwrap());
+            assert!(after_interrupt >= before_interrupt);
+            assert!(after_system >= before_system);
+            if after_interrupt > before_interrupt && after_system > before_system {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "kernel clock did not advance autonomously within one second"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

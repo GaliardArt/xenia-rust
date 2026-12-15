@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Windows CI: corrigir teste temporal nao deterministico sem simular clock
+- **Commit:** parent `0ce17ecb`; kernel.rs, KERNEL.md, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P07/P08 infraestrutura de teste e P27/P28/P29 aguardando validacao; aceite 2/36, 1/12, 0/8.
+- **Alteracoes:** substituir sleep fixo de 5 ms por polling com deadline de 1 segundo, monotonicidade e crescimento real dos timestamps compartilhados; sem alterar a implementação do relógio.
+- **Validacao:** Rust CI run 49461196490 falhou no runner Windows em `timestamp_bundle_refreshes_without_guest_quanta` (499/500 testes passados), Linux passou. Nova matriz sete workflows necessária.
+- **Bloqueios:** DRAW_INDX_2 segue sem RT EDRAM guest; RPTR/fence retidos; sem prova Vulkan fisica.
+
+
 ### 2026-12-15 — Rustfmt do preflight tiled EDRAM P27
 - **Commit:** parent `d7d8af6e`; codigo e HISTORY.md neste mesmo commit.
 - **Alteracoes:** corrigir dois pontos de formatação no preflight do resolve EDRAM, conforme run 49461098495.
