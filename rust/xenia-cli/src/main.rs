@@ -872,10 +872,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .ok(),
                         ),
                     };
-                    let unique = shader_fingerprints.insert((
-                        stage,
-                        upload.microcode.clone(),
-                    ));
+                    let unique = shader_fingerprints.insert((stage, upload.microcode.clone()));
                     if words.is_none() {
                         unsupported_shaders += 1;
                     }

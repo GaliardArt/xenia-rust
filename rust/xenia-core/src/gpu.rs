@@ -2247,8 +2247,15 @@ mod tests {
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         let ring = [
-            0xC003_2B00, 0, 2, 0xDEAD_BEEF, 0xABCD_0123,
-            0xC002_2B00, 1, 1, 0x1020_3040,
+            0xC003_2B00,
+            0,
+            2,
+            0xDEAD_BEEF,
+            0xABCD_0123,
+            0xC002_2B00,
+            1,
+            1,
+            0x1020_3040,
         ];
         let writes = std::cell::RefCell::new(Vec::new());
         let completed = gpu.execute_known_pm4_prefix(
@@ -2263,17 +2270,29 @@ mod tests {
         assert_eq!(completed.shader_uploads_total, 2);
         assert!(!completed.shader_uploads_truncated);
         assert_eq!(completed.shader_upload_history.len(), 2);
-        assert_eq!(completed.shader_upload_history[0].stage, GpuShaderStage::Vertex);
-        assert_eq!(completed.shader_upload_history[0].microcode, [0xDEAD_BEEF, 0xABCD_0123]);
+        assert_eq!(
+            completed.shader_upload_history[0].stage,
+            GpuShaderStage::Vertex
+        );
+        assert_eq!(
+            completed.shader_upload_history[0].microcode,
+            [0xDEAD_BEEF, 0xABCD_0123]
+        );
         assert_eq!(completed.shader_upload_history[0].read_index, 0);
-        assert_eq!(completed.shader_upload_history[1].stage, GpuShaderStage::Pixel);
+        assert_eq!(
+            completed.shader_upload_history[1].stage,
+            GpuShaderStage::Pixel
+        );
         assert_eq!(completed.shader_upload_history[1].microcode, [0x1020_3040]);
         assert_eq!(completed.shader_upload_history[1].read_index, 5);
         assert_eq!(*writes.borrow(), vec![(0x100, 5), (0x100, 9)]);
         gpu.initialize_ring(0x2000, 12).unwrap();
         let after_reset = gpu.command_progress();
         assert_eq!(after_reset.read_index, 0);
-        assert_eq!(after_reset.shader_upload_history, completed.shader_upload_history);
+        assert_eq!(
+            after_reset.shader_upload_history,
+            completed.shader_upload_history
+        );
         assert_eq!(after_reset.shader_uploads_total, 2);
     }
 
