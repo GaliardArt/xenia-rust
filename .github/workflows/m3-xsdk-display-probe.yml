@@ -7,6 +7,8 @@ on:
       - "rust/xenia-core/src/kernel.rs"
       - "rust/xenia-core/src/gpu.rs"
       - "rust/xenia-cli/src/main.rs"
+      - "docs/GPU.md"
+      - "docs/TRACKER.md"
   workflow_dispatch:
 permissions:
   contents: read
