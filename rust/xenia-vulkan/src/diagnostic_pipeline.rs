@@ -476,8 +476,7 @@ impl VulkanBackend {
             true,
             vk::ColorComponentFlags::RGBA,
             None,
-            vk::PrimitiveTopology::POINT_LIST,
-            1,
+            (vk::PrimitiveTopology::POINT_LIST, 1),
         )
     }
 
@@ -536,8 +535,7 @@ impl VulkanBackend {
             preserve,
             color_mask,
             guest_raster,
-            vk::PrimitiveTopology::TRIANGLE_LIST,
-            3,
+            (vk::PrimitiveTopology::TRIANGLE_LIST, 3),
         )
     }
 
@@ -548,9 +546,9 @@ impl VulkanBackend {
         preserve: bool,
         color_mask: vk::ColorComponentFlags,
         guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
-        topology: vk::PrimitiveTopology,
-        vertex_count: u32,
+        topology_and_vertices: (vk::PrimitiveTopology, u32),
     ) -> Result<(), DiagnosticDrawError> {
+        let (topology, vertex_count) = topology_and_vertices;
         let buffer = self
             .vertex_position_buffer
             .as_ref()
