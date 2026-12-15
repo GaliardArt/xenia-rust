@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28: aplicar scissor/cull do Xenos ao pipeline Vulkan de EDRAM
+- **Commit:** parent `bdd48376`; Rust, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P28/P29/P30 parciais; 2/36 formais.
+- **Alteracoes:** conectar SupportedRasterSubset ao raster Vk, traduzir scissor retangular, cull front/back e orientacao front face no draw fisico, inclusive primeiro draw CLEAR e continuacao LOAD. Nao extrapolar depth/blend/VTE nao suportados; manter PM4 fail-closed.
+- **Testes:** scissor exclui pixels, cull de ambas faces nao muda a imagem, cull nenhum rasteriza; testes unitarios do decoder cobrem limites e bits reservados.
+- **Validacao:** sete workflows no novo SHA a verificar.
+
+
 ### 2026-12-15 — P28/P29: decodificar scissor e culling Xenos sem assumir defaults
 - **Commit:** parent `38fe3dfb`; pm4_raster_state.rs, gpu_draw_bridge.rs, GPU.md, HISTORY.md.
 - **Pacotes:** P27/P28/P29/P30 ainda abertos, 2/36 aceitos.

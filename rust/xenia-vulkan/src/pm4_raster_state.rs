@@ -86,7 +86,6 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-
 const VERIFIED_COLOR_REGISTERS: [usize; 10] = [
     0x2000,
     0x2001,
@@ -204,13 +203,19 @@ mod tests {
     fn decodes_scissor_and_front_back_culling_without_host_defaults() {
         let mut regs = vec![0; RASTER_STATE_END];
         let baseline = decode_supported_raster_subset(&regs, 64, 32).unwrap();
-        assert_eq!((baseline.x, baseline.y, baseline.width, baseline.height), (0, 0, 64, 32));
+        assert_eq!(
+            (baseline.x, baseline.y, baseline.width, baseline.height),
+            (0, 0, 64, 32)
+        );
         regs[PA_SC_WINDOW_SCISSOR_TL] = 4 | (5 << 16);
         regs[PA_SC_WINDOW_SCISSOR_BR] = 48 | (20 << 16);
         for cull in 0..=7 {
             regs[PA_SU_SC_MODE_CNTL] = cull;
             let raster = decode_supported_raster_subset(&regs, 64, 32).unwrap();
-            assert_eq!((raster.x, raster.y, raster.width, raster.height), (4, 5, 44, 15));
+            assert_eq!(
+                (raster.x, raster.y, raster.width, raster.height),
+                (4, 5, 44, 15)
+            );
             assert_eq!(raster.cull_front, cull & 1 != 0);
             assert_eq!(raster.cull_back, cull & 2 != 0);
             assert_eq!(raster.front_clockwise, cull & 4 != 0);

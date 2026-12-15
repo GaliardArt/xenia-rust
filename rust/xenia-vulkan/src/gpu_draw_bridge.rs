@@ -259,27 +259,26 @@ impl SynchronizedVulkanDrawBackend {
         // All physical draws (including the first one) must honor the guest
         // RT0 write mask. Previously the first draw silently wrote RGBA even
         // for a masked-out target, allowing a false pixel proof.
-        decode_supported_raster_subset(
-            request.registers,
-            checked.width,
-            checked.height,
-        )
-        .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+        decode_supported_raster_subset(request.registers, checked.width, checked.height)
+            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
         let write_mask = decode_rt0_color_write_mask(request.registers)
             .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
         // Until the Vulkan graphics pipeline consumes these decoded modes,
         // do not silently render with fixed full-surface scissor / cull NONE.
-        let raster = decode_supported_raster_subset(request.registers, checked.width, checked.height)
-            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
-        if raster.x != 0 || raster.y != 0 || raster.width != checked.width
-            || raster.height != checked.height || raster.cull_front || raster.cull_back
-            || raster.front_clockwise
-        {
-            return Err(GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation));
-        }
+        let raster =
+            decode_supported_raster_subset(request.registers, checked.width, checked.height)
+                .map_err(|_| {
+                    GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
+                })?;
         // A verified physical address is only a precondition, not proof of
         // PM4 completion. Readback/commit remain inside the diagnostic API.
-        self.draw_guest_edram_to_memory_with_load(request, memory, preserve, Some(write_mask))
+        self.draw_guest_edram_to_memory_with_load(
+            request,
+            memory,
+            preserve,
+            Some(write_mask),
+            Some(raster),
+        )
     }
 
     fn draw_guest_edram_to_memory_diagnostic<M: AtomicGuestColorMemory>(
@@ -287,7 +286,7 @@ impl SynchronizedVulkanDrawBackend {
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut M,
     ) -> Result<u64, GuestDiagnosticError> {
-        self.draw_guest_edram_to_memory_with_load(request, memory, false, None)
+        self.draw_guest_edram_to_memory_with_load(request, memory, false, None, None)
     }
 
     fn draw_guest_edram_to_memory_with_load<M: AtomicGuestColorMemory>(
@@ -296,6 +295,7 @@ impl SynchronizedVulkanDrawBackend {
         memory: &mut M,
         preserve: bool,
         physical_write_mask: Option<u8>,
+        physical_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
     ) -> Result<u64, GuestDiagnosticError> {
         let GuestDrawReadbackRequest {
             draw,
@@ -347,12 +347,26 @@ impl SynchronizedVulkanDrawBackend {
                 surface.height,
             )?;
             renderer
-                .draw_guest_fetch_triangle_preserving_color_mask_diagnostic(&prepared, write_mask)
+                .draw_guest_fetch_triangle_with_raster_diagnostic(
+                    &prepared,
+                    true,
+                    write_mask,
+                    physical_raster.ok_or(GuestDiagnosticError::Vulkan(
+                        DiagnosticDrawError::InvalidPreparation,
+                    ))?,
+                )
                 .map_err(GuestDiagnosticError::Vulkan)?;
         } else {
             if let Some(write_mask) = physical_write_mask {
                 renderer
-                    .draw_guest_fetch_triangle_color_mask_diagnostic(&prepared, write_mask)
+                    .draw_guest_fetch_triangle_with_raster_diagnostic(
+                    &prepared,
+                    false,
+                    write_mask,
+                    physical_raster.ok_or(GuestDiagnosticError::Vulkan(
+                        DiagnosticDrawError::InvalidPreparation,
+                    ))?,
+                )
                     .map_err(GuestDiagnosticError::Vulkan)?;
             } else {
                 renderer

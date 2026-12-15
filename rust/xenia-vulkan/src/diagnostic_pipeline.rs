@@ -260,7 +260,7 @@ impl VulkanBackend {
         &mut self,
         prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
     ) -> Result<(), DiagnosticDrawError> {
-        self.draw_guest_fetch_triangle_with_load(prepared, false, None)
+        self.draw_guest_fetch_triangle_with_load(prepared, false, None, None)
     }
 
     /// Clear the attachment and apply the RT0 channel mask to the first
@@ -274,7 +274,7 @@ impl VulkanBackend {
         if rgba_mask & !0xf != 0 {
             return Err(DiagnosticDrawError::InvalidPreparation);
         }
-        self.draw_guest_fetch_triangle_with_load(prepared, false, Some(rgba_mask))
+        self.draw_guest_fetch_triangle_with_load(prepared, false, Some(rgba_mask), None)
     }
 
     /// Draw into the already uploaded EDRAM color attachment without
@@ -292,7 +292,7 @@ impl VulkanBackend {
         {
             return Err(DiagnosticDrawError::MissingTarget);
         }
-        self.draw_guest_fetch_triangle_with_load(prepared, true, None)
+        self.draw_guest_fetch_triangle_with_load(prepared, true, None, None)
     }
 
     /// Apply the RT0 Xenos channel enables to the guest-fetched shader
@@ -313,7 +313,34 @@ impl VulkanBackend {
         {
             return Err(DiagnosticDrawError::MissingTarget);
         }
-        self.draw_guest_fetch_triangle_with_load(prepared, true, Some(rgba_mask))
+        self.draw_guest_fetch_triangle_with_load(prepared, true, Some(rgba_mask), None)
+    }
+
+    /// Guest-fetched draw using the conservatively decoded Xenos scissor and
+    /// setup-unit face-culling state. This is a diagnostic pipeline only:
+    /// depth/blend/viewport translation and causal PM4 retirement remain gated.
+    pub fn draw_guest_fetch_triangle_with_raster_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+        preserve: bool,
+        rgba_mask: u8,
+        raster: crate::pm4_raster_state::SupportedRasterSubset,
+    ) -> Result<(), DiagnosticDrawError> {
+        if rgba_mask & !0xf != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        let Some(target) = self.offscreen_target.as_ref() else {
+            return Err(DiagnosticDrawError::MissingTarget);
+        };
+        if raster.x.checked_add(raster.width).is_none_or(|end| end > target.width)
+            || raster.y.checked_add(raster.height).is_none_or(|end| end > target.height)
+            || raster.width == 0
+            || raster.height == 0
+            || (preserve && target.layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        self.draw_guest_fetch_triangle_with_load(prepared, preserve, Some(rgba_mask), Some(raster))
     }
 
     fn draw_guest_fetch_triangle_with_load(
@@ -321,6 +348,7 @@ impl VulkanBackend {
         prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
         preserve: bool,
         mask: Option<u8>,
+        raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
     ) -> Result<(), DiagnosticDrawError> {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
@@ -357,11 +385,12 @@ impl VulkanBackend {
                     translated |= *channel;
                 }
             }
-            self.draw_uploaded_triangle_with_color_mask(
+            self.draw_uploaded_triangle_with_raster(
                 &prepared.vertex_spirv,
                 &prepared.pixel_spirv,
                 preserve,
                 translated,
+                raster,
             )
         } else {
             self.draw_uploaded_triangle_with_shaders(
@@ -417,6 +446,23 @@ impl VulkanBackend {
         pixel_words: &[u32],
         preserve: bool,
         color_mask: vk::ColorComponentFlags,
+    ) -> Result<(), DiagnosticDrawError> {
+        self.draw_uploaded_triangle_with_raster(
+            vertex_words,
+            pixel_words,
+            preserve,
+            color_mask,
+            None,
+        )
+    }
+
+    fn draw_uploaded_triangle_with_raster(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        preserve: bool,
+        color_mask: vk::ColorComponentFlags,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
     ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
@@ -524,20 +570,47 @@ impl VulkanBackend {
             min_depth: 0.0,
             max_depth: 1.0,
         }];
-        let scissor = [vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: target.width,
-                height: target.height,
-            },
+        let scissor = [if let Some(guest) = guest_raster {
+            vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: guest.x as i32,
+                    y: guest.y as i32,
+                },
+                extent: vk::Extent2D {
+                    width: guest.width,
+                    height: guest.height,
+                },
+            }
+        } else {
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: target.width,
+                    height: target.height,
+                },
+            }
         }];
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&viewport)
             .scissors(&scissor);
+        let cull = match guest_raster {
+            Some(state) => match (state.cull_front, state.cull_back) {
+                (false, false) => vk::CullModeFlags::NONE,
+                (true, false) => vk::CullModeFlags::FRONT,
+                (false, true) => vk::CullModeFlags::BACK,
+                (true, true) => vk::CullModeFlags::FRONT_AND_BACK,
+            },
+            None => vk::CullModeFlags::NONE,
+        };
+        let winding = if guest_raster.is_some_and(|state| state.front_clockwise) {
+            vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        };
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
             .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .cull_mode(cull)
+            .front_face(winding)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -707,6 +780,54 @@ mod tests {
         let center = (16 * 32 + 16) * 4;
         assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[0..4], &[33, 33, 33, 33]);
+    }
+
+    #[test]
+    fn guest_scissor_and_both_face_culling_change_real_vulkan_pixels() {
+        use crate::pm4_raster_state::SupportedRasterSubset;
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
+        backend.create_offscreen_target(32, 32).unwrap();
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+                vertex(1, [0.8, -0.8, 0.0, 1.0]),
+                vertex(2, [0.0, 0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
+        let full = SupportedRasterSubset {
+            x: 0, y: 0, width: 32, height: 32,
+            cull_front: false, cull_back: false, front_clockwise: false,
+        };
+        let base = [21_u8; 32 * 32 * 4];
+        backend.upload_offscreen_rgba8(&base).unwrap();
+        let clipped = SupportedRasterSubset { x: 24, y: 24, width: 8, height: 8, ..full };
+        backend
+            .draw_uploaded_triangle_with_raster(
+                &vertex_spirv(), &fragment_spirv(), true,
+                vk::ColorComponentFlags::RGBA, Some(clipped),
+            )
+            .unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[center..center + 4], &[21, 21, 21, 21]);
+        backend
+            .draw_uploaded_triangle_with_raster(
+                &vertex_spirv(), &fragment_spirv(), true,
+                vk::ColorComponentFlags::RGBA,
+                Some(SupportedRasterSubset { cull_front: true, cull_back: true, ..full }),
+            )
+            .unwrap();
+        assert_eq!(backend.read_offscreen_rgba8().unwrap(), pixels);
+        backend
+            .draw_uploaded_triangle_with_raster(
+                &vertex_spirv(), &fragment_spirv(), true,
+                vk::ColorComponentFlags::RGBA, Some(full),
+            )
+            .unwrap();
+        let image = backend.read_offscreen_rgba8().unwrap();
+        assert_eq!(&image[center..center + 4], &[255, 255, 255, 255]);
     }
 
     #[test]
