@@ -31,4 +31,4 @@ jobs:
         env:
           XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL: "1"
         run: |
-          cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --exact --nocapture
+          cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture
