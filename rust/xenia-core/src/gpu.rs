@@ -2591,6 +2591,40 @@ mod tests {
     }
 
     #[test]
+    fn xsdk_display_requires_real_controller_events_not_only_a_viewport() {
+        // Upstream XSDK display.c: xsdk_display_open checks viewport 0x1961,
+        // then waits for DC_LUT_AUTOFILL bit 1 after writing bit 0.
+        // Canary hardcodes viewport 1280x720 on read; that constant is
+        // not evidence of an initialized guest display controller.
+        let gpu = GuestGpuState::default();
+        const VIEWPORT: u32 = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        const LUT_AUTOFILL: u32 = XENON_GPU_MMIO_BASE + 0x1928 * 4;
+        const FLIP_CONTROL: u32 = XENON_GPU_MMIO_BASE + 0x183B * 4;
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(LUT_AUTOFILL, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(FLIP_CONTROL, 4).unwrap(), [0; 4]);
+        // Explicit guest configuration is observable, but not enough to
+        // invent the asynchronous hardware completion event.
+        gpu.write_mmio_bytes(VIEWPORT, &0x0500_02D0_u32.to_be_bytes())
+            .unwrap();
+        gpu.write_mmio_bytes(LUT_AUTOFILL, &1_u32.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(),
+            0x0500_02D0_u32.to_be_bytes()
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes(LUT_AUTOFILL, 4).unwrap(),
+            1_u32.to_be_bytes()
+        );
+        assert_eq!(gpu.read_mmio_bytes(FLIP_CONTROL, 4).unwrap(), [0; 4]);
+        // If the guest clears the request, no phantom done bit appears.
+        gpu.write_mmio_bytes(LUT_AUTOFILL, &0_u32.to_be_bytes())
+            .unwrap();
+        assert_eq!(gpu.read_mmio_bytes(LUT_AUTOFILL, 4).unwrap(), [0; 4]);
+    }
+
+    #[test]
     fn video_ring_configuration_keeps_physical_pointer_and_size() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
