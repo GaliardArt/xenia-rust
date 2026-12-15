@@ -5430,8 +5430,16 @@ impl KernelRuntime {
             let color_space_ptr = arguments[7] as u32;
             let width_ptr = arguments[8] as u32;
             let height_ptr = arguments[9] as u32;
-            if [buffer_ptr, fetch_ptr, frontbuffer_ptr, texture_format_ptr,
-                color_space_ptr, width_ptr, height_ptr].contains(&0)
+            if [
+                buffer_ptr,
+                fetch_ptr,
+                frontbuffer_ptr,
+                texture_format_ptr,
+                color_space_ptr,
+                width_ptr,
+                height_ptr,
+            ]
+            .contains(&0)
                 || buffer_ptr & 3 != 0
             {
                 return Err(STATUS_INVALID_PARAMETER);
