@@ -1735,7 +1735,7 @@ mod tests {
         // fetch constant zero. The earlier attempt was blocked because the
         // COPY fetch was missing. The old center is white and MUST be
         // resolved before EDRAM is cleared to opaque black.
-        let clear_vertices = [-64.0_f32, -64.0, 128.0, -64.0, -64.0, 128.0];
+        let clear_vertices = [-128.0_f32, -128.0, 256.0, -128.0, -128.0, 256.0];
         let clear_words: Vec<_> = clear_vertices
             .iter()
             .enumerate()

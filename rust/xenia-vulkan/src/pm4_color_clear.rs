@@ -237,6 +237,25 @@ mod tests {
                 height: 16,
             })
         );
+        // The same triangle does NOT have a full one-pixel margin at the
+        // far corner of a square 32x32 RT. Bounding coverage cannot be
+        // promoted to a copy-clear certificate on that larger surface.
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 32, &mut full_read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
+        let square_cover = [-128.0_f32, -128.0, 256.0, -128.0, -128.0, 256.0];
+        let mut square_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            square_cover.get(index).map(|f| f.to_bits())
+        };
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 32, &mut square_read),
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 32,
+            })
+        );
         assert_eq!(
             prove_guest_copy_clear_full_coverage(&regs, 2, 16, &mut full_read),
             Err(GuestColorClearGeometryError::PartialCoverage)

@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29: validação diferencial de COPY sem origem e regressão 32x32
+- **Base:** 34fdda6e. O Xenia de referência aceita apenas `kRaw` e `kConvert` como resolve implementado; não assumir que `kNull` é um clear seguro sem origem anterior.
+- **Correção:** o triângulo de clear da fixture Vulkan 32×32 agora cobre o canto extremo com margem maior que um pixel. Unit test positivo/negativo verifica que a geometria antiga é inadequada para 32×32, embora sirva para 32×16.
+- **Limites:** sem nova autenticação de RT, progresso de RPTR/fence ou boot real. GPU.md e HISTORY.md atualizados no mesmo commit.
+- **CI:** validar os sete workflows do novo SHA.
+
 ### 2026-12-15 — Clippy da API de COPY-clear transacional
 - Base: d3f6b3d9. O método interno recebe oito argumentos do contrato PM4; adicionada anotação cirúrgica `#[allow(clippy::too_many_arguments)]`, mantendo todos os demais lints como errors.
 - GPU.md/HISTORY.md no mesmo commit. Retomar sete workflows no SHA final.

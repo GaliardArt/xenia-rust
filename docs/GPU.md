@@ -111,6 +111,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — 2026-12-15 (teste integrado COPY-clear entre dois draws guest):** o teste Vulkan com RT autenticado exclusivamente em fixture passa a exercer um resolve-clear CPU real com triângulo de cobertura total; confirma que o pixel branco **da EDRAM anterior** continua branco na memória física após COPY, que o pixel da **EDRAM nova** torna-se preto opaco, que o RPTR muda apenas no batch atômico e que a geração avança. Em seguida, o shader guest e fetch físico são restaurados e um draw Vulkan com LOAD/readback/oráculo de raster comprova uso da nova EDRAM junto com a versão física anterior, novo commit de pixels e RPTR. A ausência de fetch válido mantém teste negativo, sem escrita de memória. Fixture ainda não comprova boot real de XEX.
 
+
+
+- **P27/P29/P30 — 2026-12-15 (restrição do primeiro RT sem origem):** cotejo com `xenia-project/xenia/src/xenia/gpu/draw_util.cc` confirma que o decoder de referência trata apenas os comandos de resolve `kRaw` e `kConvert` como implementados; `kConstantOne` e `kNull` não podem ser presumidos como clear sem leitura da EDRAM anterior. O bootstrap por COPY de fonte desconhecida continua **fail-closed**. Corrigida uma fixture essencial: o triângulo de `(-64,-64), (128,-64), (-64,128)` não comprova um pixel inteiro de margem no canto superior-direito de 32×32; foi substituído por um triângulo maior `(-128,-128), (256,-128), (-128,256)` e adicionadas provas negativa (32×32 insuficiente) e positiva (32×32 integral). Isso evita falso aceite de cobertura quando existir GPU Vulkan no runner. Nenhum DRAW_INDX_2 ou RPTR/fence do título real foi liberado.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |
