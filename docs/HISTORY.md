@@ -1,3 +1,7 @@
+### 2026-12-15 — Clippy da API de COPY-clear transacional
+- Base: d3f6b3d9. O método interno recebe oito argumentos do contrato PM4; adicionada anotação cirúrgica `#[allow(clippy::too_many_arguments)]`, mantendo todos os demais lints como errors.
+- GPU.md/HISTORY.md no mesmo commit. Retomar sete workflows no SHA final.
+
 ### 2026-12-15 — Corrigir borrow após ampliar binding de geração EDRAM
 - **Base:** ded21d54. Rust CI identificou E0382 no teste de identidade: `GuestRenderTargetBinding` agora contém snapshot de Vec e deixou de ser Copy. Corrigido com clone na fixture, preservando lógica de produção.
 - GPU.md e HISTORY.md no mesmo commit; revalidar sete workflows.

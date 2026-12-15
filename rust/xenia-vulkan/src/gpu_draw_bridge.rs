@@ -121,6 +121,7 @@ impl SynchronizedVulkanDrawBackend {
     /// fully readable. No implicit first-boot initialization is permitted.
     /// All physical old-color words and RPTR are committed atomically
     /// before the candidate post-clear EDRAM generation becomes visible.
+    #[allow(clippy::too_many_arguments)]
     fn execute_guest_copy_clear(
         &self,
         candidate: GuestColorClearCandidate,
