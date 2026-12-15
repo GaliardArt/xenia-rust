@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Corrigir rustfmt do mapeamento EDRAM 1x
+- **Commit:** parent `323f882e`; código e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 B10 parciais.
+- **Alterações:** ajustar módulos tiled/bridge aos diffs do cargo fmt estrito.
+- **Validação:** primeiro run 49444054512 falhou em formatação; nova CI requerida.
+- **Bloqueios:** persistência EDRAM, layout/formato/MSAA gerais, sincronização guest e frame.
+
+
 ### 2026-12-14 — P27 registro Xenos e mapeamento tiled RGBA8/1xMSAA
 - **Commit:** parent `729c45c5`; código/testes/GPU.md/HISTORY.md incluídos no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 B10 continuam parciais; aceites 2/36, 1/12, 0/8.

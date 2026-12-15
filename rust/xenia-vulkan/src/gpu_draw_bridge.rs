@@ -138,10 +138,13 @@ impl SynchronizedVulkanDrawBackend {
             rgba.extend_from_slice(&write.value.to_be_bytes());
         }
         stage_verified_edram_color_resolve(
-            registers, &rgba, linear.surface, linear.verified_samples,
-        ).map_err(GuestDiagnosticError::Edram)
+            registers,
+            &rgba,
+            linear.surface,
+            linear.verified_samples,
+        )
+        .map_err(GuestDiagnosticError::Edram)
     }
-
 }
 
 fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
@@ -306,34 +309,60 @@ mod tests {
     }
     #[test]
     fn unsupported_edram_registers_fail_without_guest_reads_or_pm4_success() {
-        let Ok(vulkan) = VulkanBackend::new() else { return };
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
         let backend = SynchronizedVulkanDrawBackend::new(vulkan);
         let draw = GpuDrawCommand {
-            header_opcode: 0x36, raw_initiator: 0, primitive_type: 4,
-            index_count: 3, index_size_bytes: 2, major_mode_explicit: false,
-            not_end_of_packet: false, viz_query_condition: None,
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
             index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
         };
         let mut regs = vec![0; crate::edram_tiled::RB_COLOR_INFO + 1];
         regs[crate::edram_tiled::RB_SURFACE_INFO] = 80 | (1 << 16);
         let mut reads = 0;
         let result = backend.draw_guest_triangle_edram_diagnostic(GuestDrawReadbackRequest {
-            draw: &draw, vertex_microcode: &[], pixel_microcode: &[],
-            indices: &[0, 1, 2], registers: &regs,
-            read_physical: &mut |_| { reads += 1; None },
+            draw: &draw,
+            vertex_microcode: &[],
+            pixel_microcode: &[],
+            indices: &[0, 1, 2],
+            registers: &regs,
+            read_physical: &mut |_| {
+                reads += 1;
+                None
+            },
             surface: GuestColorSurface {
-                physical_base: 0x2000, width: 2, height: 2, pitch_bytes: 8,
+                physical_base: 0x2000,
+                width: 2,
+                height: 2,
+                pitch_bytes: 8,
                 layout: crate::guest_color_target::GuestColorLayout::LinearRgba8,
             },
             samples: [
-                PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-                PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+                PixelSample {
+                    x: 0,
+                    y: 0,
+                    rgba: [0, 0, 0, 255],
+                },
+                PixelSample {
+                    x: 1,
+                    y: 0,
+                    rgba: [255, 255, 255, 255],
+                },
             ],
         });
         assert_eq!(reads, 0);
-        assert_eq!(result, Err(GuestDiagnosticError::Edram(
-            EdramColorError::UnsupportedMsaa
-        )));
+        assert_eq!(
+            result,
+            Err(GuestDiagnosticError::Edram(
+                EdramColorError::UnsupportedMsaa
+            ))
+        );
     }
-
 }

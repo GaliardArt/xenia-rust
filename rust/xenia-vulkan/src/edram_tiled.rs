@@ -4,11 +4,11 @@
 //! This builds a CPU-side representation from *verified* Vulkan readback, not
 //! an emulation of physical EDRAM residency or PM4 completion.
 
-use std::collections::BTreeMap;
 use crate::guest_color_target::{
     GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
     stage_guest_color_resolve, validate_guest_color_surface,
 };
+use std::collections::BTreeMap;
 
 pub const RB_SURFACE_INFO: usize = 0x2000;
 pub const RB_COLOR_INFO: usize = 0x2001;
@@ -43,8 +43,12 @@ pub struct EdramColorTarget {
 /// color_base_bit_11 is ignored by the physical 11-bit periodic addressing.
 /// RB_COLOR[1-3]_INFO and additional RTs are not implemented here.
 pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, EdramColorError> {
-    let surface = *registers.get(RB_SURFACE_INFO).ok_or(EdramColorError::MissingRegister)?;
-    let color = *registers.get(RB_COLOR_INFO).ok_or(EdramColorError::MissingRegister)?;
+    let surface = *registers
+        .get(RB_SURFACE_INFO)
+        .ok_or(EdramColorError::MissingRegister)?;
+    let color = *registers
+        .get(RB_COLOR_INFO)
+        .ok_or(EdramColorError::MissingRegister)?;
     let pitch = surface & 0x3fff;
     let msaa = (surface >> 16) & 3;
     if pitch == 0 {
@@ -81,7 +85,8 @@ impl EdramColorTarget {
         let tile_y = y / EDRAM_TILE_HEIGHT;
         let tile = (u64::from(self.base_tile)
             + u64::from(tile_y) * u64::from(self.pitch_tiles)
-            + u64::from(tile_x)) % u64::from(EDRAM_TILE_COUNT);
+            + u64::from(tile_x))
+            % u64::from(EDRAM_TILE_COUNT);
         let intra = (y % EDRAM_TILE_HEIGHT) * EDRAM_TILE_WIDTH + x % EDRAM_TILE_WIDTH;
         Ok(tile as u32 * EDRAM_TILE_BYTES + intra * 4)
     }
@@ -123,7 +128,12 @@ pub fn stage_edram_tile_image(
             }
         }
     }
-    Ok(EdramTileImage { target, width, height, samples })
+    Ok(EdramTileImage {
+        target,
+        width,
+        height,
+        samples,
+    })
 }
 
 /// Copy supported tile samples to a verified *linear* guest memory write plan.
@@ -141,7 +151,10 @@ pub fn resolve_edram_tiles_to_guest(
     for y in 0..image.height {
         for x in 0..image.width {
             let offset = image.target.sample_offset(x, y)?;
-            let value = image.samples.get(&offset).ok_or(EdramColorError::MissingSample)?;
+            let value = image
+                .samples
+                .get(&offset)
+                .ok_or(EdramColorError::MissingSample)?;
             rgba.extend_from_slice(value);
         }
     }
@@ -159,7 +172,8 @@ pub fn stage_verified_edram_color_resolve(
     let reference = stage_guest_color_resolve(destination, source_rgba, proof)
         .map_err(EdramColorError::Readback)?;
     let target = decode_edram_color_target(registers)?;
-    let tile_image = stage_edram_tile_image(target, destination.width, destination.height, source_rgba)?;
+    let tile_image =
+        stage_edram_tile_image(target, destination.width, destination.height, source_rgba)?;
     let resolved = resolve_edram_tiles_to_guest(&tile_image, destination, proof)?;
     if reference.writes != resolved.writes {
         return Err(EdramColorError::PixelMismatch);
@@ -181,18 +195,30 @@ mod tests {
 
     fn destination() -> GuestColorSurface {
         GuestColorSurface {
-            physical_base: 0x1000, width: 2, height: 2,
-            pitch_bytes: 16, layout: GuestColorLayout::LinearRgba8,
+            physical_base: 0x1000,
+            width: 2,
+            height: 2,
+            pitch_bytes: 16,
+            layout: GuestColorLayout::LinearRgba8,
         }
     }
     fn pixels() -> [u8; 16] {
-        [0, 0, 0, 255, 255, 255, 255, 255,
-         10, 20, 30, 255, 50, 60, 70, 255]
+        [
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ]
     }
     fn proof() -> [PixelSample; 2] {
         [
-            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 1,
+                y: 0,
+                rgba: [255, 255, 255, 255],
+            },
         ]
     }
 
@@ -207,7 +233,10 @@ mod tests {
         assert_eq!(target.sample_offset(160, 0), Ok(EDRAM_TILE_BYTES));
         assert_eq!(target.sample_offset(0, 16), Ok(2 * EDRAM_TILE_BYTES));
         assert_eq!(target.sample_offset(80, 16), Ok(3 * EDRAM_TILE_BYTES));
-        assert_eq!(target.sample_offset(161, 0), Err(EdramColorError::InvalidExtent));
+        assert_eq!(
+            target.sample_offset(161, 0),
+            Err(EdramColorError::InvalidExtent)
+        );
     }
 
     #[test]
@@ -216,34 +245,51 @@ mod tests {
         let tiled = stage_edram_tile_image(target, 2, 2, &pixels()).unwrap();
         assert_eq!(tiled.samples.len(), 4);
         assert_eq!(tiled.samples[&(10 * EDRAM_TILE_BYTES)], [0, 0, 0, 255]);
-        assert_eq!(tiled.samples[&(10 * EDRAM_TILE_BYTES + 320)], [10, 20, 30, 255]);
+        assert_eq!(
+            tiled.samples[&(10 * EDRAM_TILE_BYTES + 320)],
+            [10, 20, 30, 255]
+        );
         let result = resolve_edram_tiles_to_guest(&tiled, destination(), proof()).unwrap();
         assert_eq!(result.writes[0].value, 0x0000_00ff);
         assert_eq!(result.writes[2].physical_address, 0x1010);
         assert_eq!(result.writes[2].value, 0x0a14_1eff);
         assert_eq!(
             stage_verified_edram_color_resolve(&regs(80, 10), &pixels(), destination(), proof())
-                .unwrap().writes,
+                .unwrap()
+                .writes,
             result.writes
         );
     }
 
     #[test]
     fn rejects_msaa_formats_bias_missing_registers_and_overlapping_tiles() {
-        assert_eq!(decode_edram_color_target(&regs(80 | (1 << 16), 0)),
-            Err(EdramColorError::UnsupportedMsaa));
-        assert_eq!(decode_edram_color_target(&regs(80, 1 << 16)),
-            Err(EdramColorError::UnsupportedFormat));
-        assert_eq!(decode_edram_color_target(&regs(80, 1 << 20)),
-            Err(EdramColorError::UnsupportedExponentBias));
-        assert_eq!(decode_edram_color_target(&regs(0, 0)),
-            Err(EdramColorError::InvalidSurfacePitch));
-        assert_eq!(decode_edram_color_target(&[]), Err(EdramColorError::MissingRegister));
+        assert_eq!(
+            decode_edram_color_target(&regs(80 | (1 << 16), 0)),
+            Err(EdramColorError::UnsupportedMsaa)
+        );
+        assert_eq!(
+            decode_edram_color_target(&regs(80, 1 << 16)),
+            Err(EdramColorError::UnsupportedFormat)
+        );
+        assert_eq!(
+            decode_edram_color_target(&regs(80, 1 << 20)),
+            Err(EdramColorError::UnsupportedExponentBias)
+        );
+        assert_eq!(
+            decode_edram_color_target(&regs(0, 0)),
+            Err(EdramColorError::InvalidSurfacePitch)
+        );
+        assert_eq!(
+            decode_edram_color_target(&[]),
+            Err(EdramColorError::MissingRegister)
+        );
         let target = decode_edram_color_target(&regs(80, 0)).unwrap();
         let huge = vec![0; 80 * 16 * (EDRAM_TILE_COUNT as usize + 1) * 4];
         // More than 2048 tile rows necessarily aliases periodic EDRAM.
-        assert_eq!(stage_edram_tile_image(target, 80, 16 * (EDRAM_TILE_COUNT + 1), &huge),
-            Err(EdramColorError::AliasingTiles));
+        assert_eq!(
+            stage_edram_tile_image(target, 80, 16 * (EDRAM_TILE_COUNT + 1), &huge),
+            Err(EdramColorError::AliasingTiles)
+        );
     }
 
     #[test]
@@ -252,16 +298,32 @@ mod tests {
         corrupted[4] ^= 1;
         assert_eq!(
             stage_verified_edram_color_resolve(&regs(80, 10), &corrupted, destination(), proof()),
-            Err(EdramColorError::Readback(GuestColorResolveError::PixelMismatch))
+            Err(EdramColorError::Readback(
+                GuestColorResolveError::PixelMismatch
+            ))
         );
         assert_eq!(
-            stage_verified_edram_color_resolve(&regs(80, 10), &pixels(),
-                GuestColorSurface { layout: GuestColorLayout::EdRamTiled, ..destination() },
-                proof()),
-            Err(EdramColorError::Readback(GuestColorResolveError::UnsupportedEdRamLayout))
+            stage_verified_edram_color_resolve(
+                &regs(80, 10),
+                &pixels(),
+                GuestColorSurface {
+                    layout: GuestColorLayout::EdRamTiled,
+                    ..destination()
+                },
+                proof()
+            ),
+            Err(EdramColorError::Readback(
+                GuestColorResolveError::UnsupportedEdRamLayout
+            ))
         );
-        assert_eq!(stage_edram_tile_image(
-            decode_edram_color_target(&regs(1, 0)).unwrap(), 2, 2, &pixels(),
-        ), Err(EdramColorError::InvalidExtent));
+        assert_eq!(
+            stage_edram_tile_image(
+                decode_edram_color_target(&regs(1, 0)).unwrap(),
+                2,
+                2,
+                &pixels(),
+            ),
+            Err(EdramColorError::InvalidExtent)
+        );
     }
 }
