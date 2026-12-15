@@ -42,6 +42,16 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Install SPIR-V Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y spirv-tools
+
+      - name: Validate generated vertex/pixel SPIR-V against Vulkan 1.0
+        env:
+          XENIA_REQUIRE_SPIRV_VAL: "1"
+        run: cargo test --locked -p xenia-vulkan spirv_val_vulkan_1_0_on_generated_shader_subsets -- --nocapture
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

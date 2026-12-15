@@ -29,6 +29,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - P24 (subconjunto em progresso): `pixel_spirv.rs` agora traduz **instrução real Xenos ALU ADDv** com export RGBA total do slot 0, duas constantes float absolutas, fluxo `EXEC_END` incondicional e sem predicação, scalar co-issue, relativo, máscara parcial ou modificadores. Emite `OpFAdd` vetorial SPIR-V 1.0 (sem CPU precomputar a soma). `draw_uploaded_triangle_xenos_pixel` pode usar o código gerado no pipeline Vulkan P26/P28 host-only. Casos negativos falham explicitamente. Não traduz vertex shader Xenos, texturas, fluxo geral, estados de pixel guest nem substitui o caminho P29 do PM4. Validação com `spirv-val` e readback nativo em Windows/Linux ainda exigida.
 
+- **P24 vertex real (incremental):** `vertex_spirv.rs` traduz um `ADDv` Xenos com dois operandos de constante absoluta e export completo ao slot 62 (`gl_Position`) para SPIR-V `OpFAdd`. Rejeita predicação, scalar co-issue, swizzles/modificadores não cobertos, fetch/CF fora do recorte, constantes NaN/inf e posição final não finita. `draw_uploaded_triangle_xenos_shaders` aceita os dois módulos Xenos restritos no pipeline offscreen, mas ainda **não** é a rota de PM4 real. `spirv_validation.rs` faz verificação binária e o workflow `rust-rewrite` exige `spirv-val --target-env vulkan1.0` no CI Linux. Sem GPU física runner, não há prova de raster ou frame guest. P24/P26/P28/P29 permanecem parciais.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

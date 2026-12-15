@@ -9,6 +9,8 @@ use ash::{Device, vk};
 pub enum DiagnosticDrawError {
     MissingTarget,
     PixelTranslation(crate::pixel_spirv::PixelSpirvError),
+    VertexTranslation(crate::vertex_spirv::VertexSpirvError),
+    InvalidSpirv(crate::spirv_validation::SpirvStructureError),
     MissingVertexBuffer,
     UnsupportedVertexCount,
     ShaderModule(vk::Result),
@@ -188,7 +190,7 @@ impl VulkanBackend {
     /// positions already uploaded. This does not translate Xenos shaders and
     /// MUST NOT be called by GpuDrawBackend/PM4 as guest draw completion.
     pub fn draw_uploaded_triangle_diagnostic(&mut self) -> Result<(), DiagnosticDrawError> {
-        self.draw_uploaded_triangle_with_fragment(&fragment_spirv())
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &fragment_spirv())
     }
 
     /// Uses an explicitly validated Xenos pixel ADDv export while keeping the
@@ -200,11 +202,32 @@ impl VulkanBackend {
     ) -> Result<(), DiagnosticDrawError> {
         let shader = crate::pixel_spirv::translate_pixel_add_export(microcode, constants)
             .map_err(DiagnosticDrawError::PixelTranslation)?;
-        self.draw_uploaded_triangle_with_fragment(&shader)
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &shader)
     }
 
-    fn draw_uploaded_triangle_with_fragment(
+    /// Only the restrictive constant+constant Xenos vertex export subset is
+    /// supported. This is a host diagnostic and NOT a guest PM4 retirement.
+    pub fn draw_uploaded_triangle_xenos_shaders(
         &mut self,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        vertex_constants: &[[f32; 4]; 256],
+        pixel_constants: &[[f32; 4]; 256],
+    ) -> Result<(), DiagnosticDrawError> {
+        let vertex = crate::vertex_spirv::translate_vertex_add_export(
+            vertex_microcode, vertex_constants,
+        )
+        .map_err(DiagnosticDrawError::VertexTranslation)?;
+        let pixel = crate::pixel_spirv::translate_pixel_add_export(
+            pixel_microcode, pixel_constants,
+        )
+        .map_err(DiagnosticDrawError::PixelTranslation)?;
+        self.draw_uploaded_triangle_with_shaders(&vertex, &pixel)
+    }
+
+    fn draw_uploaded_triangle_with_shaders(
+        &mut self,
+        vertex_words: &[u32],
         pixel_words: &[u32],
     ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
@@ -221,12 +244,12 @@ impl VulkanBackend {
         let device = self.device.as_ref().expect("Vulkan device initialized");
         let pool = self.command_pool.expect("Vulkan pool initialized");
         let mut objects = DrawObjects::new(device, pool);
-        let vs_words = vertex_spirv();
-        let fs_words = pixel_words;
-        debug_assert!(valid_spirv_structure(&vs_words));
-        debug_assert!(valid_spirv_structure(fs_words));
-        let vs_info = vk::ShaderModuleCreateInfo::default().code(&vs_words);
-        let fs_info = vk::ShaderModuleCreateInfo::default().code(fs_words);
+        crate::spirv_validation::validate_spirv_structure(vertex_words)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        crate::spirv_validation::validate_spirv_structure(pixel_words)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        let vs_info = vk::ShaderModuleCreateInfo::default().code(vertex_words);
+        let fs_info = vk::ShaderModuleCreateInfo::default().code(pixel_words);
         // SAFETY: owned words remain alive for creation.
         objects.vs = unsafe { device.create_shader_module(&vs_info, None) }
             .map_err(DiagnosticDrawError::ShaderModule)?;

@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P24: vertex ADDv/export-62 SPIR-V, validação Vulkan 1.0
+- **Commit:** parent `e32d40f5`; registro no mesmo commit de shaders, tests, workflow e GPU.md.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10 (sem novos aceites).
+- **Alterações:** tradutor VS Xenos restrito constante+constante e export slot62 em gl_Position via OpFAdd, integração diagnóstico VS/PS no pipeline existente, verificação estrutural SPIR-V e novo job spirv-val Vulkan 1.0 obrigatório no Linux. P29 segue fail-closed (sem RPTR/fence artificial); `GpuDrawBackend` não aceita conclusões de pré-flight sem submissão real.
+- **Validação:** CI 7/7 no SHA final a verificar. Testes positivos/negativos e validação externa spirv-val adicionados.
+- **Bloqueios:** VS com fetch/registers, render target e PS de título real, estado e apresentação, submissão/sincronização PM4, hardware Vulkan Windows/Linux.
+
+
 ### 2026-12-14 — Clippy: remover borrow redundante na integração P24
 - **Commit:** parent `99c5849b`; correção e histórico no mesmo commit.
 - **Pacotes/frentes:** P24/P28 / B10, sem novo aceite.
