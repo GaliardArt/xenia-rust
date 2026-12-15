@@ -1562,8 +1562,7 @@ mod tests {
         // geometry and its prior EDRAM contents have not been proved. The
         // backend may not create a binding based solely on these registers.
         use crate::pm4_color_clear::{
-            COLOR_CLEAR_ENABLE, EDRAM_MODE_COPY, RB_COLOR_CLEAR, RB_COPY_CONTROL,
-            RB_MODECONTROL,
+            COLOR_CLEAR_ENABLE, EDRAM_MODE_COPY, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_MODECONTROL,
         };
         let mut regs = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;

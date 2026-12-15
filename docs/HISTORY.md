@@ -1,3 +1,8 @@
+### 2026-12-15 — Correção rustfmt do decoder de COPY-mode
+- Base: 2fac3d3b. Corrigida formatação de importações no teste de guest clear conforme Rust rewrite checks.
+- Código, GPU.md e HISTORY.md no mesmo commit; nenhuma mudança na segurança PM4 nem autenticação de EDRAM.
+- Validar sete workflows no SHA corrigido.
+
 ### 2026-12-15 — P27/P29/P30: distinguir COPY-mode color clear de escrita de registrador
 - **Base:** 71ac0680. Registradores Xenos validados contra os nomes e bitfields de Xenia (RB_MODECONTROL=0x2208, RB_COPY_CONTROL=0x2318, RB_COLOR_CLEAR=0x231e).
 - **Código:** decodificação restrita de intenção de color clear em modo COPY; nenhuma instrução de inicialização guest ou binding é inventada. Bridge PM4 rejeita essa intenção na via de draw comum, preservando RPTR/fence.
