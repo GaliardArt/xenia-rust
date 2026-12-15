@@ -5277,8 +5277,10 @@ impl KernelRuntime {
         ] {
             let gpu = self.gpu.clone();
             let call: ContextualKernelCall = Arc::new(move |_context, _arguments| {
-                if name == "VdInitializeEngines" || name == "VdShutdownEngines" {
-                    gpu.record_video_engine_request(name);
+                match name {
+                    "VdInitializeEngines" => gpu.acquire_command_processor(),
+                    "VdShutdownEngines" => gpu.release_command_processor(),
+                    _ => {}
                 }
                 Ok(result)
             });
@@ -10679,13 +10681,27 @@ mod tests {
                 .modules
                 .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
                 .unwrap();
+            let arguments = if name == "VdInitializeEngines" {
+                // XSDK call shape: flags, shutdown callback, callback argument,
+                // PFP microcode, and ME microcode. NULL microcode is valid.
+                vec![0x4F81_0000, 0x8200_0200, 0, 0, 0]
+            } else {
+                Vec::new()
+            };
             assert_eq!(
                 runtime
                     .exports
-                    .dispatch_syscall_with_context(context, export.syscall_id, &[]),
+                    .dispatch_syscall_with_context(context, export.syscall_id, &arguments),
                 Ok(expected)
             );
-            // Negative: successful shim dispatch did not run XAM/firmware.
+            let expected_owner = if name == "VdInitializeEngines" {
+                crate::gpu::GpuCommandProcessorOwner::GuestTitle
+            } else {
+                crate::gpu::GpuCommandProcessorOwner::System
+            };
+            assert_eq!(gpu.snapshot().command_processor_owner, expected_owner);
+            // Negative: the ownership handoff does not initialize XAM display
+            // registers, configure writeback, or complete any guest GPU work.
             for register in [VIEWPORT, LUT, FLIP] {
                 assert_eq!(gpu.read_mmio_bytes(register, 4).unwrap(), [0; 4]);
             }
@@ -10741,6 +10757,10 @@ mod tests {
         assert_eq!(
             gpu.video_engine_requests(),
             vec!["VdInitializeEngines", "VdInitializeEngines"]
+        );
+        assert_eq!(
+            gpu.snapshot().command_processor_owner,
+            crate::gpu::GpuCommandProcessorOwner::GuestTitle
         );
         assert_eq!(
             gpu.read_mmio_bytes(crate::gpu::XENON_GPU_MMIO_BASE + 0x1961 * 4, 4)
