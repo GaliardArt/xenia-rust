@@ -106,6 +106,7 @@ mod tests {
                 block_size_log2: 6,
             }),
             interrupt: None,
+            command_processor_owner: Default::default(),
         }
     }
 
