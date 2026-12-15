@@ -4,6 +4,7 @@ on:
     branches: [rust-rewrite]
     paths:
       - ".github/workflows/m3-xsdk-triangle-xex.yml"
+      - "rust/xenia-core/src/kernel.rs"
   workflow_dispatch:
 permissions:
   contents: read

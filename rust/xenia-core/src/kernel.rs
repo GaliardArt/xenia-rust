@@ -39,6 +39,10 @@ const EX_LOADED_IMAGE_NAME_SIZE: usize = 256;
 const EX_THREAD_OBJECT_TYPE_ORDINAL: u16 = 0x001B;
 const EX_LOADED_COMMAND_LINE_ORDINAL: u16 = 0x01AE;
 const EX_LOADED_IMAGE_NAME_ORDINAL: u16 = 0x01AF;
+// Canary KernelVersion is four consecutive big-endian u16 fields.
+const XBOX_KRNL_VERSION_ORDINAL: u16 = 0x0158;
+const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.1888.0
+
 
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
@@ -4444,6 +4448,20 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             EX_LOADED_IMAGE_NAME_ORDINAL,
             image_name.0,
+        )?;
+        // Canary xboxkrnl_module.cc maps XboxKrnlVersion to an 8-byte
+        // KernelVersion: major=2, minor=0, build=1888, qfe=0 (BE u16).
+        let kernel_version = self.processes.allocate_shared_kernel_memory(
+            XBOX_KRNL_VERSION_BYTES.len(),
+            2,
+            MemoryPermissions::READ_WRITE,
+        )?;
+        self.processes
+            .write_shared_kernel_bytes(kernel_version, &XBOX_KRNL_VERSION_BYTES)?;
+        self.modules.register_variable_address(
+            "xboxkrnl.exe",
+            XBOX_KRNL_VERSION_ORDINAL,
+            kernel_version.0,
         )?;
         self.set_loaded_title_identity("default.xex")?;
         Ok(())
@@ -11244,6 +11262,23 @@ mod tests {
         assert!(name.starts_with(b"hdd1:/apps/hbstore/homebrew_app_store.xex\0"));
         assert_eq!(cmd[EX_LOADED_COMMAND_LINE_SIZE - 1], 0);
         assert_eq!(name[EX_LOADED_IMAGE_NAME_SIZE - 1], 0);
+    }
+
+    #[test]
+    fn xsdk_triangle_xboxkrnl_version_has_canary_layout_and_guest_backing() {
+        let runtime = KernelRuntime::new().unwrap();
+        let address = runtime.modules
+            .resolve_variable_address("xboxkrnl.exe", XBOX_KRNL_VERSION_ORDINAL)
+            .unwrap();
+        assert_eq!(runtime.processes.read_shared_kernel_bytes(
+            GuestAddress(address), XBOX_KRNL_VERSION_BYTES.len()).unwrap(),
+            XBOX_KRNL_VERSION_BYTES);
+        let process = runtime.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
+        assert_eq!(runtime.processes.read_guest_bytes(
+            process, GuestAddress(address), 8).unwrap(),
+            XBOX_KRNL_VERSION_BYTES);
+        // Fail closed: adjacent ordinal is not silently treated as the version.
+        assert!(runtime.modules.resolve_variable_address("xboxkrnl.exe", 0x0159).is_err());
     }
 
     #[test]
