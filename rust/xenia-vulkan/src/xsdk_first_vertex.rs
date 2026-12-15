@@ -84,7 +84,33 @@ pub fn first_vertex_export_reference(
             _ => return Err(XsdkVertexError::InvalidShaderStructure),
         }
     }
-    Ok(([0.0; 4], [0.0, 0.0, 0.0, 1.0]))
+    // Canary AluInstruction masks: independent vector/scalar lanes require
+    // executing their operands, but all four ALUs here have no independent
+    // result lanes. Export overlap writes constant 1; the zero-fill flag
+    // writes constant 0 to every remaining lane.
+    let mut outputs = [[0.0_f32; 4]; 2];
+    for (index, output) in outputs.iter_mut().enumerate() {
+        let alu = decode_alu_operands(ir.clauses[index + 1].words);
+        if alu.vector_mask & !alu.scalar_mask != 0
+            || alu.scalar_mask & !alu.vector_mask != 0
+            || !alu.scalar_destination_relative
+        {
+            return Err(XsdkVertexError::InvalidShaderStructure);
+        }
+        let constant_one_mask = alu.vector_mask & alu.scalar_mask;
+        let constant_zero_mask = !(alu.vector_mask | alu.scalar_mask) & 0xF;
+        if constant_one_mask | constant_zero_mask != 0xF {
+            return Err(XsdkVertexError::InvalidShaderStructure);
+        }
+        for (lane, value) in output.iter_mut().enumerate() {
+            *value = if constant_one_mask & (1 << lane) != 0 {
+                1.0
+            } else {
+                0.0
+            };
+        }
+    }
+    Ok((outputs[0], outputs[1]))
 }
 
 /// A complete SPIR-V 1.0 vertex module; actually writes both Xenos exports
