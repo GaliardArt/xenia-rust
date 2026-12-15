@@ -25,6 +25,7 @@ pub mod guest_pm4_target;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
 pub mod pixel_spirv;
+pub mod pm4_color_clear;
 pub mod pm4_raster_proof;
 pub mod pm4_raster_state;
 pub mod scalar_alu;

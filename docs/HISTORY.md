@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: distinguir COPY-mode color clear de escrita de registrador
+- **Base:** 71ac0680. Registradores Xenos validados contra os nomes e bitfields de Xenia (RB_MODECONTROL=0x2208, RB_COPY_CONTROL=0x2318, RB_COLOR_CLEAR=0x231e).
+- **Código:** decodificação restrita de intenção de color clear em modo COPY; nenhuma instrução de inicialização guest ou binding é inventada. Bridge PM4 rejeita essa intenção na via de draw comum, preservando RPTR/fence.
+- **Testes:** candidato RT0 positivo, comandos sem clear, modo incorreto, outros RT/depth/MSAA e flags desconhecidas, registros truncados. Documentação GPU.md no mesmo commit.
+- **Bloqueio:** resolve autêntico requer geometria de fetch e cópia dos pixels anteriores antes da limpeza de EDRAM. O produtor de binding PM4 permanece ausente, portanto DRAW_INDX_2 segue fail-closed.
+- **CI:** confirmar os sete workflows do commit final antes de qualquer aceite.
+
 ### 2026-12-15 — Ajustar rustfmt e import duplicado da integração PM4
 - Base: 1d1e3c7b. Corrigidas as diferenças de rustfmt e removida importação duplicada de EdramColorTarget; sem mudança de lógica.
 - GPU.md e HISTORY.md atualizados no mesmo commit. Manter fail-closed e reexecutar os sete workflows.

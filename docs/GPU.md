@@ -91,6 +91,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — prova E2E com inicialização guest sintética apenas em teste (2026-12-15):** a regressão Vulkan, formatada após feedback inicial do CI, para `execute_draw_with_physical_memory_and_rptr` fornece, somente sob `#[cfg(test)]`, um clear de EDRAM que representa uma operação PM4 autenticada. Testa o caminho físico positivo real: vertex fetch guest, shaders guest traduzidos, attachment RT validado, readback verificado pela referência raster interna, persistência de EDRAM, writeback de pixels e RPTR **no mesmo batch atômico**. Confirma foreground/background, incremento de geração e recusa de RPTR fora do ring sem progressão posterior. A simulação de clear só existe nos testes; ainda é necessário implementar uma operação de inicialização EDRAM em PM4 produção antes de qualquer draw real. 
 
+
+
+- **P27/P29/P30 — identificação de clear autêntico Xenos no PM4 (2026-12-15):** investigação de `RB_MODECONTROL` (0x2208), `RB_COPY_CONTROL` (0x2318) e `RB_COLOR_CLEAR` (0x231e) mostrou que a limpeza de cor é um **efeito de resolve/draw em modo COPY=6**, não uma escrita de registrador nem um CLEAR automático do attachment Vulkan. Novo `pm4_color_clear.rs` distingue intenção de clear RT0 (bit 8) com controles estritos de amostra, fonte, comando e bits reservados; negativos rejeitam modo normal, depth, MSAA, outros RTs, dados truncados. `execute_draw_with_physical_memory_and_rptr` recusa candidaturas COPY-mode antes de tentar o draw de triângulo comum. **Uma intenção não autentica `GuestRenderTargetBinding`**: ainda faltam decodificar geometria de resolve via fetch guest, executar cópia e clear na EDRAM na ordem correta, validar o conteúdo anterior e realizar commit atômico. Portanto nenhuma primeira imagem guest nem RPTR/fence foi liberado.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

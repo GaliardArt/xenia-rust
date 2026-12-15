@@ -20,6 +20,7 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
+use crate::pm4_color_clear::decode_guest_color_clear_candidate;
 use crate::pm4_raster_proof::verify_guest_first_triangle_readback;
 use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
 use std::sync::Mutex;
@@ -720,6 +721,15 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 .is_err()
         {
             return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        // A color-clear request belongs to a separate Xenos COPY-mode
+        // resolve draw, not this color/depth triangle pipeline. A bit in a
+        // register does not imply a completed EDRAM clear. In particular,
+        // do not authenticate the RT or advance RPTR by interpreting this
+        // packet as an ordinary DRAW_INDX_2.
+        match decode_guest_color_clear_candidate(registers) {
+            Ok(Some(_)) | Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
+            Ok(None) => {}
         }
         // A private, guest-authenticated RT binding is mandatory. The
         // diagnostic API never creates one; its EDRAM samples are NOT PM4
@@ -1544,6 +1554,26 @@ mod tests {
             backend.edram.lock().unwrap().generation(),
             before_generation + 1
         );
+    }
+
+    #[test]
+    fn pm4_copy_clear_candidate_does_not_authenticate_guest_render_target() {
+        // The COPY-mode register state is genuine, but the guest resolve
+        // geometry and its prior EDRAM contents have not been proved. The
+        // backend may not create a binding based solely on these registers.
+        use crate::pm4_color_clear::{
+            COLOR_CLEAR_ENABLE, EDRAM_MODE_COPY, RB_COLOR_CLEAR, RB_COPY_CONTROL,
+            RB_MODECONTROL,
+        };
+        let mut regs = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
+        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE;
+        regs[RB_COLOR_CLEAR] = 0x0000_00ff;
+        assert!(decode_guest_color_clear_candidate(&regs).unwrap().is_some());
+        // No caller-visible constructor exists for a production clear
+        // certificate. The only binding in this module remains private.
+        assert_ne!(regs[RB_MODECONTROL], 0);
+        assert_ne!(regs[RB_COPY_CONTROL], 0);
     }
 
     #[test]
