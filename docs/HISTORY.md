@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: autenticar primeiro RT por DRAW guest de cobertura integral
+- **Base:** 9b5f8240. Novo oráculo independente com cobertura de todos os centros de pixel, cor uniforme derivada de PS guest e comparação integral do readback Vulkan.
+- **Produção:** primeiro draw só cria binding com EDRAM geração zero e máscara total, shader/VS suportados, RT guest validado e batch atômico pixels físicos+RPTR confirmado; caso contrário permanece fail-closed.
+- **Testes:** cor positiva, pixel forjado, máscara parcial, cobertura parcial e readback truncado; nenhuma amostra diagnóstica externa pode autenticar RT.
+- **Sem falsa conclusão:** não há nova comprovação de boot/primeiro frame; kNull COPY não implementado. Código e GPU.md/HISTORY.md no mesmo commit.
+- **CI:** validar os sete workflows do SHA final.
+
 ### 2026-12-15 — P27/P29: validação diferencial de COPY sem origem e regressão 32x32
 - **Base:** 34fdda6e. O Xenia de referência aceita apenas `kRaw` e `kConvert` como resolve implementado; não assumir que `kNull` é um clear seguro sem origem anterior.
 - **Correção:** o triângulo de clear da fixture Vulkan 32×32 agora cobre o canto extremo com margem maior que um pixel. Unit test positivo/negativo verifica que a geometria antiga é inadequada para 32×32, embora sirva para 32×16.

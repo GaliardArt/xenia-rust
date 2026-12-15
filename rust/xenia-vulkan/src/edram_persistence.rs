@@ -86,6 +86,32 @@ impl PersistentEdramRgba8 {
         Ok(candidate)
     }
 
+    /// Prepare a first full guest overwrite without assuming any contents
+    /// of previously uninitialized EDRAM. The caller must verify both VS
+    /// coverage and EVERY Vulkan readback pixel independently, then atomically
+    /// commit physical pixels + RPTR before publishing this new generation.
+    pub(crate) fn staged_first_verified_overwrite(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        expected: [u8; 4],
+    ) -> Result<Self, PersistentEdramError> {
+        if self.generation != 0
+            || pixels.len() as u64 != u64::from(width) * u64::from(height) * 4
+            || pixels.chunks_exact(4).any(|sample| sample != expected)
+        {
+            return Err(PersistentEdramError::UnverifiedReadback);
+        }
+        let staged = stage_edram_tile_image(target, width, height, pixels)
+            .map_err(PersistentEdramError::Edram)?;
+        let mut next = self.clone();
+        next.samples.extend(staged.samples);
+        next.generation = 1;
+        Ok(next)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

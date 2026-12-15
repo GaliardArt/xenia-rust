@@ -24,7 +24,7 @@ use crate::pm4_color_clear::{
     GuestColorClearCandidate, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_MODECONTROL,
     decode_guest_color_clear_candidate, prove_guest_copy_clear_full_coverage,
 };
-use crate::pm4_raster_proof::verify_guest_first_triangle_readback;
+use crate::pm4_raster_proof::{verify_guest_first_triangle_readback, verify_guest_full_overwrite_readback};
 use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
@@ -225,6 +225,107 @@ impl SynchronizedVulkanDrawBackend {
             target,
             surface,
             last_resolved_physical: Some(previous),
+        });
+        Ok(())
+    }
+
+    /// First RT bootstrap from a genuine fully-overwriting guest Vulkan draw.
+    /// Unknown EDRAM is NEVER loaded or treated as a fabricated guest clear.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_guest_first_full_overwrite(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        next_read_index: u32,
+    ) -> Result<(), GpuDrawBackendError> {
+        let writeback = snapshot.writeback.ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let _transaction = self.transaction.lock().map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let mut binding = self.guest_render_target.lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        if binding.is_some() {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let pitch = *registers.get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let width = pitch & 0xffff;
+        let height = pitch >> 16;
+        if width < 3 || height < 3 || width > 1024 || height > 1024 {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let raster = decode_supported_raster_subset(registers, width, height)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let mask = decode_rt0_color_write_mask(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        if mask != 0xf { return Err(GpuDrawBackendError::UnsupportedState); }
+        let mut destinations = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let address = u64::from(surface.physical_base)
+                    + u64::from(y) * u64::from(surface.pitch_bytes) + u64::from(x) * 4;
+                destinations.push(u32::try_from(address)
+                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?);
+            }
+        }
+        let mut addresses = destinations.clone();
+        addresses.push(writeback.physical_address);
+        memory.validate_u32_be_batch_writable(&addresses)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let mut aliased = false;
+        let mut reader = |address| {
+            if guest_fetch_overlaps_resolve(address, &destinations) {
+                aliased = true;
+                None
+            } else { memory.read_u32_be(address).ok() }
+        };
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            draw, vertex_microcode, pixel_microcode, indices, registers, &mut reader,
+        );
+        if aliased { return Err(GpuDrawBackendError::ResourceUnavailable); }
+        let prepared = prepared.map_err(map_preflight_error)?;
+        if prepared.reference_pixel_rgba8.is_none() {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut edram = self.edram.lock().map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        if edram.generation() != 0 {
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
+        let mut renderer = self.renderer.lock().map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        renderer.create_offscreen_target(width, height)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        // Disposable host attachment contents are not claimed as guest EDRAM:
+        // the independent proof below requires complete overwrite.
+        renderer.clear_offscreen_target([0.0, 0.0, 0.0, 1.0])
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer.draw_guest_fetch_triangle_with_raster_diagnostic(&prepared, true, mask, raster)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let readback = renderer.read_offscreen_rgba8()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let expected = verify_guest_full_overwrite_readback(
+            &prepared, raster, mask, width, height, &readback,
+        ).map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let next = edram.staged_first_verified_overwrite(target, width, height, &readback, expected)
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let mut words = Vec::with_capacity(destinations.len() + 1);
+        for (i, address) in destinations.iter().enumerate() {
+            let start = i * 4;
+            let value = u32::from_be_bytes(readback[start..start + 4].try_into().expect("RGBA8"));
+            words.push((*address, value));
+        }
+        words.push((writeback.physical_address, next_read_index));
+        memory.write_u32_be_batch_atomic(&words)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        *edram = next;
+        *binding = Some(GuestRenderTargetBinding {
+            target, surface, last_resolved_physical: None,
         });
         Ok(())
     }
@@ -861,6 +962,16 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             }
             Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
             Ok(None) => {}
+        }
+        // A guest draw may authenticate the first RT only if the entire
+        // surface is independently verified as overwritten by that draw.
+        if self.guest_render_target.lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?.is_none()
+        {
+            return self.execute_guest_first_full_overwrite(
+                draw, vertex_microcode, pixel_microcode, indices, registers,
+                memory, snapshot, next_read_index,
+            );
         }
         // A private, guest-authenticated RT binding is mandatory. The
         // diagnostic API never creates one; its EDRAM samples are NOT PM4

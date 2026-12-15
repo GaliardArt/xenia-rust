@@ -21,6 +21,81 @@ fn signed_edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
+/// First RT initialization can use a FULL guest overwrite, not a
+/// synthetic guest clear. The expected vertices and pixel color come only
+/// from the independently evaluated Xenos guest VS/PS. Every readback pixel
+/// must agree; this also prevents an unknown old attachment from leaking.
+pub fn verify_guest_full_overwrite_readback(
+    prepared: &GuestGpuFetchTriangle,
+    raster: SupportedRasterSubset,
+    mask: u8,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Result<[u8; 4], GuestRasterProofError> {
+    let color = prepared.reference_pixel_rgba8
+        .ok_or(GuestRasterProofError::UnsupportedRaster)?;
+    if width < 3 || height < 3 || width > 1024 || height > 1024
+        || mask != 0xf || raster.cull_front || raster.cull_back
+        || raster.front_clockwise || raster.x != 0 || raster.y != 0
+        || raster.width != width || raster.height != height
+        || raster.viewport_x != 0 || raster.viewport_y != 0
+        || raster.viewport_width != width || raster.viewport_height != height
+    {
+        return Err(GuestRasterProofError::UnsupportedRaster);
+    }
+    if u64::from(width) * u64::from(height) * 4 != pixels.len() as u64 {
+        return Err(GuestRasterProofError::InvalidReadback);
+    }
+    if prepared.expected_position_bytes.len() != 48 {
+        return Err(GuestRasterProofError::InvalidVertexReference);
+    }
+    let mut triangle = [(0.0_f32, 0.0_f32); 3];
+    for (i, output) in triangle.iter_mut().enumerate() {
+        let base = i * 16;
+        let values: Vec<f32> = prepared.expected_position_bytes[base..base + 16]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            .collect();
+        let (x, y, z, w) = (values[0], values[1], values[2], values[3]);
+        if ![x,y,z,w].iter().all(|v| v.is_finite())
+            || w != 1.0 || z != 0.0
+            || !(-8.0..=8.0).contains(&x)
+            || !(-8.0..=8.0).contains(&y)
+        {
+            return Err(GuestRasterProofError::InvalidVertexReference);
+        }
+        *output = ((x + 1.0) * width as f32 * 0.5, (y + 1.0) * height as f32 * 0.5);
+    }
+    let area = signed_edge(triangle[0], triangle[1], triangle[2]);
+    if !area.is_finite() || area.abs() < 1.0 {
+        return Err(GuestRasterProofError::InsufficientCoverage);
+    }
+    for i in 0..3 {
+        let a = triangle[i];
+        let b = triangle[(i + 1) % 3];
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        if !length.is_finite() || length <= 0.0 {
+            return Err(GuestRasterProofError::InvalidVertexReference);
+        }
+        for center in [
+            (0.5, 0.5),
+            (width as f32 - 0.5, 0.5),
+            (0.5, height as f32 - 0.5),
+            (width as f32 - 0.5, height as f32 - 0.5),
+        ] {
+            let distance = area.signum() * signed_edge(a, b, center) / length;
+            if !distance.is_finite() || distance < 1.5 {
+                return Err(GuestRasterProofError::InsufficientCoverage);
+            }
+        }
+    }
+    if pixels.chunks_exact(4).any(|rgba| rgba != color) {
+        return Err(GuestRasterProofError::PixelMismatch);
+    }
+    Ok(color)
+}
+
 /// Verify all pixels comfortably away from triangle edges, not merely two
 /// positions guessed from the GPU result. Edges are excluded to avoid driver
 /// top-left rasterization tie-breaking. A foreground AND a background sample
@@ -198,6 +273,45 @@ mod tests {
             }
         }
         (prepared, raster, pixels)
+    }
+
+    #[test]
+    fn first_full_overwrite_requires_every_guest_pixel_and_full_coverage() {
+        let (mut prepared, raster, mut pixels) = fixture();
+        prepared.expected_position_bytes.clear();
+        for vertex in [
+            [-4.0_f32, -4.0, 0.0, 1.0],
+            [8.0, -4.0, 0.0, 1.0],
+            [-4.0, 8.0, 0.0, 1.0],
+        ] {
+            for value in vertex {
+                prepared.expected_position_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        pixels.fill(255);
+        assert_eq!(
+            verify_guest_full_overwrite_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Ok([255; 4])
+        );
+        pixels[4] = 0;
+        assert_eq!(
+            verify_guest_full_overwrite_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Err(GuestRasterProofError::PixelMismatch)
+        );
+        pixels[4] = 255;
+        assert_eq!(
+            verify_guest_full_overwrite_readback(&prepared, raster, 0, 32, 32, &pixels),
+            Err(GuestRasterProofError::UnsupportedRaster)
+        );
+        prepared.expected_position_bytes[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
+        assert_eq!(
+            verify_guest_full_overwrite_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Err(GuestRasterProofError::InsufficientCoverage)
+        );
+        assert_eq!(
+            verify_guest_full_overwrite_readback(&prepared, raster, 0xf, 32, 32, &pixels[..4]),
+            Err(GuestRasterProofError::InvalidReadback)
+        );
     }
 
     #[test]
