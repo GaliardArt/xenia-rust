@@ -16,7 +16,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | --- | --- | --- | --- |
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
-| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | NÃO INICIADO |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — primeiro VS entregue** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
@@ -120,3 +120,13 @@ EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu
 - Execução Linux real: após reinicialização do ring pelo guest, a lista ativa foi observada em `0x00020000`, evento em `0x00010020=2`. Resultado `RPTR=876`, `stalled=None`, 273 pacotes. **Não confundir as localizações**: teste da fixture no endereço original + execução autêntica na lista realocada. [Prova XEX](https://github.com/GaliardArt/xenia-rust/actions/runs/49594484296) · [CI](https://github.com/GaliardArt/xenia-rust/actions/runs/49594484160).
 - Executor não faz skip: transação atômica de evento e RPTR depois da validação de todos os pacotes, sem aceitar conteúdo desconhecido. Testes de memória não mapeada e indireto aninhado preservam RPTR e registradores. Workflow temporário removido após a prova.
 - O objetivo PM4 está encerrado; **M2 ainda não foi iniciado**. Não inflar o placar histórico de 36 pacotes por esta fatia.
+
+## 2026-12-15 — M2, primeira entrega: VS XSDK autêntico — CONCLUÍDO
+
+- **Objeto fechado:** somente o primeiro vertex shader de **24 DWORDs** observado no XEX Homebrew App Store no `DRAW_INDX_2` do RPTR 769. Os DWORDs são iguais ao dump do [run 49587952076](https://github.com/GaliardArt/xenia-rust/actions/runs/49587952076), fixados em `rust/xenia-vulkan/src/xsdk_first_vertex.rs`.
+- **Diferencial semântico:** interpretação estrutural das 6 instruções CF (`EXEC, ALLOC, EXEC, ALLOC, EXEC, EXEC_END`) e das quatro cláusulas ALU conforme `ucode.h` e `shader_translator.cc` da branch Canary. Em todas, vector opcode `MAXv=2` e scalar opcode `RETAIN_PREV=50`. Nenhum resultado independente das ALUs é gravado, porque os masks são zero ou se sobrepõem. Seguindo exatamente `GetConstant0WriteMask` e `GetConstant1WriteMask` do Canary, o VS escreve **export0=(0,0,0,0)** e **export62/gl_Position=(0,0,0,1)**. A referência CPU calcula as lanes a partir desses masks (não de um triângulo inventado).
+- **SPIR-V 1.0 produzido:** shader de vértices com os dois outputs de interface; `gl_PerVertex.Position` com BuiltIn e `Location 0` para interpolator0. Tradução é **estrita aos 24 DWORDs**: microcódigo diferente, predicação, máscaras diferentes e CF alterado são rejeitados; não se afirma suporte geral a shaders Xenos. O caminho gera módulo válido, **sem renderizar, submeter draws ou avançar RPTR/fence**.
+- **Prova XEX Linux:** [workflow 49597200495](https://github.com/GaliardArt/xenia-rust/actions/runs/49597200495) executou o XEX original e registrou `guest_dwords=24 spirv_dwords=110 checksum=0x18D57426D86BC382 structure=Ok(()) canary_position=Ok([0.0, 0.0, 0.0, 1.0])`. O workflow também validou o shader pelo `spirv-val --target-env vulkan1.0`.
+- **CI Linux:** [run 49597502623](https://github.com/GaliardArt/xenia-rust/actions/runs/49597502623), código `56be6f90`, aprovado (formatação, Clippy, testes do workspace e SPIR-V). Testes negativos exercitam alterações de ALU, CF e tamanho. Workflow temporário de probe removido após a prova.
+- **Limite explícito da comparação Canary:** diferencial baseado em regras e fórmulas do **código-fonte do Canary**, não trace dinâmico do mesmo shader executado no Canary. Validar SPIR-V via `spirv-val` não é validar saída de raster Vulkan.
+- Esta **entrega única está CONCLUÍDA**. O **marco M2 completo permanece EM ANDAMENTO**, pois exige outros shaders VS/PS e diferencial CPU×GPU. Checklist formal de pacotes permanece **2/36**. Não incluir PS, EDRAM ou outras frentes neste escopo.
