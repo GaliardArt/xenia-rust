@@ -651,8 +651,7 @@ pub struct DisplayMmioObservation {
 // 0x2840/0x2844 registers observed in XSDK's physical Guide capture,
 // and the existing viewport/LUT/flip/vblank observations.
 const DISPLAY_MMIO_INDICES: [u32; 11] = [
-    0x1961, 0x1928, 0x183B, 0x1951, 0x194C, 0x1844, 0x1848, 0x184D, 0x184E, 0x0A10,
-    0x0A11,
+    0x1961, 0x1928, 0x183B, 0x1951, 0x194C, 0x1844, 0x1848, 0x184D, 0x184E, 0x0A10, 0x0A11,
 ];
 
 /// Register-bank evidence at the instant an Xenos video export is called.
@@ -2846,7 +2845,8 @@ mod tests {
         let gpu = GuestGpuState::default();
         for index in [0x1844, 0x1848, 0x184D, 0x184E, 0x0A10, 0x0A11] {
             assert_eq!(
-                gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + index * 4, 4).unwrap(),
+                gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + index * 4, 4)
+                    .unwrap(),
                 [0; 4]
             );
         }
@@ -2857,12 +2857,13 @@ mod tests {
         // Physical XSDK Guide logs describe writes to both register groups.
         // The observer must not conjure those writes from a handoff export.
         gpu.record_video_engine_request("VdInitializeEngines");
-        assert!(gpu.display_mmio_observations().iter().all(|entry| entry.writes == 0));
-        gpu.write_mmio_bytes(
-            XENON_GPU_MMIO_BASE + 0x1848 * 4,
-            &640_u32.to_be_bytes(),
-        )
-        .unwrap();
+        assert!(
+            gpu.display_mmio_observations()
+                .iter()
+                .all(|entry| entry.writes == 0)
+        );
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1848 * 4, &640_u32.to_be_bytes())
+            .unwrap();
         let pitch = gpu
             .display_mmio_observations()
             .into_iter()
