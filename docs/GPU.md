@@ -95,6 +95,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — identificação de clear autêntico Xenos no PM4 (2026-12-15):** investigação de `RB_MODECONTROL` (0x2208), `RB_COPY_CONTROL` (0x2318) e `RB_COLOR_CLEAR` (0x231e) mostrou que a limpeza de cor é um **efeito de resolve/draw em modo COPY=6**, não uma escrita de registrador nem um CLEAR automático do attachment Vulkan. Novo `pm4_color_clear.rs` distingue intenção de clear RT0 (bit 8) com controles estritos de amostra, fonte, comando e bits reservados; negativos rejeitam modo normal, depth, MSAA, outros RTs, dados truncados. O rustfmt do teste foi corrigido após o primeiro check. `execute_draw_with_physical_memory_and_rptr` recusa candidaturas COPY-mode antes de tentar o draw de triângulo comum. **Uma intenção não autentica `GuestRenderTargetBinding`**: ainda faltam decodificar geometria de resolve via fetch guest, executar cópia e clear na EDRAM na ordem correta, validar o conteúdo anterior e realizar commit atômico. Portanto nenhuma primeira imagem guest nem RPTR/fence foi liberado.
 
+
+
+- **P27/P29 — leitura real da geometria de resolve (2026-12-15):** `pm4_color_clear::inspect_guest_color_clear_rectangle` lê o fetch constant 0 programado por PM4, exige stream de seis dwords float2 big-endian, busca os três vértices via memória física guest e comprova apenas o bounding box `(0,0)..(width,height)` sem confiar no pitch ou em prova externa. Rejeita recurso sem backing, endian/size incompatível, NaN e cobertura parcial. O resultado é **observação geométrica, não prova da operação de resolve**: clip/scissor, arredondamento de cobertura, leitura de EDRAM anterior e execução de copy+clear ainda devem ser verificados antes de autenticar o RT. Testes positivos/negativos adicionados, sem liberação de RPTR/fence.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

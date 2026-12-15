@@ -61,12 +61,121 @@ pub fn decode_guest_color_clear_candidate(
     Ok(Some(GuestColorClearCandidate { raw_clear_color }))
 }
 
+/// This is *only* a geometric observation for an eventual COPY-mode
+/// clear. It does not execute the resolve, validate prior EDRAM ownership,
+/// clear a tile, authenticate a render target or retire any PM4 packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestColorClearRectangle {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestColorClearGeometryError {
+    MissingFetch,
+    UnsupportedFetch,
+    MissingVertex,
+    InvalidVertex,
+    PartialCoverage,
+}
+
+/// Xenia's COPY resolve rectangle is defined by the three float2 vertices
+/// in fetch constant zero, not by RB_COPY_DEST_PITCH or RB_COLOR_CLEAR.
+/// Restrict this first reference to a 6-dword float2 stream with GPU
+/// big-endian dwords and an *exact*, full-size integer bounding box.
+/// A verified rectangle is necessary but not sufficient for clear execution.
+pub fn inspect_guest_color_clear_rectangle(
+    registers: &[u32],
+    width: u32,
+    height: u32,
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<GuestColorClearRectangle, GuestColorClearGeometryError> {
+    use crate::guest_vertex_fetch::read_vertex_fetch_constant_from_registers;
+    if width == 0 || height == 0 {
+        return Err(GuestColorClearGeometryError::PartialCoverage);
+    }
+    let fetch = read_vertex_fetch_constant_from_registers(registers, 0)
+        .map_err(|_| GuestColorClearGeometryError::MissingFetch)?;
+    if fetch.endian != 2 || fetch.size_dwords != 6 || fetch.base_address & 3 != 0 {
+        return Err(GuestColorClearGeometryError::UnsupportedFetch);
+    }
+    let mut positions = [(0.0_f32, 0.0_f32); 3];
+    for (vertex_index, vertex) in positions.iter_mut().enumerate() {
+        let address = u64::from(fetch.base_address) + vertex_index as u64 * 8;
+        let first = u32::try_from(address).map_err(|_| GuestColorClearGeometryError::InvalidVertex)?;
+        let second = first
+            .checked_add(4)
+            .ok_or(GuestColorClearGeometryError::InvalidVertex)?;
+        let x = f32::from_bits(
+            read_physical(first).ok_or(GuestColorClearGeometryError::MissingVertex)?,
+        );
+        let y = f32::from_bits(
+            read_physical(second).ok_or(GuestColorClearGeometryError::MissingVertex)?,
+        );
+        if !x.is_finite() || !y.is_finite() {
+            return Err(GuestColorClearGeometryError::InvalidVertex);
+        }
+        *vertex = (x, y);
+    }
+    let min_x = positions.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+    let min_y = positions.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let max_x = positions.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = positions.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    if min_x != 0.0 || min_y != 0.0 || max_x != width as f32 || max_y != height as f32 {
+        return Err(GuestColorClearGeometryError::PartialCoverage);
+    }
+    Ok(GuestColorClearRectangle { width, height })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn registers() -> Vec<u32> {
         vec![0_u32; RB_COLOR_CLEAR + 1]
+    }
+
+    #[test]
+    fn fetch_zero_resolve_vertices_observe_only_full_surface_rectangle() {
+        let mut regs = registers();
+        regs.resize(0x4802, 0);
+        regs[0x4800] = 0x1003;
+        regs[0x4801] = (6 << 2) | 2;
+        let vertices = [0.0_f32, 0.0, 32.0, 0.0, 0.0, 16.0];
+        let mut read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            vertices.get(index).map(|v| v.to_bits())
+        };
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut read),
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 16,
+            })
+        );
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 32, &mut read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut |_| None),
+            Err(GuestColorClearGeometryError::MissingVertex)
+        );
+        regs[0x4801] = (6 << 2) | 0;
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut read),
+            Err(GuestColorClearGeometryError::UnsupportedFetch)
+        );
+        regs[0x4801] = (6 << 2) | 2;
+        let invalid = [f32::NAN, 0.0, 32.0, 0.0, 0.0, 16.0];
+        let mut invalid_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            invalid.get(index).map(|v| v.to_bits())
+        };
+        assert_eq!(
+            inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut invalid_read),
+            Err(GuestColorClearGeometryError::InvalidVertex)
+        );
     }
 
     #[test]

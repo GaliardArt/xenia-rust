@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29: geometria de resolve obtida do vertex fetch guest
+- **Base:** 2f94470a. Novo inspector lê os três vértices float2 do fetch constant zero e valida o bounding box completo; não cria binding nem escreve EDRAM.
+- **Testes:** geometria full-surface, tamanho diferente, memória ausente, endian incompatível e NaN.
+- **Limite:** o bbox é apenas necessário, sem provar cobertura após clipping nem side effects COPY+clear. RPTR/fence permanecem imutáveis.
+- **Documentação:** GPU.md e HISTORY.md atualizados no mesmo commit. Revalidar sete workflows.
+
 ### 2026-12-15 — Correção rustfmt do decoder de COPY-mode
 - Base: 2fac3d3b. Corrigida formatação de importações no teste de guest clear conforme Rust rewrite checks.
 - Código, GPU.md e HISTORY.md no mesmo commit; nenhuma mudança na segurança PM4 nem autenticação de EDRAM.
