@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do guard de coerencia P27/P30
+- **Commit:** parent `53004fff`; codigo e HISTORY.md atualizados juntos.
+- **Mudanca:** aplicar formatacao do workflow Rust rewrite checks 49464448532 ao preflight de pixels e rejeicao `StalePhysicalResolve`.
+- **Validacao:** sete workflows devem ser reexecutados no SHA final.
+- **Aceite:** 2/36, sem avance de RPTR/fence.
+
+
 ### 2026-12-15 — P27/P29/P30: impedir restore Vulkan de EDRAM obsoleta
 - **Commit:** parent `0709815b`; alteração de código, teste de regressão, GPU.md e HISTORY.md neste mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais, P28 ainda sem estados Xenos completos; aceite inalterado 2/36.

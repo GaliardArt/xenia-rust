@@ -232,12 +232,9 @@ impl SynchronizedVulkanDrawBackend {
         // transaction mutex and the exclusive GuestPhysicalMemory borrow.
         // Failure precedes shader preparation, upload and queue submission.
         if preserve {
-            let target = validate_edram_target_extent(
-                request.registers,
-                checked.width,
-                checked.height,
-            )
-            .map_err(GuestDiagnosticError::Edram)?;
+            let target =
+                validate_edram_target_extent(request.registers, checked.width, checked.height)
+                    .map_err(GuestDiagnosticError::Edram)?;
             let previous = self
                 .edram
                 .lock()
@@ -252,9 +249,7 @@ impl SynchronizedVulkanDrawBackend {
                         .expect("validated RGBA8 pixel extent"),
                 );
                 if memory.read_u32_be(physical_address) != Ok(expected) {
-                    return Err(GuestDiagnosticError::StalePhysicalResolve {
-                        physical_address,
-                    });
+                    return Err(GuestDiagnosticError::StalePhysicalResolve { physical_address });
                 }
             }
         }
