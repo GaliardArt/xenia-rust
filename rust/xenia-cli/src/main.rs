@@ -3,6 +3,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::sync::Arc;
 
 use xenia_core::{
     GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
@@ -159,6 +160,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut skip_xsdk_sbrk_log = false;
             let mut trace_xsdk_reentry = false;
             let mut trace_hot_loop = false;
+            let mut diagnostic_gpu_vulkan = false;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -171,6 +173,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-trace-hot-loop" if !trace_hot_loop => {
                         trace_hot_loop = true;
+                    }
+                    "--diagnostic-gpu-vulkan" if !diagnostic_gpu_vulkan => {
+                        diagnostic_gpu_vulkan = true;
                     }
                     "--diagnostic-instruction-limit" if !custom_instruction_limit => {
                         let value = args.next().ok_or_else(|| {
@@ -235,6 +240,20 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            // Opt-in authentic PM4 Vulkan attempt. This is a guest renderer,
+            // not a diagnostic fabricated RT; all unsupported operations must
+            // remain pending with RPTR/fence unchanged. No software fallback.
+            if diagnostic_gpu_vulkan {
+                let backend = xenia_vulkan::VulkanBackend::new()?;
+                let device = backend.device_info();
+                println!(
+                    "probe-title: gpu Vulkan backend attached device={:?} vendor=0x{:04X} device=0x{:04X}",
+                    device.name, device.vendor_id, device.device_id,
+                );
+                runtime.guest_gpu_state().set_draw_backend(Some(Arc::new(
+                    xenia_vulkan::SynchronizedVulkanDrawBackend::new(backend),
+                )));
+            }
             // Populate the backed xboxkrnl title globals before import patching.
             runtime
                 .set_loaded_title_identity(&path)

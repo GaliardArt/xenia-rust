@@ -1,3 +1,7 @@
+### 2026-12-15 — Connect CP_RB_WPTR PM4 execution to exclusive physical memory
+- Base 09677725. CPU MMIO kick now uses GuestPhysicalMemory and transactional PM4 entrypoint rather than per-word callbacks. Add strict point-draw backend rejection before Vulkan/RT bootstrap. Opt-in probe-title --diagnostic-gpu-vulkan attaches host Vulkan without substituting synthetic guest evidence. Positive integration evidence: backend receives physical word and correct packet boundary; negative evidence: point rejection preserves pending draw, RPTR and fence.
+- GPU.md/HISTORY.md updated together with code. Point Vulkan raster, independent RT/VS/PS/readback and physical device tests remain open. Acceptances 2/36; verify seven workflows on final SHA.
+
 ### 2026-12-15 — Corrigir rustfmt da regressao de draw real
 - Base 55759360. O workflow Rust rewrite checks detectou apenas formatacao no assert negativo do probe; corrigida a quebra de linha, sem alterar semantica, RPTR/fence, RT ou Vulkan. GPU.md/HISTORY.md no mesmo commit; revalidar sete workflows.
 

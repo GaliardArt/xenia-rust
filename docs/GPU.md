@@ -190,3 +190,10 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 - Proximo bloqueio: conectar o executor PM4 de producao a GuestPhysicalMemory e a um backend Vulkan real, implementar semantica de ponto com RT/estado Xenos comprovados; autenticar bootstrap de EDRAM apenas quando houver overwrite completo ou origem guest valida. Sem frame/boot comprovado; P29/P30 continuam abertos.
 
 - Correcao posterior: rustfmt exigiu quebra de linha no assert negativo de contagem de vertices; somente formatacao, sem alteracao dos gates.
+
+## 2026-12-15 — MMIO PM4 transactional physical aperture (follow-up 09677725)
+
+- The production CPU MMIO kick at CP_RB_WPTR now enters `execute_known_pm4_prefix_with_physical_memory` under an exclusive process address-space view. This replaces non-atomic read/write callbacks, exposing a checked guest physical-memory transaction to Vulkan and preserving fail-closed behavior when aliases are missing.
+- Explicit `probe-title --diagnostic-gpu-vulkan` attaches the real Vulkan renderer without faking RT state. It fails when host Vulkan is unavailable; ordinary XEX probes remain hardware-independent. Point-list primitive 1 still returns UnsupportedPrimitive before bootstrap, not a triangle replay or a fabricated clear.
+- End-to-end kernel regression invokes an actual CP_RB_WPTR write with a one-index point and an exclusive rejecting renderer. It requires the mapped physical read and next RPTR=2 argument, but verifies pending draw, RPTR=0, fence=0 on rejection. No real Vulkan point raster, guest RT/PS validation, physical Windows/Linux GPU proof or boot has been achieved.
+- P17/P27/P28/P29/P30 partial; formal total remains P01/P25 only (2/36). The next implementation must provide authentic point raster/RT behavior and guest shader evidence, not turn diagnostic pixels into completion.

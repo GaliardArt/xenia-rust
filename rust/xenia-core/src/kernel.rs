@@ -1839,20 +1839,19 @@ impl ProcessTable {
                     .map_err(|_| KernelError::InvalidParameter)?;
                 let write_index =
                     u32::from_be_bytes(index.try_into().expect("four-byte GPU register"));
-                self.gpu_mmio.execute_known_pm4_prefix(
-                    write_index,
-                    |physical| {
-                        physical.checked_add(0xA000_0000).and_then(|address| {
-                            self.read_memory(process_id, GuestAddress(address)).ok()
-                        })
-                    },
-                    |physical, value| {
-                        physical.checked_add(0xA000_0000).is_some_and(|address| {
-                            self.write_memory(process_id, GuestAddress(address), value)
-                                .is_ok()
-                        })
-                    },
-                );
+                // Give PM4 one exclusive process-owned physical aperture.
+                // The transactional Vulkan backend needs this same view for
+                // atomic color+RPTR commit; callbacks cannot supply it.
+                // Never implicitly map missing guest pages.
+                let mut inner = self.inner.lock().expect("process table poisoned");
+                let process = inner
+                    .processes
+                    .get_mut(&process_id)
+                    .ok_or(KernelError::InvalidParameter)?;
+                let mut memory =
+                    crate::physical_memory::GuestPhysicalMemory::new(&mut process.address_space);
+                self.gpu_mmio
+                    .execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
             }
             return Ok(());
         }
@@ -10833,6 +10832,102 @@ mod tests {
             runtime
                 .processes
                 .read_memory(process_id, GuestAddress(0xA001_0020)),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn mmio_point_draw_reaches_exclusive_physical_backend_but_keeps_rptr_and_fence() {
+        use crate::gpu::{
+            GpuCommandBlocker, GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand,
+            GuestGpuSnapshot,
+        };
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RejectPoint(std::sync::Arc<AtomicBool>);
+        impl GpuDrawBackend for RejectPoint {
+            fn execute_draw(
+                &self,
+                _: &GpuDrawCommand,
+                _: &[u32],
+                _: &[u32],
+                _: &[u32],
+                _: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                panic!("point draw must enter the exclusive physical backend");
+            }
+
+            fn execute_draw_with_physical_memory_and_rptr(
+                &self,
+                draw: &GpuDrawCommand,
+                _: &[u32],
+                _: &[u32],
+                indices: &[u32],
+                _: &[u32],
+                memory: &mut GuestPhysicalMemory<'_>,
+                _: &GuestGpuSnapshot,
+                next_read_index: u32,
+            ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(draw.primitive_type, 1);
+                assert_eq!(indices, &[0]);
+                assert_eq!(next_read_index, 2);
+                assert_eq!(memory.read_u32_be(0), Ok(0xC000_3600));
+                self.0.store(true, Ordering::SeqCst);
+                Err(GpuDrawBackendError::UnsupportedPrimitive)
+            }
+        }
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(23, 0x8200_0000, 0x8200_1000).unwrap();
+        for (address, length) in [(0xA000_0000, 0x10000), (0xA001_0000, 0x1000)] {
+            runtime
+                .processes
+                .map_memory(
+                    process_id,
+                    GuestAddress(address),
+                    length,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .unwrap();
+        }
+        let gpu = runtime.guest_gpu_state();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let seen = std::sync::Arc::new(AtomicBool::new(false));
+        gpu.set_draw_backend(Some(std::sync::Arc::new(RejectPoint(seen.clone()))));
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0xA000_0000), 0xC000_3600)
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0xA000_0004), 0x0001_0081)
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(
+                process_id,
+                GuestAddress(crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4),
+                2,
+            )
+            .unwrap();
+        assert!(seen.load(Ordering::SeqCst));
+        assert_eq!(gpu.command_progress().read_index, 0);
+        assert_eq!(gpu.command_progress().pending_draw.unwrap().primitive_type, 1);
+        assert_eq!(
+            gpu.command_progress().stalled,
+            Some(GpuCommandBlocker::DrawBackendRejected {
+                read_index: 0,
+                header: 0xC000_3600,
+                error: GpuDrawBackendError::UnsupportedPrimitive,
+            })
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0000)),
+            Ok(0)
+        );
+        assert_eq!(
+            runtime.processes.read_memory(process_id, GuestAddress(0xA001_0020)),
             Ok(0)
         );
     }

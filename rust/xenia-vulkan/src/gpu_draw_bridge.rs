@@ -986,6 +986,13 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
+        // A point-list draw cannot be treated as a full-surface triangle
+        // or an authenticated initial EDRAM overwrite. Until a real Xenos
+        // point raster path exists, reject it *before* RT bootstrap and
+        // Vulkan submission, even when guest shaders are present.
+        if draw.primitive_type == 1 {
+            return Err(GpuDrawBackendError::UnsupportedPrimitive);
+        }
         // A color-clear request belongs to a separate Xenos COPY-mode
         // resolve draw, not this color/depth triangle pipeline. A bit in a
         // register does not imply a completed EDRAM clear. In particular,
