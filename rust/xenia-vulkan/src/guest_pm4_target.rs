@@ -17,6 +17,7 @@ pub enum GuestPm4TargetError {
     RingOverlap,
     ReadPointerOverlap,
     FenceOverlap,
+    RingWritebackOverlap,
 }
 
 fn intersects(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -36,9 +37,9 @@ pub fn validate_guest_pm4_copy_target(
     let ring = snapshot.ring.ok_or(GuestPm4TargetError::MissingRing)?;
     let ring_start = u64::from(ring.physical_base);
     let ring_end = ring_start + u64::from(ring.size_bytes);
-    if ring.size_bytes == 0
-        || !ring.size_bytes.is_power_of_two()
-        || ring_start & 3 != 0
+    if !(12..=24).contains(&ring.size_log2)
+        || ring.size_bytes != (1_u32 << (u32::from(ring.size_log2) + 3))
+        || ring_start & (u64::from(ring.size_bytes) - 1) != 0
         || ring_end > 0x2000_0000
     {
         return Err(GuestPm4TargetError::InvalidRing);
@@ -48,8 +49,17 @@ pub fn validate_guest_pm4_copy_target(
         (rp, rp + 4, rp + 0x20, rp + 0x24)
     });
     if let Some((rp, rp_end, _, fence_end)) = writeback {
-        if rp & 3 != 0 || fence_end > 0x2000_0000 || rp_end > 0x2000_0000 {
+        if !(1..=19).contains(&snapshot.writeback.unwrap().block_size_log2)
+            || rp & 3 != 0
+            || fence_end > 0x2000_0000
+            || rp_end > 0x2000_0000
+        {
             return Err(GuestPm4TargetError::InvalidWriteback);
+        }
+        if intersects(ring_start, ring_end, rp, rp_end)
+            || intersects(ring_start, ring_end, rp + 0x20, fence_end)
+        {
+            return Err(GuestPm4TargetError::RingWritebackOverlap);
         }
     }
     for y in 0..height {
@@ -145,6 +155,40 @@ mod tests {
             validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidRing)
         );
+    }
+
+    #[test]
+    fn rejects_inconsistent_ring_geometry_and_overlapping_writeback_storage() {
+        let mut state = snapshot();
+        state.ring.as_mut().unwrap().size_log2 = 13;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::InvalidRing)
+        );
+        state = snapshot();
+        state.ring.as_mut().unwrap().physical_base = 0x11000;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::InvalidRing)
+        );
+        state = snapshot();
+        state.writeback.as_mut().unwrap().physical_address = 0x10000;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::RingWritebackOverlap)
+        );
+        state.writeback.as_mut().unwrap().physical_address = 0x0ffe0;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::RingWritebackOverlap)
+        );
+        state = snapshot();
+        state.writeback.as_mut().unwrap().block_size_log2 = 0;
+        assert_eq!(
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            Err(GuestPm4TargetError::InvalidWriteback)
+        );
+        assert!(validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).is_ok());
     }
 
     #[test]
