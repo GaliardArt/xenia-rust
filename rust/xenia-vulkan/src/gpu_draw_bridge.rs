@@ -3,7 +3,6 @@
 //! until guest EDRAM target mappings and completion semantics are implemented.
 
 use crate::VulkanBackend;
-use crate::edram_tiled::EdramColorTarget;
 use crate::diagnostic_pipeline::DiagnosticDrawError;
 use crate::edram_persistence::{
     AtomicGuestColorMemory, AtomicGuestWriteError, GuestColorCommitRequest,
@@ -754,9 +753,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let mut destinations = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
             for x in 0..width {
-                destinations.push(
-                    surface.physical_base + y * surface.pitch_bytes + x * 4,
-                );
+                destinations.push(surface.physical_base + y * surface.pitch_bytes + x * 4);
             }
         }
         let mut all_writes = destinations.clone();
@@ -781,10 +778,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // The independent raster reference currently knows only an opaque
         // black initial attachment. Do not treat arbitrary prior EDRAM as
         // Vulkan clear black or silently lose its contents.
-        if !initial
-            .chunks_exact(4)
-            .all(|pixel| pixel == [0, 0, 0, 255])
-        {
+        if !initial.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]) {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let mut aliased_fetch = false;
@@ -826,19 +820,16 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .upload_offscreen_rgba8(&initial)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
-            .draw_guest_fetch_triangle_with_raster_diagnostic(
-                &prepared, true, mask, raster,
-            )
+            .draw_guest_fetch_triangle_with_raster_diagnostic(&prepared, true, mask, raster)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         // The two sample coordinates and the expected shader color come
         // from guest VS/PS CPU reference, never from diagnostic callbacks.
-        let proof = verify_guest_first_triangle_readback(
-            &prepared, raster, mask, width, height, &readback,
-        )
-        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let proof =
+            verify_guest_first_triangle_readback(&prepared, raster, mask, width, height, &readback)
+                .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         // Publish pixels and the next RPTR in one atomic batch; persist
         // EDRAM only after that batch succeeds. No separate RPTR write.
         edram
@@ -1537,8 +1528,14 @@ mod tests {
         // An invalid RPTR must never submit a second draw or alter EDRAM.
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
-                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical,
-                &snapshot, 8192,
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                8192,
             ),
             Err(GpuDrawBackendError::ResourceUnavailable)
         );

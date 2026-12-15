@@ -89,7 +89,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 
 
-- **P27/P29/P30 — prova E2E com inicialização guest sintética apenas em teste (2026-12-15):** a regressão Vulkan para `execute_draw_with_physical_memory_and_rptr` fornece, somente sob `#[cfg(test)]`, um clear de EDRAM que representa uma operação PM4 autenticada. Testa o caminho físico positivo real: vertex fetch guest, shaders guest traduzidos, attachment RT validado, readback verificado pela referência raster interna, persistência de EDRAM, writeback de pixels e RPTR **no mesmo batch atômico**. Confirma foreground/background, incremento de geração e recusa de RPTR fora do ring sem progressão posterior. A simulação de clear só existe nos testes; ainda é necessário implementar uma operação de inicialização EDRAM em PM4 produção antes de qualquer draw real. 
+- **P27/P29/P30 — prova E2E com inicialização guest sintética apenas em teste (2026-12-15):** a regressão Vulkan, formatada após feedback inicial do CI, para `execute_draw_with_physical_memory_and_rptr` fornece, somente sob `#[cfg(test)]`, um clear de EDRAM que representa uma operação PM4 autenticada. Testa o caminho físico positivo real: vertex fetch guest, shaders guest traduzidos, attachment RT validado, readback verificado pela referência raster interna, persistência de EDRAM, writeback de pixels e RPTR **no mesmo batch atômico**. Confirma foreground/background, incremento de geração e recusa de RPTR fora do ring sem progressão posterior. A simulação de clear só existe nos testes; ainda é necessário implementar uma operação de inicialização EDRAM em PM4 produção antes de qualquer draw real. 
 
 ## Problemas e entregas
 

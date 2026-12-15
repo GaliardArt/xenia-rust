@@ -1,3 +1,7 @@
+### 2026-12-15 — Ajustar rustfmt e import duplicado da integração PM4
+- Base: 1d1e3c7b. Corrigidas as diferenças de rustfmt e removida importação duplicada de EdramColorTarget; sem mudança de lógica.
+- GPU.md e HISTORY.md atualizados no mesmo commit. Manter fail-closed e reexecutar os sete workflows.
+
 ### 2026-12-15 — P27/P29/P30: teste integrado Vulkan com clear autenticado sintético
 - Base: 80b7ffa0. Regressão Vulkan de DRAW_INDX_2 no método transacional, com estado inicial EDRAM sintético exclusivamente de teste.
 - Execução positiva: shaders guest e fetch físico, draw Vulkan, readback verificado por oráculo de raster guest, commit EDRAM+cor+RPTR no mesmo batch. Negativo: RPTR inválido não reapresenta nem altera geração.
