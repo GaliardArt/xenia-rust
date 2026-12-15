@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27: ajuste rustfmt dos testes de surface/readback
+- **Commit:** parent `25c8f511`; arquivos Rust e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 / B10, todos parciais.
+- **Alteracoes:** aplicar diff rustfmt do validador linear, bridge e teste GPU-nativo condicional, sem mudar semantica de render-target guest.
+- **Validacao:** check de formatacao do run 49442597841 falhou; nova matriz Windows/Linux requerida.
+- **Bloqueios:** EDRAM tiled, resolve fisico, integracao PM4/fence, frame real.
+
+
 ### 2026-12-14 — P27: plano de superficie RGBA8 e readback com evidencia (sem EDRAM guest)
 - **Commit:** parent `5f93410b`; codigo/testes/GPU.md/HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P28/P29 / B10 permanecem parciais; aceite formal nao muda.

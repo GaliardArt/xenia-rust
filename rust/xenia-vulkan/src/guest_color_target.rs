@@ -63,7 +63,8 @@ pub fn validate_guest_color_surface(
     if surface.width == 0 || surface.height == 0 {
         return Err(GuestColorResolveError::InvalidExtent);
     }
-    let width_bytes = surface.width
+    let width_bytes = surface
+        .width
         .checked_mul(4)
         .ok_or(GuestColorResolveError::InvalidExtent)?;
     if surface.pitch_bytes < width_bytes || surface.pitch_bytes % 4 != 0 {
@@ -118,7 +119,9 @@ pub fn stage_guest_color_resolve(
         for x in 0..surface.width {
             let index = (y as usize * surface.width as usize + x as usize) * 4;
             let value = u32::from_be_bytes(
-                rgba8[index..index + 4].try_into().expect("four RGBA8 bytes"),
+                rgba8[index..index + 4]
+                    .try_into()
+                    .expect("four RGBA8 bytes"),
             );
             let address = u64::from(surface.physical_base)
                 + u64::from(y) * u64::from(surface.pitch_bytes)
@@ -130,7 +133,9 @@ pub fn stage_guest_color_resolve(
         }
     }
     Ok(StagedGuestColorResolve {
-        surface, writes, verified_samples: samples,
+        surface,
+        writes,
+        verified_samples: samples,
     })
 }
 
@@ -149,14 +154,23 @@ mod tests {
     }
 
     fn rgba() -> [u8; 16] {
-        [0, 0, 0, 255, 255, 255, 255, 255,
-         10, 20, 30, 255, 50, 60, 70, 255]
+        [
+            0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
+        ]
     }
 
     fn samples() -> [PixelSample; 2] {
         [
-            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-            PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 1,
+                y: 0,
+                rgba: [255, 255, 255, 255],
+            },
         ]
     }
 
@@ -164,38 +178,74 @@ mod tests {
     fn valid_linear_surface_preserves_pitch_endian_and_sample_evidence() {
         let plan = stage_guest_color_resolve(surface(), &rgba(), samples()).unwrap();
         assert_eq!(plan.writes.len(), 4);
-        assert_eq!(plan.writes[0], GuestColorWrite {
-            physical_address: 0x1000, value: 0x0000_00ff
-        });
-        assert_eq!(plan.writes[1], GuestColorWrite {
-            physical_address: 0x1004, value: 0xffff_ffff
-        });
-        assert_eq!(plan.writes[2], GuestColorWrite {
-            physical_address: 0x1010, value: 0x0a14_1eff
-        });
+        assert_eq!(
+            plan.writes[0],
+            GuestColorWrite {
+                physical_address: 0x1000,
+                value: 0x0000_00ff
+            }
+        );
+        assert_eq!(
+            plan.writes[1],
+            GuestColorWrite {
+                physical_address: 0x1004,
+                value: 0xffff_ffff
+            }
+        );
+        assert_eq!(
+            plan.writes[2],
+            GuestColorWrite {
+                physical_address: 0x1010,
+                value: 0x0a14_1eff
+            }
+        );
         assert_eq!(plan.writes[3].physical_address, 0x1014);
     }
 
     #[test]
     fn rejects_unimplemented_edram_invalid_pitch_aperture_and_overflow() {
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            layout: GuestColorLayout::EdRamTiled, ..surface()
-        }), Err(GuestColorResolveError::UnsupportedEdRamLayout));
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            pitch_bytes: 4, ..surface()
-        }), Err(GuestColorResolveError::InvalidPitch));
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            physical_base: 0x1001, ..surface()
-        }), Err(GuestColorResolveError::UnalignedBase));
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            physical_base: 0x1fff_fff0, ..surface()
-        }), Err(GuestColorResolveError::AddressOutOfRange));
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            width: u32::MAX, ..surface()
-        }), Err(GuestColorResolveError::InvalidExtent));
-        assert_eq!(validate_guest_color_surface(GuestColorSurface {
-            height: 0, ..surface()
-        }), Err(GuestColorResolveError::InvalidExtent));
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                layout: GuestColorLayout::EdRamTiled,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::UnsupportedEdRamLayout)
+        );
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                pitch_bytes: 4,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::InvalidPitch)
+        );
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                physical_base: 0x1001,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::UnalignedBase)
+        );
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                physical_base: 0x1fff_fff0,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::AddressOutOfRange)
+        );
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                width: u32::MAX,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::InvalidExtent)
+        );
+        assert_eq!(
+            validate_guest_color_surface(GuestColorSurface {
+                height: 0,
+                ..surface()
+            }),
+            Err(GuestColorResolveError::InvalidExtent)
+        );
     }
 
     #[test]
@@ -203,21 +253,31 @@ mod tests {
         let good = rgba();
         let mut wrong = samples();
         wrong[1].rgba[0] = 0;
-        assert_eq!(stage_guest_color_resolve(surface(), &good, wrong),
-            Err(GuestColorResolveError::PixelMismatch));
+        assert_eq!(
+            stage_guest_color_resolve(surface(), &good, wrong),
+            Err(GuestColorResolveError::PixelMismatch)
+        );
         let mut duplicate = samples();
         duplicate[1].x = 0;
-        assert_eq!(stage_guest_color_resolve(surface(), &good, duplicate),
-            Err(GuestColorResolveError::DuplicateSamplePosition));
+        assert_eq!(
+            stage_guest_color_resolve(surface(), &good, duplicate),
+            Err(GuestColorResolveError::DuplicateSamplePosition)
+        );
         let mut same = samples();
         same[1].rgba = same[0].rgba;
-        assert_eq!(stage_guest_color_resolve(surface(), &good, same),
-            Err(GuestColorResolveError::IdenticalSampleColors));
-        assert_eq!(stage_guest_color_resolve(surface(), &good[0..12], samples()),
-            Err(GuestColorResolveError::ReadbackLengthMismatch));
+        assert_eq!(
+            stage_guest_color_resolve(surface(), &good, same),
+            Err(GuestColorResolveError::IdenticalSampleColors)
+        );
+        assert_eq!(
+            stage_guest_color_resolve(surface(), &good[0..12], samples()),
+            Err(GuestColorResolveError::ReadbackLengthMismatch)
+        );
         let mut invalid = samples();
         invalid[1].y = 2;
-        assert_eq!(stage_guest_color_resolve(surface(), &good, invalid),
-            Err(GuestColorResolveError::InvalidPixelSample));
+        assert_eq!(
+            stage_guest_color_resolve(surface(), &good, invalid),
+            Err(GuestColorResolveError::InvalidPixelSample)
+        );
     }
 }

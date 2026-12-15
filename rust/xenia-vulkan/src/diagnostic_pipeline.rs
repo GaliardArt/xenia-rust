@@ -630,22 +630,37 @@ mod tests {
         use crate::guest_color_target::{
             GuestColorLayout, GuestColorSurface, PixelSample, stage_guest_color_resolve,
         };
-        let Ok(mut backend) = VulkanBackend::new() else { return };
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
         backend.create_offscreen_target(32, 32).unwrap();
-        backend.upload_vertex_positions(&[
-            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
-            vertex(1, [0.8, -0.8, 0.0, 1.0]),
-            vertex(2, [0.0, 0.8, 0.0, 1.0])
-        ]).unwrap();
+        backend
+            .upload_vertex_positions(&[
+                vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+                vertex(1, [0.8, -0.8, 0.0, 1.0]),
+                vertex(2, [0.0, 0.8, 0.0, 1.0]),
+            ])
+            .unwrap();
         backend.draw_uploaded_triangle_diagnostic().unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
         let surface = GuestColorSurface {
-            physical_base: 0x2000, width: 32, height: 32,
-            pitch_bytes: 128, layout: GuestColorLayout::LinearRgba8,
+            physical_base: 0x2000,
+            width: 32,
+            height: 32,
+            pitch_bytes: 128,
+            layout: GuestColorLayout::LinearRgba8,
         };
         let samples = [
-            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-            PixelSample { x: 16, y: 16, rgba: [255, 255, 255, 255] },
+            PixelSample {
+                x: 0,
+                y: 0,
+                rgba: [0, 0, 0, 255],
+            },
+            PixelSample {
+                x: 16,
+                y: 16,
+                rgba: [255, 255, 255, 255],
+            },
         ];
         let planned = stage_guest_color_resolve(surface, &pixels, samples).unwrap();
         assert_eq!(planned.writes.len(), 32 * 32);
@@ -659,5 +674,4 @@ mod tests {
             Err(crate::guest_color_target::GuestColorResolveError::PixelMismatch)
         );
     }
-
 }
