@@ -1,0 +1,17 @@
+name: M3 XSDK triangle trace classifier (one-shot)
+on:
+  push:
+    branches: [rust-rewrite]
+    paths: [".github/workflows/m3-triangle-trace-tests.yml"]
+permissions:
+  contents: read
+jobs:
+  classify-pm4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run positive and negative guest trace classification tests
+        run: |
+          python3 -m py_compile tools/verify_xsdk_triangle_trace.py
+          python3 -m unittest discover -s tools/tests -p test_triangle_trace.py -v
