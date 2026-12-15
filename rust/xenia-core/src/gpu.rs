@@ -715,6 +715,21 @@ impl GuestGpuState {
         }
     }
 
+    /// Read-only state at a precise boundary, without generating guest MMIO
+    /// reads. A captured value does not certify who initialized the display.
+    pub fn scanout_register_baseline(&self) -> [u32; 6] {
+        let registers = self.registers.lock().expect("GPU registers poisoned");
+        let value = |index: usize| registers.get(index).copied().unwrap_or(0);
+        [
+            value(0x1961),
+            value(0x1844),
+            value(0x1848),
+            value(0x1928),
+            value(0x183B),
+            value(0x0A10),
+        ]
+    }
+
     /// Ordered, bounded diagnostics only; this cannot prove a firmware/XAM
     /// bootstrap that the emulator has not run.
     pub fn display_causal_trace(&self) -> DisplayCausalTrace {
@@ -3018,6 +3033,25 @@ mod tests {
         );
         assert_eq!(gpu.snapshot().writeback, None);
         assert_eq!(gpu.snapshot().ring, None);
+    }
+
+    #[test]
+    fn pre_title_scanout_baseline_is_zero_without_firmware_and_read_only() {
+        let gpu = GuestGpuState::default();
+        assert_eq!(gpu.scanout_register_baseline(), [0; 6]);
+        assert!(gpu.display_mmio_observations().is_empty());
+        assert!(gpu.display_causal_trace().events.is_empty());
+        gpu.record_video_engine_request("VdInitializeEngines");
+        assert_eq!(gpu.scanout_register_baseline(), [0; 6]);
+        assert_eq!(gpu.display_causal_trace().events.len(), 1);
+        gpu.write_mmio_bytes(
+            XENON_GPU_MMIO_BASE + 0x1848 * 4,
+            &640_u32.to_be_bytes(),
+        )
+        .unwrap();
+        assert_eq!(gpu.scanout_register_baseline(), [0, 0, 640, 0, 0, 0]);
+        // A deliberate guest write is not evidence of XAM boot or a valid RT.
+        assert_eq!(gpu.snapshot().writeback, None);
     }
 
     #[test]

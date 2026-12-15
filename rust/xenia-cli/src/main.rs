@@ -240,6 +240,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            // Pre-title boundary: runtime exists, but no guest XEX has run.
+            // Direct bank sampling does not create synthetic guest MMIO reads.
+            let initial_scanout = runtime.guest_gpu_state().scanout_register_baseline();
+            println!(
+                "probe-title: M3 pre-title scanout viewport=0x{:08X} surface=0x{:08X} pitch={} lut=0x{:08X} flip=0x{:08X} paired_surface=0x{:08X} firmware_boot_verified=false",
+                initial_scanout[0],
+                initial_scanout[1],
+                initial_scanout[2],
+                initial_scanout[3],
+                initial_scanout[4],
+                initial_scanout[5],
+            );
             // Opt-in authentic PM4 Vulkan attempt. This is a guest renderer,
             // not a diagnostic fabricated RT; all unsupported operations must
             // remain pending with RPTR/fence unchanged. No software fallback.
