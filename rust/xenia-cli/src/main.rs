@@ -803,6 +803,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ring.physical_base, ring.size_bytes,
                 );
                 let progress = gpu.command_progress();
+                for &(base, dwords, blocker) in &progress.indirect_rejections {
+                    println!(
+                        "probe-title: indirect rejected base=0x{base:08X} dwords={dwords} reason={blocker:?}"
+                    );
+                }
                 for commit in &progress.indirect_commit_history {
                     println!(
                         "probe-title: indirect commit base=0x{:08X} dwords={} parent_rptr={}",

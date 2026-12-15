@@ -117,6 +117,7 @@ pub struct GpuCommandProgress {
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
+    pub indirect_rejections: Vec<(u32, u32, GpuCommandBlocker)>,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -685,8 +686,10 @@ impl GuestGpuState {
         });
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         let history = std::mem::take(&mut engine.progress.indirect_commit_history);
+        let rejections = std::mem::take(&mut engine.progress.indirect_rejections);
         *engine = GpuCommandEngine::default();
         engine.progress.indirect_commit_history = history;
+        engine.progress.indirect_rejections = rejections;
         Ok(())
     }
 
@@ -1025,16 +1028,26 @@ impl GuestGpuState {
                         {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
-                                engine.progress.stalled =
-                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(address));
+                                let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
+                                engine.progress.stalled = Some(blocker);
+                                if engine.progress.indirect_rejections.len() < 32 {
+                                    engine.progress.indirect_rejections.push((
+                                        arguments[0], arguments[1], blocker,
+                                    ));
+                                }
                                 break;
                             }
                             Err(IndirectDecodeFailure::Unsupported) => {
-                                engine.progress.stalled =
-                                    Some(GpuCommandBlocker::UnsupportedPacket {
-                                        read_index: index,
-                                        header,
-                                    });
+                                let blocker = GpuCommandBlocker::UnsupportedPacket {
+                                    read_index: index,
+                                    header,
+                                };
+                                engine.progress.stalled = Some(blocker);
+                                if engine.progress.indirect_rejections.len() < 32 {
+                                    engine.progress.indirect_rejections.push((
+                                        arguments[0], arguments[1], blocker,
+                                    ));
+                                }
                                 break;
                             }
                         };
@@ -1057,10 +1070,16 @@ impl GuestGpuState {
                             .write_u32_be_batch_atomic(&writes)
                             .is_err()
                     {
-                        engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                        let blocker = GpuCommandBlocker::UnsupportedPacket {
                             read_index: index,
                             header,
-                        });
+                        };
+                        engine.progress.stalled = Some(blocker);
+                        if engine.progress.indirect_rejections.len() < 32 {
+                            engine.progress.indirect_rejections.push((
+                                arguments[0], arguments[1], blocker,
+                            ));
+                        }
                         break;
                     }
                     {
