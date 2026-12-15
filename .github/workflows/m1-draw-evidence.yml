@@ -53,3 +53,5 @@ jobs:
             m1-state.txt
             m1-draw.log
             homebrew-xex-compatibility.json
+
+# M1: rerun on authentic guest state after restricted surface-less completion.

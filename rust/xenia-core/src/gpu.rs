@@ -1454,8 +1454,12 @@ mod tests {
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         let ring = [
-            0xC000_3600, 0x0001_0081, 0x0000_2000, 0x0000_0080,
-            0xC000_3600, 0x0001_0081,
+            0xC000_3600,
+            0x0001_0081,
+            0x0000_2000,
+            0x0000_0080,
+            0xC000_3600,
+            0x0001_0081,
         ];
         gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, &4_u32.to_be_bytes())
             .unwrap();

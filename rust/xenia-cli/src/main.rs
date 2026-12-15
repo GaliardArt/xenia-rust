@@ -836,7 +836,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                             microcode.len()
                         );
                         for (i, word) in microcode.iter().enumerate() {
-                            println!("probe-title: gpu first-draw shader {stage}[{i}]=0x{word:08X}");
+                            println!(
+                                "probe-title: gpu first-draw shader {stage}[{i}]=0x{word:08X}"
+                            );
                         }
                     }
                     for (from, to) in [(0x2000, 0x2400), (0x4000, 0x5000)] {
@@ -855,7 +857,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         .saturating_add(8)
                         .min(ring.size_bytes / 4);
                     for i in start..end {
-                        let word = ring.physical_base.checked_add(i * 4).and_then(read_phys_word);
+                        let word = ring
+                            .physical_base
+                            .checked_add(i * 4)
+                            .and_then(read_phys_word);
                         println!("probe-title: gpu first-draw ring[{i}]={word:08X?}");
                     }
                 }
