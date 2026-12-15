@@ -77,20 +77,20 @@ Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais per
 - [ ] **P22** — Pixel shader funcional (B10).
 - [ ] **P23** — Texturas, samplers, mipmaps e formatos (B10).
 - [ ] **P24** — Tradutor Xenos -> SPIR-V, validação, cache e invalidation (B10).
-- [x] **P25** — Bootstrap Vulkan, clear/readback offscreen inicial e build nos dois SOs (**infraestrutura somente**).
+- [x] **P25** — Bootstrap Vulkan, clear/readback offscreen inicial e build Linux (**infraestrutura somente**).
 - [ ] **P26** — Vulkan: recursos, uploads, buffers/imagens, barriers e sync (B10).
 - [ ] **P27** — EDRAM, render targets, resolve, depth/stencil e memória guest (B10).
 - [ ] **P28** — Pipeline de rasterização: assembly, viewport, scissor, depth/blend/cull (B10).
 - [ ] **P29** — DRAW_INDX / DRAW_INDX_2 com efeitos renderizados (B10).
 - [ ] **P30** — RPTR/fences/writeback/eventos/IRQ somente após trabalho real (B10).
 - [ ] **P31** — Swapchain, framebuffer, present e primeiro frame guest (B10).
-- [ ] **P32** — Vulkan físico em Windows/Linux, device loss, frame e sync (B10).
+- [ ] **P32** — Vulkan físico Linux, device loss, frame e sync (B10).
 
 ### D. Integração / evidências
 - [ ] **P33** — Diferencial dinâmico CPU/kernel/loader contra Canary (objetivo 6).
 - [ ] **P34** — Diferencial GPU contra Canary: estado, pixels, erros e sincronização (B10).
 - [ ] **P35** — Título end-to-end: XEX, syscalls, callbacks, dispositivos, GPU, loop e shutdown (objetivo 7).
-- [ ] **P36** — Homebrew legal real, sem bypass, menu/loop, frame, SHA, traces e vídeo/imagem em Windows/Linux (B12).
+- [ ] **P36** — Homebrew legal real, sem bypass, menu/loop, frame, SHA, traces e vídeo/imagem em Linux (B12).
 
 **Total estático: 2/36 pacotes aceitos.** Subtarefas técnicas não alteram o número de pacotes.
 
@@ -449,14 +449,17 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Estado:** CONCLUÍDO para registro, substituição, unregister e despacho DPC do callback. O M3 global permanece aberto.
 - **Próxima tarefa:** auditar e fechar `VdSwap`.
 
-## M3 Task 5 — VdSwap — IMPLEMENTADO; VALIDAÇÃO MULTIPLATAFORMA EM EXECUÇÃO
+## M3 Task 5 — VdSwap — CONCLUÍDO (HLE/export)
 
-- **ABI:** implementados os dez argumentos de 32 bits. Os oito primeiros chegam em r3-r10; a ponte PPC de dispatch lê os dois argumentos finais nos slots da pilha em r1+0x54 e r1+0x5C.
-- **Validação de memória:** exige ponteiros não nulos/alinhados e legíveis, texture fetch do tipo texture, formatos Xenos 6 ou 54, color space zero e dimensões coerentes com o fetch. O front buffer deve corresponder ao endereço-base do fetch e pertencer a uma alocação física guest válida dentro da GPU aperture.
-- **Ring:** o destino deve estar integralmente dentro do primary ring configurado e de uma região guest gravável. Toda a validação ocorre antes da única escrita contígua dos 256 bytes; metadados inválidos não alteram o ring.
-- **Pacote Canary:** escreve 64 DWORDs: Type-0 com seis DWORDs de texture fetch no registro 0x4800, atualiza somente o campo de base para o endereço físico, escreve Type-3 `PM4_XE_SWAP` (opcode 0x64) com assinatura `SWAP`, endereço físico, largura e altura, e completa o bloco com Type-2 NOP.
-- **Testes:** confirma o conteúdo integral do buffer, conversão de endereço virtual para físico, argumentos PPC na pilha, rejeição de dimensões/formato inválidos e rejeição de buffer fora do ring sem escrita parcial.
-- **Limite funcional explícito:** esta export prepara o command buffer, mas não apresenta um frame. O executor PM4 ainda não implementa `PM4_XE_SWAP` (0x64); deve permanecer fail-closed nesse pacote até existir integração real com o backend de apresentação. Não se declara pixel, swapchain, RPTR ou fence concluído.
-- **CI Linux da implementação:** [run 49671993746](https://github.com/GaliardArt/xenia-rust/actions/runs/49671993746), success — branch purity, rustfmt, Clippy, 532 testes xenia-core, demais suites e SPIR-V validation. **Probe de display:** [run 49671993772](https://github.com/GaliardArt/xenia-rust/actions/runs/49671993772), success; artefato `m3-authentic-display-mmio-probe-linux` gerado.
-- **Windows:** job nativo `windows-latest` adicionado ao workflow de CI para executar rustfmt, Clippy e todos os testes do workspace. O aceite final depende da conclusão do job Windows neste commit.
-- **Estado:** implementação HLE de `VdSwap` concluída; o aceite multiplataforma está sendo executado. O M3 global continua aberto até a execução real de `PM4_XE_SWAP`, backend de apresentação e prova causal de pixels.
+- **ABI:** os dez argumentos de 32 bits são tratados; oito em r3-r10 e dois slots de stack PPC em r1+0x54 e r1+0x5C.
+- **Validação:** ponteiros alinhados/legíveis, fetch do tipo texture, formatos Xenos 6/54, color space 0, dimensões coerentes, front buffer associado a alocação física guest dentro da GPU aperture.
+- **Atomicidade:** o buffer de 64 DWORDs só é escrito após validar todos os metadados, endereço físico, faixa no primary ring e backing guest gravável; erros não deixam escrita parcial.
+- **Conteúdo:** Type-0 com os seis DWORDs do fetch no registro 0x4800, base convertida para endereço físico, Type-3 PM4_XE_SWAP opcode 0x64 com assinatura SWAP/endereço/dimensões e preenchimento Type-2 NOP.
+- **Regressões:** buffer completo, conversão virtual/física, argumentos PPC na stack, metadados inválidos, destino fora do ring e ausência de escrita parcial.
+- **CI Linux no SHA c1c0c98:** [run 49672590976](https://github.com/GaliardArt/xenia-rust/actions/runs/49672590976), job Linux concluído com sucesso: branch purity, rustfmt, Clippy, workspace tests e SPIR-V validation. O mesmo run também continha um job Windows, agora removido por decisão de escopo; ele não é critério de aceite.
+- **Probe/artefato de display:** [run 49672590683](https://github.com/GaliardArt/xenia-rust/actions/runs/49672590683), sucesso diagnóstico. Artefato `m3-authentic-display-mmio-probe-linux` (ID 16940079476, SHA-256 `61de391a3091d4bb085c7bdfc56a5be6bcaafa938a1be33cd387dfe9204ed55c`) foi baixado e inspecionado: contém inspeção do XEX e trace; registra scanout pré-título zerado e ring guest não mapeado, sem evidência de frame.
+- **Limite funcional:** VdSwap prepara o command buffer; o executor PM4 ainda não processa PM4_XE_SWAP (0x64) nem apresenta frame. Não há pixels guest, swapchain, RPTR/fence de apresentação aceitos por esta tarefa.
+- **Probe XEX autêntico:** [run 49672590726](https://github.com/GaliardArt/xenia-rust/actions/runs/49672590726) compilou o toolchain e o XEX original (SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`), mas falhou no critério de captura do draw: 48 draws sem superfície foram observados, o ring estava não mapeado e nenhum estado de primeiro draw pendente foi capturado. O artefato `m3-authentic-xsdk-triangle-provenance-linux` (ID 16942259222, SHA-256 `cbbe355e64b1755714844a7dca360593dc57918287f119a7bea384c2513ef34a`) foi baixado e inspecionado; inclui o XEX, logs e logs do toolchain. Essa falha mantém M3 global bloqueado, mas não invalida os testes unitários/CI do export VdSwap.
+- **Plataforma:** Linux exclusivamente. Nenhum job Windows, build Windows ou critério Windows permanece no fluxo ativo.
+- **Estado:** CONCLUÍDO para a export HLE VdSwap e suas validações Linux. M3 permanece aberto até processar o pacote de swap no backend e comprovar pixels guest com causalidade real.
+

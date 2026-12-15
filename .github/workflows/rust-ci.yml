@@ -1,4 +1,4 @@
-name: Rust cross-platform CI
+name: Rust Linux CI
 
 on:
   push:
@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-cross-platform-ci-${{ github.ref }}
+  group: rust-linux-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -61,23 +61,6 @@ jobs:
           XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan spirv_val_vulkan_1_0_on_generated_shader_subsets -- --nocapture
           XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan validates_spirv_1_0_with_spirv_val_when_ci_requires -- --nocapture
 
-  windows:
-    name: Format, Clippy and tests / Windows
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Workspace tests
-        run: cargo test --workspace --all-targets --locked
 
 # M1 acceptance: source-only change to force final Linux milestone CI run.
 

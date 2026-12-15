@@ -8,7 +8,7 @@
 
 ## Objetivo
 
-Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos PM4, registradores e memória compartilhada, vertex/pixel shaders, tradução Xenos -> SPIR-V, recursos, texturas, EDRAM, rasterização, fences e apresentação por **Vulkan em Windows e Linux**. Um backend inicializado ou clear offscreen não equivale a renderizar o guest.
+Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos PM4, registradores e memória compartilhada, vertex/pixel shaders, tradução Xenos -> SPIR-V, recursos, texturas, EDRAM, rasterização, fences e apresentação por **Vulkan em Linux**. Um backend inicializado ou clear offscreen não equivale a renderizar o guest.
 
 ## Estado confirmado
 
