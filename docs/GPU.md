@@ -39,6 +39,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P29 estado mutavel sincronizado (incremental):** `SynchronizedVulkanDrawBackend` compartilha `VulkanBackend` sob `Mutex`, e expos `draw_guest_triangle_diagnostic` para o caminho guest fetch -> staging -> upload P26 -> shaders SPIR-V P24 -> `vkCmdDraw` host -> `queue_wait_idle` P28 em uma secao critica unica. O `GpuDrawBackend` de PM4 faz preflight, mas continua retornando `UnsupportedState` (nao desenha no render target host e nao avanca RPTR/fence) ate existir EDRAM/render target guest e completion real. Testes verificam erros de preflight e rejeicao de comandos guest. Sem GPU no CI, nao ha prova de pixels.
 
+- **P27/P28/P29 plano de resolve e prova de pixels (incremental):** `guest_color_target.rs` implementa a validacao do descritor de superficie RGBA8 **linear** (pitch, extent, alinhamento, aperture fisica de 512 MiB), verificacao independente de dois pixels de readback e montagem de writes guest big-endian sem executar qualquer mutacao. `EdRamTiled` e rejeitado expressamente: ainda nao ha mapeamento real da EDRAM/tile/resolve Xenos. `SynchronizedVulkanDrawBackend::draw_guest_triangle_with_readback_diagnostic` mantem o mutex durante draw Vulkan, `queue_wait_idle`, readback e staging de writes, e nunca retorna sucesso PM4; testes positivos e negativos cobrem pitch, overflow, layout, prova falsa e readback condicional em GPU. Nao ha pixels guest/frame provados nos runners sem Vulkan.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

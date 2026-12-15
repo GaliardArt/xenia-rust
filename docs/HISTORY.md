@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27: plano de superficie RGBA8 e readback com evidencia (sem EDRAM guest)
+- **Commit:** parent `5f93410b`; codigo/testes/GPU.md/HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P28/P29 / B10 permanecem parciais; aceite formal nao muda.
+- **Alteracoes:** descriptor de surface linear validado para guest aperture, staging de writes em big-endian com pitch e sem side effects, rejeicao explicita de layout EDRAM tiled. Bridge serializada permite draw diagnostico, wait, readback e verifica dois pixels antes de preparar writes; nao executa writes guest nem conclui PM4.
+- **Validacao:** testes positivos/negativos unitarios e GPU-native condicional; CI Windows/Linux e os sete workflows a conferir no SHA final.
+- **Bloqueios:** mapear RB_COLOR_INFO/RB_SURFACE_INFO ao EDRAM tiled real, depth/resolve, writeback guest transacional, dispositivo Vulkan real em Windows/Linux, RPTR/fence e frame.
+
+
 ### 2026-12-14 — Rustfmt bridge de Mutex P29
 - **Commit:** parent `5640f153`; ajuste de formatacao e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P24/P26/P28/P29, parciais.

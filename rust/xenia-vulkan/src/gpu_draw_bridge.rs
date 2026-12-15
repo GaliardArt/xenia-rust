@@ -5,6 +5,7 @@
 use crate::VulkanBackend;
 use crate::diagnostic_pipeline::DiagnosticDrawError;
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
+use crate::guest_color_target::{GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve, stage_guest_color_resolve, validate_guest_color_surface};
 use std::sync::Mutex;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 
@@ -13,6 +14,9 @@ pub enum GuestDiagnosticError {
     Preflight(GuestDrawPreflightError),
     Poisoned,
     Vulkan(DiagnosticDrawError),
+    Surface(GuestColorResolveError),
+    MismatchedTargetExtent,
+    Readback(crate::VulkanInitError),
 }
 
 /// A synchronized ownership boundary suitable for sharing with PM4.
@@ -55,6 +59,36 @@ impl SynchronizedVulkanDrawBackend {
             .draw_guest_fetch_triangle_diagnostic(&prepared)
             .map_err(GuestDiagnosticError::Vulkan)
     }
+    /// Host-only proof path: submit a diagnostic triangle, synchronize, read
+    /// actual GPU pixels, and stage a validated *linear* guest surface resolve.
+    /// This does not commit any guest word, model Xenos tiled EDRAM, or signal
+    /// PM4 completion. Both the draw and readback hold the same mutex.
+    pub fn draw_guest_triangle_with_readback_diagnostic(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+        surface: GuestColorSurface,
+        samples: [PixelSample; 2],
+    ) -> Result<StagedGuestColorResolve, GuestDiagnosticError> {
+        validate_guest_color_surface(surface).map_err(GuestDiagnosticError::Surface)?;
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+        ).map_err(GuestDiagnosticError::Preflight)?;
+        let mut renderer = self.renderer.lock().map_err(|_| GuestDiagnosticError::Poisoned)?;
+        if renderer.offscreen_target_extent() != Some((surface.width, surface.height)) {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        renderer.draw_guest_fetch_triangle_diagnostic(&prepared)
+            .map_err(GuestDiagnosticError::Vulkan)?;
+        let pixels = renderer.read_offscreen_rgba8().map_err(GuestDiagnosticError::Readback)?;
+        stage_guest_color_resolve(surface, &pixels, samples)
+            .map_err(GuestDiagnosticError::Surface)
+    }
+
 }
 
 fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
@@ -160,4 +194,31 @@ mod tests {
             Ok(())
         );
     }
+    #[test]
+    fn guest_surface_rejected_before_shaders_or_guest_memory_reads() {
+        let Ok(vulkan) = VulkanBackend::new() else { return };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36, raw_initiator: 0, primitive_type: 4,
+            index_count: 3, index_size_bytes: 2, major_mode_explicit: false,
+            not_end_of_packet: false, viz_query_condition: None,
+            index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
+        };
+        let mut reads = 0;
+        let result = backend.draw_guest_triangle_with_readback_diagnostic(
+            &draw, &[], &[], &[0, 1, 2], &[],
+            &mut |_| { reads += 1; None },
+            GuestColorSurface {
+                physical_base: 0, width: 32, height: 32, pitch_bytes: 128,
+                layout: crate::guest_color_target::GuestColorLayout::EdRamTiled,
+            },
+            [PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
+             PixelSample { x: 16, y: 16, rgba: [255, 255, 255, 255] }],
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(result, Err(GuestDiagnosticError::Surface(
+            GuestColorResolveError::UnsupportedEdRamLayout
+        )));
+    }
+
 }

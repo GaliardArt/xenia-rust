@@ -625,4 +625,39 @@ mod tests {
         );
         assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
     }
+    #[test]
+    fn native_draw_readback_stages_only_verified_linear_guest_words() {
+        use crate::guest_color_target::{
+            GuestColorLayout, GuestColorSurface, PixelSample, stage_guest_color_resolve,
+        };
+        let Ok(mut backend) = VulkanBackend::new() else { return };
+        backend.create_offscreen_target(32, 32).unwrap();
+        backend.upload_vertex_positions(&[
+            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+            vertex(1, [0.8, -0.8, 0.0, 1.0]),
+            vertex(2, [0.0, 0.8, 0.0, 1.0])
+        ]).unwrap();
+        backend.draw_uploaded_triangle_diagnostic().unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let surface = GuestColorSurface {
+            physical_base: 0x2000, width: 32, height: 32,
+            pitch_bytes: 128, layout: GuestColorLayout::LinearRgba8,
+        };
+        let samples = [
+            PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
+            PixelSample { x: 16, y: 16, rgba: [255, 255, 255, 255] },
+        ];
+        let planned = stage_guest_color_resolve(surface, &pixels, samples).unwrap();
+        assert_eq!(planned.writes.len(), 32 * 32);
+        assert_eq!(planned.writes[0].value, 0x0000_00ff);
+        assert_eq!(planned.writes[16 * 32 + 16].value, 0xffff_ffff);
+        let mut tampered = pixels;
+        let center = (16 * 32 + 16) * 4;
+        tampered[center] = 0;
+        assert_eq!(
+            stage_guest_color_resolve(surface, &tampered, samples),
+            Err(crate::guest_color_target::GuestColorResolveError::PixelMismatch)
+        );
+    }
+
 }

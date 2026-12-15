@@ -17,6 +17,7 @@ pub mod draw_guest_memory;
 pub mod draw_resources;
 pub use diagnostic_pipeline::DiagnosticDrawError;
 pub mod gpu_draw_bridge;
+pub mod guest_color_target;
 pub mod guest_draw_preflight;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
