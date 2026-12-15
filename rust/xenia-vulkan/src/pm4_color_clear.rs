@@ -90,14 +90,8 @@ pub fn inspect_guest_color_clear_rectangle(
     height: u32,
     read_physical: &mut dyn FnMut(u32) -> Option<u32>,
 ) -> Result<GuestColorClearRectangle, GuestColorClearGeometryError> {
-    use crate::guest_vertex_fetch::read_vertex_fetch_constant_from_registers;
     if width == 0 || height == 0 {
         return Err(GuestColorClearGeometryError::PartialCoverage);
-    }
-    let fetch = read_vertex_fetch_constant_from_registers(registers, 0)
-        .map_err(|_| GuestColorClearGeometryError::MissingFetch)?;
-    if fetch.endian != 2 || fetch.size_dwords != 6 || fetch.base_address & 3 != 0 {
-        return Err(GuestColorClearGeometryError::UnsupportedFetch);
     }
     let positions = read_guest_copy_triangle_positions(registers, read_physical)?;
     let min_x = positions.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
@@ -147,7 +141,6 @@ fn read_guest_copy_triangle_positions(
     }
     Ok(positions)
 }
-
 
 /// Independently prove that *every* pixel center is covered by the guest
 /// triangle, not merely enclosed by its bounding box. This is intentionally

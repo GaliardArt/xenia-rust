@@ -1,3 +1,8 @@
+### 2026-12-15 — Ajustar rustfmt e deduplicar o fetch do inspector COPY
+- **Base:** 7c85b415. Removida a validação redundante do fetch no inspector de bounding box, delegando ao leitor comum. Removida linha em branco reportada por rustfmt.
+- **Efeitos:** mantém provas conservadoras e nenhum commit de CLEAR, RT, RPTR ou fence. GPU.md e HISTORY.md neste mesmo commit.
+- **CI:** validar sete workflows do SHA final.
+
 ### 2026-12-15 — P27/P29/P30: cobertura real do COPY-clear, sem inferência por bounding box
 - **Base:** 943c63f7. Novo `prove_guest_copy_clear_full_coverage` verifica todas as arestas contra quatro centros extremos e margem interior de um pixel, derivando os vértices do fetch físico guest.
 - **Regressões:** triângulo com bbox completo mas cobertura de meia superfície é rejeitado; oversized com cobertura completa é aceito apenas como observação geométrica; degenerate, backing ausente, extent inválido são rejeitados.
