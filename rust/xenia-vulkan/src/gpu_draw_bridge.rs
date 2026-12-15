@@ -721,7 +721,9 @@ mod tests {
             Some(0x30008)
         );
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels[..4], |_| Some(0)),
+            first_stale_physical_resolve(&addresses, &pixels[..4], |address| {
+                Some(words[((address - 0x30000) / 4) as usize])
+            }),
             Some(0x30004)
         );
     }

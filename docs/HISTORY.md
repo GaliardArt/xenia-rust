@@ -1,3 +1,8 @@
+### 2026-12-15 — Corrigir fixture negativa de backing truncado
+- Base: 513946f6. O novo teste esperava erro no segundo pixel, mas seu callback retornava zero para o primeiro. A fixture passa a conservar o valor verdadeiro do primeiro pixel e testa apenas o backing insuficiente.
+- Testes: regressão do bridge deve ser revalidada; código de produção inalterado.
+- GPU.md e HISTORY.md seguem no mesmo commit; sem aceitar PM4 ou avançar RPTR/fence.
+
 ### 2026-12-15 — Correção rustfmt da regressão de coerência física
 - Base: 9d72e64f; ajuste apenas da formatação do array na regressão, conforme diff de cargo fmt --check no job 152576602007.
 - GPU.md e HISTORY.md acompanham a correção neste mesmo commit. Sem alteração de aceite, PM4 continua bloqueado.
