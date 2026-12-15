@@ -828,6 +828,31 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
+                let first_ps = gpu.active_pixel_shader_diagnostic();
+                if first_ps.len() == 9 {
+                    match xenia_vulkan::xsdk_first_pixel::translate_first_xsdk_pixel(&first_ps) {
+                        Ok(spirv) => {
+                            let checksum = spirv.iter().fold(0_u64, |hash, &word| {
+                                hash.wrapping_mul(0x100000001b3)
+                                    .wrapping_add(u64::from(word))
+                            });
+                            let input = [0x3f80_0000, 0x8000_0000, 0x7fc0_1234, 0xbf00_0000];
+                            println!(
+                                "probe-title: M2 first-pixel translated guest_dwords=9 spirv_dwords={} checksum=0x{:016X} structure={:?} canary_max_bits={:?}",
+                                spirv.len(),
+                                checksum,
+                                xenia_vulkan::spirv_validation::validate_spirv_structure(&spirv),
+                                xenia_vulkan::xsdk_first_pixel::first_pixel_export_reference(
+                                    &first_ps,
+                                    input,
+                                )
+                            );
+                        }
+                        Err(reason) => {
+                            println!("probe-title: M2 first-pixel rejected reason={reason:?}");
+                        }
+                    }
+                }
                 let progress = gpu.command_progress();
                 for commit in &progress.indirect_commit_history {
                     println!(

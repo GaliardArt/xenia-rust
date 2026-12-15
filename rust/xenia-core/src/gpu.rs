@@ -1298,6 +1298,15 @@ impl GuestGpuState {
     /// Capture the unresolved first draw without interpreting a host-only
     /// diagnostic as GPU completion. The lock order matches PM4 execution.
     /// Read-only source microcode; does not accept or retire a PM4 draw.
+    /// Read-only pixel microcode, never a guest draw-completion signal.
+    pub fn active_pixel_shader_diagnostic(&self) -> Vec<u32> {
+        self.command_engine
+            .lock()
+            .expect("GPU processor poisoned")
+            .active_pixel_shader
+            .clone()
+    }
+
     pub fn active_vertex_shader_diagnostic(&self) -> Vec<u32> {
         self.command_engine
             .lock()

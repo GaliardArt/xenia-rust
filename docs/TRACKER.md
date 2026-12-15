@@ -16,7 +16,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | --- | --- | --- | --- |
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
-| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — primeiro VS entregue** |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **EM ANDAMENTO — primeiro VS e PS em validação** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
@@ -130,3 +130,11 @@ EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu
 - **CI Linux:** [run 49597502623](https://github.com/GaliardArt/xenia-rust/actions/runs/49597502623), código `56be6f90`, aprovado (formatação, Clippy, testes do workspace e SPIR-V). Testes negativos exercitam alterações de ALU, CF e tamanho. Workflow temporário de probe removido após a prova.
 - **Limite explícito da comparação Canary:** diferencial baseado em regras e fórmulas do **código-fonte do Canary**, não trace dinâmico do mesmo shader executado no Canary. Validar SPIR-V via `spirv-val` não é validar saída de raster Vulkan.
 - Esta **entrega única está CONCLUÍDA**. O **marco M2 completo permanece EM ANDAMENTO**, pois exige outros shaders VS/PS e diferencial CPU×GPU. Checklist formal de pacotes permanece **2/36**. Não incluir PS, EDRAM ou outras frentes neste escopo.
+
+## 2026-12-15 — M2: primeiro Pixel Shader XSDK (entrega em validação)
+
+- Escopo: microcódigo PS autêntico de **9 DWORDs** capturado no homebrew XEX, RPTR 769, [run 49587952076](https://github.com/GaliardArt/xenia-rust/actions/runs/49587952076): `00000000 1001C400 22000000 C80F8000 00000000 C2000000 00000000 00000000 00000000`.
+- Diferencial do código Canary `ucode.h`: CF `ALLOC, EXEC_END`; cláusula ALU `MAXv=2` / `RETAIN_PREV=50`, exportação de 4 lanes para PS color0, fontes temporárias **r0 e r0**, swizzle identidade. `MAXv(x,x)` seleciona um operando idêntico, inclusive para NaN ou zero com sinal; o resultado é o interpolador r0, **não** uma cor fixa.
+- Novo módulo `xsdk_first_pixel.rs`: tradução estrita dos 9 DWORDs para SPIR-V 1.0 Fragment, `Location 0` de entrada e saída, carga e gravação do vetor sem reinterpretar seus bits. Microcódigo alterado é rejeitado; o caminho não executa renderização, nem modifica EDRAM, RPTR ou fence.
+- Testes: caso positivo com bits IEEE-754 (incluindo NaN payload e -0.0); negativos de CF, máscaras, fonte, opcode e tamanho; verificação do módulo com `spirv-val --target-env vulkan1.0`; prova direta no XEX Linux e CI obrigatório antes de declarar conclusão.
+- Limite: comparação **semântica baseada no código-fonte Canary**, não execução diferencial do shader no binário Canary; o M2 completo requer ainda outras traduções e diferencial CPU×GPU. O placar formal de 36 pacotes não muda.
