@@ -10959,8 +10959,6 @@ mod tests {
         assert_eq!(ring.physical_base, 0);
         assert_eq!(ring.size_bytes, 32768);
     }
-
-
     #[test]
     fn video_rptr_writeback_export_requires_mapped_writable_physical_word() {
         let runtime = KernelRuntime::new().unwrap();
@@ -11014,11 +11012,11 @@ mod tests {
         );
 
         for (physical, block_log2) in [
-            (0x10002, 6),              // CP_RB_RPTR_ADDR alignment
-            (0x20000, 6),              // mapped, but read-only
-            (0x30000, 6),              // unmapped
-            (0x2000_0000, 6),           // outside the GPU physical aperture
-            (0x10000, 20),             // RB_BLKSZ exceeds the supported field
+            (0x10002, 6),     // CP_RB_RPTR_ADDR alignment
+            (0x20000, 6),     // mapped, but read-only
+            (0x30000, 6),     // unmapped
+            (0x2000_0000, 6), // outside the GPU physical aperture
+            (0x10000, 20),    // RB_BLKSZ exceeds the supported field
         ] {
             assert_eq!(invoke(physical, block_log2), Err(STATUS_INVALID_PARAMETER));
             assert_eq!(
