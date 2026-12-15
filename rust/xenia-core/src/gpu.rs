@@ -2638,6 +2638,36 @@ mod tests {
     }
 
     #[test]
+    fn recorded_console_boot_viewport_is_not_synthesized_by_gpu_or_ring_setup() {
+        // Real Xbox 360 capture: XSDK results/2026-10-10-probe-swap-3/xsdk.log
+        // records viewport 0x028001E0 (640x480) while output mode is
+        // 1280x720. Canary's ReadRegister(0x1961) returns 0x050002D0.
+        // Neither is proof that this Rust instance ran the boot/XAM
+        // display-controller initialization sequence.
+        const VIEWPORT: u32 = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        const LUT: u32 = XENON_GPU_MMIO_BASE + 0x1928 * 4;
+        const FLIP: u32 = XENON_GPU_MMIO_BASE + 0x183B * 4;
+        let gpu = GuestGpuState::default();
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(), [0; 4]);
+        gpu.initialize_ring(0, 12).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(LUT, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(FLIP, 4).unwrap(), [0; 4]);
+        // An explicit write of the measured console viewport remains
+        // observable, but does not magically start LUT/flip/vblank events.
+        gpu.write_mmio_bytes(VIEWPORT, &0x0280_01E0_u32.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(),
+            0x0280_01E0_u32.to_be_bytes()
+        );
+        assert_ne!(0x0280_01E0_u32, 0x0500_02D0_u32);
+        assert_eq!(gpu.read_mmio_bytes(LUT, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(FLIP, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
     fn xsdk_display_controller_remains_unconfigured_without_guest_or_host_evidence() {
         // The authentic XSDK triangle reads D1MODE_VIEWPORT_SIZE (0x1961)
         // before submitting a render-target draw. An unconfigured controller
