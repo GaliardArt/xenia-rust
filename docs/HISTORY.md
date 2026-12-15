@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt de protecao de destino PM4
+- **Commit:** parent `3a95fa69`; codigo e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 permanecem parciais.
+- **Alteracoes:** aplicar formatacao rustfmt aos testes e ao validador de overlap fisico de ring/RPTR/fence.
+- **Validacao:** workflow 49451859414 falhou na formatação; nova matriz 7/7 requerida.
+
+
 ### 2026-12-15 — P27/P29/P30: proteção física de ring, RPTR e fence
 - **Commit:** parent `fe8313a6`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P29/P30 permanecem parciais; aceite 2/36, 1/12, 0/8.

@@ -49,8 +49,8 @@ pub fn validate_guest_pm4_copy_target(
         }
     }
     for y in 0..height {
-        let row_start = u64::from(surface.physical_base)
-            + u64::from(y) * u64::from(surface.pitch_bytes);
+        let row_start =
+            u64::from(surface.physical_base) + u64::from(y) * u64::from(surface.pitch_bytes);
         let row_end = row_start + u64::from(width) * 4;
         if intersects(row_start, row_end, ring_start, ring_end) {
             return Err(GuestPm4TargetError::RingOverlap);
@@ -97,9 +97,8 @@ mod tests {
 
     #[test]
     fn safe_color_copy_destination_can_be_checked_before_any_submission() {
-        let dest = validate_guest_pm4_copy_target(
-            &regs(0x30000, 80, 16), 32, 16, &snapshot(),
-        ).unwrap();
+        let dest =
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).unwrap();
         assert_eq!(dest.physical_base, 0x30000);
         assert_eq!(dest.pitch_bytes, 320);
         assert_eq!(dest.width, 32);
@@ -108,15 +107,11 @@ mod tests {
     #[test]
     fn rejects_live_ring_and_rptr_or_fence_writeback_aliases() {
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x10000, 80, 16), 32, 16, &snapshot(),
-            ),
+            validate_guest_pm4_copy_target(&regs(0x10000, 80, 16), 32, 16, &snapshot(),),
             Err(GuestPm4TargetError::RingOverlap)
         );
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x20000, 80, 16), 32, 16, &snapshot(),
-            ),
+            validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &snapshot(),),
             Err(GuestPm4TargetError::ReadPointerOverlap)
         );
         // The fence can intersect without RPTR intersecting: put its
@@ -127,9 +122,7 @@ mod tests {
             block_size_log2: 6,
         });
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x20000, 80, 16), 32, 16, &state,
-            ),
+            validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::FenceOverlap)
         );
     }
@@ -139,25 +132,19 @@ mod tests {
         let mut state = snapshot();
         state.ring = None;
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x30000, 80, 16), 32, 16, &state,
-            ),
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::MissingRing)
         );
         state = snapshot();
         state.ring.as_mut().unwrap().physical_base = 0x1fff_f000;
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x30000, 80, 16), 32, 16, &state,
-            ),
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::InvalidRing)
         );
         state = snapshot();
         state.writeback.as_mut().unwrap().physical_address = 0x1fff_fff0;
         assert_eq!(
-            validate_guest_pm4_copy_target(
-                &regs(0x30000, 80, 16), 32, 16, &state,
-            ),
+            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::InvalidWriteback)
         );
         let mut bad = regs(0x30000, 80, 16);

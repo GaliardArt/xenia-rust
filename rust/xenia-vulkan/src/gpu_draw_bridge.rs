@@ -18,8 +18,8 @@ use crate::guest_color_target::{
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
 use std::sync::Mutex;
-use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 use xenia_core::gpu::GuestGpuSnapshot;
+use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,8 +157,12 @@ impl SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
     ) -> Result<u64, GuestDiagnosticError> {
         let checked = validate_guest_pm4_copy_target(
-            request.registers, request.surface.width, request.surface.height, snapshot,
-        ).map_err(GuestDiagnosticError::Pm4Target)?;
+            request.registers,
+            request.surface.width,
+            request.surface.height,
+            snapshot,
+        )
+        .map_err(GuestDiagnosticError::Pm4Target)?;
         if checked != request.surface {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
@@ -598,7 +602,9 @@ mod tests {
     #[test]
     fn physical_pm4_target_guard_rejects_rptr_alias_before_shader_or_read() {
         use xenia_core::gpu::{GpuRingConfig, GpuWritebackConfig};
-        let Ok(vulkan) = VulkanBackend::new() else { return };
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
         let backend = SynchronizedVulkanDrawBackend::new(vulkan);
         let draw = GpuDrawCommand {
             header_opcode: 0x36,
@@ -649,17 +655,27 @@ mod tests {
                     layout: crate::guest_color_target::GuestColorLayout::LinearRgba8,
                 },
                 samples: [
-                    PixelSample { x: 0, y: 0, rgba: [0, 0, 0, 255] },
-                    PixelSample { x: 1, y: 0, rgba: [255, 255, 255, 255] },
+                    PixelSample {
+                        x: 0,
+                        y: 0,
+                        rgba: [0, 0, 0, 255],
+                    },
+                    PixelSample {
+                        x: 1,
+                        y: 0,
+                        rgba: [255, 255, 255, 255],
+                    },
                 ],
             },
             &mut memory,
             &snapshot,
         );
         assert_eq!(reads, 0);
-        assert_eq!(result, Err(GuestDiagnosticError::Pm4Target(
-            GuestPm4TargetError::ReadPointerOverlap,
-        )));
+        assert_eq!(
+            result,
+            Err(GuestDiagnosticError::Pm4Target(
+                GuestPm4TargetError::ReadPointerOverlap,
+            ))
+        );
     }
-
 }
