@@ -371,6 +371,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         Err(GpuDrawBackendError::UnsupportedState)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_draw_with_physical_memory(
         &self,
         draw: &GpuDrawCommand,

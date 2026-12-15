@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Clippy do contrato exclusivo GuestPhysicalMemory
+- **Commit:** parent `a5c0dc00`; codigo e HISTORY.md no mesmo commit.
+- **Alteracoes:** explicitar excecao localizada de Clippy para o contrato PM4 que transporta contexto completo de draw e remover deref redundante; nenhuma liberacao de RPTR/fence.
+- **Validacao:** run 49458950833 passou testes Rust e SPIR-V, mas falhou em too_many_arguments e explicit_auto_deref; sete workflows a revalidar no SHA atual.
+- **Pacotes:** P27/P29/P30 parciais, 2/36 aceitos.
+
+
 ### 2026-12-15 — Ajustar fixture de renderer ao contrato PM4 fisico
 - **Commit:** parent `39acb742`; codigo e HISTORY.md no mesmo commit.
 - **Alteracoes:** fixture CountingRenderer do teste de RPTR passa a implementar explicitamente execute_draw_with_physical_memory, sem reativar fallback do backend real.

@@ -343,6 +343,7 @@ pub trait GpuDrawBackend: Send + Sync {
     /// mapped CPU/GPU aliases. Implementations must atomically commit all
     /// guest writes and complete GPU execution before reporting Ok.
     /// Unlike the legacy read-only adapter, the default fails closed.
+    #[allow(clippy::too_many_arguments)]
     fn execute_draw_with_physical_memory(
         &self,
         _draw: &GpuDrawCommand,
@@ -895,7 +896,7 @@ impl GuestGpuState {
                                         &engine.active_pixel_shader,
                                         &indices,
                                         &register_values,
-                                        &mut **context.borrow_mut(),
+                                        &mut context.borrow_mut(),
                                         &snapshot,
                                     )
                                 } else {
@@ -1819,7 +1820,8 @@ mod tests {
                 panic!("physical draw must not use legacy entrypoint");
             }
 
-            fn execute_draw_with_physical_memory(
+            #[allow(clippy::too_many_arguments)]
+    fn execute_draw_with_physical_memory(
                 &self,
                 draw: &GpuDrawCommand,
                 _vertex_microcode: &[u32],
@@ -1914,7 +1916,8 @@ mod tests {
                 Ok(())
             }
 
-            fn execute_draw_with_physical_memory(
+            #[allow(clippy::too_many_arguments)]
+    fn execute_draw_with_physical_memory(
                 &self,
                 draw: &GpuDrawCommand,
                 vertex_microcode: &[u32],
