@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — PM4 raster state rejeita side effects no backend fisico
+- **Commit:** parent `c42da79b`; teste e HISTORY.md juntos.
+- **Alteracoes:** teste com `RB_COLOR/RB_COPY` validos e estado raster nao suportado confirma `UnsupportedState` antes do fetch, EDRAM e memory writeback.
+- **Validação:** sete workflows do SHA novo a verificar; sem prova de conclusao de DRAW_INDX_2.
+- **Aceite:** 2/36.
+
+
 ### 2026-12-15 — Rustfmt do guard de raster PM4
 - **Commit:** parent `4a6b5397`; codigo e HISTORY.md neste commit.
 - **Alteracoes:** aplicar quatro diffs de cargo fmt do run 49465043515, sem alterar semantica do preflight.

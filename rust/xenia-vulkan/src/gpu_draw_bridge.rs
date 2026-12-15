@@ -1087,6 +1087,71 @@ mod tests {
     }
 
     #[test]
+    fn physical_pm4_rejects_unhandled_raster_state_without_guest_writeback() {
+        use xenia_core::gpu::{GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT};
+        use xenia_core::MemoryPermissions;
+
+        let Ok(mut vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        vulkan.create_offscreen_target(2, 2).unwrap();
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: GpuDrawIndexSource::AutoIndex,
+        };
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        regs[crate::edram_tiled::RB_SURFACE_INFO] = 80;
+        regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
+        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30;
+        regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 2 | (2 << 16);
+        regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
+        regs[0x2200] = 1;
+        let snapshot = GuestGpuSnapshot {
+            ring: Some(GpuRingConfig {
+                physical_base: 0x10000,
+                size_bytes: 0x8000,
+                size_log2: 12,
+            }),
+            writeback: Some(GpuWritebackConfig {
+                physical_address: 0x20000,
+                block_size_log2: 6,
+            }),
+            interrupt: None,
+        };
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA003_0000),
+                16,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            backend.execute_draw_with_physical_memory(
+                &draw,
+                &[],
+                &[],
+                &[0, 1, 2],
+                &regs,
+                &mut memory,
+                &snapshot,
+            ),
+            Err(GpuDrawBackendError::UnsupportedState)
+        );
+        assert_eq!(memory.read_u32_be(0x30000), Ok(0));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+    }
+
+    #[test]
     fn physical_pm4_target_guard_rejects_rptr_alias_before_shader_or_read() {
         use xenia_core::gpu::{GpuRingConfig, GpuWritebackConfig};
         let Ok(vulkan) = VulkanBackend::new() else {
