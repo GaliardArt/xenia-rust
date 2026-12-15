@@ -1327,6 +1327,9 @@ mod tests {
                 MemoryPermissions::READ_WRITE,
             )
             .unwrap();
+        space
+            .map(GuestAddress(0xA002_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let vertices = [
             [-0.20_f32, -0.20, 0.0, 0.25],
             [0.20, -0.20, 0.0, 0.25],
@@ -1488,6 +1491,62 @@ mod tests {
         // channel even if a shader executes. Previously diagnostic
         // continuation silently wrote RGBA regardless of guest state.
         assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
+
+        // Synthesize a previously authenticated *guest PM4 clear* solely
+        // inside this test. Production has no such producer yet; diagnostic
+        // submissions cannot set guest_render_target. This exercises the
+        // actual guest Vulkan -> readback -> EDRAM + RPTR atomic path.
+        let target = validate_edram_target_extent(&regs, 32, 32).unwrap();
+        backend
+            .edram
+            .lock()
+            .unwrap()
+            .seed_authenticated_black_clear_for_test(target, 32, 32);
+        *backend.guest_render_target.lock().unwrap() =
+            Some(GuestRenderTargetBinding { target, surface });
+        let clear_words: Vec<_> = (0..32 * 32)
+            .map(|pixel| (0x30000 + pixel * 4, 0x0000_00ff))
+            .collect();
+        physical.write_u32_be_batch_atomic(&clear_words).unwrap();
+        regs[crate::pm4_raster_state::RB_COLOR_MASK] = 0xf;
+        let before_generation = backend.edram.lock().unwrap().generation();
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &vs,
+                &ps,
+                &[0, 1, 2],
+                &regs,
+                &mut physical,
+                &snapshot,
+                2,
+            ),
+            Ok(())
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(2));
+        assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
+        assert_eq!(
+            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            Ok(0xffff_ffff)
+        );
+        assert_eq!(
+            backend.edram.lock().unwrap().generation(),
+            before_generation + 1
+        );
+
+        // An invalid RPTR must never submit a second draw or alter EDRAM.
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw, &vs, &ps, &[0, 1, 2], &regs, &mut physical,
+                &snapshot, 8192,
+            ),
+            Err(GpuDrawBackendError::ResourceUnavailable)
+        );
+        assert_eq!(physical.read_u32_be(0x20000), Ok(2));
+        assert_eq!(
+            backend.edram.lock().unwrap().generation(),
+            before_generation + 1
+        );
     }
 
     #[test]

@@ -1,3 +1,9 @@
+### 2026-12-15 — P27/P29/P30: teste integrado Vulkan com clear autenticado sintético
+- Base: 80b7ffa0. Regressão Vulkan de DRAW_INDX_2 no método transacional, com estado inicial EDRAM sintético exclusivamente de teste.
+- Execução positiva: shaders guest e fetch físico, draw Vulkan, readback verificado por oráculo de raster guest, commit EDRAM+cor+RPTR no mesmo batch. Negativo: RPTR inválido não reapresenta nem altera geração.
+- O produtor do clear autenticado existe **apenas sob cfg(test)**; nenhum histórico diagnóstico pode autenticar RT guest em produção. Não habilita boot real.
+- GPU.md e HISTORY.md no mesmo commit; validar sete workflows.
+
 ### 2026-12-15 — P27/P29/P30: caminho Vulkan guest vinculado ao RT autenticado
 - Base: 85a4d1dc; código, regressões, GPU.md e HISTORY.md no mesmo commit.
 - Backend físico transacional agora exige RT guest autenticado que corresponda ao EDRAM RT0 e ao RB_COPY destino; sem inicialização comprovada falha antes de submeter.

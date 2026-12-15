@@ -37,6 +37,25 @@ pub struct PersistentEdramRgba8 {
 }
 
 impl PersistentEdramRgba8 {
+    /// Test-only stand-in for a future independently verified guest PM4
+    /// EDRAM-clear command. Never compiled into production: a host diagnostic
+    /// or caller-provided readback must not grant guest RT provenance.
+    #[cfg(test)]
+    pub(crate) fn seed_authenticated_black_clear_for_test(
+        &mut self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) {
+        let mut black = vec![0_u8; width as usize * height as usize * 4];
+        for pixel in black.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        let staged = stage_edram_tile_image(target, width, height, &black).unwrap();
+        self.samples = staged.samples;
+        self.generation += 1;
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

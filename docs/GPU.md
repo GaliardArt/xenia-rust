@@ -87,6 +87,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P27/P29/P30 — vínculo obrigatório do render target guest (2026-12-15):** o novo caminho `execute_draw_with_physical_memory_and_rptr` passou a exigir uma identidade de RT guest composta por EDRAM/RT0 e destino físico, com origem de estado inicial autenticada por operação PM4 guest. Se não existir inicialização comprovada, **falha antes de criar a imagem ou submeter Vulkan**; o render target diagnóstico não pode preencher esse requisito. Com vínculo válido, o código prepara vertex fetch físico, inicializa attachment a partir dos pixels persistentes (não de um CLEAR inventado), submete o subconjunto VS/PS Vulkan, sincroniza, valida readback com a prova raster interna e chama `persist_resolve_and_commit_with_rptr` num único batch. Estados fora do subconjunto e targets sem proveniência permanecem bloqueados. Ainda **não existe comando de inicialização EDRAM por PM4 implementado** para gerar esse vínculo em produção, então nenhum DRAW_INDX_2 guest real deve ser aceito. 
 
+
+
+- **P27/P29/P30 — prova E2E com inicialização guest sintética apenas em teste (2026-12-15):** a regressão Vulkan para `execute_draw_with_physical_memory_and_rptr` fornece, somente sob `#[cfg(test)]`, um clear de EDRAM que representa uma operação PM4 autenticada. Testa o caminho físico positivo real: vertex fetch guest, shaders guest traduzidos, attachment RT validado, readback verificado pela referência raster interna, persistência de EDRAM, writeback de pixels e RPTR **no mesmo batch atômico**. Confirma foreground/background, incremento de geração e recusa de RPTR fora do ring sem progressão posterior. A simulação de clear só existe nos testes; ainda é necessário implementar uma operação de inicialização EDRAM em PM4 produção antes de qualquer draw real. 
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |
