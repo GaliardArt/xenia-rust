@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do primeiro draw com mascara RT0
+- **Commit:** parent `ddd88a9b`; arquivo GPU bridge e HISTORY.md no mesmo commit.
+- **Alteracoes:** aplicar dois diffs exatos do cargo fmt do workflow 49467966793 sem mudar semantica de write mask.
+- **Validacao:** sete workflows a revalidar no novo SHA; P27/P28/P29/P30 abertos.
+
+
 ### 2026-12-15 — P27/P28/P29: impedir primeiro draw fisico ignorar RB_COLOR_MASK
 - **Commit:** parent `4b173b6c`; codigo e testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28/P29/P30 parciais; aceite 2/36, 1/12, 0/8.

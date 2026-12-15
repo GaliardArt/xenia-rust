@@ -257,12 +257,10 @@ impl SynchronizedVulkanDrawBackend {
         // All physical draws (including the first one) must honor the guest
         // RT0 write mask. Previously the first draw silently wrote RGBA even
         // for a masked-out target, allowing a false pixel proof.
-        validate_no_unhandled_raster_state(request.registers).map_err(|_| {
-            GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
-        })?;
-        let write_mask = decode_rt0_color_write_mask(request.registers).map_err(|_| {
-            GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation)
-        })?;
+        validate_no_unhandled_raster_state(request.registers)
+            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+        let write_mask = decode_rt0_color_write_mask(request.registers)
+            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
         // A verified physical address is only a precondition, not proof of
         // PM4 completion. Readback/commit remain inside the diagnostic API.
         self.draw_guest_edram_to_memory_with_load(request, memory, preserve, Some(write_mask))
@@ -320,9 +318,9 @@ impl SynchronizedVulkanDrawBackend {
             // A continuation must interpret the same RT0 channel mask that
             // was programmed by the guest, rather than overwriting RGBA.
             // Unknown raster state fails before upload or guest writeback.
-            let write_mask = physical_write_mask.ok_or(
-                GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation),
-            )?;
+            let write_mask = physical_write_mask.ok_or(GuestDiagnosticError::Vulkan(
+                DiagnosticDrawError::InvalidPreparation,
+            ))?;
             // The same locks serialize persistent samples, GPU submission,
             // readback and writeback. Missing previous samples fail before
             // mutating the Vulkan image or the guest physical destination.
