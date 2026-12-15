@@ -775,10 +775,22 @@ fn run() -> Result<(), Box<dyn Error>> {
             // activity from probe-generated register inspection.
             let display_observations = gpu.display_mmio_observations();
             let engine_requests = gpu.video_engine_requests();
+            let engine_samples = gpu.video_engine_register_samples();
             println!(
                 "probe-title: M3 engine handoff export requests count={} ordered={engine_requests:?} verified_handoff=false",
                 engine_requests.len()
             );
+            for (index, sample) in engine_samples.iter().enumerate() {
+                println!(
+                    "probe-title: M3 engine sample index={index} export={} viewport=0x{:08X} surface=0x{:08X} pitch={} lut=0x{:08X} flip=0x{:08X} verified_handoff=false",
+                    sample.export,
+                    sample.viewport,
+                    sample.surface_address,
+                    sample.surface_pitch,
+                    sample.lut_autofill,
+                    sample.flip_control,
+                );
+            }
             for (register, label) in [
                 (0x1961, "viewport"),
                 (0x1928, "lut_autofill"),

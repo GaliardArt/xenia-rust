@@ -649,6 +649,19 @@ pub struct DisplayMmioObservation {
 
 const DISPLAY_MMIO_INDICES: [u32; 5] = [0x1961, 0x1928, 0x183B, 0x1951, 0x194C];
 
+/// Register-bank evidence at the instant an Xenos video export is called.
+/// A nonzero register is not proof of a scanout or ownership transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoEngineRegisterSample {
+    pub export: &'static str,
+    pub viewport: u32,
+    pub surface_address: u32,
+    pub surface_pitch: u32,
+    pub lut_autofill: u32,
+    pub flip_control: u32,
+}
+
+
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
@@ -659,6 +672,7 @@ pub struct GuestGpuState {
     display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
     // Direct export dispatch observations, not proof of physical ownership.
     video_engine_requests: Arc<Mutex<Vec<&'static str>>>,
+    video_engine_register_samples: Arc<Mutex<Vec<VideoEngineRegisterSample>>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
 }
@@ -668,10 +682,36 @@ impl GuestGpuState {
     /// hardware, that a display controller was initialized, or that a fence
     /// was completed.
     pub fn record_video_engine_request(&self, export: &'static str) {
+        // Do not use read_mmio_bytes here: doing so would count diagnostic
+        // snapshots as guest MMIO reads. Capture while holding the register
+        // mutex, then release it before updating the event log.
+        let sample = {
+            let registers = self.registers.lock().expect("GPU registers poisoned");
+            let value = |index: usize| registers.get(index).copied().unwrap_or(0);
+            VideoEngineRegisterSample {
+                export,
+                viewport: value(0x1961),
+                surface_address: value(0x1844),
+                surface_pitch: value(0x1848),
+                lut_autofill: value(0x1928),
+                flip_control: value(0x183B),
+            }
+        };
         self.video_engine_requests
             .lock()
             .expect("GPU engine requests poisoned")
             .push(export);
+        self.video_engine_register_samples
+            .lock()
+            .expect("GPU engine register samples poisoned")
+            .push(sample);
+    }
+
+    pub fn video_engine_register_samples(&self) -> Vec<VideoEngineRegisterSample> {
+        self.video_engine_register_samples
+            .lock()
+            .expect("GPU engine register samples poisoned")
+            .clone()
     }
 
     pub fn video_engine_requests(&self) -> Vec<&'static str> {
@@ -2808,6 +2848,42 @@ mod tests {
             Err(GpuConfigError::InvalidMmioRange)
         );
         assert!(gpu.display_mmio_observations().is_empty());
+    }
+
+    #[test]
+    fn video_engine_samples_are_read_only_and_preserve_guest_mmio_telemetry() {
+        let gpu = GuestGpuState::default();
+        assert!(gpu.video_engine_register_samples().is_empty());
+        gpu.record_video_engine_request("VdInitializeEngines");
+        assert_eq!(
+            gpu.video_engine_register_samples(),
+            vec![VideoEngineRegisterSample {
+                export: "VdInitializeEngines",
+                viewport: 0,
+                surface_address: 0,
+                surface_pitch: 0,
+                lut_autofill: 0,
+                flip_control: 0,
+            }]
+        );
+        assert!(gpu.display_mmio_observations().is_empty());
+
+        // Positive control: only explicit register writes alter samples.
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1961 * 4, &0x0280_01E0_u32.to_be_bytes())
+            .unwrap();
+        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1848 * 4, &640_u32.to_be_bytes())
+            .unwrap();
+        gpu.record_video_engine_request("VdShutdownEngines");
+        let samples = gpu.video_engine_register_samples();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].viewport, 0);
+        assert_eq!(samples[1].viewport, 0x0280_01E0);
+        assert_eq!(samples[1].surface_pitch, 640);
+        assert_eq!(samples[1].lut_autofill, 0);
+        assert_eq!(samples[1].flip_control, 0);
+        assert_eq!(gpu.display_mmio_observations().len(), 1);
+        assert_eq!(gpu.snapshot().ring, None);
+        assert_eq!(gpu.snapshot().writeback, None);
     }
 
     #[test]

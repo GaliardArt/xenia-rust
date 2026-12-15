@@ -271,3 +271,12 @@ O workflow `.github/workflows/m3-xsdk-display-probe.yml` reutiliza somente o `tr
 - O título efetivamente chama os exports em **dois ciclos**; cada despacho pode retornar sucesso sem que o emulador tenha executado bootstrap do scanout no firmware/XAM. Este é o primeiro trace objetivo da ordem dessas chamadas no XEX original; não é prova de handoff físico.
 - MMIO guest continua `0x1961 reads=2 writes=0 last_read=0`, sem acessos a LUT/flip/vblank; nenhum PM4 com render target válido. O novo workflow exige **exatamente** a cronologia documentada e `verified_handoff=false`, além do controle negativo do viewport, até que uma implementação causal real torne apropriado revisar esses gates. Não se fabrica pixel, evento de controlador, RPTR ou fence.
 - Artefato: `m3-authentic-display-mmio-probe-linux` no run 49621145316. O teste positivo de cronologia e o negativo de ausência de inicialização automática estão no `kernel.rs`. **M3 BLOQUEADO**.
+
+
+## M3 — evidência do estado de scanout durante chamadas de Vd (2026-12-15)
+
+A referência em `xenosworks/xsdk@9e6de98f`, `docs/HARDWARE.md`, observa que `VdInitializeEngines` transfere o controle do *command processor* de XAM para o título, porém não alterou os registradores de display no teste físico `probe-guide-2`. O Guide/XAM efetivamente altera `D1GRPH_PRIMARY_SURFACE_ADDRESS` (0x1844), `D1GRPH_PITCH` (0x1848), viewport (0x1961) e controle de aplicação (0x183B), além de estado da LUT (0x1928). A configuração preexistente antes do título não é criada pelo XEX.
+
+O core Rust passou a registrar uma **amostra read-only do banco MMIO** em cada despacho dos exports `VdInitializeEngines`/`VdShutdownEngines`: viewport, superfície física, pitch, LUT e flip. A amostragem não chama `read_mmio_bytes`, logo não contamina a contagem de leituras do guest. O `probe-title` publica essas amostras ao lado da ordem já verificada; nenhuma delas prova que o hardware aceitou o controle ou mostrou pixels. Testes positivos demonstram que **somente uma escrita MMIO explícita** altera a amostra subsequente, sem aplicar LUT, avançar RPTR/fence ou criar RT; negativos comprovam amostras inicialmente nulas, sem leitura guest artificial.
+
+A ausência de bootstrap XAM/firmware no Rust permanece o bloqueio de M3. Nenhum snapshot de 640x480, valor fixo Canary, LUT_DONE ou sinal de vblank foi implantado.
