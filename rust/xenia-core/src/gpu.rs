@@ -1781,12 +1781,13 @@ mod tests {
         gpu.set_draw_backend(Some(renderer.clone()));
         let mut space = GuestAddressSpace::new();
         space
-            .map(GuestAddress(0xA000_0000), 0x8000, MemoryPermissions::READ_WRITE)
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
-        for (index, word) in [0xC000_3600_u32, 0x0003_0084]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, word) in [0xC000_3600_u32, 0x0003_0084].into_iter().enumerate() {
             space
                 .write_u32_be(GuestAddress(index as u32 * 4 + 0xA000_0000), word)
                 .unwrap();

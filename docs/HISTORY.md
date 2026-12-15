@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do teste de bloqueio causal RPTR
+- **Commit:** parent `21d6994c`; codigo e HISTORY.md neste commit.
+- **Alteracoes:** corrigir exatamente dois diffs rustfmt no novo teste de destino de writeback.
+- **Validacao:** run 49457406109 apontou falha de formatacao; matriz sete workflows a revalidar no SHA novo.
+- **Pacotes:** P29/P30 parciais, aceite formal inalterado.
+
+
 ### 2026-12-15 — P29/P30: proteger side effects PM4 quando RPTR fisico nao pode ser gravado
 - **Commit:** parent `b06fabc3`; codigo GPU, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P29/P30 parciais; P27/P28 ainda em aberto; aceite 2/36, 1/12, 0/8.
