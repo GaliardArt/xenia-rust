@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P29 pré-flight guest VS/PS/vertex buffer, fail-closed
+- **Commit:** parent `d9eb629d`; código e HISTORY/GPU.md no mesmo commit.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10 (sem novo aceite).
+- **Alterações:** `prepare_guest_triangle` combina plano PM4, avaliação VS real em guest memory, encoding de posições e traduções SPIR-V restritas, sem mutações de estado GPU. `GpuDrawBackend::execute_draw_with_guest_memory` usa o resultado mas retorna erro até existir submissão Vulkan e sincronização com render-target válido.
+- **Validação:** testes positivos/negativos adicionados; sete workflows Windows/Linux a verificar no SHA de push.
+- **Bloqueios:** ainda faltam VS fetch/ALU extensos, PS real, upload e draw vinculados a transação PM4, EDRAM e primeiro frame.
+
+
 ### 2026-12-14 — Rustfmt do primeiro VS SPIR-V real
 - **Commit:** parent `b9ebce33`; formatação e histórico no mesmo commit.
 - **Pacotes/frentes:** P24/P28 / B10 (parciais).

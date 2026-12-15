@@ -31,6 +31,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P24 vertex real (incremental):** `vertex_spirv.rs` traduz um `ADDv` Xenos com dois operandos de constante absoluta e export completo ao slot 62 (`gl_Position`) para SPIR-V `OpFAdd`. Rejeita predicação, scalar co-issue, swizzles/modificadores não cobertos, fetch/CF fora do recorte, constantes NaN/inf e posição final não finita. `draw_uploaded_triangle_xenos_shaders` aceita os dois módulos Xenos restritos no pipeline offscreen, mas ainda **não** é a rota de PM4 real. `spirv_validation.rs` faz verificação binária e o workflow `rust-rewrite` exige `spirv-val --target-env vulkan1.0` no CI Linux. Sem GPU física runner, não há prova de raster ou frame guest. P24/P26/P28/P29 permanecem parciais.
 
+- **P29 pré-flight guest (sem completar draw):** `guest_draw_preflight.rs` passa `DRAW_INDX_2` tipo triângulo de 3 vértices por `prepare_draw_resources`, `evaluate_vertex_shader_reference`, `encode_vertex_positions`, ambos tradutores restritos Xenos VS/PS e validação estrutural dos módulos. O `GpuDrawBackend::execute_draw_with_guest_memory` usa esse pré-flight, mas **retorna sempre erro** até existir uma transação de renderização Vulkan com submissão, sincronização e efeito no render target; não avança RPTR nem fence. Isso não equivale a integração P29 final. Testes positivos/negativos cobrem comprimento, primitive e shaders incompatíveis.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

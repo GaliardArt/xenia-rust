@@ -16,6 +16,7 @@ mod diagnostic_pipeline;
 pub mod draw_guest_memory;
 pub mod draw_resources;
 pub use diagnostic_pipeline::DiagnosticDrawError;
+pub mod guest_draw_preflight;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
 pub mod pixel_spirv;
@@ -758,31 +759,29 @@ impl GpuDrawBackend for VulkanBackend {
         registers: &[u32],
         read_physical: &mut dyn FnMut(u32) -> Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
-        use draw_resources::{DrawPreparationError, prepare_draw_resources};
-        use vertex_shader_reference::evaluate_vertex_shader_reference;
+        use guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_triangle};
 
-        let plan =
-            prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers);
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(
-                DrawPreparationError::MissingVertexShader
-                | DrawPreparationError::MissingPixelShader,
-            ) => {
-                return Err(GpuDrawBackendError::MissingShader);
+        match prepare_guest_triangle(
+            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+        ) {
+            Err(GuestDrawPreflightError::Resource(
+                draw_resources::DrawPreparationError::MissingVertexShader
+                | draw_resources::DrawPreparationError::MissingPixelShader
+            )) => Err(GpuDrawBackendError::MissingShader),
+            Err(GuestDrawPreflightError::UnsupportedPrimitive) => {
+                Err(GpuDrawBackendError::UnsupportedPrimitive)
             }
-            Err(DrawPreparationError::FetchConstant(_)) => {
-                return Err(GpuDrawBackendError::ResourceUnavailable);
-            }
-            Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
-        };
-        if evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical).is_err() {
-            return Err(GpuDrawBackendError::ResourceUnavailable);
+            Err(GuestDrawPreflightError::VertexReference(_)
+                | GuestDrawPreflightError::InvalidVertexPositions(_)
+                | GuestDrawPreflightError::Resource(
+                    draw_resources::DrawPreparationError::FetchConstant(_)
+                )) => Err(GpuDrawBackendError::ResourceUnavailable),
+            // A positive preflight cannot retire PM4. The current GpuDrawBackend
+            // contract uses &self, while buffer/target ownership and queue
+            // synchronization require a per-draw mutable renderer transaction.
+            // Neither translation nor staging is draw completion.
+            Ok(_) | Err(_) => Err(GpuDrawBackendError::UnsupportedState),
         }
-        // Reference ALU results are not exports, a Vulkan pipeline or a
-        // draw. Shader translation, rasterization and synchronization still
-        // need implementation. Do NOT retire the PM4 command or signal a fence.
-        Err(GpuDrawBackendError::UnsupportedState)
     }
 }
 
