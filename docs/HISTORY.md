@@ -1,3 +1,8 @@
+### 2026-12-15 — Sentinela anti-falso-positivo no bootstrap de RT
+- **Base:** 087928b1. O attachment temporário Vulkan recebe uma cor de sentinela distinta em cada canal do resultado guest; readback idêntico a um attachment inalterado não satisfaz a prova integral.
+- O sentinel é host-only e nunca cria EDRAM guest. GPU.md/HISTORY.md no mesmo commit, manter fail-closed.
+- Validar os sete workflows no SHA final.
+
 ### 2026-12-15 — P27/P29/P30: autenticar primeiro RT por DRAW guest de cobertura integral
 - **Base:** 9b5f8240. Novo oráculo independente com cobertura de todos os centros de pixel, cor uniforme derivada de PS guest e comparação integral do readback Vulkan.
 - **Produção:** primeiro draw só cria binding com EDRAM geração zero e máscara total, shader/VS suportados, RT guest validado e batch atômico pixels físicos+RPTR confirmado; caso contrário permanece fail-closed.

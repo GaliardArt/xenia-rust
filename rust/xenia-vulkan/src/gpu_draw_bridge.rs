@@ -301,9 +301,14 @@ impl SynchronizedVulkanDrawBackend {
         let mut renderer = self.renderer.lock().map_err(|_| GpuDrawBackendError::DeviceLost)?;
         renderer.create_offscreen_target(width, height)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        // Disposable host attachment contents are not claimed as guest EDRAM:
-        // the independent proof below requires complete overwrite.
-        renderer.clear_offscreen_target([0.0, 0.0, 0.0, 1.0])
+        // A host sentinel that differs from EVERY predicted guest channel
+        // prevents a stale, unrendered attachment from satisfying the
+        // full-overwrite proof. This is not a guest EDRAM clear.
+        let color = prepared
+            .reference_pixel_rgba8
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let sentinel = color.map(|channel| if channel == 0 { 1.0 } else { 0.0 });
+        renderer.clear_offscreen_target(sentinel)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer.draw_guest_fetch_triangle_with_raster_diagnostic(&prepared, true, mask, raster)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
