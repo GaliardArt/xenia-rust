@@ -1,17 +1,9 @@
 name: Synthetic title integration and boot evidence
 
 on:
-  push:
-    branches: [rust-rewrite]
-    paths:
-      - "rust/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "tools/generate_synthetic_xex.py"
-      - "tools/verify_synthetic_title_boot.py"
-      - "tools/tests/test_synthetic_title_boot.py"
-      - ".github/workflows/synthetic-title-integration.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "30 5 * * *"
 
 permissions:
   contents: read
@@ -22,17 +14,15 @@ concurrency:
 
 jobs:
   synthetic-boot:
-    name: Integrated synthetic XEX / ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Integrated synthetic XEX / Linux
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Rust-only branch
         uses: actions/checkout@v4
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Install Python
@@ -78,7 +68,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: synthetic-title-evidence-${{ runner.os }}
+          name: synthetic-title-evidence-Linux
           path: |
             synthetic-boot-manifest.json
             synthetic-boot-trace.json

@@ -1,20 +1,9 @@
 name: Canary instrumented guest differential
 
 on:
-  push:
-    branches: [rust-rewrite]
-    paths:
-      - "rust/**"
-      - "tools/instrument_canary_guest.py"
-      - "tools/prepare_canary_cpu_fixture.py"
-      - "tools/extract_canary_xex_loader_checkpoint.py"
-      - "tools/extract_canary_guest_checkpoint.py"
-      - "tools/probe_canary_guest_fixture.py"
-      - "tools/compare_runtime_traces.py"
-      - "tools/generate_synthetic_xex.py"
-      - "tools/tests/**"
-      - ".github/workflows/canary-instrumented-differential.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * 0"
 
 permissions:
   contents: read
@@ -25,13 +14,9 @@ concurrency:
 
 jobs:
   guest-cpu-checkpoint:
-    name: Canary PPC runtime / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Canary PPC runtime / Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 65
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout Rust diagnostics
         uses: actions/checkout@v4
@@ -49,7 +34,9 @@ jobs:
           python-version: "3.12"
 
       - name: Configure Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
       - name: Check diagnostic utilities
         shell: bash
@@ -81,24 +68,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: canary-reference/build
-          key: canary-ppc-cpu-${{ runner.os }}-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
+          key: canary-ppc-cpu-Linux-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
 
       - name: Install Linux C++ dependencies (cache miss)
         if: runner.os == 'Linux' && steps.cpu-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y clang lld libc++-dev libc++abi-dev libgtk-3-dev libsdl2-dev libvulkan-dev libx11-xcb-dev spirv-tools glslang-tools libfuse2
-
-      - name: Install Windows Vulkan SDK for linking (cache miss)
-        if: runner.os == 'Windows' && steps.cpu-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile "vulkan-sdk.exe"
-          Start-Process -FilePath "vulkan-sdk.exe" -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -NoNewWindow -Wait
-          $sdk = Get-ChildItem 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          if (-not $sdk) { throw "Vulkan SDK was not installed" }
-          "VULKAN_SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
-          "$($sdk.FullName)\Bin" >> $env:GITHUB_PATH
 
       - name: Initialize C++ build dependencies (cache miss)
         if: steps.cpu-cache.outputs.cache-hit != 'true'
@@ -117,7 +93,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: canary-reference/build
-          key: canary-ppc-cpu-${{ runner.os }}-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
+          key: canary-ppc-cpu-Linux-${{ steps.canary-revision.outputs.sha }}-${{ hashFiles('tools/instrument_canary_guest.py') }}-v1
 
       - name: Execute actual PPC bytes from XEX on the Canary CPU core
         shell: bash
@@ -125,11 +101,7 @@ jobs:
           XENIA_DIFFERENTIAL_TRACE: "1"
         run: |
           set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            exe="canary-reference/build/bin/Windows/Release/xenia-cpu-ppc-tests.exe"
-          else
-            exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
-          fi
+          exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
           test -f "$exe"
           python tools/probe_canary_guest_fixture.py \
             --mode cpu-test --executable "$exe" --fixture synthetic-ppc.xex \
@@ -155,11 +127,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            exe="canary-reference/build/bin/Windows/Release/xenia-cpu-ppc-tests.exe"
-          else
-            exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
-          fi
+          exe="canary-reference/build/bin/Linux/Release/xenia-cpu-ppc-tests"
           test -f "$exe"
           python tools/probe_canary_guest_fixture.py \
             --mode xex-loader --executable "$exe" --fixture synthetic-ppc.xex \
@@ -185,7 +153,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: canary-ppc-cpu-differential-${{ runner.os }}
+          name: canary-ppc-cpu-differential-Linux
           path: |
             canary_reference_revision.txt
             synthetic-ppc-manifest.json

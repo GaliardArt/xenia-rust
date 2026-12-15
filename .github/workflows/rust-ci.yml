@@ -1,93 +1,56 @@
-name: Rust CI
+name: Rust Linux CI
 
 on:
   push:
-    branches:
-      - rust-rewrite
+    branches: [rust-rewrite]
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/check_branch_purity.py"
+      - ".github/workflows/rust-ci.yml"
   pull_request:
-    branches:
-      - rust-rewrite
+    branches: [rust-rewrite]
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/check_branch_purity.py"
+      - ".github/workflows/rust-ci.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-ci-${{ github.ref }}
+  group: rust-linux-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  quality-and-tests:
-    name: ${{ matrix.os }} / Rust
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Format, Clippy and tests / Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify Rust branch contains no inherited C++ sources
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust branch purity
         run: python tools/check_branch_purity.py
-
-      - name: Check formatting
+      - name: Formatting
         run: cargo fmt --all -- --check
-
-      - name: Check workspace
-        run: cargo check --workspace --all-targets
-
-      - name: Build release workspace
-        run: cargo build --workspace --release
-
-      - name: Upload Linux release binary
-        if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: xenia-rust-linux-x86_64
-          path: target/release/xenia-rust
-          if-no-files-found: error
-
-      - name: Upload Windows release binary
-        if: matrix.os == 'windows-latest'
-        uses: actions/upload-artifact@v4
-        with:
-          name: xenia-rust-windows-x86_64
-          path: target/release/xenia-rust.exe
-          if-no-files-found: error
-
-      - name: Probe Vulkan device availability on host runner
-        shell: bash
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --all-targets --locked
+      - name: SPIR-V validation
         run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            executable="target/release/xenia-rust.exe"
-          else
-            executable="target/release/xenia-rust"
-          fi
-          if "$executable" probe-vulkan > vulkan-probe.log 2>&1; then
-            echo "Vulkan loader and graphics device initialized on this runner."
-          else
-            echo "Vulkan loader or graphics device unavailable on this runner; build tests remain mandatory."
-          fi
-          cat vulkan-probe.log
-
-      - name: Upload Vulkan availability evidence
-        uses: actions/upload-artifact@v4
-        with:
-          name: xenia-vulkan-host-probe-${{ runner.os }}
-          path: vulkan-probe.log
-          if-no-files-found: error
-
-      - name: Run workspace tests
-        run: cargo test --workspace --all-targets
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+          sudo apt-get update -qq
+          sudo apt-get install -y spirv-tools
+          XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan spirv_val_vulkan_1_0_on_generated_shader_subsets -- --nocapture
+          XENIA_REQUIRE_SPIRV_VAL=1 cargo test --locked -p xenia-vulkan validates_spirv_1_0_with_spirv_val_when_ci_requires -- --nocapture

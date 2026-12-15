@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+set -eu
+cargo fmt --all -- --check || { echo "Execute cargo fmt --all antes do commit." >&2; exit 1; }

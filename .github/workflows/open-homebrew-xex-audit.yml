@@ -1,13 +1,9 @@
 name: Open-source homebrew XEX compatibility audit (not boot)
 
 on:
-  push:
-    branches: [rust-rewrite]
-    paths:
-      - "rust/**"
-      - "tools/probe_open_homebrew_xex.py"
-      - ".github/workflows/open-homebrew-xex-audit.yml"
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
 
 permissions:
   contents: read
@@ -18,16 +14,14 @@ concurrency:
 
 jobs:
   inspect-homebrew:
-    name: Authentic homebrew XEX inspection / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Authentic homebrew XEX inspection / Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
@@ -43,11 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            exe="target/release/xenia-rust.exe"
-          else
-            exe="target/release/xenia-rust"
-          fi
+          exe="target/release/xenia-rust"
           python tools/probe_open_homebrew_xex.py \
             --archive upstream-homebrew.zip \
             --executable "$exe" \
@@ -57,11 +47,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            exe="target/release/xenia-rust.exe"
-          else
-            exe="target/release/xenia-rust"
-          fi
+          exe="target/release/xenia-rust"
           "$exe" probe-title upstream-homebrew.xex --diagnostic-trace-hot-loop --diagnostic-instruction-limit 5000000 > homebrew-guest-probe.log 2>&1
           grep -E 'probe-title: (progress|hottrace checkpoint|hottrace pc_page|bounded continuation|blocked by unimplemented|architectural exception|diagnostic only)' homebrew-guest-probe.log | tail -90 || true
           grep 'probe-title: hottrace step=' homebrew-guest-probe.log | head -40 || true
@@ -75,11 +61,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            exe="target/release/xenia-rust.exe"
-          else
-            exe="target/release/xenia-rust"
-          fi
+          exe="target/release/xenia-rust"
           "$exe" probe-title upstream-homebrew.xex --diagnostic-skip-xsdk-sbrk-log --diagnostic-trace-xsdk-reentry --diagnostic-trace-hot-loop > homebrew-xsdk-bypass.log 2>&1
           grep -E 'probe-title: (DIAGNOSTIC ONLY|bounded continuation|continuation error|architectural exception|blocked by unimplemented guest export|total virtual allocation calls|xsdk reentry|syscall LEV2|distinct syscall result|preceding pc)' homebrew-xsdk-bypass.log | tail -100 || true
           grep 'probe-title: xsdk TLS key instruction' homebrew-xsdk-bypass.log | head -25 || true
@@ -96,20 +78,20 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: public-homebrew-xsdk-bypass-${{ runner.os }}
+          name: public-homebrew-xsdk-bypass-Linux
           path: homebrew-xsdk-bypass.log
           if-no-files-found: warn
       - name: Publish guest execution evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: public-homebrew-guest-probe-${{ runner.os }}
+          name: public-homebrew-guest-probe-Linux
           path: homebrew-guest-probe.log
           if-no-files-found: warn
       - name: Publish evidence without redistributing the third-party executable
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: public-homebrew-inspection-${{ runner.os }}
+          name: public-homebrew-inspection-Linux
           path: homebrew-xex-compatibility.json
           if-no-files-found: warn

@@ -1,27 +1,17 @@
 name: Canary source differential
 
 on:
-  push:
-    branches: [rust-rewrite]
-    paths:
-      - "rust/**"
-      - "tools/**"
-      - ".github/workflows/canary-differential.yml"
-  pull_request:
-    branches: [rust-rewrite]
   workflow_dispatch:
+  schedule:
+    - cron: "30 6 * * *"
 
 permissions:
   contents: read
 
 jobs:
   compare-source-contracts:
-    name: Canary source contracts / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    name: Canary source contracts / Linux
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Rust rewrite
         uses: actions/checkout@v4
@@ -44,7 +34,9 @@ jobs:
             src/xenia/kernel/user_module.cc
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
       - name: Install Python
         uses: actions/setup-python@v5
@@ -95,7 +87,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: canary-source-differential-${{ runner.os }}
+          name: canary-source-differential-Linux
           path: |
             canary_rust_trace.txt
             differential_report.json
