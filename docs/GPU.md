@@ -367,3 +367,11 @@ O workflow `.github/workflows/m3-xsdk-display-probe.yml` reutiliza somente o `tr
 - No Rust, ambas as exports continuam sendo **shims de retorno**. Instrumentação nova registra somente a cronologia de despacho dos dois exports; `probe-title` apresenta `M3 engine handoff export requests` com `verified_handoff=false`. Não se infere transferência de posse do fato de um syscall ter retornado sucesso.
 - Testes positivos/negativos demonstram cronologia exata das chamadas, estado inicialmente vazio e preservação do viewport nulo e writeback sem configuração apesar do resultado positivo de `VdInitializeEngines`. Não foi inserido snapshot do console ou dado valor artificial a `0x1961`.
 - Necessidade pendente: guest real do boot/XAM, ou outra fonte reproduzível da programação inicial do display, incluindo a ordem causal e eventos de LUT/scanout. Sem isso, apenas os eventos de chamada são observáveis; o `triangle.xex` ainda não demonstra RT guest válido. RPTR/fence e Vulkan/EDRAM permanecem fail-closed. M3 **BLOQUEADO**.
+
+
+## M3 — dois ciclos reais de exports no triangle.xex (2026-12-15)
+
+- Reexecução Linux do XEX autêntico e SHA-256 conferido: [run 49621145316](https://github.com/GaliardArt/xenia-rust/actions/runs/49621145316) **SUCCESS apenas para a captura diagnóstica**. Saída concreta: `probe-title: M3 engine handoff export requests count=4 ordered=["VdInitializeEngines", "VdShutdownEngines", "VdInitializeEngines", "VdShutdownEngines"] verified_handoff=false`.
+- O título efetivamente chama os exports em **dois ciclos**; cada despacho pode retornar sucesso sem que o emulador tenha executado bootstrap do scanout no firmware/XAM. Este é o primeiro trace objetivo da ordem dessas chamadas no XEX original; não é prova de handoff físico.
+- MMIO guest continua `0x1961 reads=2 writes=0 last_read=0`, sem acessos a LUT/flip/vblank; nenhum PM4 com render target válido. O novo workflow exige **exatamente** a cronologia documentada e `verified_handoff=false`, além do controle negativo do viewport, até que uma implementação causal real torne apropriado revisar esses gates. Não se fabrica pixel, evento de controlador, RPTR ou fence.
+- Artefato: `m3-authentic-display-mmio-probe-linux` no run 49621145316. O teste positivo de cronologia e o negativo de ausência de inicialização automática estão no `kernel.rs`. **M3 BLOQUEADO**.

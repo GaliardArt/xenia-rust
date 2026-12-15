@@ -36,7 +36,7 @@ jobs:
           target/release/xenia-rust inspect-xex m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex > m3-inspect.log 2>&1
           target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 5000000 > m3-display-probe.log 2>&1
           grep -E '^probe-title: M3 (engine handoff|display mmio) ' m3-display-probe.log
-          grep -q '^probe-title: M3 engine handoff export requests count=' m3-display-probe.log
+          grep -Fq 'probe-title: M3 engine handoff export requests count=4 ordered=["VdInitializeEngines", "VdShutdownEngines", "VdInitializeEngines", "VdShutdownEngines"] verified_handoff=false' m3-display-probe.log
           test "$(grep -c '^probe-title: M3 display mmio register=' m3-display-probe.log)" -eq 5
           grep -E 'probe-title: (M3 surface-less summary|gpu first-draw state|guest log line.*(display|triangle)|bounded continuation)' m3-display-probe.log | tail -90 || true
           if grep -q '^probe-title: gpu first-draw state' m3-display-probe.log; then
