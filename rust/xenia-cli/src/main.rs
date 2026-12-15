@@ -809,14 +809,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                     match translated {
                         Ok(spirv) => {
                             let checksum = spirv.iter().fold(0_u64, |hash, &word| {
-                                hash.wrapping_mul(0x100000001b3).wrapping_add(u64::from(word))
+                                hash.wrapping_mul(0x100000001b3)
+                                    .wrapping_add(u64::from(word))
                             });
                             println!(
                                 "probe-title: M2 first-vertex translated guest_dwords=24 spirv_dwords={} checksum=0x{:016X} structure={:?} canary_position={:?}",
                                 spirv.len(),
                                 checksum,
                                 xenia_vulkan::spirv_validation::validate_spirv_structure(&spirv),
-                                xenia_vulkan::xsdk_first_vertex::first_vertex_export_reference(&first_vs).map(|(_, position)| position)
+                                xenia_vulkan::xsdk_first_vertex::first_vertex_export_reference(
+                                    &first_vs,
+                                )
+                                .map(|(_, position)| position)
                             );
                         }
                         Err(reason) => {

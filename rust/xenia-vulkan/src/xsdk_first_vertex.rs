@@ -7,19 +7,15 @@
 //! (0,0,0,1). This is intentionally a closed single-shader subset, not a
 //! general Xenos vertex translator.
 use crate::shader::{
-    CfOpcode, ClauseInstructionKind, ShaderStage, decode_alu_operands,
-    decode_shader_inspection_ir,
+    CfOpcode, ClauseInstructionKind, ShaderStage, decode_alu_operands, decode_shader_inspection_ir,
 };
 
 /// Captured verbatim from the XEX's first DRAW_INDX_2, RPTR 769.
 /// Source: public homebrew XEX Linux probe logs, run 49587952076.
 pub const XSDK_FIRST_VERTEX_SHADER: [u32; 24] = [
-    0x00001003, 0x00001200, 0xC4000000, 0x00001004,
-    0x00001200, 0xC2000000, 0x00001005, 0x10061200,
-    0x22000000, 0xC8000000, 0x00000000, 0x02000000,
-    0xC800C000, 0x00000000, 0xC2000000, 0xC888C03E,
-    0x00000000, 0xC2010100, 0xC8000000, 0x00000000,
-    0x02000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00001003, 0x00001200, 0xC4000000, 0x00001004, 0x00001200, 0xC2000000, 0x00001005, 0x10061200,
+    0x22000000, 0xC8000000, 0x00000000, 0x02000000, 0xC800C000, 0x00000000, 0xC2000000, 0xC888C03E,
+    0x00000000, 0xC2010100, 0xC8000000, 0x00000000, 0x02000000, 0x00000000, 0x00000000, 0x00000000,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,21 +31,31 @@ fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
 
 /// Canary-compatible reference result for the accepted first shader.
 /// Export 0 is interpolator zero; export 62 is the vertex position.
-pub fn first_vertex_export_reference(microcode: &[u32]) -> Result<([f32; 4], [f32; 4]), XsdkVertexError> {
+pub fn first_vertex_export_reference(
+    microcode: &[u32],
+) -> Result<([f32; 4], [f32; 4]), XsdkVertexError> {
     if microcode != XSDK_FIRST_VERTEX_SHADER {
         return Err(XsdkVertexError::UnsupportedMicrocode);
     }
     let ir = decode_shader_inspection_ir(ShaderStage::Vertex, microcode)
         .map_err(|_| XsdkVertexError::InvalidShaderStructure)?;
-    let cf: Vec<_> = ir.control_flow.instructions.iter().map(|x| x.opcode).collect();
-    if cf != [
-        CfOpcode::Exec,
-        CfOpcode::Alloc,
-        CfOpcode::Exec,
-        CfOpcode::Alloc,
-        CfOpcode::Exec,
-        CfOpcode::ExecEnd,
-    ] || ir.clauses.len() != 4 {
+    let cf: Vec<_> = ir
+        .control_flow
+        .instructions
+        .iter()
+        .map(|x| x.opcode)
+        .collect();
+    if cf
+        != [
+            CfOpcode::Exec,
+            CfOpcode::Alloc,
+            CfOpcode::Exec,
+            CfOpcode::Alloc,
+            CfOpcode::Exec,
+            CfOpcode::ExecEnd,
+        ]
+        || ir.clauses.len() != 4
+    {
         return Err(XsdkVertexError::InvalidShaderStructure);
     }
     for (index, clause) in ir.clauses.iter().enumerate() {
@@ -65,11 +71,15 @@ pub fn first_vertex_export_reference(microcode: &[u32]) -> Result<([f32; 4], [f3
         }
         match index {
             0 | 3 if !alu.export && alu.vector_mask == 0 && alu.scalar_mask == 0 => {}
-            1 if alu.export && alu.vector_destination == 0
-                && alu.vector_mask == 0 && alu.scalar_mask == 0
+            1 if alu.export
+                && alu.vector_destination == 0
+                && alu.vector_mask == 0
+                && alu.scalar_mask == 0
                 && alu.scalar_destination_relative => {}
-            2 if alu.export && alu.vector_destination == 62
-                && alu.vector_mask == 8 && alu.scalar_mask == 8
+            2 if alu.export
+                && alu.vector_destination == 62
+                && alu.vector_mask == 8
+                && alu.scalar_mask == 8
                 && alu.scalar_destination_relative => {}
             _ => return Err(XsdkVertexError::InvalidShaderStructure),
         }
@@ -128,8 +138,15 @@ mod tests {
         assert_eq!(reference.0, [0.0; 4]);
         assert_eq!(reference.1, [0.0, 0.0, 0.0, 1.0]);
         let spirv = translate_first_xsdk_vertex(&XSDK_FIRST_VERTEX_SHADER).unwrap();
-        assert_eq!(crate::spirv_validation::validate_spirv_structure(&spirv), Ok(()));
-        assert!(spirv.windows(7).any(|x| x == [0x0007_002c, 4, 15, 12, 12, 12, 13]));
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&spirv),
+            Ok(())
+        );
+        assert!(
+            spirv
+                .windows(7)
+                .any(|x| x == [0x0007_002c, 4, 15, 12, 12, 12, 13])
+        );
     }
 
     #[test]
@@ -137,9 +154,15 @@ mod tests {
         for (index, mask) in [(15, 1 << 16), (15, 1 << 20), (17, 1), (2, 1 << 28), (4, 1)] {
             let mut changed = XSDK_FIRST_VERTEX_SHADER;
             changed[index] ^= mask;
-            assert_eq!(translate_first_xsdk_vertex(&changed), Err(XsdkVertexError::UnsupportedMicrocode));
+            assert_eq!(
+                translate_first_xsdk_vertex(&changed),
+                Err(XsdkVertexError::UnsupportedMicrocode)
+            );
         }
-        assert_eq!(translate_first_xsdk_vertex(&[]), Err(XsdkVertexError::UnsupportedMicrocode));
+        assert_eq!(
+            translate_first_xsdk_vertex(&[]),
+            Err(XsdkVertexError::UnsupportedMicrocode)
+        );
     }
 
     #[test]
@@ -148,7 +171,8 @@ mod tests {
             return;
         }
         let spirv = translate_first_xsdk_vertex(&XSDK_FIRST_VERTEX_SHADER).unwrap();
-        let file = std::env::temp_dir().join(format!("xenia-xsdk-first-vs-{}.spv", std::process::id()));
+        let file =
+            std::env::temp_dir().join(format!("xenia-xsdk-first-vs-{}.spv", std::process::id()));
         let bytes: Vec<_> = spirv.iter().flat_map(|word| word.to_le_bytes()).collect();
         std::fs::write(&file, bytes).unwrap();
         let result = std::process::Command::new("spirv-val")
@@ -157,6 +181,10 @@ mod tests {
             .output()
             .expect("SPIR-V tools required by CI");
         let _ = std::fs::remove_file(&file);
-        assert!(result.status.success(), "spirv-val: {}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "spirv-val: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 }
