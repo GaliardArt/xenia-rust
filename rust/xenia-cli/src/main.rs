@@ -771,6 +771,27 @@ fn run() -> Result<(), Box<dyn Error>> {
             // GPU diagnosis is read-only. The command processor is not
             // implemented, so this intentionally never updates RPTR/fences.
             let gpu = runtime.guest_gpu_state();
+            // Sample these before diagnostic reads to distinguish guest MMIO
+            // activity from probe-generated register inspection.
+            let display_observations = gpu.display_mmio_observations();
+            for (register, label) in [
+                (0x1961, "viewport"),
+                (0x1928, "lut_autofill"),
+                (0x183B, "flip_control"),
+                (0x1951, "vblank_interrupt_status"),
+                (0x194C, "vblank_line_counter"),
+            ] {
+                let observed = display_observations
+                    .iter()
+                    .find(|entry| entry.register == register);
+                println!(
+                    "probe-title: M3 display mmio register=0x{register:04X} name={label} reads={} writes={} last_read={:?} last_write={:?}",
+                    observed.map_or(0, |entry| entry.reads),
+                    observed.map_or(0, |entry| entry.writes),
+                    observed.and_then(|entry| entry.last_read),
+                    observed.and_then(|entry| entry.last_write),
+                );
+            }
             let snapshot = gpu.snapshot();
             if let Some(ring) = snapshot.ring {
                 // Xenos register index, not an absolute byte offset.

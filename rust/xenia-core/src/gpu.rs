@@ -636,6 +636,19 @@ pub struct GuestGpuSnapshot {
     pub interrupt: Option<GpuInterruptCallback>,
 }
 
+/// Read-only instrumentation of direct guest MMIO accesses to the XSDK display
+/// controller. Does not synthesize device responses or scheduler events.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DisplayMmioObservation {
+    pub register: u32,
+    pub reads: u64,
+    pub writes: u64,
+    pub last_read: Option<u32>,
+    pub last_write: Option<u32>,
+}
+
+const DISPLAY_MMIO_INDICES: [u32; 5] = [0x1961, 0x1928, 0x183B, 0x1951, 0x194C];
+
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
@@ -643,11 +656,48 @@ pub struct GuestGpuState {
     // big-endian byte ordering. This is the register-bank foundation:
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
+    display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
 }
 
 impl GuestGpuState {
+    fn record_display_mmio(&self, address: u32, value: u32, write: bool) {
+        let index = (address - XENON_GPU_MMIO_BASE) / 4;
+        if !DISPLAY_MMIO_INDICES.contains(&index) {
+            return;
+        }
+        let mut observations = self
+            .display_mmio_observations
+            .lock()
+            .expect("GPU display observations poisoned");
+        let entry = if let Some(existing) = observations.iter().position(|entry| entry.register == index) {
+            &mut observations[existing]
+        } else {
+            observations.push(DisplayMmioObservation {
+                register: index,
+                ..Default::default()
+            });
+            observations.last_mut().expect("inserted observation")
+        };
+        if write {
+            entry.writes = entry.writes.saturating_add(1);
+            entry.last_write = Some(value);
+        } else {
+            entry.reads = entry.reads.saturating_add(1);
+            entry.last_read = Some(value);
+        }
+    }
+
+    /// Observed direct guest MMIO reads/writes only. Read-only, no hardware
+    /// completion, virtual resolution, LUT, vblank, or fence synthesis.
+    pub fn display_mmio_observations(&self) -> Vec<DisplayMmioObservation> {
+        self.display_mmio_observations
+            .lock()
+            .expect("GPU display observations poisoned")
+            .clone()
+    }
+
     /// Intersects the 64-KiB GPU MMIO aperture, including invalid accesses
     /// that straddle either boundary. Callers must reject a partial access.
     pub fn intersects_mmio(address: u32, length: usize) -> bool {
@@ -679,6 +729,13 @@ impl GuestGpuState {
             let shift = 8 * (3 - (relative & 3));
             bytes.push((word >> shift) as u8);
         }
+        if length == 4 && offset % 4 == 0 {
+            self.record_display_mmio(
+                address,
+                u32::from_be_bytes(bytes.as_slice().try_into().expect("four-byte MMIO read")),
+                false,
+            );
+        }
         Ok(bytes)
     }
 
@@ -693,6 +750,13 @@ impl GuestGpuState {
             let shift = 8 * (3 - (relative & 3));
             let word = &mut registers[relative / 4];
             *word = (*word & !(0xFF_u32 << shift)) | (u32::from(*byte) << shift);
+        }
+        if bytes.len() == 4 && offset % 4 == 0 {
+            self.record_display_mmio(
+                address,
+                u32::from_be_bytes(bytes.try_into().expect("four-byte MMIO write")),
+                true,
+            );
         }
         Ok(())
     }
@@ -2622,6 +2686,58 @@ mod tests {
         gpu.write_mmio_bytes(LUT_AUTOFILL, &0_u32.to_be_bytes())
             .unwrap();
         assert_eq!(gpu.read_mmio_bytes(LUT_AUTOFILL, 4).unwrap(), [0; 4]);
+    }
+
+    #[test]
+    fn xsdk_display_mmio_observer_records_actual_accesses_without_fake_events() {
+        const VIEWPORT: u32 = XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        const LUT: u32 = XENON_GPU_MMIO_BASE + 0x1928 * 4;
+        let gpu = GuestGpuState::default();
+        assert!(gpu.display_mmio_observations().is_empty());
+        assert_eq!(gpu.read_mmio_bytes(VIEWPORT, 4), Ok(vec![0; 4]));
+        gpu.write_mmio_bytes(LUT, &1_u32.to_be_bytes()).unwrap();
+        assert_eq!(gpu.read_mmio_bytes(LUT, 4), Ok(1_u32.to_be_bytes().to_vec()));
+        let observations = gpu.display_mmio_observations();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(
+            observations.iter().find(|entry| entry.register == 0x1961).copied(),
+            Some(DisplayMmioObservation {
+                register: 0x1961,
+                reads: 1,
+                last_read: Some(0),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            observations.iter().find(|entry| entry.register == 0x1928).copied(),
+            Some(DisplayMmioObservation {
+                register: 0x1928,
+                reads: 1,
+                writes: 1,
+                last_read: Some(1),
+                last_write: Some(1),
+            })
+        );
+        // Telemetry never raises the done bit or modifies the register bank.
+        assert_eq!(gpu.read_mmio_bytes(LUT, 4), Ok(1_u32.to_be_bytes().to_vec()));
+        assert_eq!(gpu.display_mmio_observations().iter()
+            .find(|entry| entry.register == 0x1928).unwrap().reads, 2);
+        assert_eq!(gpu.snapshot().ring, None);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
+    fn xsdk_display_mmio_observer_rejects_invalid_ranges_without_side_effects() {
+        let gpu = GuestGpuState::default();
+        assert_eq!(
+            gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + XENON_GPU_MMIO_SIZE - 1, 4),
+            Err(GpuConfigError::InvalidMmioRange)
+        );
+        assert_eq!(
+            gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + XENON_GPU_MMIO_SIZE - 1, &[1, 2, 3, 4]),
+            Err(GpuConfigError::InvalidMmioRange)
+        );
+        assert!(gpu.display_mmio_observations().is_empty());
     }
 
     #[test]
