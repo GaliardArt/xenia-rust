@@ -31,6 +31,8 @@ jobs:
           target/release/xenia-rust probe-title upstream-homebrew.xex --diagnostic-instruction-limit 5000000 > m1-draw.log 2>&1
           grep -E '^probe-title: gpu (ring physical|command read_index|pending draw|first-draw)' m1-draw.log > m1-state.txt
           grep -q 'gpu surface-less completed_draws=' m1-draw.log
+          echo "XEX physical effects:"
+          grep -E '^probe-title: (gpu (ring physical|command read_index|blocked packet)|indirect event)' m1-draw.log || true
           python - <<'PY'
           import re
           log = open("m1-draw.log", encoding="utf-8").read()

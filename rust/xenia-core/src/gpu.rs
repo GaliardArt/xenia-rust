@@ -256,9 +256,7 @@ where
     let mut words = Vec::with_capacity(count as usize);
     for i in 0..count {
         let address = base + i * 4;
-        words.push(
-            read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?,
-        );
+        words.push(read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?);
     }
     let packets = decode_pm4_packets(&words).map_err(|_| IndirectDecodeFailure::Unsupported)?;
     let mut prepared = PreparedIndirect {
@@ -295,10 +293,9 @@ where
                 if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                     return Err(IndirectDecodeFailure::Physical(physical));
                 }
-                prepared.physical.push((
-                    physical,
-                    event_word_for_guest_memory(args[2], args[1] & 3),
-                ));
+                prepared
+                    .physical
+                    .push((physical, event_word_for_guest_memory(args[2], args[1] & 3)));
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Nop => {}
@@ -1008,7 +1005,8 @@ impl GuestGpuState {
                         break;
                     };
                     let prepared =
-                        match prepare_indirect_list(arguments[0], arguments[1], &mut read_physical) {
+                        match prepare_indirect_list(arguments[0], arguments[1], &mut read_physical)
+                        {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
                                 engine.progress.stalled =
@@ -1465,21 +1463,34 @@ mod tests {
         use crate::physical_memory::GuestPhysicalMemory;
 
         let mut space = GuestAddressSpace::new();
-        for (address, size) in [(0xA000_0000, 0x1000), (0xA044_0000, 0x1000),
-                                (0xA043_0000, 0x1000)] {
-            space.map(GuestAddress(address), size, MemoryPermissions::READ_WRITE).unwrap();
+        for (address, size) in [
+            (0xA000_0000, 0x1000),
+            (0xA044_0000, 0x1000),
+            (0xA043_0000, 0x1000),
+        ] {
+            space
+                .map(GuestAddress(address), size, MemoryPermissions::READ_WRITE)
+                .unwrap();
         }
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         let mut memory = GuestPhysicalMemory::new(&mut space);
-        memory.write_u32_be_batch_atomic(&[
-            (0, 0xC001_3F00), (4, 0x0044_0000), (8, 8),
-            (0x0044_0000, 0x0000_2000), (0x0044_0004, 0),
-            (0x0044_0008, 0x0000_2208), (0x0044_000C, 4),
-            (0x0044_0010, 0xC002_5800), (0x0044_0014, 3),
-            (0x0044_0018, 0x0043_0022), (0x0044_001C, 2),
-        ]).unwrap();
+        memory
+            .write_u32_be_batch_atomic(&[
+                (0, 0xC001_3F00),
+                (4, 0x0044_0000),
+                (8, 8),
+                (0x0044_0000, 0x0000_2000),
+                (0x0044_0004, 0),
+                (0x0044_0008, 0x0000_2208),
+                (0x0044_000C, 4),
+                (0x0044_0010, 0xC002_5800),
+                (0x0044_0014, 3),
+                (0x0044_0018, 0x0043_0022),
+                (0x0044_001C, 2),
+            ])
+            .unwrap();
         let progress = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
         assert_eq!(progress.read_index, 3);
         assert_eq!(progress.stalled, None);
@@ -1488,7 +1499,15 @@ mod tests {
         assert_eq!(progress.last_event_initiator, Some(3));
         assert_eq!(memory.read_u32_be(0x100), Ok(3));
         assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
-        assert_eq!(u32::from_be_bytes(gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4).unwrap().try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_be_bytes(
+                gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
+            4
+        );
     }
 
     #[test]
@@ -1498,38 +1517,76 @@ mod tests {
         use crate::physical_memory::GuestPhysicalMemory;
 
         let mut space = GuestAddressSpace::new();
-        space.map(GuestAddress(0xA000_0000), 0x1000, MemoryPermissions::READ_WRITE).unwrap();
-        space.map(GuestAddress(0xA044_0000), 0x1000, MemoryPermissions::READ_WRITE).unwrap();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .map(
+                GuestAddress(0xA044_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
         let mut memory = GuestPhysicalMemory::new(&mut space);
-        memory.write_u32_be_batch_atomic(&[
-            (0, 0xC001_3F00), (4, 0x0044_0000), (8, 8),
-            (0x0044_0000, 0x0000_2208), (0x0044_0004, 4),
-            (0x0044_0008, 0x0000_2104), (0x0044_000C, 0xFF),
-            (0x0044_0010, 0xC002_5800), (0x0044_0014, 3),
-            (0x0044_0018, 0x0043_0022), (0x0044_001C, 2),
-        ]).unwrap();
+        memory
+            .write_u32_be_batch_atomic(&[
+                (0, 0xC001_3F00),
+                (4, 0x0044_0000),
+                (8, 8),
+                (0x0044_0000, 0x0000_2208),
+                (0x0044_0004, 4),
+                (0x0044_0008, 0x0000_2104),
+                (0x0044_000C, 0xFF),
+                (0x0044_0010, 0xC002_5800),
+                (0x0044_0014, 3),
+                (0x0044_0018, 0x0043_0022),
+                (0x0044_001C, 2),
+            ])
+            .unwrap();
         let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
         assert_eq!(blocked.read_index, 0);
         assert_eq!(blocked.packets_executed, 0);
         assert_eq!(blocked.event_writes, 0);
         assert_eq!(memory.read_u32_be(0x100), Ok(0));
-        assert_eq!(u32::from_be_bytes(gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4).unwrap().try_into().unwrap()), 0);
-        assert_eq!(blocked.stalled, Some(GpuCommandBlocker::UnsupportedPacket {
-            read_index: 0, header: 0xC001_3F00,
-        }));
+        assert_eq!(
+            u32::from_be_bytes(
+                gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            blocked.stalled,
+            Some(GpuCommandBlocker::UnsupportedPacket {
+                read_index: 0,
+                header: 0xC001_3F00,
+            })
+        );
 
-        // Valid mapped event destination still cannot license a nested
-        // indirect buffer. Do not publish preceding register writes.
-        memory.write_u32_be_batch_atomic(&[(0x0044_0010, 0xC001_3F00)]).unwrap();
+        // A nested indirect buffer is not authenticated; do not publish
+        // any register writes or RPTR from the preceding entries.
+        memory
+            .write_u32_be_batch_atomic(&[(0x0044_0010, 0xC001_3F00)])
+            .unwrap();
         let nested = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
         assert_eq!(nested.read_index, 0);
         assert_eq!(memory.read_u32_be(0x100), Ok(0));
-        assert_eq!(nested.stalled, Some(GpuCommandBlocker::UnsupportedPacket {
-            read_index: 0, header: 0xC001_3F00,
-        }));
+        assert_eq!(
+            nested.stalled,
+            Some(GpuCommandBlocker::UnsupportedPacket {
+                read_index: 0,
+                header: 0xC001_3F00,
+            })
+        );
     }
 
     #[test]
