@@ -11041,6 +11041,149 @@ mod tests {
     }
 
     #[test]
+    fn vd_swap_validates_guest_fetch_and_writes_canary_compatible_pm4_buffer() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(19, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        for (address, size) in [
+            (0xA000_0000, 0x8000),
+            (0xA001_0000, 0x10000),
+            (0xA002_0000, 0x1000),
+        ] {
+            runtime
+                .processes
+                .map_memory(
+                    process_id,
+                    GuestAddress(address),
+                    size,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .unwrap();
+        }
+        runtime
+            .physical_allocations
+            .lock()
+            .unwrap()
+            .insert((process_id, 0xA001_0000), 4);
+        let gpu = runtime.guest_gpu_state();
+        gpu.initialize_ring(0, 12).unwrap();
+
+        const BUFFER: u32 = 0xA000_0100;
+        const FETCH: u32 = 0xA002_0000;
+        const FRONTBUFFER_PTR: u32 = 0xA002_0100;
+        const FORMAT_PTR: u32 = 0xA002_0104;
+        const COLOR_SPACE_PTR: u32 = 0xA002_0108;
+        const WIDTH_PTR: u32 = 0xA002_010C;
+        const HEIGHT_PTR: u32 = 0xA002_0110;
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 240;
+        let fetch = [
+            0,
+            ((0xA001_0000_u32 >> 12) << 12) | 6,
+            (WIDTH - 1) | ((HEIGHT - 1) << 13),
+            0,
+            0,
+            0,
+        ];
+        for (index, word) in fetch.into_iter().enumerate() {
+            runtime
+                .processes
+                .write_memory(
+                    process_id,
+                    GuestAddress(FETCH + index as u32 * 4),
+                    word,
+                )
+                .unwrap();
+        }
+        for (address, value) in [
+            (FRONTBUFFER_PTR, 0xA001_0000),
+            (FORMAT_PTR, 6),
+            (COLOR_SPACE_PTR, 0),
+            (WIDTH_PTR, WIDTH),
+            (HEIGHT_PTR, HEIGHT),
+        ] {
+            runtime
+                .processes
+                .write_memory(process_id, GuestAddress(address), value)
+                .unwrap();
+        }
+
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdSwap".to_owned()),
+            )
+            .unwrap();
+        assert!(export.implemented);
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                export.syscall_id,
+                &[
+                    BUFFER as u64,
+                    FETCH as u64,
+                    0,
+                    0,
+                    0,
+                    FRONTBUFFER_PTR as u64,
+                    FORMAT_PTR as u64,
+                    COLOR_SPACE_PTR as u64,
+                    WIDTH_PTR as u64,
+                    HEIGHT_PTR as u64,
+                ],
+            ),
+            Ok(0)
+        );
+
+        let bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(BUFFER), VD_SWAP_BUFFER_BYTES)
+            .unwrap();
+        let words = bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_be_bytes(chunk.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(words[0], 0x0005_4800);
+        assert_eq!(words[1], 0);
+        assert_eq!(words[2], 0x0001_0006);
+        assert_eq!(words[3], (WIDTH - 1) | ((HEIGHT - 1) << 13));
+        assert_eq!(words[7], 0xC003_6400);
+        assert_eq!(words[8], 0x5041_5753);
+        assert_eq!(words[9], 0x0001_0000);
+        assert_eq!(words[10], WIDTH);
+        assert_eq!(words[11], HEIGHT);
+        assert!(words[12..].iter().all(|word| *word == 0x8000_0000));
+
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(WIDTH_PTR), WIDTH + 1)
+            .unwrap();
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                export.syscall_id,
+                &[
+                    BUFFER as u64,
+                    FETCH as u64,
+                    0,
+                    0,
+                    0,
+                    FRONTBUFFER_PTR as u64,
+                    FORMAT_PTR as u64,
+                    COLOR_SPACE_PTR as u64,
+                    WIDTH_PTR as u64,
+                    HEIGHT_PTR as u64,
+                ],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+    }
+
+    #[test]
     fn guest_gpu_mmio_kick_executes_known_pm4_prefix_without_fake_fence() {
         let runtime = KernelRuntime::new().unwrap();
         let process_id = runtime
