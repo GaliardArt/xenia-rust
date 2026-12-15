@@ -436,3 +436,27 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Prova complementar:** [probe de display run 49658086236](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086236), success, no commit funcional `cd84b720`. O workflow one-shot do `triangle.xex`, [run 49658086378](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086378), terminou em failure porque o XEX não apresentou um draw GPU pendente capturável; isso não invalida os testes da export, mas mantém o objetivo global de pixels guest M3 em aberto.
 - **Estado:** CONCLUÍDO para o comportamento HLE de `VdEnableRingBufferRPtrWriteBack`. Nenhuma escrita RPTR fictícia ou conclusão de GPU foi introduzida.
 - **Próxima tarefa:** auditar `VdSetGraphicsInterruptCallback`, incluindo ABI, registro/substituição do callback guest, argumento associado, condições de disparo, invocação por trampoline e limpeza/rundown seguro. Não disparar callback sem evento GPU causalmente concluído.
+
+
+## M3 Task 4 — VdSetGraphicsInterruptCallback — CONCLUÍDO
+
+- **ABI e registro:** a export recebe callback guest e argumento associado. Aceita unregister com callback nulo; callbacks não nulos precisam ser ponteiros PPC canônicos, alinhados, mapeados e executáveis. Registro é por processo.
+- **Substituição e rundown:** substituir ou remover o callback elimina eventos gráficos pendentes daquele processo, impedindo que eventos capturados sob a inscrição anterior invoquem um callback obsoleto.
+- **Entrega causal:** eventos gráficos são despachados pelo caminho DPC já existente, em IRQL DPC, preservando/restaurando contexto guest, LR, IRQL e estado KPCR. Registrar callback não fabrica evento, execução GPU, RPTR, fence ou IRQ.
+- **Testes:** registro, unregister, substituição, ponteiros inválidos/não executáveis, limpeza da fila e execução DPC com restauração de contexto.
+- **Código:** commits de implementação/auditoria `f7204d3`, `15771a0` e `8bd0317`. **CI Linux:** [run 49664875221](https://github.com/GaliardArt/xenia-rust/actions/runs/49664875221), success. **Probe de display:** [run 49664874552](https://github.com/GaliardArt/xenia-rust/actions/runs/49664874552), success.
+- **Limite:** o callback só é executado quando existe evento gráfico causalmente concluído. O callback guest não prova, por si só, apresentação de pixels.
+- **Estado:** CONCLUÍDO para registro, substituição, unregister e despacho DPC do callback. O M3 global permanece aberto.
+- **Próxima tarefa:** auditar e fechar `VdSwap`.
+
+## M3 Task 5 — VdSwap — IMPLEMENTADO; VALIDAÇÃO MULTIPLATAFORMA EM EXECUÇÃO
+
+- **ABI:** implementados os dez argumentos de 32 bits. Os oito primeiros chegam em r3-r10; a ponte PPC de dispatch lê os dois argumentos finais nos slots da pilha em r1+0x54 e r1+0x5C.
+- **Validação de memória:** exige ponteiros não nulos/alinhados e legíveis, texture fetch do tipo texture, formatos Xenos 6 ou 54, color space zero e dimensões coerentes com o fetch. O front buffer deve corresponder ao endereço-base do fetch e pertencer a uma alocação física guest válida dentro da GPU aperture.
+- **Ring:** o destino deve estar integralmente dentro do primary ring configurado e de uma região guest gravável. Toda a validação ocorre antes da única escrita contígua dos 256 bytes; metadados inválidos não alteram o ring.
+- **Pacote Canary:** escreve 64 DWORDs: Type-0 com seis DWORDs de texture fetch no registro 0x4800, atualiza somente o campo de base para o endereço físico, escreve Type-3 `PM4_XE_SWAP` (opcode 0x64) com assinatura `SWAP`, endereço físico, largura e altura, e completa o bloco com Type-2 NOP.
+- **Testes:** confirma o conteúdo integral do buffer, conversão de endereço virtual para físico, argumentos PPC na pilha, rejeição de dimensões/formato inválidos e rejeição de buffer fora do ring sem escrita parcial.
+- **Limite funcional explícito:** esta export prepara o command buffer, mas não apresenta um frame. O executor PM4 ainda não implementa `PM4_XE_SWAP` (0x64); deve permanecer fail-closed nesse pacote até existir integração real com o backend de apresentação. Não se declara pixel, swapchain, RPTR ou fence concluído.
+- **CI Linux da implementação:** [run 49671993746](https://github.com/GaliardArt/xenia-rust/actions/runs/49671993746), success — branch purity, rustfmt, Clippy, 532 testes xenia-core, demais suites e SPIR-V validation. **Probe de display:** [run 49671993772](https://github.com/GaliardArt/xenia-rust/actions/runs/49671993772), success; artefato `m3-authentic-display-mmio-probe-linux` gerado.
+- **Windows:** job nativo `windows-latest` adicionado ao workflow de CI para executar rustfmt, Clippy e todos os testes do workspace. O aceite final depende da conclusão do job Windows neste commit.
+- **Estado:** implementação HLE de `VdSwap` concluída; o aceite multiplataforma está sendo executado. O M3 global continua aberto até a execução real de `PM4_XE_SWAP`, backend de apresentação e prova causal de pixels.
