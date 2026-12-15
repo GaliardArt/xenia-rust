@@ -10652,6 +10652,59 @@ mod tests {
     }
 
     #[test]
+    fn video_engine_handoff_shims_do_not_fabricate_xam_display_boot() {
+        // Xbox 360 hardware evidence (XSDK probe-swap-3) reports an
+        // already-configured 640x480 viewport at title entry. This runtime
+        // does not execute the preceding boot/XAM display setup. Merely
+        // returning Canary-compatible values from VdInitializeEngines and
+        // VdShutdownEngines cannot stand in for that sequence.
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(9, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        const VIEWPORT: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x1961 * 4;
+        const LUT: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x1928 * 4;
+        const FLIP: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x183B * 4;
+        let gpu = runtime.guest_gpu_state();
+        for (name, expected) in [
+            ("VdInitializeEngines", 1_u64),
+            ("VdShutdownEngines", 0_u64),
+        ] {
+            let export = runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            assert_eq!(
+                runtime
+                    .exports
+                    .dispatch_syscall_with_context(context, export.syscall_id, &[]),
+                Ok(expected)
+            );
+            // Negative: successful shim dispatch did not run XAM/firmware.
+            for register in [VIEWPORT, LUT, FLIP] {
+                assert_eq!(gpu.read_mmio_bytes(register, 4).unwrap(), [0; 4]);
+            }
+            assert_eq!(gpu.snapshot().writeback, None);
+        }
+
+        // Positive: a distinct guest-originated register write really is
+        // visible across the shared GPU state. It is not boot initialization.
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(VIEWPORT), 0x0280_01E0)
+            .unwrap();
+        assert_eq!(
+            gpu.read_mmio_bytes(VIEWPORT, 4).unwrap(),
+            0x0280_01E0_u32.to_be_bytes()
+        );
+        assert_eq!(gpu.read_mmio_bytes(LUT, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.read_mmio_bytes(FLIP, 4).unwrap(), [0; 4]);
+        assert_eq!(gpu.snapshot().writeback, None);
+    }
+
+    #[test]
     fn gpu_mmio_is_shared_across_guest_processes_and_accessible_to_powerpc_loads() {
         let runtime = KernelRuntime::new().unwrap();
         let first = runtime
