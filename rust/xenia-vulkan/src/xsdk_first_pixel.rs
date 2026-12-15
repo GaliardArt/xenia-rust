@@ -10,8 +10,8 @@ use crate::shader::{
 };
 
 pub const XSDK_FIRST_PIXEL_SHADER: [u32; 9] = [
-    0x00000000, 0x1001C400, 0x22000000, 0xC80F8000, 0x00000000, 0xC2000000,
-    0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x1001C400, 0x22000000, 0xC80F8000, 0x00000000, 0xC2000000, 0x00000000, 0x00000000,
+    0x00000000,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,12 +115,7 @@ mod tests {
 
     #[test]
     fn authentic_pixel_shader_preserves_all_interpolator_bits() {
-        let input = [
-            0x3f80_0000,
-            0x8000_0000,
-            0x7fc0_1234,
-            0xbf00_0000,
-        ];
+        let input = [0x3f80_0000, 0x8000_0000, 0x7fc0_1234, 0xbf00_0000];
         let result = first_pixel_export_reference(&XSDK_FIRST_PIXEL_SHADER, input).unwrap();
         assert_eq!(result, input);
         let spirv = translate_first_xsdk_pixel(&XSDK_FIRST_PIXEL_SHADER).unwrap();

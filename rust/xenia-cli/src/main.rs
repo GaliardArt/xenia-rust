@@ -843,8 +843,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 checksum,
                                 xenia_vulkan::spirv_validation::validate_spirv_structure(&spirv),
                                 xenia_vulkan::xsdk_first_pixel::first_pixel_export_reference(
-                                    &first_ps,
-                                    input,
+                                    &first_ps, input,
                                 )
                             );
                         }

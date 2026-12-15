@@ -41,8 +41,8 @@ pub mod vertex_position_stream;
 pub use vertex_buffer::VertexBufferUploadError;
 pub mod vertex_shader_reference;
 pub mod vertex_spirv;
-pub mod xsdk_first_vertex;
 pub mod xsdk_first_pixel;
+pub mod xsdk_first_vertex;
 
 use ash::{Device, Entry, Instance, vk};
 use std::fmt;
