@@ -76,7 +76,6 @@ pub fn prepare_guest_triangle(
     })
 }
 
-
 /// CPU-reference VS staging for a bounded guest triangle. This accepts the
 /// established guest vertex-fetch, temporary-ALU and export-62 reference
 /// subset, while still requiring a real translated Xenos pixel shader.
@@ -234,9 +233,21 @@ mod tests {
         // EXEC_END with vertex fetch, temporary ADDv and position export ADDv.
         let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
         let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
-        vs.extend_from_slice(&[(2 << 12) | (1 << 20) | (1 << 25), (38 << 16) | 0b011_010_001_000, 4]);
-        vs.extend_from_slice(&[3 | (15 << 16), 0, (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30)]);
-        vs.extend_from_slice(&[62 | (1 << 15) | (15 << 16), 0, (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30)]);
+        vs.extend_from_slice(&[
+            (2 << 12) | (1 << 20) | (1 << 25),
+            (38 << 16) | 0b011_010_001_000,
+            4,
+        ]);
+        vs.extend_from_slice(&[
+            3 | (15 << 16),
+            0,
+            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        vs.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
         let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let f = 0x4800 + 4 * 2;
         regs[f] = 0x1003;
@@ -248,19 +259,24 @@ mod tests {
             [0.0, 0.20, 0.0, 0.25],
         ];
         let mut read_count = 0;
-        let prepared = prepare_guest_triangle_staged(
-            &draw(), &vs, &pixel, &[0, 1, 2], &regs,
-            &mut |addr| {
+        let prepared =
+            prepare_guest_triangle_staged(&draw(), &vs, &pixel, &[0, 1, 2], &regs, &mut |addr| {
                 read_count += 1;
                 let index = addr.checked_sub(0x1000)? as usize / 4;
                 values.get(index / 4).map(|v| v[index % 4].to_bits())
-            },
-        ).unwrap();
+            })
+            .unwrap();
         assert!(read_count > 0);
         assert_eq!(prepared.vertices.len(), 3);
         assert_eq!(prepared.position_bytes.len(), 48);
-        assert_eq!(prepared.vertices[0].exports.slots[62], Some([-0.8, -0.8, 0.0, 1.0]));
-        assert_eq!(prepared.vertices[2].exports.slots[62], Some([0.0, 0.8, 0.0, 1.0]));
+        assert_eq!(
+            prepared.vertices[0].exports.slots[62],
+            Some([-0.8, -0.8, 0.0, 1.0])
+        );
+        assert_eq!(
+            prepared.vertices[2].exports.slots[62],
+            Some([0.0, 0.8, 0.0, 1.0])
+        );
         assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
     }
 
@@ -269,13 +285,22 @@ mod tests {
         let regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let mut reads = 0;
         let result = prepare_guest_triangle_staged(
-            &draw(), &shader(62), &shader(62), &[0, 1, 2], &regs,
-            &mut |_| { reads += 1; None },
+            &draw(),
+            &shader(62),
+            &shader(62),
+            &[0, 1, 2],
+            &regs,
+            &mut |_| {
+                reads += 1;
+                None
+            },
         );
         assert_eq!(reads, 0);
-        assert!(matches!(result, Err(GuestDrawPreflightError::PixelTranslation(
-            PixelSpirvError::UnsupportedInstruction
-        ))));
+        assert!(matches!(
+            result,
+            Err(GuestDrawPreflightError::PixelTranslation(
+                PixelSpirvError::UnsupportedInstruction
+            ))
+        ));
     }
-
 }

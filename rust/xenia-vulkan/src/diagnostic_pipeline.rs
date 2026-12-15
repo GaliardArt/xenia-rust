@@ -541,7 +541,9 @@ mod tests {
     }
     #[test]
     fn staged_transaction_rejects_mutated_data_without_upload() {
-        let Ok(mut backend) = VulkanBackend::new() else { return };
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
         backend.create_offscreen_target(32, 32).unwrap();
         let vertices = vec![
             vertex(0, [-0.8, -0.8, 0.0, 1.0]),
@@ -556,14 +558,18 @@ mod tests {
             position_bytes,
             pixel_spirv: fragment_spirv(),
         };
-        assert_eq!(backend.draw_staged_guest_triangle_diagnostic(&prep),
-            Err(DiagnosticDrawError::InvalidPreparation));
+        assert_eq!(
+            backend.draw_staged_guest_triangle_diagnostic(&prep),
+            Err(DiagnosticDrawError::InvalidPreparation)
+        );
         assert_eq!(backend.uploaded_position_buffer_size(), None);
     }
 
     #[test]
     fn staged_transaction_rasterizes_only_if_vulkan_available() {
-        let Ok(mut backend) = VulkanBackend::new() else { return };
+        let Ok(mut backend) = VulkanBackend::new() else {
+            return;
+        };
         backend.create_offscreen_target(32, 32).unwrap();
         let vertices = vec![
             vertex(0, [-0.8, -0.8, 0.0, 1.0]),
@@ -571,14 +577,19 @@ mod tests {
             vertex(2, [0.0, 0.8, 0.0, 1.0]),
         ];
         let prep = crate::guest_draw_preflight::StagedGuestTriangle {
-            position_bytes: crate::vertex_position_stream::encode_vertex_positions(&vertices).unwrap(),
+            position_bytes: crate::vertex_position_stream::encode_vertex_positions(&vertices)
+                .unwrap(),
             vertices,
             pixel_spirv: fragment_spirv(),
         };
-        backend.draw_staged_guest_triangle_diagnostic(&prep).unwrap();
+        backend
+            .draw_staged_guest_triangle_diagnostic(&prep)
+            .unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
-        assert_eq!(&pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4], &[255, 255, 255, 255]);
+        assert_eq!(
+            &pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4],
+            &[255, 255, 255, 255]
+        );
         assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
     }
-
 }

@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Corrigir rustfmt na transacao Vulkan staged
+- **Commit:** parent `5d183efa`, documentacao no mesmo commit das correcoes.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10, parciais.
+- **Alteracoes:** aplicar diffs exatos de rustfmt para preflight guest e testes de raster, sem alterar as condicoes de conclusao PM4.
+- **Validacao:** formatacao falhou no run 49440189930, nova CI requerida.
+- **Bloqueios:** tradutor VS completo, EDRAM, sincronizacao e GPU real.
+
+
 ### 2026-12-14 — P24/P29: VS guest fetch/temporarios por staging e transacao Vulkan diagnostica
 - **Commit:** parent `767d97d2`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10, todos parciais.
