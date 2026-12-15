@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Teste negativo: distinguir fraude de pixel e falha atomica
+- **Commit:** parent `a63f4a92`; teste Rust e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Causa:** teste de rollback adulterava um pixel amostrado e era corretamente rejeitado antes do batch com `UnverifiedReadback`, nao `AtomicWriteRejected`.
+- **Correção:** testar primeiro a rejeicao de pixel falsificado e depois adulterar pixel fora das amostras para exercitar rollback de regioes read-only.
+- **Validação:** run 49447285435 falhou na expectativa do teste; nova rodada dos 7 workflows requerida.
+
+
 ### 2026-12-14 — Rustfmt teste de commit atomico guest
 - **Commit:** parent `fc68696c`; alteracoes e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.

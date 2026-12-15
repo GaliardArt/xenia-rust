@@ -536,6 +536,14 @@ mod tests {
         changed.writes[0].value = 0x1111_1111;
         assert_eq!(
             writeback_guest_resolve(&changed, &mut memory),
+            Err(PersistentEdramError::UnverifiedReadback)
+        );
+        // Modify an unprobed pixel: pixel evidence still passes, but the
+        // second guest region is read-only, so the batch must roll back.
+        changed.writes[0].value = plan.writes[0].value;
+        changed.writes[2].value = 0x1111_1111;
+        assert_eq!(
+            writeback_guest_resolve(&changed, &mut memory),
             Err(PersistentEdramError::AtomicWriteRejected)
         );
         assert_eq!(memory.read_u32_be(GuestAddress(0x1000)), Ok(0x0000_00ff));
