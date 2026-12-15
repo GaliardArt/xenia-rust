@@ -1,3 +1,7 @@
+### 2026-12-15 — Corrigir Clippy no teste de geometria PM4
+- Base: 19193528. Removida operação identity_op da fixture de endian inválido; produção inalterada.
+- GPU.md e HISTORY.md no mesmo commit. Validar sete workflows do novo SHA.
+
 ### 2026-12-15 — Formatação do inspector de geometria de resolve
 - Base: 7b15762c. Corrigidas três diferenças rustfmt no inspector segundo o workflow Rust rewrite checks.
 - GPU.md e HISTORY.md no mesmo commit. Sem alteração de semântica de PM4, RT ou RPTR/fence.

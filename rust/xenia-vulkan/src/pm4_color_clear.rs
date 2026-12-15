@@ -168,7 +168,7 @@ mod tests {
             inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut |_| None),
             Err(GuestColorClearGeometryError::MissingVertex)
         );
-        regs[0x4801] = (6 << 2) | 0;
+        regs[0x4801] = 6 << 2;
         assert_eq!(
             inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut read),
             Err(GuestColorClearGeometryError::UnsupportedFetch)

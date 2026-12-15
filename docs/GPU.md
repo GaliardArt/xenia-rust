@@ -97,7 +97,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 
 
-- **P27/P29 — leitura real da geometria de resolve (2026-12-15):** `pm4_color_clear::inspect_guest_color_clear_rectangle` lê o fetch constant 0 programado por PM4, exige stream de seis dwords float2 big-endian, busca os três vértices via memória física guest e comprova apenas o bounding box `(0,0)..(width,height)` sem confiar no pitch ou em prova externa. Rejeita recurso sem backing, endian/size incompatível, NaN e cobertura parcial. O resultado é **observação geométrica, não prova da operação de resolve**: clip/scissor, arredondamento de cobertura, leitura de EDRAM anterior e execução de copy+clear ainda devem ser verificados antes de autenticar o RT. Testes positivos/negativos adicionados, com correção de rustfmt após o primeiro CI, sem liberação de RPTR/fence.
+- **P27/P29 — leitura real da geometria de resolve (2026-12-15):** `pm4_color_clear::inspect_guest_color_clear_rectangle` lê o fetch constant 0 programado por PM4, exige stream de seis dwords float2 big-endian, busca os três vértices via memória física guest e comprova apenas o bounding box `(0,0)..(width,height)` sem confiar no pitch ou em prova externa. Rejeita recurso sem backing, endian/size incompatível, NaN e cobertura parcial. O resultado é **observação geométrica, não prova da operação de resolve**: clip/scissor, arredondamento de cobertura, leitura de EDRAM anterior e execução de copy+clear ainda devem ser verificados antes de autenticar o RT. Testes positivos/negativos adicionados, com correções de rustfmt e Clippy (identity_op) após os checks iniciais, sem liberação de RPTR/fence.
 
 ## Problemas e entregas
 
