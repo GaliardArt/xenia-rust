@@ -1001,6 +1001,9 @@ mod guest_draw_probe_tests {
         let triangle = decode_gpu_draw_packet(0x36, &[0x0003_0084]).unwrap();
         assert_eq!(guest_triangle_shape_gate(&triangle), "shape-eligible-only");
         let short_triangle = decode_gpu_draw_packet(0x36, &[0x0002_0084]).unwrap();
-        assert_eq!(guest_triangle_shape_gate(&short_triangle), "unsupported-index-count");
+        assert_eq!(
+            guest_triangle_shape_gate(&short_triangle),
+            "unsupported-index-count"
+        );
     }
 }

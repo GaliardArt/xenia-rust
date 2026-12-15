@@ -1,3 +1,6 @@
+### 2026-12-15 — Corrigir rustfmt da regressao de draw real
+- Base 55759360. O workflow Rust rewrite checks detectou apenas formatacao no assert negativo do probe; corrigida a quebra de linha, sem alterar semantica, RPTR/fence, RT ou Vulkan. GPU.md/HISTORY.md no mesmo commit; revalidar sete workflows.
+
 ### 2026-12-15 — Probe autentico do primeiro DRAW_INDX_2 do XSDK
 - Base: 0189ca5a. Lidos os logs reais dos jobs de homebrew Linux/Windows: DrawBackendUnavailable no RPTR 769, primeiro DRAW_INDX_2 com primitiva 1 e count 1 (AutoIndex), nao triangle-list de tres indices. WPTR=876 no probe normal, fence=0. Gates RT/VS/PS/cobertura/readback nao executados.
 - Novo gate observavel no probe + regressao positiva/negativa para a forma do draw; workflow exige o resultado do XEX real nos dois sistemas. Sem fake draw/RT, sem commit fisico, sem avancar RPTR/fence. P29/P30 em aberto; 2/36 aceitos.
