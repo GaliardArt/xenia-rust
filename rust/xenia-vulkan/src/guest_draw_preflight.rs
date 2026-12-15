@@ -76,6 +76,52 @@ pub fn prepare_guest_triangle(
     })
 }
 
+
+/// CPU-reference VS staging for a bounded guest triangle. This accepts the
+/// established guest vertex-fetch, temporary-ALU and export-62 reference
+/// subset, while still requiring a real translated Xenos pixel shader.
+/// The vertex shader is NOT translated to SPIR-V in this path.
+#[derive(Clone, Debug)]
+pub struct StagedGuestTriangle {
+    pub vertices: Vec<VertexReferenceResult>,
+    pub position_bytes: Vec<u8>,
+    pub pixel_spirv: Vec<u32>,
+}
+
+pub fn prepare_guest_triangle_staged(
+    draw: &GpuDrawCommand,
+    vertex_microcode: &[u32],
+    pixel_microcode: &[u32],
+    indices: &[u32],
+    registers: &[u32],
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<StagedGuestTriangle, GuestDrawPreflightError> {
+    if draw.primitive_type != 4 {
+        return Err(GuestDrawPreflightError::UnsupportedPrimitive);
+    }
+    if draw.index_count != 3 || indices.len() != 3 {
+        return Err(GuestDrawPreflightError::UnsupportedCount);
+    }
+    let plan = prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers)
+        .map_err(GuestDrawPreflightError::Resource)?;
+    let constants: [[f32; 4]; 256] = std::array::from_fn(|reg| {
+        std::array::from_fn(|lane| f32::from_bits(plan.vertex_constant_bits[reg][lane]))
+    });
+    // Fail before guest reads when the pixel program cannot run.
+    let pixel_spirv = translate_pixel_add_export(pixel_microcode, &constants)
+        .map_err(GuestDrawPreflightError::PixelTranslation)?;
+    validate_spirv_structure(&pixel_spirv).map_err(GuestDrawPreflightError::InvalidSpirv)?;
+    let vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
+        .map_err(GuestDrawPreflightError::VertexReference)?;
+    let position_bytes = encode_vertex_positions(&vertices)
+        .map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
+    Ok(StagedGuestTriangle {
+        vertices,
+        position_bytes,
+        pixel_spirv,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,4 +228,54 @@ mod tests {
             ))
         ));
     }
+
+    #[test]
+    fn staged_vs_fetch_temp_alu_and_position_export_use_guest_memory() {
+        // EXEC_END with vertex fetch, temporary ADDv and position export ADDv.
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
+        let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
+        vs.extend_from_slice(&[(2 << 12) | (1 << 20) | (1 << 25), (38 << 16) | 0b011_010_001_000, 4]);
+        vs.extend_from_slice(&[3 | (15 << 16), 0, (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30)]);
+        vs.extend_from_slice(&[62 | (1 << 15) | (15 << 16), 0, (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30)]);
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let f = 0x4800 + 4 * 2;
+        regs[f] = 0x1003;
+        regs[f + 1] = (16 << 2) | 2;
+        let pixel = shader(0);
+        let values = [
+            [-0.20_f32, -0.20, 0.0, 0.25],
+            [0.20, -0.20, 0.0, 0.25],
+            [0.0, 0.20, 0.0, 0.25],
+        ];
+        let mut read_count = 0;
+        let prepared = prepare_guest_triangle_staged(
+            &draw(), &vs, &pixel, &[0, 1, 2], &regs,
+            &mut |addr| {
+                read_count += 1;
+                let index = addr.checked_sub(0x1000)? as usize / 4;
+                values.get(index / 4).map(|v| v[index % 4].to_bits())
+            },
+        ).unwrap();
+        assert!(read_count > 0);
+        assert_eq!(prepared.vertices.len(), 3);
+        assert_eq!(prepared.position_bytes.len(), 48);
+        assert_eq!(prepared.vertices[0].exports.slots[62], Some([-0.8, -0.8, 0.0, 1.0]));
+        assert_eq!(prepared.vertices[2].exports.slots[62], Some([0.0, 0.8, 0.0, 1.0]));
+        assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
+    }
+
+    #[test]
+    fn staged_preflight_rejects_unsupported_pixel_before_guest_reads() {
+        let regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let mut reads = 0;
+        let result = prepare_guest_triangle_staged(
+            &draw(), &shader(62), &shader(62), &[0, 1, 2], &regs,
+            &mut |_| { reads += 1; None },
+        );
+        assert_eq!(reads, 0);
+        assert!(matches!(result, Err(GuestDrawPreflightError::PixelTranslation(
+            PixelSpirvError::UnsupportedInstruction
+        ))));
+    }
+
 }

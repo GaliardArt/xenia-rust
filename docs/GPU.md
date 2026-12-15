@@ -33,6 +33,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P29 pré-flight guest (sem completar draw):** `guest_draw_preflight.rs` passa `DRAW_INDX_2` tipo triângulo de 3 vértices por `prepare_draw_resources`, `evaluate_vertex_shader_reference`, `encode_vertex_positions`, ambos tradutores restritos Xenos VS/PS e validação estrutural dos módulos. O `GpuDrawBackend::execute_draw_with_guest_memory` usa esse pré-flight, mas **retorna sempre erro** até existir uma transação de renderização Vulkan com submissão, sincronização e efeito no render target; não avança RPTR nem fence. Isso não equivale a integração P29 final. Testes positivos/negativos cobrem comprimento, primitive e shaders incompatíveis.
 
+- **P24/P26/P28/P29 staged guest Vulkan (incremental):** novo `prepare_guest_triangle_staged` aceita caminho CPU-reference Xenos com vertex fetch, ALU em temporarios e export posicao slot 62; traduz PS restrito para SPIR-V, valida-o antes de ler memoria guest, e produz posicoes empacotadas. `draw_staged_guest_triangle_diagnostic` consome exatamente esses dados, faz upload real P26, bind e submissao `vkCmdDraw(3)` offscreen pelo pipeline existente e espera `queue_wait_idle`. Continua **host-only**, sem invocacao a partir do PM4, sem RPTR/fence e sem traducao VS fetch -> SPIR-V. Testes rejeitam prep adulterada antes de upload e exercitam readback condicional Vulkan. Sem dispositivo Vulkan no CI, a execucao nativa nao fica comprovada.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

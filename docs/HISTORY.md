@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P24/P29: VS guest fetch/temporarios por staging e transacao Vulkan diagnostica
+- **Commit:** parent `767d97d2`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10, todos parciais.
+- **Alteracoes:** pre-flight staged usa interpretador VS guest com fetch, temporarios e export 62; PS Xenos restrito convertido para SPIR-V, validado antes de ler guest. Caminho host-only mutavel faz upload de posicoes, cmdDraw e espera de fila com guardas contra dados adulterados; `GpuDrawBackend` continua fail-closed.
+- **Validacao:** testes positivos/negativos, teste nativo condicional e sete workflows Windows/Linux a observar no SHA do commit.
+- **Bloqueios:** VS fetch -> SPIR-V completo, render target guest/EDRAM, sincronizacao PM4 real, GPU fisica nos runners e primeiro frame.
+
+
 ### 2026-12-14 — P29 pré-flight valida shader antes de ler guest memory
 - **Commit:** parent `4186302b`; código e histórico no mesmo commit.
 - **Pacotes/frentes:** P24/P29 / B10 (parciais).

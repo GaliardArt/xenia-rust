@@ -11,6 +11,8 @@ pub enum DiagnosticDrawError {
     PixelTranslation(crate::pixel_spirv::PixelSpirvError),
     VertexTranslation(crate::vertex_spirv::VertexSpirvError),
     InvalidSpirv(crate::spirv_validation::SpirvStructureError),
+    InvalidPreparation,
+    Upload(crate::vertex_buffer::VertexBufferUploadError),
     MissingVertexBuffer,
     UnsupportedVertexCount,
     ShaderModule(vk::Result),
@@ -222,6 +224,32 @@ impl VulkanBackend {
             crate::pixel_spirv::translate_pixel_add_export(pixel_microcode, pixel_constants)
                 .map_err(DiagnosticDrawError::PixelTranslation)?;
         self.draw_uploaded_triangle_with_shaders(&vertex, &pixel)
+    }
+
+    /// Execute a synchronous host-only Vulkan transaction from staged guest
+    /// vertex fetch/ALU exports and restricted Xenos pixel SPIR-V. This never
+    /// returns from GpuDrawBackend and never retires a PM4 packet or guest fence.
+    /// Callers must own the backend mutably and provide an offscreen target.
+    pub fn draw_staged_guest_triangle_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::StagedGuestTriangle,
+    ) -> Result<(), DiagnosticDrawError> {
+        if self.offscreen_target.is_none() {
+            return Err(DiagnosticDrawError::MissingTarget);
+        }
+        if prepared.vertices.len() != 3 {
+            return Err(DiagnosticDrawError::UnsupportedVertexCount);
+        }
+        let encoded = crate::vertex_position_stream::encode_vertex_positions(&prepared.vertices)
+            .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        if encoded != prepared.position_bytes {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        crate::spirv_validation::validate_spirv_structure(&prepared.pixel_spirv)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        self.upload_vertex_positions(&prepared.vertices)
+            .map_err(DiagnosticDrawError::Upload)?;
+        self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &prepared.pixel_spirv)
     }
 
     fn draw_uploaded_triangle_with_shaders(
@@ -511,4 +539,46 @@ mod tests {
         assert_eq!(&pixels[center..center + 4], &[255, 255, 255, 255]);
         assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
     }
+    #[test]
+    fn staged_transaction_rejects_mutated_data_without_upload() {
+        let Ok(mut backend) = VulkanBackend::new() else { return };
+        backend.create_offscreen_target(32, 32).unwrap();
+        let vertices = vec![
+            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+            vertex(1, [0.8, -0.8, 0.0, 1.0]),
+            vertex(2, [0.0, 0.8, 0.0, 1.0]),
+        ];
+        let mut position_bytes =
+            crate::vertex_position_stream::encode_vertex_positions(&vertices).unwrap();
+        position_bytes[0] ^= 1;
+        let prep = crate::guest_draw_preflight::StagedGuestTriangle {
+            vertices,
+            position_bytes,
+            pixel_spirv: fragment_spirv(),
+        };
+        assert_eq!(backend.draw_staged_guest_triangle_diagnostic(&prep),
+            Err(DiagnosticDrawError::InvalidPreparation));
+        assert_eq!(backend.uploaded_position_buffer_size(), None);
+    }
+
+    #[test]
+    fn staged_transaction_rasterizes_only_if_vulkan_available() {
+        let Ok(mut backend) = VulkanBackend::new() else { return };
+        backend.create_offscreen_target(32, 32).unwrap();
+        let vertices = vec![
+            vertex(0, [-0.8, -0.8, 0.0, 1.0]),
+            vertex(1, [0.8, -0.8, 0.0, 1.0]),
+            vertex(2, [0.0, 0.8, 0.0, 1.0]),
+        ];
+        let prep = crate::guest_draw_preflight::StagedGuestTriangle {
+            position_bytes: crate::vertex_position_stream::encode_vertex_positions(&vertices).unwrap(),
+            vertices,
+            pixel_spirv: fragment_spirv(),
+        };
+        backend.draw_staged_guest_triangle_diagnostic(&prep).unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        assert_eq!(&pixels[(16 * 32 + 16) * 4..(16 * 32 + 16) * 4 + 4], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
+    }
+
 }
