@@ -1,55 +1,40 @@
-# TRACKER — Xenia Rust / Etapa 5
+# TRACKER — Xenia Rust / planejamento ativo
 
-> **Fonte única para planejamento, prioridades e aceite** | `rust-rewrite` | Revisado em 2026-12-14.
->
-> Detalhamento por subsistema: [CPU.md](CPU.md) · [GPU.md](GPU.md) · [KERNEL.md](KERNEL.md).
+> Linux exclusivamente | Revisão 2026-12-15 | [Contrato de execução](CONTRATO_EXECUCAO.md) · [CHANGELOG](CHANGELOG.md)
 
-## Objetivo fixo
+## Objetivo
 
-Entregar um core Rust capaz de carregar e executar um homebrew legal real, **sem bypass**, mantendo loop/menu e apresentando o **primeiro frame guest real** com GPU Xenos e Vulkan em **Windows e Linux**. A GPU completa pertence **à Etapa 5**, não à Etapa 6.
+Boot de homebrew Xbox 360 legal, com loop/menu e frame **guest real** na GPU física Linux. Windows está integralmente **fora do escopo ativo**: sem jobs, tarefas ou critérios de aceite. A portabilidade já existente não será removida.
 
-**Escopo congelado:** **12 frentes (B01–B12), 8 objetivos, 36 pacotes (P01–P36)**. Novos bugs são subtarefas dos pacotes existentes; não aumentar os denominadores sem revisão de escopo explícita.
+## Regra: um objetivo até o fim
 
-## Placar formal de aceitação
+O trabalho ativo possui objetivo observável, critério de aceite e escopo fechado. Corrigir apenas dependências diretamente bloqueadoras. Todo problema lateral é backlog, sem aumentar a quantidade de tarefas durante a entrega. Validar localmente antes do push, integrar mudança funcional em vez de microcommits, e encerrar como **CONCLUÍDO**, **BLOQUEADO** ou **SUBSTITUÍDO**, sempre com evidência. CI verde não equivale a boot. Sem bypass, no-op inventado, fence fictício ou RPTR adiantado.
 
-| Indicador | Aceitos | Em aberto | Interpretação |
-| --- | ---: | ---: | --- |
-| Frentes | **1/12** | 11 | B01 aceita; B02–B11 parciais; B12 pendente |
-| Pacotes | **2/36** | 34 | Apenas **P01** e **P25** aceitos formalmente |
-| Objetivos da Etapa 5 | **0/8** | 8 | Oito objetivos permanecem abertos até prova integrada |
-| CI último commit observado `6f4f778a` | **7/7** | 0 | Todos workflows observados verdes; **não** prova boot |
+## Marcos — indicador principal
 
-**Estado gráfico observável registrado:** 179 pacotes PM4, RPTR 769, `DRAW_INDX_2` ainda bloqueia; fence 0; **0 frames reais demonstrados**. Commits mais recentes acrescentaram testes de fluxo de controle de shader; não substituir este diagnóstico por inferência sem novo probe real.
-
-## As 12 frentes — não acrescentar mais linhas
-
-| ID | Área | Estado | Critério para aceitar |
+| Marco | Resultado verificável | Pacotes legados | Situação |
 | --- | --- | --- | --- |
-| B01 | Bootstrap MSR/FPU/VMX | **CONCLUÍDO** | MSR[FP]/MSR[VP] e exceção negativa |
-| B02 | Instruções/fluxo PPC | PARCIAL | ISA e atômicas multicore + diferencial |
-| B03 | Kernel/XAM | PARCIAL | Exports com ABI/efeitos reais |
-| B04 | Memória | PARCIAL | Proteções, aliases, MMIO e coerência |
-| B05 | CPU Xenon | PARCIAL | Inteiros, FP/VMX, CR/XER e exceções |
-| B06 | Loader XEX | PARCIAL | Variantes, módulos/imports e segurança |
-| B07 | VFS/NT I/O | PARCIAL | Arquivos, dispositivos, offsets, async e ABI |
-| B08 | Runtime contínuo | PARCIAL | Loop, scheduler, callbacks, shutdown |
-| B09 | Exceções/interrupções | PARCIAL | Vetores/retorno, DPC/IPI/IRQL |
-| B10 | GPU Xenos | PARCIAL | PM4, VS/PS, recursos, Vulkan, draw/present |
-| B11 | APU/HID/XAM | PARCIAL | Áudio, controles, perfis e serviços |
-| B12 | Boot real | PENDENTE | Homebrew + loop + frame nos dois SOs |
+| M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | EM VALIDAÇÃO |
+| M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | NÃO INICIADO |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | NÃO INICIADO |
+| M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | NÃO INICIADO |
+| M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
+| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | NÃO INICIADO |
+| M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | NÃO INICIADO |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | NÃO INICIADO |
 
-## Os 8 objetivos obrigatórios
+M5/M6 podem avançar em paralelo **somente** em outro fluxo isolado, sem expandir o objetivo corrente. M7 ocorre continuamente, não apenas ao fim da GPU.
 
-1. Loop principal, quanta, traps, scheduler com seis threads.
-2. Exceções arquiteturais e hardware com contexto preciso.
-3. Loader de processo/módulos XEX, imports e rollback.
-4. APC rundown e limpeza de callbacks e terminações.
-5. Fidelidade temporal do kernel, timers, prioridade e IRQL.
-6. Diferencial real CPU/kernel/loader contra Canary.
-7. Integração end-to-end e boot real de título legal.
-8. GPU Xenos completa integrada, Vulkan, draws e frames reais.
+## Critério do primeiro objetivo pós-M0: M1
 
-## Checklist operacional fixo
+O primeiro `DRAW_INDX_2` do homebrew no RPTR 769 é primitiva **1 (ponto)**, count 1, AutoIndex, VS 24 dwords e PS 9 dwords. A tarefa não é inventar um triângulo fullscreen. Capturar dump de estado real (PM4, registradores RT/raster, constantes e microcódigo), comparar o comportamento do mesmo XEX com Canary e decidir **com prova** se o comando é no-op legítimo ou produz pixels. Ultrapassar RPTR 769 apenas após implementar a semântica correspondente; RPTR/fence causalmente coerentes. Tradutor genérico, EDRAM avançada e UI ficam fora de M1.
+
+## Medição legada — rastreabilidade apenas
+
+**2/36** pacotes aceitos (P01, P25), **1/12** frentes (B01), **0/8** objetivos finais, **0 frames** guest demonstrados. Esses denominadores não medem progresso diário e não serão ampliados por bugs.
+
+## Checklist legado congelado — 36 pacotes
 
 Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais permanecem `[ ]`.
 
@@ -99,38 +84,16 @@ Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais per
 
 **Total estático: 2/36 pacotes aceitos.** Subtarefas técnicas não alteram o número de pacotes.
 
-## Ordem de execução por dependência (em paralelo onde seguro)
+## Aceite e relatório
 
-| Ordem | Caminho de trabalho | Pacotes | Marco verificável |
-| --- | --- | --- | --- |
-| 1 | Desbloquear **primeiro draw GPU**: shaders/fluxo + inputs gráficos | P19, P20, P21, P22, P18, P24, P17 | Draw executável sem fake fence |
-| 2 | Tornar draw visível: Vulkan, EDRAM, raster, draw | P26, P27, P28, P29 | Pixels reais em render target |
-| 3 | Fechar recursos e apresentação GPU | P23, P30, P31, P32 | Frame e sincronização em hardware nos dois SOs |
-| 4 (paralelo) | CPU, exceções, kernel, tempos, runtime | P02–P09 | Loop contínuo com contexto e APIs corretas |
-| 5 (paralelo) | Loader, memória, arquivos e serviços | P10–P16 | Título sem bypass e serviços reais |
-| 6 | Diferencial e integração do sistema | P03, P33, P34, P35 | Divergências classificadas e regressões |
-| 7 | **Gate final** | P36 | Homebrew com menu/loop/primeiro frame em Windows/Linux |
+- Testes positivos e negativos proporcionais ao comportamento, com falha explícita quando não suportado.
+- `sh scripts/check.sh` e CI Linux verde no SHA final; diferencial Canary quando necessário.
+- Captura de GPU **física Linux** para aceitar raster, readback e frame guest. Nenhuma prova diagnóstica externa substitui efeito guest real.
+- Preservar causalidade de EDRAM, RPTR e fences. `instruction_limit` não equivale a boot.
+- Relatório: SHA, objetivo, evidência do resultado, estado de encerramento, CI Linux e próximo objetivo somente depois da conclusão/encerramento.
 
-As fases 4 e 5 **não** devem esperar a GPU terminar. P03 aparece como atividade contínua e como gate diferencial, sem duplicar o pacote.
+## Backlog (não ampliar o objetivo ativo)
 
-## Critérios para fechar qualquer item
+EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu.rs`/`kernel.rs`, apresentação gráfica não pertinente ao bloqueio atual. Windows está suspenso por decisão de escopo, sem acompanhamento ativo.
 
-1. Código implementado com teste positivo **e negativo**, erro explícito em caminhos não suportados.
-2. `cargo fmt`, testes, Clippy e workflows **concluídos** em Windows e Linux no SHA entregue.
-3. Para GPU física, teste Vulkan real em máquina compatível nos **dois SOs**; CI sem GPU não substitui.
-4. Quando aplicável, trace diferencial Canary, divergência corrigida/intencional/bloqueadora.
-5. Nenhum bypass oculto, fence fictício, RPTR adiantado sem trabalho, nem `instruction_limit` como boot.
-6. B12: fixture legal com título/config/hash, main/menu/loop, **primeiro frame real**, evidência reproduzível.
-
-## Formato de atualização obrigatório
-
-Em toda entrega relatar: **SHA**, workflows Windows/Linux e resultados; **IDs Pxx afetados**; pacotes aceitos `N/36`; frentes aceitas `N/12`; objetivos `N/8`; último bloqueio real reproduzido; evidência de alteração ou ausência de alteração; próximos Pxx. Não incrementar o total ao descobrir bugs.
-
-## Documentos de suporte (histórico/técnico)
-
-- [Critérios originais completos](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/ETAPA_5_EXIT_CRITERIA.md), [tracker anterior](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/ETAPA_5_TRACKER_MESTRE.md), [bloqueios e marcos de boot](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/BOOT_GERAL_BLOQUEIOS.md).
-- [Canary diferencial](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CANARY_DIFFERENTIAL.md), [XSDK/TLS](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/HOMEBREW_XSDK_SBRK_BOOT_BLOCKER.md), [plano de rewrite](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/RUST_REWRITE_PLAN.md).
-- [Inventário de subsistemas](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/SUBSYSTEM_INVENTORY.md), [auditoria fase 1](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/TECHNICAL_AUDIT_PHASE_1.md), [contrato XEX](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/XEX_LOADER_CONTRACT.md).
-- [CPU detalhada](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/CPU_INTERPRETER_COVERAGE.md), [VMX/VMX128](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/vmx-vmx128-coverage.md), [kernel cobertura](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/kernel-rust-coverage.md), [kernel exports](https://github.com/GaliardArt/xenia-rust/blob/9dcbf4368ccaf6c946e25cfb539ef98d17179d52/docs/kernel-export-inventory.md).
-
-**Precedência:** esta página determina prioridade e aceite; CPU/GPU/KERNEL detalham lacunas; documentos antigos são evidências históricas e podem conter estados intermediários já superados. Nunca usar números históricos como status atual sem probe no SHA da entrega.
+[CPU](CPU.md) · [GPU](GPU.md) · [KERNEL](KERNEL.md)
