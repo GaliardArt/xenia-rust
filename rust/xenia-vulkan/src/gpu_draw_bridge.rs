@@ -1088,8 +1088,10 @@ mod tests {
 
     #[test]
     fn physical_pm4_rejects_unhandled_raster_state_without_guest_writeback() {
-        use xenia_core::gpu::{GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT};
         use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::{
+            GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT,
+        };
 
         let Ok(mut vulkan) = VulkanBackend::new() else {
             return;
@@ -1128,11 +1130,7 @@ mod tests {
         };
         let mut space = GuestAddressSpace::new();
         space
-            .map(
-                GuestAddress(0xA003_0000),
-                16,
-                MemoryPermissions::READ_WRITE,
-            )
+            .map(GuestAddress(0xA003_0000), 16, MemoryPermissions::READ_WRITE)
             .unwrap();
         let mut memory = GuestPhysicalMemory::new(&mut space);
         assert_eq!(

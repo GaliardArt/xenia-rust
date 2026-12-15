@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt da regressao de estado grafico PM4
+- **Commit:** parent `c86e4449`; codigo e HISTORY.md neste commit.
+- **Alteracoes:** dois diffs de formato do run 49465196672 no teste de memoria fisica, sem alterar logica.
+- **Validacao:** sete workflows do SHA a reexecutar; aceite 2/36.
+
+
 ### 2026-12-15 — PM4 raster state rejeita side effects no backend fisico
 - **Commit:** parent `c42da79b`; teste e HISTORY.md juntos.
 - **Alteracoes:** teste com `RB_COLOR/RB_COPY` validos e estado raster nao suportado confirma `UnsupportedState` antes do fetch, EDRAM e memory writeback.
