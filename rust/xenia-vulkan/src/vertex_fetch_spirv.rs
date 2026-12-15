@@ -4,8 +4,7 @@
 //! Only the exact, unpredicated, straight-line RGBA32_FLOAT subset is accepted.
 
 use crate::shader::{
-    CfOpcode, ClauseInstructionKind, ShaderDecodeError, ShaderStage,
-    decode_shader_inspection_ir,
+    CfOpcode, ClauseInstructionKind, ShaderDecodeError, ShaderStage, decode_shader_inspection_ir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +48,19 @@ pub fn translate_fetch_temp_add_export(
         return Err(VertexFetchSpirvError::UnsupportedFetch);
     }
     if clauses[1].kind != ClauseInstructionKind::Alu
-        || clauses[1].words != [
-            3 | (15 << 16),
-            0,
-            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
-        ]
+        || clauses[1].words
+            != [
+                3 | (15 << 16),
+                0,
+                (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+            ]
         || clauses[2].kind != ClauseInstructionKind::Alu
-        || clauses[2].words != [
-            62 | (1 << 15) | (15 << 16),
-            0,
-            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
-        ]
+        || clauses[2].words
+            != [
+                62 | (1 << 15) | (15 << 16),
+                0,
+                (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+            ]
         || clauses[1].serialize
         || clauses[2].serialize
     {
@@ -131,7 +132,10 @@ mod tests {
         assert_eq!(words[3], 19);
         assert!(words.windows(5).any(|x| x == [0x0005_0081, 4, 16, 15, 15]));
         assert!(words.windows(5).any(|x| x == [0x0005_0081, 4, 17, 16, 16]));
-        assert_eq!(crate::spirv_validation::validate_spirv_structure(&words), Ok(()));
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&words),
+            Ok(())
+        );
     }
 
     #[test]
@@ -153,10 +157,7 @@ mod tests {
             return;
         }
         let words = translate_fetch_temp_add_export(&shader()).unwrap();
-        let file = std::env::temp_dir().join(format!(
-            "xenia-p24-fetch-{}.spv",
-            std::process::id()
-        ));
+        let file = std::env::temp_dir().join(format!("xenia-p24-fetch-{}.spv", std::process::id()));
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         std::fs::write(&file, bytes).unwrap();
         let output = std::process::Command::new("spirv-val")

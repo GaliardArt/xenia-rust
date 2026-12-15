@@ -5,8 +5,8 @@
 use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
 use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
-use crate::vertex_position_stream::{VertexPositionStreamError, encode_vertex_positions};
 use crate::vertex_fetch_spirv::{VertexFetchSpirvError, translate_fetch_temp_add_export};
+use crate::vertex_position_stream::{VertexPositionStreamError, encode_vertex_positions};
 use crate::vertex_shader_reference::{
     VertexReferenceError, VertexReferenceResult, evaluate_vertex_shader_reference,
 };
@@ -124,7 +124,6 @@ pub fn prepare_guest_triangle_staged(
     })
 }
 
-
 #[derive(Clone, Debug)]
 pub struct GuestGpuFetchTriangle {
     pub input_bytes: Vec<u8>,
@@ -148,7 +147,12 @@ pub fn prepare_guest_gpu_fetch_triangle(
         .map_err(GuestDrawPreflightError::VertexFetchTranslation)?;
     validate_spirv_structure(&shader).map_err(GuestDrawPreflightError::InvalidSpirv)?;
     let staged = prepare_guest_triangle_staged(
-        draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+        draw,
+        vertex_microcode,
+        pixel_microcode,
+        indices,
+        registers,
+        read_physical,
     )?;
     let mut bytes = Vec::with_capacity(48);
     for result in &staged.vertices {
@@ -157,9 +161,7 @@ pub fn prepare_guest_gpu_fetch_triangle(
             return Err(GuestDrawPreflightError::InvalidFetchedData);
         }
         let expected = fetched.map(|v| (v + v) + (v + v));
-        if expected.iter().any(|v| !v.is_finite())
-            || result.exports.slots[62] != Some(expected)
-        {
+        if expected.iter().any(|v| !v.is_finite()) || result.exports.slots[62] != Some(expected) {
             return Err(GuestDrawPreflightError::InvalidFetchedData);
         }
         for value in fetched {

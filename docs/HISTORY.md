@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P24 formatacao VS fetch SPIR-V e staging
+- **Commit:** parent `d5b10557`; rustfmt e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P24/P26/P28/P29, parciais.
+- **Alteracoes:** ajustar imports, guardas e testes do tradutor VS e caminho de staging aos diffs do cargo fmt CI.
+- **Validacao:** primeira rodada falhou em formatacao; workflows do SHA corrigido necessarios.
+- **Bloqueios:** sem validacao de render-target guest nem raster real, manter fail-closed no PM4.
+
+
 ### 2026-12-14 — P24 GPU vertex fetch/temporarios e transacao host Vulkan
 - **Commit:** parent `f6e6e8d3`; codigo, testes, GPU.md e HISTORY.md neste commit.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10 (parciais).

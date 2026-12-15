@@ -253,7 +253,6 @@ impl VulkanBackend {
         self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &prepared.pixel_spirv)
     }
 
-
     /// Real host-only Vulkan transaction: uploads fetched RGBA32 vertices,
     /// executes guest ALU temp/export operations on GPU, and waits for queue
     /// completion. This does NOT target guest EDRAM or retire any PM4 draw.
