@@ -20,7 +20,9 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
-use crate::pm4_raster_state::{decode_rt0_color_write_mask, validate_no_unhandled_raster_state};
+use crate::pm4_raster_state::{
+    decode_rt0_color_write_mask, decode_supported_raster_subset, validate_no_unhandled_raster_state,
+};
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
@@ -257,10 +259,24 @@ impl SynchronizedVulkanDrawBackend {
         // All physical draws (including the first one) must honor the guest
         // RT0 write mask. Previously the first draw silently wrote RGBA even
         // for a masked-out target, allowing a false pixel proof.
-        validate_no_unhandled_raster_state(request.registers)
-            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+        decode_supported_raster_subset(
+            request.registers,
+            checked.width,
+            checked.height,
+        )
+        .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
         let write_mask = decode_rt0_color_write_mask(request.registers)
             .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+        // Until the Vulkan graphics pipeline consumes these decoded modes,
+        // do not silently render with fixed full-surface scissor / cull NONE.
+        let raster = decode_supported_raster_subset(request.registers, checked.width, checked.height)
+            .map_err(|_| GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation))?;
+        if raster.x != 0 || raster.y != 0 || raster.width != checked.width
+            || raster.height != checked.height || raster.cull_front || raster.cull_back
+            || raster.front_clockwise
+        {
+            return Err(GuestDiagnosticError::Vulkan(DiagnosticDrawError::InvalidPreparation));
+        }
         // A verified physical address is only a precondition, not proof of
         // PM4 completion. Readback/commit remain inside the diagnostic API.
         self.draw_guest_edram_to_memory_with_load(request, memory, preserve, Some(write_mask))
@@ -527,7 +543,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // Reject nonzero render-state values not yet translated into the
         // fixed Vulkan triangle pipeline. This is necessary but not sufficient
         // to demonstrate Xenos raster-state equivalence.
-        validate_no_unhandled_raster_state(registers)
+        decode_supported_raster_subset(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         // Decode RT0 write enables even though the full PM4 state is not
         // yet eligible for completion. RT1-RT3 masks reject in the guard.

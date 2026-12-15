@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — P28/P29: decodificar scissor e culling Xenos sem assumir defaults
+- **Commit:** parent `38fe3dfb`; pm4_raster_state.rs, gpu_draw_bridge.rs, GPU.md, HISTORY.md.
+- **Pacotes:** P27/P28/P29/P30 ainda abertos, 2/36 aceitos.
+- **Alteracoes:** decoder de scissor TL/BR e cull front/back/face baseado nos registros da referencia C++; rejeitar bits reservados e states depth/blend/viewport ainda nao traduzidos. Executor fisico recusa modos nao conectados ao raster Vulkan. Testes positivos e negativos.
+- **Validacao:** sete workflows do SHA a executar; nenhuma prova PM4/RPTR/fence afirmada.
+
+
 ### 2026-12-15 — Rustfmt do primeiro draw com mascara RT0
 - **Commit:** parent `ddd88a9b`; arquivo GPU bridge e HISTORY.md no mesmo commit.
 - **Alteracoes:** aplicar dois diffs exatos do cargo fmt do workflow 49467966793 sem mudar semantica de write mask.
