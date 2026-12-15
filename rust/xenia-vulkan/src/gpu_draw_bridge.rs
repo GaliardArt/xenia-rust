@@ -20,6 +20,7 @@ use crate::guest_color_target::{
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
+use crate::pm4_raster_proof::verify_guest_first_triangle_readback;
 use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
@@ -37,6 +38,7 @@ pub enum GuestDiagnosticError {
     Edram(EdramColorError),
     PersistentEdram(PersistentEdramError),
     Pm4Target(GuestPm4TargetError),
+    RasterProof(crate::pm4_raster_proof::GuestRasterProofError),
     StalePhysicalResolve { physical_address: u32 },
 }
 
@@ -401,6 +403,28 @@ impl SynchronizedVulkanDrawBackend {
         let pixels = renderer
             .read_offscreen_rgba8()
             .map_err(GuestDiagnosticError::Readback)?;
+        // An actual Vulkan draw/readback can now be independently checked
+        // against the guest shader constants and CPU vertex reference for a
+        // narrowly supported first-clear full-mask/full-viewport triangle.
+        // This strengthens diagnostics but is NOT PM4 retirement evidence:
+        // this Vulkan image still lacks a causally bound guest RT identity.
+        if !preserve
+            && physical_write_mask == Some(0xf)
+            && prepared.reference_pixel_rgba8.is_some()
+        {
+            let raster = physical_raster.ok_or(GuestDiagnosticError::RasterProof(
+                crate::pm4_raster_proof::GuestRasterProofError::UnsupportedRaster,
+            ))?;
+            verify_guest_first_triangle_readback(
+                &prepared,
+                raster,
+                0xf,
+                surface.width,
+                surface.height,
+                &pixels,
+            )
+            .map_err(GuestDiagnosticError::RasterProof)?;
+        }
         // Complete the atomic memory transaction under the persistent state
         // lock; commit failure leaves the previous EDRAM generation intact.
         let mut edram = self

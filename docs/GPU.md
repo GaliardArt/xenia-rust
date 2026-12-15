@@ -79,6 +79,10 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P24/P27/P29 — 2026-12-15 (oráculo de pixels guest independente do readback):** `reference_pixel_add_export_rgba8` calcula na CPU a cor de saída de um pixel shader Xenos de ADDv restrito usando somente microcódigo e constantes guest; aceita apenas canais exatamente 0/1 (UNORM8 = 0/255), retornando `None` para valores fracionários, NaN, modos ou código não suportados. A preparação do triângulo carrega essa referência separadamente do SPIR-V. Uma verificação independente dos bytes de foreground/background após readback recebeu testes, passou pela revisão Clippy de índices de teste e permaneceu explicitamente reservada à seleção interna de amostras até haver vínculo guest positivos/negativos de corrupção, tamanho e duplicação; **não foi conectada à aposentadoria PM4** porque ainda faltam coordenadas de amostra derivadas e RT Vulkan guest associado causalmente. Não foram construídas amostras a partir do próprio readback nem liberados DRAW_INDX_2, RPTR ou fences.
 
+
+
+- **P24/P27/P29 — 2026-12-15 (prova interna de raster por cobertura):** adicionado `pm4_raster_proof::verify_guest_first_triangle_readback`, que calcula a cobertura do triângulo com as posições de VS calculadas na CPU a partir do guest e a cor derivada de constantes do PS guest. Exige triângulo 3v canônico sem clipping/perspectiva, framebuffer e viewport completos, sem culling, RT0 máscara RGBA total e cor 0/255 exatamente representável. Compara **todos os pixels longe das arestas**, identifica foreground e background independentemente e recusa readback divergente, truncado ou estados não representáveis. A transação diagnóstica de primeiro draw usa a verificação antes da persistência de EDRAM/writeback, sem depender dos samples externos para calcular os valores esperados. **A imagem ainda não tem vínculo autoritativo ao RT guest PM4 e o método transacional permanece bloqueado; sem aceite de DRAW_INDX_2, RPTR/fence ou primeiro frame.**
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

@@ -1,3 +1,10 @@
+### 2026-12-15 — P24/P27/P29: verificar cobertura raster e cor guest no readback Vulkan
+- **Base:** 84cb1f64. Código, regressões, GPU.md e HISTORY.md nos mesmos commits.
+- **Código:** nova referência raster independente de dados de readback; usa saídas de VS guest, PS de ADDv de constantes e os estados conservadores de viewport. Rejeita estados de cull, clipping, cor não exata e readbacks inconsistentes; testa todos os pixels distantes das bordas e exige foreground/background.
+- **Integração:** a transação diagnóstica físico/EDRAM de primeiro draw valida o readback Vulkan antes do commit. O guest PM4 não recebe autorização, pois o target offscreen diagnóstico não está ainda associado causalmente ao RT guest.
+- **Testes:** casos positivos e negativos de readback adulterado, formato/truncamento, shader e raster não suportados.
+- **CI:** sete workflows devem concluir no SHA resultante; nenhum aceite fictício P29/P30.
+
 ### 2026-12-15 — Correção Clippy de índices no teste do oráculo
 - Base: eb77704e; corrigidos os índices constantes do teste segundo o erro `clippy::identity_op` do workflow 49564647577, sem alterar produção.
 - GPU.md e HISTORY.md atualizados no mesmo commit; teste completo e sete workflows devem terminar no SHA final.

@@ -1,0 +1,238 @@
+//! Independent CPU raster oracle for the extremely narrow first-clear
+//! Xenos triangle subset. Neither a readback nor caller-supplied PixelSample
+//! bytes can choose the expected shader output or triangle coverage.
+//! Passing this diagnostic check alone never retires a PM4 command: a real
+//! guest RT binding and the synchronized Vulkan submission are still needed.
+
+use crate::guest_color_target::PixelSample;
+use crate::guest_draw_preflight::GuestGpuFetchTriangle;
+use crate::pm4_raster_state::SupportedRasterSubset;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRasterProofError {
+    UnsupportedRaster,
+    InvalidVertexReference,
+    InvalidReadback,
+    PixelMismatch,
+    InsufficientCoverage,
+}
+
+fn signed_edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+}
+
+/// Verify all pixels comfortably away from triangle edges, not merely two
+/// positions guessed from the GPU result. Edges are excluded to avoid driver
+/// top-left rasterization tie-breaking. A foreground AND a background sample
+/// must be proven from independent CPU inputs before returning evidence.
+pub fn verify_guest_first_triangle_readback(
+    prepared: &GuestGpuFetchTriangle,
+    raster: SupportedRasterSubset,
+    mask: u8,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Result<[PixelSample; 2], GuestRasterProofError> {
+    let color = prepared
+        .reference_pixel_rgba8
+        .ok_or(GuestRasterProofError::UnsupportedRaster)?;
+    let clear = [0, 0, 0, 255];
+    if color == clear
+        || mask != 0xf
+        || raster.cull_front
+        || raster.cull_back
+        || raster.x != 0
+        || raster.y != 0
+        || raster.width != width
+        || raster.height != height
+        || raster.viewport_x != 0
+        || raster.viewport_y != 0
+        || raster.viewport_width != width
+        || raster.viewport_height != height
+        || width == 0
+        || height == 0
+    {
+        return Err(GuestRasterProofError::UnsupportedRaster);
+    }
+    let byte_count = u64::from(width) * u64::from(height) * 4;
+    if byte_count != pixels.len() as u64 {
+        return Err(GuestRasterProofError::InvalidReadback);
+    }
+    if prepared.expected_position_bytes.len() != 48 {
+        return Err(GuestRasterProofError::InvalidVertexReference);
+    }
+    let mut vertices = [(0.0_f32, 0.0_f32); 3];
+    for (vertex_index, position) in vertices.iter_mut().enumerate() {
+        let base = vertex_index * 16;
+        let floats: Vec<f32> = prepared.expected_position_bytes[base..base + 16]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+            .collect();
+        let [x, y, z, w] = [floats[0], floats[1], floats[2], floats[3]];
+        // No clipping, depth or perspective interpolation outside this
+        // canonical subset. These must be implemented before accepting more.
+        if ![x, y, z, w].iter().all(|f| f.is_finite())
+            || w != 1.0
+            || z != 0.0
+            || !(-1.0..=1.0).contains(&x)
+            || !(-1.0..=1.0).contains(&y)
+        {
+            return Err(GuestRasterProofError::InvalidVertexReference);
+        }
+        *position = ((x + 1.0) * width as f32 * 0.5, (y + 1.0) * height as f32 * 0.5);
+    }
+    let area = signed_edge(vertices[0], vertices[1], vertices[2]);
+    if !area.is_finite() || area.abs() < 1.0 {
+        return Err(GuestRasterProofError::InvalidVertexReference);
+    }
+    let sign = area.signum();
+    let edges = [
+        (vertices[0], vertices[1]),
+        (vertices[1], vertices[2]),
+        (vertices[2], vertices[0]),
+    ];
+    let mut foreground = None;
+    let mut background = None;
+    for y in 0..height {
+        for x in 0..width {
+            let center = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut safely_inside = true;
+            let mut safely_outside = false;
+            for (a, b) in edges {
+                let len = (b.0 - a.0).hypot(b.1 - a.1);
+                if len <= 0.0 {
+                    return Err(GuestRasterProofError::InvalidVertexReference);
+                }
+                let distance = sign * signed_edge(a, b, center) / len;
+                if distance < 1.5 {
+                    safely_inside = false;
+                }
+                if distance < -1.5 {
+                    safely_outside = true;
+                }
+            }
+            let expected = if safely_inside {
+                color
+            } else if safely_outside {
+                clear
+            } else {
+                continue;
+            };
+            let at = (y as usize * width as usize + x as usize) * 4;
+            if pixels[at..at + 4] != expected {
+                return Err(GuestRasterProofError::PixelMismatch);
+            }
+            let sample = PixelSample { x, y, rgba: expected };
+            if safely_inside && foreground.is_none() {
+                foreground = Some(sample);
+            } else if safely_outside && background.is_none() {
+                background = Some(sample);
+            }
+        }
+    }
+    match (foreground, background) {
+        (Some(fg), Some(bg)) => Ok([fg, bg]),
+        _ => Err(GuestRasterProofError::InsufficientCoverage),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (GuestGpuFetchTriangle, SupportedRasterSubset, Vec<u8>) {
+        let mut positions = Vec::new();
+        for vertex in [
+            [-0.8_f32, -0.8, 0.0, 1.0],
+            [0.8, -0.8, 0.0, 1.0],
+            [0.0, 0.8, 0.0, 1.0],
+        ] {
+            for value in vertex {
+                positions.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let prepared = GuestGpuFetchTriangle {
+            input_bytes: vec![0; 48],
+            expected_position_bytes: positions,
+            vertex_spirv: Vec::new(),
+            pixel_spirv: Vec::new(),
+            reference_pixel_rgba8: Some([255, 255, 255, 255]),
+        };
+        let raster = SupportedRasterSubset {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 32,
+            viewport_height: 32,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
+        };
+        let mut pixels = vec![0_u8; 32 * 32 * 4];
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        for y in 0..32_usize {
+            for x in 0..32_usize {
+                let cx = x as f32 + 0.5;
+                let cy = y as f32 + 0.5;
+                let v = [(3.2, 3.2), (28.8, 3.2), (16.0, 28.8)];
+                let area = signed_edge(v[0], v[1], v[2]).signum();
+                let inside = [(0, 1), (1, 2), (2, 0)].iter().all(|&(a, b)| {
+                    area * signed_edge(v[a], v[b], (cx, cy)) >= 0.0
+                });
+                if inside {
+                    pixels[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4]
+                        .copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        (prepared, raster, pixels)
+    }
+
+    #[test]
+    fn internally_predicted_triangle_proves_foreground_and_background() {
+        let (prepared, raster, pixels) = fixture();
+        let samples = verify_guest_first_triangle_readback(
+            &prepared, raster, 0xf, 32, 32, &pixels,
+        )
+        .unwrap();
+        assert_eq!(samples[0].rgba, [255, 255, 255, 255]);
+        assert_eq!(samples[1].rgba, [0, 0, 0, 255]);
+        assert_ne!((samples[0].x, samples[0].y), (samples[1].x, samples[1].y));
+    }
+
+    #[test]
+    fn rejects_forged_pixels_unknown_shader_and_unhandled_raster() {
+        let (mut prepared, mut raster, mut pixels) = fixture();
+        pixels[(16 * 32 + 16) * 4] = 0;
+        assert_eq!(
+            verify_guest_first_triangle_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Err(GuestRasterProofError::PixelMismatch)
+        );
+        pixels[(16 * 32 + 16) * 4] = 255;
+        prepared.reference_pixel_rgba8 = None;
+        assert_eq!(
+            verify_guest_first_triangle_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Err(GuestRasterProofError::UnsupportedRaster)
+        );
+        prepared.reference_pixel_rgba8 = Some([255; 4]);
+        raster.cull_back = true;
+        assert_eq!(
+            verify_guest_first_triangle_readback(&prepared, raster, 0xf, 32, 32, &pixels),
+            Err(GuestRasterProofError::UnsupportedRaster)
+        );
+        raster.cull_back = false;
+        assert_eq!(
+            verify_guest_first_triangle_readback(&prepared, raster, 0, 32, 32, &pixels),
+            Err(GuestRasterProofError::UnsupportedRaster)
+        );
+        assert_eq!(
+            verify_guest_first_triangle_readback(&prepared, raster, 0xf, 32, 32, &pixels[..8]),
+            Err(GuestRasterProofError::InvalidReadback)
+        );
+    }
+}
