@@ -1558,10 +1558,8 @@ mod tests {
         // Vulkan draw, a COPY-mode clear must not be executed as another
         // ordinary color/depth triangle. It has different side effects:
         // resolve old EDRAM, then clear the covered samples.
-        regs[crate::pm4_color_clear::RB_MODECONTROL] =
-            crate::pm4_color_clear::EDRAM_MODE_COPY;
-        regs[crate::pm4_color_clear::RB_COPY_CONTROL] =
-            crate::pm4_color_clear::COLOR_CLEAR_ENABLE;
+        regs[crate::pm4_color_clear::RB_MODECONTROL] = crate::pm4_color_clear::EDRAM_MODE_COPY;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE;
         regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
