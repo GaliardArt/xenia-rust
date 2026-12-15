@@ -17526,6 +17526,160 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn video_interrupt_callback_export_validates_registration_and_unregisters() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                0x1000,
+                MemoryPermissions::READ_EXECUTE,
+            )
+            .unwrap();
+
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdSetGraphicsInterruptCallback",
+                &[0xB000, 0xAABB_CCDD],
+            ),
+            Ok(0)
+        );
+        let registered = kernel.gpu.snapshot().interrupt.unwrap();
+        assert_eq!(
+            registered,
+            crate::gpu::GpuInterruptCallback {
+                process_id,
+                callback: 0xB000,
+                argument: 0xAABB_CCDD,
+            }
+        );
+
+        for (callback, expected) in [
+            (0xB002, STATUS_INVALID_PARAMETER),
+            (0x8000, STATUS_ACCESS_DENIED),
+            (0xC000, STATUS_INVALID_PARAMETER),
+        ] {
+            assert_eq!(
+                call_export_result(
+                    &kernel,
+                    process_id,
+                    thread_id,
+                    "VdSetGraphicsInterruptCallback",
+                    &[callback, 0],
+                ),
+                Err(expected)
+            );
+            assert_eq!(kernel.gpu.snapshot().interrupt, Some(registered));
+        }
+
+        assert!(kernel.queue_graphics_interrupt(3, 2).unwrap());
+        assert_eq!(
+            kernel.pending_graphics_interrupts.lock().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdSetGraphicsInterruptCallback",
+                &[0, 0],
+            ),
+            Ok(0)
+        );
+        assert_eq!(kernel.gpu.snapshot().interrupt, None);
+        assert!(kernel.pending_graphics_interrupts.lock().unwrap().is_empty());
+        assert!(!kernel.queue_graphics_interrupt(3, 2).unwrap());
+    }
+
+    #[test]
+    fn graphics_interrupt_callback_runs_at_dpc_level_and_restores_context() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xB000),
+                0x1000,
+                MemoryPermissions::READ_EXECUTE,
+            )
+            .unwrap();
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdSetGraphicsInterruptCallback",
+                &[0xB000, 0x1234_5678],
+            ),
+            Ok(0)
+        );
+
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+        let kpcr_address =
+            GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        interpreter.state.lr = 0x2000;
+        interpreter.state.gpr[10] = 0xCAFE;
+
+        assert!(kernel.queue_graphics_interrupt(0x55, u32::MAX).unwrap());
+        assert!(kernel
+            .dispatch_next_dpc(&mut interpreter, thread_id, 2)
+            .unwrap());
+        assert_eq!(interpreter.state.pc, 0xB000);
+        assert_eq!(interpreter.state.lr, DPC_RETURN_TRAMPOLINE as u64);
+        assert_eq!(interpreter.state.gpr[3], 0x55);
+        assert_eq!(interpreter.state.gpr[4], 0x1234_5678);
+        assert_eq!(kernel.current_irql(thread_id), 2);
+        assert_eq!(*kernel.process_type.lock().unwrap(), 1);
+        let active_kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(active_kpcr.dpc_active(), 1);
+
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0xB000), 4);
+        memory
+            .write_u32_be(GuestAddress(0xB000), 0x4E80_0020)
+            .unwrap();
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+        assert_eq!(interpreter.state.pc, DPC_RETURN_TRAMPOLINE);
+        kernel
+            .step_guest_thread(&mut interpreter, &mut memory, thread_id, |_, _| {
+                Err(STATUS_NOT_SUPPORTED)
+            })
+            .unwrap();
+
+        assert_eq!(interpreter.state.pc, 0x1000);
+        assert_eq!(interpreter.state.lr, 0x2000);
+        assert_eq!(interpreter.state.gpr[10], 0xCAFE);
+        assert_eq!(kernel.current_irql(thread_id), 0);
+        assert_eq!(*kernel.process_type.lock().unwrap(), 0);
+        let restored_kpcr = GuestKpcr::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(process_id, kpcr_address, crate::kernel_abi::GUEST_KPCR_SIZE)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored_kpcr.dpc_active(), 0);
+        assert!(kernel.pending_graphics_interrupts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn nt_suspend_resume_thread_shims_resolve_handles_and_rollback_bad_writeback() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel

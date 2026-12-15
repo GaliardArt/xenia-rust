@@ -3196,6 +3196,17 @@ mod tests {
     }
 
     #[test]
+    fn graphics_interrupt_callback_clear_is_scoped_to_registered_process() {
+        let gpu = GuestGpuState::default();
+        gpu.set_interrupt_callback(7, 0x8234_8000, 0xAABB_CCDD);
+        assert!(!gpu.clear_interrupt_callback_for_process(8));
+        assert!(gpu.snapshot().interrupt.is_some());
+        assert!(gpu.clear_interrupt_callback_for_process(7));
+        assert_eq!(gpu.snapshot().interrupt, None);
+        assert!(!gpu.clear_interrupt_callback_for_process(7));
+    }
+
+    #[test]
     fn video_rejects_invalid_rings_without_updating_state() {
         let gpu = GuestGpuState::default();
         assert_eq!(
