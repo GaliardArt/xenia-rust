@@ -661,7 +661,6 @@ pub struct VideoEngineRegisterSample {
     pub flip_control: u32,
 }
 
-
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
@@ -2869,8 +2868,11 @@ mod tests {
         assert!(gpu.display_mmio_observations().is_empty());
 
         // Positive control: only explicit register writes alter samples.
-        gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1961 * 4, &0x0280_01E0_u32.to_be_bytes())
-            .unwrap();
+        gpu.write_mmio_bytes(
+            XENON_GPU_MMIO_BASE + 0x1961 * 4,
+            &0x0280_01E0_u32.to_be_bytes(),
+        )
+        .unwrap();
         gpu.write_mmio_bytes(XENON_GPU_MMIO_BASE + 0x1848 * 4, &640_u32.to_be_bytes())
             .unwrap();
         gpu.record_video_engine_request("VdShutdownEngines");
