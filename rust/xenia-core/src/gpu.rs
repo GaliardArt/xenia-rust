@@ -2286,7 +2286,7 @@ mod tests {
         assert_eq!(completed.shader_upload_history[1].microcode, [0x1020_3040]);
         assert_eq!(completed.shader_upload_history[1].read_index, 5);
         assert_eq!(*writes.borrow(), vec![(0x100, 5), (0x100, 9)]);
-        gpu.initialize_ring(0x2000, 12).unwrap();
+        gpu.initialize_ring(0x10000, 12).unwrap();
         let after_reset = gpu.command_progress();
         assert_eq!(after_reset.read_index, 0);
         assert_eq!(
