@@ -31,6 +31,7 @@ pub enum DiagnosticDrawError {
 /// Validate two CPU-predicted pixels against a synchronized GPU readback.
 /// This is a diagnostic prerequisite, NOT PM4 retirement: the positions and
 /// the render target must still be causally bound to the guest draw.
+#[allow(dead_code)] // reserved for internal guest-raster sample selection, not PM4 retirement
 fn verify_guest_pixel_reference(
     readback: &[u8],
     width: u32,
@@ -815,8 +816,7 @@ mod tests {
         for pixel in rgba.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        rgba[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4]
-            .copy_from_slice(&[255, 255, 255, 255]);
+        rgba[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
         let check = |bytes: &[u8]| {
             verify_guest_pixel_reference(
                 bytes,
@@ -834,11 +834,19 @@ mod tests {
         rgba[(1 * 4 + 1) * 4] = 255;
         rgba[3] = 0;
         assert_eq!(check(&rgba), Err(DiagnosticDrawError::InvalidPreparation));
-        assert_eq!(check(&rgba[..8]), Err(DiagnosticDrawError::InvalidPreparation));
+        assert_eq!(
+            check(&rgba[..8]),
+            Err(DiagnosticDrawError::InvalidPreparation)
+        );
         assert_eq!(
             verify_guest_pixel_reference(
-                &rgba, 4, 4, (1, 1), (1, 1),
-                [255, 255, 255, 255], [0, 0, 0, 255],
+                &rgba,
+                4,
+                4,
+                (1, 1),
+                (1, 1),
+                [255, 255, 255, 255],
+                [0, 0, 0, 255],
             ),
             Err(DiagnosticDrawError::InvalidPreparation)
         );

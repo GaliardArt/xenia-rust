@@ -1,3 +1,8 @@
+### 2026-12-15 — Formatação e reserva explícita do verificador de pixels
+- Base: 1b29b6cf; rustfmt corrigido conforme o workflow. O verificador da referência CPU ainda não é invocado no PM4 nem no caminho diagnóstico para evitar selecionar coordenadas de prova não causais; a reserva está explícita.
+- Sem alteração do aceite, RPTR/fence ou comportamento Vulkan; GPU.md/HISTORY.md no mesmo commit.
+- Revalidar os sete workflows.
+
 ### 2026-12-15 — P24/P27/P29: referência interna para prova de pixels
 - **Base:** 9748f661; o oráculo CPU deriva a saída constante do shader Xenos real e não depende do readback; aceita somente o subconjunto UNORM8 exato (0 ou 255).
 - **Código:** referência transportada pela preparação do shader e função de verificação de foreground/background com tamanho e posições válidos. Não há ligação prematura ao retire de PM4.
