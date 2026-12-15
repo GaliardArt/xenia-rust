@@ -51,11 +51,6 @@ pub fn prepare_guest_triangle(
     }
     let plan = prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers)
         .map_err(GuestDrawPreflightError::Resource)?;
-    let vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
-        .map_err(GuestDrawPreflightError::VertexReference)?;
-    let position_bytes = encode_vertex_positions(&vertices)
-        .map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
-
     // The currently exposed PM4 c0..c255 bank is used for the restricted
     // diagnostic subset. This is NOT full stage-separated Xenos constant
     // resolution and does not enable generic guest rendering.
@@ -68,6 +63,11 @@ pub fn prepare_guest_triangle(
         .map_err(GuestDrawPreflightError::PixelTranslation)?;
     validate_spirv_structure(&vertex_spirv).map_err(GuestDrawPreflightError::InvalidSpirv)?;
     validate_spirv_structure(&pixel_spirv).map_err(GuestDrawPreflightError::InvalidSpirv)?;
+    let vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
+        .map_err(GuestDrawPreflightError::VertexReference)?;
+    let position_bytes = encode_vertex_positions(&vertices)
+        .map_err(GuestDrawPreflightError::InvalidVertexPositions)?;
+
     Ok(GuestTrianglePreparation {
         vertices,
         position_bytes,

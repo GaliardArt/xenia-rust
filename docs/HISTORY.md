@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P29 pré-flight valida shader antes de ler guest memory
+- **Commit:** parent `4186302b`; código e histórico no mesmo commit.
+- **Pacotes/frentes:** P24/P29 / B10 (parciais).
+- **Alterações:** rejeitar VS/PS Xenos não suportados e SPIR-V inválido antes de acessar a memória guest ou emitir posições; evita que a avaliação CPU antecipe erro de tradução e torna casos negativos transacionais.
+- **Validação:** 110/111 testes passaram no run 49437122486, com falha no negativo VS por ordem de validação; CI do novo SHA necessária.
+- **Bloqueios:** P29 ainda sem conclusão de draw, RPTR/fence inalterados e sem frame real.
+
+
 ### 2026-12-14 — Rustfmt/Clippy após ponte de pré-flight guest
 - **Commit:** parent `e89730a0`; correções e histórico no mesmo commit.
 - **Pacotes/frentes:** P24/P29 / B10 (parciais).
