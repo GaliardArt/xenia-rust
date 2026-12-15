@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do guard de raster PM4
+- **Commit:** parent `4a6b5397`; codigo e HISTORY.md neste commit.
+- **Alteracoes:** aplicar quatro diffs de cargo fmt do run 49465043515, sem alterar semantica do preflight.
+- **Validacao:** sete workflows a revalidar no novo SHA; DRAW_INDX_2 permanece bloqueado.
+
+
 ### 2026-12-15 — P28/P29: bloquear estado grafico guest nao traduzido
 - **Commit:** parent `7eb8eef0`; codigo, testes, GPU.md e HISTORY.md neste mesmo commit.
 - **Pacotes:** P28/P29 parciais, P27/P30 bloqueados; aceite formal 2/36, 1/12, 0/8.

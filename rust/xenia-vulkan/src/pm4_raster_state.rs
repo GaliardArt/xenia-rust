@@ -12,8 +12,7 @@
 /// are explicitly decoded by other preflight modules.
 pub const RASTER_STATE_START: usize = 0x2000;
 pub const RASTER_STATE_END: usize = 0x2400;
-const VERIFIED_COLOR_REGISTERS: [usize; 6] =
-    [0x2000, 0x2001, 0x2318, 0x2319, 0x231a, 0x231b];
+const VERIFIED_COLOR_REGISTERS: [usize; 6] = [0x2000, 0x2001, 0x2318, 0x2319, 0x231a, 0x231b];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RasterStateError {
@@ -24,9 +23,7 @@ pub enum RasterStateError {
 /// A conservative guard, not a promise that all-zero guest raster state
 /// reproduces Vulkan's viewport, depth, blend and culling conventions.
 /// That semantic proof is a separate gate before any successful PM4 draw.
-pub fn validate_no_unhandled_raster_state(
-    registers: &[u32],
-) -> Result<(), RasterStateError> {
+pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), RasterStateError> {
     let bank = registers
         .get(RASTER_STATE_START..RASTER_STATE_END)
         .ok_or(RasterStateError::MissingStateBank)?;
@@ -46,9 +43,10 @@ mod tests {
     #[test]
     fn permits_only_explicitly_decoded_render_target_and_copy_fields() {
         let mut registers = vec![0; RASTER_STATE_END];
-        for (index, value) in VERIFIED_COLOR_REGISTERS
-            .into_iter()
-            .zip([80, 17, 0, 0x30, 32 | (32 << 16), 6 << 7])
+        for (index, value) in
+            VERIFIED_COLOR_REGISTERS
+                .into_iter()
+                .zip([80, 17, 0, 0x30, 32 | (32 << 16), 6 << 7])
         {
             registers[index] = value;
         }
