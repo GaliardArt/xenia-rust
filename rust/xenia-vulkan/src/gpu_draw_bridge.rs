@@ -676,7 +676,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // Before even preparing a Vulkan draw, prove the RPTR is mapped,
         // writable and the supplied packet boundary is inside the ring.
         let ring = snapshot.ring.ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let writeback = snapshot.writeback.ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let writeback = snapshot
+            .writeback
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
         if next_read_index >= ring.size_bytes / 4
             || memory
                 .validate_u32_be_batch_writable(&[writeback.physical_address])

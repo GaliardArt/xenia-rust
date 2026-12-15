@@ -1,3 +1,7 @@
+### 2026-12-15 — Corrigir rustfmt do batch físico e contrato PM4
+- Base: 1ce3936c; duas correções identificadas pelo job Format, test, and lint. Sem mudança semântica.
+- GPU.md e HISTORY.md atualizados no mesmo commit; revalidar sete workflows do SHA final.
+
 ### 2026-12-15 — P27/P29/P30: estágio atômico EDRAM/cor/RPTR sem aceite diagnóstico
 - **Base:** ad04660f. Código, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Código:** commit conjunto de todos os pixels físicos e RPTR, com instalação de geração EDRAM apenas após confirmação do batch; rejeição de RPTR inválido/alias. Bridge implementa o método transacional de PM4 com preflight físico, ainda fail-closed enquanto não houver prova guest Vulkan independente.

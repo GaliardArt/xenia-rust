@@ -192,7 +192,8 @@ impl PersistentEdramRgba8 {
         rptr_address: u32,
         next_read_index: u32,
     ) -> Result<u64, PersistentEdramError> {
-        let destination = decode_copy_destination(request.registers, request.width, request.height)?;
+        let destination =
+            decode_copy_destination(request.registers, request.width, request.height)?;
         let mut candidate = self.clone();
         let generation = candidate.store_verified(
             request.target,
