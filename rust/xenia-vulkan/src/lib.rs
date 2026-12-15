@@ -18,6 +18,7 @@ pub mod draw_resources;
 pub use diagnostic_pipeline::DiagnosticDrawError;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
+pub mod pixel_spirv;
 pub mod scalar_alu;
 pub mod shader;
 pub mod shader_addressing;

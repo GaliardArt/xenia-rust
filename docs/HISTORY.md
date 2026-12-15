@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P24: traduzir ADDv/export pixel Xenos para OpFAdd SPIR-V
+- **Commit:** parent `5eb3a6f6`; este registro pertence ao commit com código e GPU.md.
+- **Pacotes/frentes:** P24/P26/P28/P29, B10 (todos parciais).
+- **Alterações:** frontend Xenos real valida ALU ADDv de duas constantes, export color 0 completo e EXEC_END único; gera SPIR-V OpFAdd e conecta fragment shader resultante ao pipeline Vulkan de triângulo com VS passthrough host-only. Negativos rejeitam instrução, máscara, scalar e constantes incompatíveis. Nenhum comando PM4 concluído ou fence antecipado.
+- **Validação:** testes positivos/negativos adicionados; estado de CI do SHA resultante deve ser consultado nos workflows, inclusive Windows/Linux. Sem prova física de raster ou boot.
+- **Bloqueios e próximos passos:** ampliar P24 VS/PS, validar SPIR-V por spirv-val, parametrizar estados reais e integrar à rota P29 guest com sincronização e P27.
+
+
 ### 2026-12-14 — rustfmt do primeiro pipeline gráfico diagnóstico
 - **Commit:** parent `c19cb618`; correção no próprio commit junto a HISTORY.md.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10, sem novo aceite.

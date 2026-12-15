@@ -1,0 +1,178 @@
+//! Narrow Xenos pixel-shader ALU lowering to SPIR-V 1.0.
+//!
+//! Only a single unconditional ADDv exporting all four lanes to color slot 0,
+//! reading two absolute float constant registers, is accepted. Unknown or
+//! partially understood guest instructions are never treated as valid shaders.
+
+use crate::shader::{
+    CfOpcode, ClauseInstructionKind, ShaderDecodeError, ShaderStage, decode_alu_operands,
+    decode_shader_inspection_ir,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelSpirvError {
+    Decode(ShaderDecodeError),
+    UnsupportedControlFlow,
+    UnsupportedClauseCount,
+    UnsupportedInstruction,
+    NonFiniteConstant { register: u8, component: u8 },
+}
+
+fn emit(words: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    words.push(((operands.len() as u32 + 1) << 16) | u32::from(opcode));
+    words.extend_from_slice(operands);
+}
+
+/// The emitted SPIR-V uses OpFAdd rather than CPU-precomputed colors.
+/// Constant register selection comes from decoded guest ALU operands.
+pub fn translate_pixel_add_export(
+    microcode: &[u32],
+    constants: &[[f32; 4]; 256],
+) -> Result<Vec<u32>, PixelSpirvError> {
+    let ir = decode_shader_inspection_ir(ShaderStage::Pixel, microcode)
+        .map_err(PixelSpirvError::Decode)?;
+    if ir.control_flow.instructions.len() != 1
+        || ir.control_flow.instructions[0].opcode != CfOpcode::ExecEnd
+        || ir.control_flow.instructions[0].clause_count() != Some(1)
+        || ir.clauses.len() != 1
+    {
+        return Err(PixelSpirvError::UnsupportedControlFlow);
+    }
+    let clause = ir.clauses[0];
+    if clause.kind != ClauseInstructionKind::Alu {
+        return Err(PixelSpirvError::UnsupportedInstruction);
+    }
+    let alu = decode_alu_operands(clause.words);
+    // The raw-word restriction protects unknown or still unimplemented flags,
+    // including independent scalar operations, predication and write masks.
+    if alu.vector_opcode != 0
+        || !alu.export
+        || alu.vector_destination != 0
+        || alu.vector_mask != 0b1111
+        || alu.scalar_mask != 0
+        || clause.words[0] != ((0b1111 << 16) | (1 << 15))
+        || clause.words[1] != 0
+        || (clause.words[2] & !0x00ff_ff00) != 0
+        || alu.sources[0].is_temporary
+        || alu.sources[1].is_temporary
+        || alu.sources[0].constant_relative
+        || alu.sources[1].constant_relative
+        || alu.sources[0].negate
+        || alu.sources[1].negate
+    {
+        return Err(PixelSpirvError::UnsupportedInstruction);
+    }
+    let indices = [alu.sources[0].register, alu.sources[1].register];
+    for &register in &indices {
+        for (component, &value) in constants[usize::from(register)].iter().enumerate() {
+            if !value.is_finite() {
+                return Err(PixelSpirvError::NonFiniteConstant {
+                    register,
+                    component: component as u8,
+                });
+            }
+        }
+    }
+    // IDs: 1 void, 2 function, 3 float, 4 vec4, 5 output ptr,
+    // 6 color output, 7..14 scalar constants, 15..16 composite
+    // inputs, 17 result, 18 main, 19 label.
+    let mut words = vec![0x0723_0203, 0x0001_0000, 0, 20, 0];
+    emit(&mut words, 17, &[1]); // OpCapability Shader
+    emit(&mut words, 14, &[0, 1]); // Logical GLSL450
+    emit(&mut words, 15, &[4, 18, 0x6e69_616d, 0, 6]); // Fragment main
+    emit(&mut words, 16, &[18, 7]); // OriginUpperLeft
+    emit(&mut words, 71, &[6, 30, 0]); // Location 0
+    emit(&mut words, 19, &[1]);
+    emit(&mut words, 33, &[2, 1]);
+    emit(&mut words, 22, &[3, 32]);
+    emit(&mut words, 23, &[4, 3, 4]);
+    emit(&mut words, 32, &[5, 3, 4]);
+    emit(&mut words, 59, &[5, 6, 3]);
+    for (source, &register) in indices.iter().enumerate() {
+        for (component, &value) in constants[usize::from(register)].iter().enumerate() {
+            emit(
+                &mut words,
+                43,
+                &[3, 7 + (source * 4 + component) as u32, value.to_bits()],
+            );
+        }
+    }
+    emit(&mut words, 44, &[4, 15, 7, 8, 9, 10]);
+    emit(&mut words, 44, &[4, 16, 11, 12, 13, 14]);
+    emit(&mut words, 54, &[1, 18, 0, 2]);
+    emit(&mut words, 248, &[19]);
+    emit(&mut words, 129, &[4, 17, 15, 16]); // OpFAdd vec4
+    emit(&mut words, 62, &[6, 17]);
+    emit(&mut words, 253, &[]);
+    emit(&mut words, 56, &[]);
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(a: u64, b: u64) -> [u32; 3] {
+        [
+            a as u32,
+            ((a >> 32) as u32 & 0xffff) | (((b as u32) & 0xffff) << 16),
+            (b >> 16) as u32,
+        ]
+    }
+
+    fn shader(src0: u8, src1: u8, alu_word0: u32) -> Vec<u32> {
+        let cf = (2_u64 << 44) | 1 | (1 << 12);
+        let mut code = pack(cf, 0).to_vec();
+        code.extend_from_slice(&[alu_word0, 0, (u32::from(src0) << 16) | (u32::from(src1) << 8)]);
+        code
+    }
+
+    #[test]
+    fn xenos_add_export_generates_spirv_fadd_and_original_constant_bits() {
+        let mut constants = [[0.0_f32; 4]; 256];
+        constants[2] = [0.1, 0.2, 0.3, 0.4];
+        constants[7] = [0.5, 0.6, 0.7, 0.8];
+        let code = shader(2, 7, (0b1111 << 16) | (1 << 15));
+        let words = translate_pixel_add_export(&code, &constants).unwrap();
+        assert_eq!(&words[..5], &[0x0723_0203, 0x0001_0000, 0, 20, 0]);
+        assert!(words.windows(5).any(|window| window == [0x0005_0081, 4, 17, 15, 16]));
+        assert!(words.windows(4).any(|window| window == [0x0004_002b, 3, 7, 0.1_f32.to_bits()]));
+        assert!(words.windows(4).any(|window| window == [0x0004_002b, 3, 11, 0.5_f32.to_bits()]));
+    }
+
+    #[test]
+    fn rejects_predication_scalar_coissue_mask_and_wrong_opcode() {
+        let constants = [[0.0_f32; 4]; 256];
+        for bad in [
+            (1 << 15) | (0b0111 << 16),
+            (1 << 15) | (0b1111 << 16) | (1 << 20),
+            (1 << 15) | (0b1111 << 16) | (1 << 26),
+            (0b1111 << 16),
+        ] {
+            assert_eq!(
+                translate_pixel_add_export(&shader(2, 7, bad), &constants),
+                Err(PixelSpirvError::UnsupportedInstruction)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_nonfinite_constant_and_invalid_guest_control_flow() {
+        let mut constants = [[0.0_f32; 4]; 256];
+        constants[2][3] = f32::INFINITY;
+        let code = shader(2, 7, (0b1111 << 16) | (1 << 15));
+        assert_eq!(
+            translate_pixel_add_export(&code, &constants),
+            Err(PixelSpirvError::NonFiniteConstant { register: 2, component: 3 })
+        );
+        constants[2][3] = 0.0;
+        assert_eq!(
+            translate_pixel_add_export(&[], &constants),
+            Err(PixelSpirvError::Decode(ShaderDecodeError::Empty))
+        );
+        let mut different_cf = code;
+        different_cf[1] &= !(0xf000_0000);
+        different_cf[1] |= 1 << 29;
+        assert!(translate_pixel_add_export(&different_cf, &constants).is_err());
+    }
+}

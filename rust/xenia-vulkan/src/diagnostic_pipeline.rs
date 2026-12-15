@@ -8,6 +8,7 @@ use ash::{Device, vk};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticDrawError {
     MissingTarget,
+    PixelTranslation(crate::pixel_spirv::PixelSpirvError),
     MissingVertexBuffer,
     UnsupportedVertexCount,
     ShaderModule(vk::Result),
@@ -187,6 +188,22 @@ impl VulkanBackend {
     /// positions already uploaded. This does not translate Xenos shaders and
     /// MUST NOT be called by GpuDrawBackend/PM4 as guest draw completion.
     pub fn draw_uploaded_triangle_diagnostic(&mut self) -> Result<(), DiagnosticDrawError> {
+        self.draw_uploaded_triangle_with_fragment(&fragment_spirv())
+    }
+
+    /// Uses an explicitly validated Xenos pixel ADDv export while keeping the
+    /// host-only vertex passthrough. No guest PM4 completion is implied.
+    pub fn draw_uploaded_triangle_xenos_pixel(
+        &mut self,
+        microcode: &[u32],
+        constants: &[[f32; 4]; 256],
+    ) -> Result<(), DiagnosticDrawError> {
+        let shader = crate::pixel_spirv::translate_pixel_add_export(microcode, constants)
+            .map_err(DiagnosticDrawError::PixelTranslation)?;
+        self.draw_uploaded_triangle_with_fragment(&shader)
+    }
+
+    fn draw_uploaded_triangle_with_fragment(&mut self, pixel_words: &[u32]) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
             .as_ref()
@@ -202,11 +219,11 @@ impl VulkanBackend {
         let pool = self.command_pool.expect("Vulkan pool initialized");
         let mut objects = DrawObjects::new(device, pool);
         let vs_words = vertex_spirv();
-        let fs_words = fragment_spirv();
+        let fs_words = pixel_words;
         debug_assert!(valid_spirv_structure(&vs_words));
         debug_assert!(valid_spirv_structure(&fs_words));
         let vs_info = vk::ShaderModuleCreateInfo::default().code(&vs_words);
-        let fs_info = vk::ShaderModuleCreateInfo::default().code(&fs_words);
+        let fs_info = vk::ShaderModuleCreateInfo::default().code(fs_words);
         // SAFETY: owned words remain alive for creation.
         objects.vs = unsafe { device.create_shader_module(&vs_info, None) }
             .map_err(DiagnosticDrawError::ShaderModule)?;

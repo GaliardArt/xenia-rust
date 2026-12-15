@@ -27,6 +27,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P24/P28/P29 diagnóstico incremental:** pipeline Vulkan 1.0 offscreen host-only com shader SPIR-V restrito (vertex passthrough e pixel branco), render pass, framebuffer, input `R32G32B32A32_SFLOAT`, bind do vertex buffer e `vkCmdDraw(3)`; teste de readback compara pixel central branco e canto preto quando o runner possui Vulkan. **Não** é tradução de microcódigo Xenos, nem implementação guest de `DRAW_INDX_2`; a API PM4 continua falhando explicitamente sem avançar RPTR/fence. Teste estrutural do SPIR-V não substitui `spirv-val` nem validação em GPU física Windows/Linux.
 
+- P24 (subconjunto em progresso): `pixel_spirv.rs` agora traduz **instrução real Xenos ALU ADDv** com export RGBA total do slot 0, duas constantes float absolutas, fluxo `EXEC_END` incondicional e sem predicação, scalar co-issue, relativo, máscara parcial ou modificadores. Emite `OpFAdd` vetorial SPIR-V 1.0 (sem CPU precomputar a soma). `draw_uploaded_triangle_xenos_pixel` pode usar o código gerado no pipeline Vulkan P26/P28 host-only. Casos negativos falham explicitamente. Não traduz vertex shader Xenos, texturas, fluxo geral, estados de pixel guest nem substitui o caminho P29 do PM4. Validação com `spirv-val` e readback nativo em Windows/Linux ainda exigida.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |
