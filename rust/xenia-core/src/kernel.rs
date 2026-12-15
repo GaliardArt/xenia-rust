@@ -5386,11 +5386,28 @@ impl KernelRuntime {
         )?;
 
         let gpu = self.gpu.clone();
-        let register_writeback: ContextualKernelCall = Arc::new(move |_context, arguments| {
+        let processes = self.processes.clone();
+        let register_writeback: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 2 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            gpu.enable_read_pointer_writeback(arguments[0] as u32, arguments[1] as u32)
+            let physical_address = arguments[0] as u32;
+            let block_size_log2 = arguments[1] as u32;
+            let guest_address =
+                crate::physical_memory::gpu_physical_to_guest_address(physical_address)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let region = processes
+                .query_memory(context.process_id, guest_address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let writeback_end = u64::from(guest_address.0) + 4;
+            let region_end = u64::from(region.base.0) + region.size as u64;
+            if writeback_end > region_end || !region.permissions.write {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // Registration is not a GPU completion event. Do not initialize
+            // or overwrite the guest word here; RPTR is published only after
+            // the command processor has actually retired guest work.
+            gpu.enable_read_pointer_writeback(physical_address, block_size_log2)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
         });
@@ -10941,6 +10958,74 @@ mod tests {
         let ring = runtime.guest_gpu_state().snapshot().ring.unwrap();
         assert_eq!(ring.physical_base, 0);
         assert_eq!(ring.size_bytes, 32768);
+    }
+
+
+    #[test]
+    fn video_rptr_writeback_export_requires_mapped_writable_physical_word() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime
+            .create_process(14, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        for (address, permissions) in [
+            (0xA001_0000, MemoryPermissions::READ_WRITE),
+            (0xA002_0000, MemoryPermissions::READ_ONLY),
+        ] {
+            runtime
+                .processes
+                .map_memory(process_id, GuestAddress(address), 0x1000, permissions)
+                .unwrap();
+        }
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0xA001_0000), 0xFEED_CAFE)
+            .unwrap();
+        let export = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdEnableRingBufferRPtrWriteBack".to_owned()),
+            )
+            .unwrap();
+        let invoke = |physical: u32, block_log2: u32| {
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                export.syscall_id,
+                &[u64::from(physical), u64::from(block_log2)],
+            )
+        };
+
+        assert_eq!(invoke(0x10000, 6), Ok(0));
+        let configured = runtime.guest_gpu_state().snapshot().writeback.unwrap();
+        assert_eq!(configured.physical_address, 0x10000);
+        assert_eq!(configured.block_size_log2, 6);
+        assert_eq!(configured.update_frequency_dwords, 16);
+        // Enabling writeback registers the destination; it does not fake an
+        // initial read pointer or otherwise mutate guest memory.
+        assert_eq!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0xA001_0000)),
+            Ok(0xFEED_CAFE)
+        );
+
+        for (physical, block_log2) in [
+            (0x10002, 6),              // CP_RB_RPTR_ADDR alignment
+            (0x20000, 6),              // mapped, but read-only
+            (0x30000, 6),              // unmapped
+            (0x2000_0000, 6),           // outside the GPU physical aperture
+            (0x10000, 20),             // RB_BLKSZ exceeds the supported field
+        ] {
+            assert_eq!(invoke(physical, block_log2), Err(STATUS_INVALID_PARAMETER));
+            assert_eq!(
+                runtime.guest_gpu_state().snapshot().writeback,
+                Some(configured)
+            );
+        }
     }
 
     #[test]
