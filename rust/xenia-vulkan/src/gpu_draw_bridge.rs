@@ -801,7 +801,9 @@ mod tests {
         use crate::edram_tiled::{RB_COLOR_INFO, RB_SURFACE_INFO};
         use crate::guest_color_target::GuestColorLayout;
         use xenia_core::MemoryPermissions;
-        use xenia_core::gpu::{GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT};
+        use xenia_core::gpu::{
+            GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT,
+        };
 
         let Ok(mut vulkan) = VulkanBackend::new() else {
             return;
@@ -894,7 +896,11 @@ mod tests {
             .map(GuestAddress(0xA000_1000), 48, MemoryPermissions::READ_WRITE)
             .unwrap();
         space
-            .map(GuestAddress(0xA003_0000), 4096, MemoryPermissions::READ_WRITE)
+            .map(
+                GuestAddress(0xA003_0000),
+                4096,
+                MemoryPermissions::READ_WRITE,
+            )
             .unwrap();
         let vertices = [
             [-0.20_f32, -0.20, 0.0, 0.25],
@@ -960,7 +966,10 @@ mod tests {
         );
         assert_eq!(first, Ok(1));
         assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
-        assert_eq!(physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4), Ok(0xffff_ffff));
+        assert_eq!(
+            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            Ok(0xffff_ffff)
+        );
 
         let offscreen = [[0.75_f32, 0.75, 0.0, 0.25]; 3];
         for (vertex, words) in offscreen.iter().enumerate() {
@@ -991,7 +1000,10 @@ mod tests {
         assert_eq!(continuation, Ok(2));
         // The second triangle is completely clipped. A CLEAR render pass
         // would discard the white first-frame center; LOAD preserves it.
-        assert_eq!(physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4), Ok(0xffff_ffff));
+        assert_eq!(
+            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            Ok(0xffff_ffff)
+        );
         assert_eq!(backend.edram.lock().unwrap().generation(), 2);
     }
 

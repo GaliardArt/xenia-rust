@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do teste end-to-end 2 draws EDRAM
+- **Commit:** parent `18def6cc`; teste Rust e HISTORY.md no mesmo commit.
+- **Alteracoes:** formatacao exata do diff no run 49462718620; nenhum comportamento de GPU alterado.
+- **Validacao:** sete workflows a revalidar no novo SHA; P27/P28 seguem parciais.
+
+
 ### 2026-12-15 — Teste integrado: snapshot de vertex fetch com borrow controlado
 - **Commit:** parent `b04a21e8`; codigo e HISTORY.md no mesmo commit.
 - **Alteracoes:** usar RefCell na copia de GuestAddressSpace do teste para modificar vertices entre draws sem reter borrow mutavel pelo closure de leitura.
