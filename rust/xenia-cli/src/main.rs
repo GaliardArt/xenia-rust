@@ -803,14 +803,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ring.physical_base, ring.size_bytes,
                 );
                 let progress = gpu.command_progress();
-                if let Some(commit) = progress.last_indirect_commit.as_ref() {
+                for commit in &progress.indirect_commit_history {
                     println!(
                         "probe-title: indirect commit base=0x{:08X} dwords={} parent_rptr={}",
                         commit.base, commit.dwords, commit.parent_rptr
                     );
                     for &(address, word) in &commit.event_words {
                         println!(
-                            "probe-title: indirect committed event physical=0x{address:08X} value=0x{word:08X}"
+                            "probe-title: indirect committed event base=0x{:08X} physical=0x{address:08X} value=0x{word:08X}",
+                            commit.base
                         );
                     }
                 }

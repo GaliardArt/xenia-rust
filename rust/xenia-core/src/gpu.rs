@@ -115,6 +115,8 @@ pub struct GpuCommandProgress {
     pub event_writes: u64,
     pub surface_less_draws: u64,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
+    /// Bounded causal evidence retained across guest ring reinitialization.
+    pub indirect_commit_history: Vec<GpuIndirectCommit>,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -681,7 +683,10 @@ impl GuestGpuState {
             size_bytes,
             size_log2: size_log2 as u8,
         });
-        *self.command_engine.lock().expect("GPU processor poisoned") = GpuCommandEngine::default();
+        let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
+        let history = std::mem::take(&mut engine.progress.indirect_commit_history);
+        *engine = GpuCommandEngine::default();
+        engine.progress.indirect_commit_history = history;
         Ok(())
     }
 
@@ -1067,12 +1072,16 @@ impl GuestGpuState {
                             registers[register] = value;
                         }
                     }
-                    engine.progress.last_indirect_commit = Some(GpuIndirectCommit {
+                    let completed_indirect = GpuIndirectCommit {
                         base: arguments[0],
                         dwords: arguments[1],
                         parent_rptr: next_rptr,
                         event_words: committed_events,
-                    });
+                    };
+                    engine.progress.last_indirect_commit = Some(completed_indirect.clone());
+                    if engine.progress.indirect_commit_history.len() < 32 {
+                        engine.progress.indirect_commit_history.push(completed_indirect);
+                    }
                     engine.progress.packets_executed += prepared.packets;
                     engine.progress.event_writes +=
                         writes.len() as u64 - u64::from(snapshot.writeback.is_some());
@@ -1527,6 +1536,10 @@ mod tests {
         );
         assert_eq!(memory.read_u32_be(0x100), Ok(3));
         assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
+        assert_eq!(progress.indirect_commit_history.len(), 1);
+        gpu.initialize_ring(0, 12).unwrap();
+        assert_eq!(gpu.command_progress().read_index, 0);
+        assert_eq!(gpu.command_progress().indirect_commit_history, progress.indirect_commit_history);
         assert_eq!(
             u32::from_be_bytes(
                 gpu.read_mmio_bytes(XENON_GPU_MMIO_BASE + 0x2208 * 4, 4)
@@ -1583,6 +1596,7 @@ mod tests {
         assert_eq!(blocked.packets_executed, 0);
         assert_eq!(blocked.event_writes, 0);
         assert_eq!(blocked.last_indirect_commit, None);
+        assert!(blocked.indirect_commit_history.is_empty());
         assert_eq!(memory.read_u32_be(0x100), Ok(0));
         assert_eq!(
             u32::from_be_bytes(

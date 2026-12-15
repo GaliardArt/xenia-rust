@@ -39,13 +39,13 @@ jobs:
           match = re.search(r'gpu command read_index=(\d+).*stalled=None', log)
           noop = re.search(r'gpu surface-less completed_draws=(\d+)', log)
           commit = re.search(r'indirect commit base=0x00440000 dwords=112 parent_rptr=(\d+)', log)
-          event = re.search(r'indirect committed event physical=0x00430020 value=0x([0-9A-Fa-f]{8})', log)
+          event = re.search(r'indirect committed event base=0x00440000 physical=0x00430020 value=0x([0-9A-Fa-f]{8})', log)
           assert match and noop and commit and event, f"missing atomic guest completion: progress={bool(match)} noop={bool(noop)} commit={bool(commit)} event={bool(event)}"
           assert int(match.group(1)) == 876, "parent indirect packet not completed"
           assert int(noop.group(1)) > 0, "prior surface-less work missing"
           assert int(commit.group(1)) == 876, "atomic parent RPTR not committed"
           assert int(event.group(1), 16) == 2, "EVENT_WRITE_SHD payload not committed"
-          print(f"INDIRECT_BUFFER passed: engine RPTR=876 atomic RPTR=876 event=0x{event.group(1)}")
+          print(f"INDIRECT_BUFFER passed: engine RPTR=876 first physical list=0x00440000 first atomic RPTR=876 event=0x{event.group(1)}")
           PY
           grep '^probe-title: indirect ' m1-draw.log
 
