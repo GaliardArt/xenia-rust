@@ -11,6 +11,7 @@ pub mod kernel_exports;
 pub mod layout;
 pub mod loader;
 pub mod memory;
+pub mod physical_memory;
 pub mod pe;
 pub mod security;
 pub mod vfs;
@@ -87,6 +88,7 @@ pub use loader::{
     XexResolvedImport, load_xex2_image,
 };
 pub use memory::{GuestAddress, GuestMemory, GuestMemoryAccess, MemoryError};
+pub use physical_memory::{GuestPhysicalMemory, PhysicalGuestMemoryError, gpu_physical_to_guest_address};
 pub use pe::{PeError, PeSection, XboxPeImage, parse_xbox_pe32};
 pub use security::{
     SecurityInfoError, XexPageDescriptor, XexSecurityInfo, parse_xex2_security_info,

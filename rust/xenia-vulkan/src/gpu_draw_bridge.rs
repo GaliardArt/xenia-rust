@@ -18,7 +18,7 @@ use crate::guest_color_target::{
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use std::sync::Mutex;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
-use xenia_core::{GuestAddress, GuestAddressSpace};
+use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestDiagnosticError {
@@ -140,6 +140,25 @@ impl SynchronizedVulkanDrawBackend {
         &self,
         request: GuestDrawReadbackRequest<'_>,
         memory: &mut GuestAddressSpace,
+    ) -> Result<u64, GuestDiagnosticError> {
+        self.draw_guest_edram_to_memory_diagnostic(request, memory)
+    }
+
+    /// Physical GPU readback/writeback requires explicitly mapped A0000000
+    /// aliases. The old virtual-address diagnostic must not be used as PM4
+    /// completion evidence; neither path retires any packet or signals fences.
+    pub fn draw_guest_edram_to_physical_memory_diagnostic(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<u64, GuestDiagnosticError> {
+        self.draw_guest_edram_to_memory_diagnostic(request, memory)
+    }
+
+    fn draw_guest_edram_to_memory_diagnostic<M: AtomicGuestColorMemory>(
+        &self,
+        request: GuestDrawReadbackRequest<'_>,
+        memory: &mut M,
     ) -> Result<u64, GuestDiagnosticError> {
         let GuestDrawReadbackRequest {
             draw,
@@ -265,6 +284,21 @@ impl AtomicGuestColorMemory for GuestAddressSpace {
             .map(|word| (GuestAddress(word.physical_address), word.value))
             .collect();
         self.write_u32_be_batch_atomic(&batch)
+            .map_err(|_| AtomicGuestWriteError::Rejected)
+    }
+}
+
+
+impl AtomicGuestColorMemory for GuestPhysicalMemory<'_> {
+    fn commit_words_atomically(
+        &mut self,
+        writes: &[crate::guest_color_target::GuestColorWrite],
+    ) -> Result<(), AtomicGuestWriteError> {
+        let words: Vec<_> = writes
+            .iter()
+            .map(|write| (write.physical_address, write.value))
+            .collect();
+        self.write_u32_be_batch_atomic(&words)
             .map_err(|_| AtomicGuestWriteError::Rejected)
     }
 }

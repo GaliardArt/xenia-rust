@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P27/P29/P30: adaptador de endereco fisico para alias guest
+- **Commit:** parent `51a13d48`; codigo, testes, GPU.md, HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P27/P29/P30 B10 parciais, checklist 2/36, 1/12, 0/8.
+- **Alteracoes:** modulo core physical_memory com enderecamento GPU fisico em 0xA0000000, leitura/commit em lote por GuestAddressSpace explicitamente mapeado; bridge de Vulkan reutiliza funcao generica para writeback diagnostico com adaptador fisico ou virtual.
+- **Testes:** sucesso alias fisico em duas regioes, endian, readonly/unmapped/out-of-aperture/misaligned e rollback.
+- **Pendencias:** PM4 ainda nao oferece contrato de read/write atomico no trait, mapeamento real de todos os formatos e rastreabilidade de render target; sem submissao nativa confirmada e sem frame.
+
+
 ### 2026-12-14 — Teste negativo: distinguir fraude de pixel e falha atomica
 - **Commit:** parent `a63f4a92`; teste Rust e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.
