@@ -23,6 +23,8 @@ pub mod shader_exports;
 pub mod shader_loop;
 pub mod vertex_fetch;
 pub mod vertex_position_stream;
+mod vertex_buffer;
+pub use vertex_buffer::VertexBufferUploadError;
 pub mod vertex_shader_reference;
 
 use ash::{Device, Entry, Instance, vk};
@@ -134,6 +136,7 @@ pub struct VulkanBackend {
     device: Option<Device>,
     command_pool: Option<vk::CommandPool>,
     offscreen_target: Option<OffscreenTarget>,
+    vertex_position_buffer: Option<vertex_buffer::VertexPositionBuffer>,
     physical_device: vk::PhysicalDevice,
     graphics_queue: vk::Queue,
     info: Option<VulkanDeviceInfo>,
@@ -160,6 +163,7 @@ impl VulkanBackend {
             device: None,
             command_pool: None,
             offscreen_target: None,
+            vertex_position_buffer: None,
             physical_device: vk::PhysicalDevice::null(),
             graphics_queue: vk::Queue::null(),
             info: None,
@@ -785,6 +789,10 @@ impl Drop for VulkanBackend {
             // free for future command-buffer workloads.
             unsafe {
                 let _ = device.device_wait_idle();
+                if let Some(buffer) = self.vertex_position_buffer.take() {
+                    device.destroy_buffer(buffer.buffer, None);
+                    device.free_memory(buffer.memory, None);
+                }
                 if let Some(target) = self.offscreen_target.take() {
                     device.destroy_image_view(target.view, None);
                     device.destroy_image(target.image, None);

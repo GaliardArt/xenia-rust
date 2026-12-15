@@ -23,6 +23,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 - `rust/xenia-vulkan` usa `ash` e já possui bootstrap de dispositivo/fila, command pool, clear e readback offscreen. Runners padrão de CI não comprovam execução em dispositivo Vulkan real.
 - A GPU pode ser implementada isoladamente com fixtures, desde que contratos com memória/kernel/CPU e a validação end-to-end sejam preservados.
 
+- P26 (incremental): `VulkanBackend::upload_vertex_positions` agora converte os exports validados do VS em um buffer Vulkan `VERTEX_BUFFER` real com memória `HOST_VISIBLE | HOST_COHERENT`, cópia mapeada, preservação do buffer anterior em falhas de validação e destruição ordenada. A alocação é host-visible direta, não staging/device-local. Testes positivos/negativos e teste nativo condicional; ainda faltam vínculo ao draw, transferência para memória device-local quando exigida, pipeline SPIR-V e rasterização. Nenhum fence/RPTR é alterado.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

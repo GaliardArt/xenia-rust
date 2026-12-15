@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P26: materializar vertex buffer Vulkan a partir do VS
+- **Commit:** parent `a3c6f8a1`; SHA deste registro é o commit que contém esta entrada.
+- **Pacotes/frentes:** P21/P26 / B10; P24 segue pendente.
+- **Alterações:** ponte de exports Xenos slot 62 para buffer Vulkan real, mapeado e coerente, com ownership, substituição segura e validação de stride/posições; não executa draw nem avança fence.
+- **Validação:** regressões positivas e negativas adicionadas, teste Vulkan nativo condicional; CI Windows/Linux aguardando execução no SHA resultante.
+- **Bloqueios e próximos passos:** P24 SPIR-V, P26 bind/staging e P29 raster real; DRAW_INDX_2 ainda sem evidência de superação.
+
+
 ### 2026-12-14 — Corrigir rustfmt da ponte VS→stream (mesmo commit)
 - **Pacotes/frentes:** P21/P26 / B10 — sem mudança de aceite.
 - **Alterações:** ordem de módulos e formatação dos testes ajustadas conforme diff do rustfmt em `lib.rs`, `vertex_position_stream.rs` e `vertex_shader_reference.rs`.
