@@ -3578,10 +3578,7 @@ mod tests {
     #[test]
     fn rptr_writeback_configuration_validates_address_and_block_without_mutating_state() {
         let gpu = GuestGpuState::default();
-        assert_eq!(
-            gpu.enable_read_pointer_writeback(0x1000, 6),
-            Ok(())
-        );
+        assert_eq!(gpu.enable_read_pointer_writeback(0x1000, 6), Ok(()));
         let original = gpu.snapshot().writeback;
         assert_eq!(
             gpu.enable_read_pointer_writeback(0x1002, 6),
@@ -3631,5 +3628,3 @@ mod tests {
             (1_u32 << 19) >> 2
         );
     }
-
-}
