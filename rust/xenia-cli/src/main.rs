@@ -830,10 +830,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     println!(
                         "probe-title: gpu coher_status_host=0x{:08X?}",
-                        gpu.read_mmio_bytes(
-                            xenia_core::gpu::XENON_GPU_MMIO_BASE + 0x0A31 * 4,
-                            4
-                        )
+                        gpu.read_mmio_bytes(xenia_core::gpu::XENON_GPU_MMIO_BASE + 0x0A31 * 4, 4)
                     );
                 }
                 if let Some(state) = gpu.pending_draw_diagnostic() {

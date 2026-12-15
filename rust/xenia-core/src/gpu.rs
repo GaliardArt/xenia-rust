@@ -867,21 +867,29 @@ impl GuestGpuState {
                                 Some(GpuCommandBlocker::InvalidRegister(location));
                             break;
                         }
-                        // Canary calls MakeCoherent when reading this
-                        // register; do not pretend the cache is coherent.
-                        if register_index == 0x0A31 {
-                            engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
-                                read_index: index,
-                                header,
-                            });
-                            break;
-                        }
-                        self.registers
+                        // Canary calls MakeCoherent on reads of COHER_STATUS_HOST.
+                        // When bit 31 is clear, MakeCoherent immediately
+                        // returns without touching any resource cache. The
+                        // XSDK wait at RPTR 826 observes 0x01000000 and
+                        // masks only bit 31; evaluating it is side-effect
+                        // free. When bit 31 is set, cache invalidation is
+                        // required and cannot be faked.
+                        let observed = self
+                            .registers
                             .lock()
                             .expect("GPU registers poisoned")
                             .get(register_index)
                             .copied()
-                            .unwrap_or(0)
+                            .unwrap_or(0);
+                        if register_index == 0x0A31 && observed & 0x8000_0000 != 0 {
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::UnsupportedPacket {
+                                    read_index: index,
+                                    header,
+                                });
+                            break;
+                        }
+                        observed
                     };
                     if !gpu_wait_condition(value & mask, reference, wait_info) {
                         engine.progress.stalled = Some(GpuCommandBlocker::WaitConditionNotMet {
@@ -1340,18 +1348,67 @@ mod tests {
 
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
-        let coherence_wait = [0xC004_3C00, 3, 0x0A31, 0, u32::MAX, 0];
-        let blocked = gpu.execute_known_pm4_prefix(
+        // Authentic homebrew wait: equality of bit 31 with zero. Canary
+        // MakeCoherent has no effect while COHER_STATUS_HOST.status is clear.
+        let register = XENON_GPU_MMIO_BASE + 0x0A31 * 4;
+        gpu.write_mmio_bytes(register, &0x0100_0000_u32.to_be_bytes())
+            .unwrap();
+        let coherence_wait = [0xC004_3C00, 3, 0x0A31, 0, 0x8000_0000, 8];
+        let completed = gpu.execute_known_pm4_prefix(
             coherence_wait.len() as u32,
             |physical| coherence_wait.get((physical / 4) as usize).copied(),
             |_, _| true,
         );
+        assert_eq!(completed.read_index, 6);
+        assert_eq!(completed.packets_executed, 1);
+        assert_eq!(completed.stalled, None);
+        assert_eq!(
+            gpu.read_mmio_bytes(register, 4).unwrap(),
+            0x0100_0000_u32.to_be_bytes()
+        );
+
+        // A set status bit demands real cache-coherence work. Never clear
+        // the bit or retire the packet without performing that work.
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.write_mmio_bytes(register, &0x8100_0000_u32.to_be_bytes())
+            .unwrap();
+        let blocked = gpu.execute_known_pm4_prefix(
+            coherence_wait.len() as u32,
+            |physical| coherence_wait.get((physical / 4) as usize).copied(),
+            |_, _| panic!("coherence not completed: no guest writeback"),
+        );
         assert_eq!(blocked.read_index, 0);
+        assert_eq!(blocked.packets_executed, 0);
         assert_eq!(
             blocked.stalled,
             Some(GpuCommandBlocker::UnsupportedPacket {
                 read_index: 0,
                 header: coherence_wait[0],
+            })
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes(register, 4).unwrap(),
+            0x8100_0000_u32.to_be_bytes()
+        );
+
+        // Side-effect-free register access does not waive the wait predicate.
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.write_mmio_bytes(register, &0x0100_0000_u32.to_be_bytes())
+            .unwrap();
+        let unsatisfied = [0xC004_3C00, 3, 0x0A31, 0, 0x0100_0000, 8];
+        let paused = gpu.execute_known_pm4_prefix(
+            unsatisfied.len() as u32,
+            |physical| unsatisfied.get((physical / 4) as usize).copied(),
+            |_, _| panic!("failed condition cannot write RPTR"),
+        );
+        assert_eq!(paused.read_index, 0);
+        assert_eq!(
+            paused.stalled,
+            Some(GpuCommandBlocker::WaitConditionNotMet {
+                read_index: 0,
+                header: unsatisfied[0],
             })
         );
     }
