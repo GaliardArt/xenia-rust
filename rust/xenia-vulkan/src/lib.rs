@@ -28,6 +28,7 @@ pub mod shader_loop;
 pub mod spirv_validation;
 mod vertex_buffer;
 pub mod vertex_fetch;
+pub mod vertex_fetch_spirv;
 pub mod vertex_position_stream;
 pub use vertex_buffer::VertexBufferUploadError;
 pub mod vertex_shader_reference;

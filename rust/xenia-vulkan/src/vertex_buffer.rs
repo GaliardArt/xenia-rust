@@ -41,7 +41,7 @@ impl VulkanBackend {
 
     /// Accept only complete packed vec4 positions. This is an internal upload
     /// boundary; public callers must use validated reference VS exports.
-    fn upload_position_bytes(&mut self, bytes: &[u8]) -> Result<usize, VertexBufferUploadError> {
+    pub(crate) fn upload_position_bytes(&mut self, bytes: &[u8]) -> Result<usize, VertexBufferUploadError> {
         let count = validate_position_stream(bytes)?;
         let device = self.device.as_ref().expect("Vulkan device initialized");
         let create = vk::BufferCreateInfo::default()

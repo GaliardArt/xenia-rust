@@ -6,6 +6,7 @@ use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
 use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
 use crate::vertex_position_stream::{VertexPositionStreamError, encode_vertex_positions};
+use crate::vertex_fetch_spirv::{VertexFetchSpirvError, translate_fetch_temp_add_export};
 use crate::vertex_shader_reference::{
     VertexReferenceError, VertexReferenceResult, evaluate_vertex_shader_reference,
 };
@@ -22,6 +23,8 @@ pub enum GuestDrawPreflightError {
     VertexTranslation(VertexSpirvError),
     PixelTranslation(PixelSpirvError),
     InvalidSpirv(SpirvStructureError),
+    VertexFetchTranslation(VertexFetchSpirvError),
+    InvalidFetchedData,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +121,56 @@ pub fn prepare_guest_triangle_staged(
         vertices,
         position_bytes,
         pixel_spirv,
+    })
+}
+
+
+#[derive(Clone, Debug)]
+pub struct GuestGpuFetchTriangle {
+    pub input_bytes: Vec<u8>,
+    pub expected_position_bytes: Vec<u8>,
+    pub vertex_spirv: Vec<u32>,
+    pub pixel_spirv: Vec<u32>,
+}
+
+/// Strict guest-fetch path: stage only the decoded float4 fetch in the input
+/// buffer. The ALU temporary and position export run in SPIR-V on Vulkan.
+/// CPU reference exports are retained ONLY for differential verification.
+pub fn prepare_guest_gpu_fetch_triangle(
+    draw: &GpuDrawCommand,
+    vertex_microcode: &[u32],
+    pixel_microcode: &[u32],
+    indices: &[u32],
+    registers: &[u32],
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Result<GuestGpuFetchTriangle, GuestDrawPreflightError> {
+    let shader = translate_fetch_temp_add_export(vertex_microcode)
+        .map_err(GuestDrawPreflightError::VertexFetchTranslation)?;
+    validate_spirv_structure(&shader).map_err(GuestDrawPreflightError::InvalidSpirv)?;
+    let staged = prepare_guest_triangle_staged(
+        draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+    )?;
+    let mut bytes = Vec::with_capacity(48);
+    for result in &staged.vertices {
+        let fetched = result.registers.temporary[2];
+        if fetched.iter().any(|v| !v.is_finite()) {
+            return Err(GuestDrawPreflightError::InvalidFetchedData);
+        }
+        let expected = fetched.map(|v| (v + v) + (v + v));
+        if expected.iter().any(|v| !v.is_finite())
+            || result.exports.slots[62] != Some(expected)
+        {
+            return Err(GuestDrawPreflightError::InvalidFetchedData);
+        }
+        for value in fetched {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(GuestGpuFetchTriangle {
+        input_bytes: bytes,
+        expected_position_bytes: staged.position_bytes,
+        vertex_spirv: shader,
+        pixel_spirv: staged.pixel_spirv,
     })
 }
 

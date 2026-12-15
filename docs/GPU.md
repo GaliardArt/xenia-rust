@@ -35,6 +35,8 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 
 - **P24/P26/P28/P29 staged guest Vulkan (incremental):** novo `prepare_guest_triangle_staged` aceita caminho CPU-reference Xenos com vertex fetch, ALU em temporarios e export posicao slot 62; traduz PS restrito para SPIR-V, valida-o antes de ler memoria guest, e produz posicoes empacotadas. `draw_staged_guest_triangle_diagnostic` consome exatamente esses dados, faz upload real P26, bind e submissao `vkCmdDraw(3)` offscreen pelo pipeline existente e espera `queue_wait_idle`. Continua **host-only**, sem invocacao a partir do PM4, sem RPTR/fence e sem traducao VS fetch -> SPIR-V. Testes rejeitam prep adulterada antes de upload e exercitam readback condicional Vulkan. Sem dispositivo Vulkan no CI, a execucao nativa nao fica comprovada.
 
+- **P24 GPU ALU fetch/temporarios (incremental):** `vertex_fetch_spirv.rs` traduz apenas o padrao Xenos validado `fetch RGBA32_FLOAT c4 -> r2; ADDv r3=r2+r2; ADDv export62=r3+r3` para duas instrucoes `OpFAdd` no vertex shader Vulkan. Endereco de recurso, endian e bounds ainda sao resolvidos na CPU; a entrada de vertex buffer agora transporta r2 bruto, nao a posicao final. `prepare_guest_gpu_fetch_triangle` combina validacao e referencia diferencial; `draw_guest_fetch_triangle_diagnostic` faz upload, bind, draw e `queue_wait_idle` apenas em render target host. `spirv-val` obrigatorio no CI Linux. `GpuDrawBackend` ainda retorna erro por nao existir render target guest/EDRAM/sincronizacao de PM4. Nao interpretar este passo como draw/frame guest.
+
 ## Problemas e entregas
 
 | Pacote | Escopo faltante | Condição de aceite |

@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — P24 GPU vertex fetch/temporarios e transacao host Vulkan
+- **Commit:** parent `f6e6e8d3`; codigo, testes, GPU.md e HISTORY.md neste commit.
+- **Pacotes/frentes:** P24/P26/P28/P29 / B10 (parciais).
+- **Alteracoes:** shader Xenos fetch r2 + duas operacoes ADDv convertidas em SPIR-V GPU com atributos Location 0; stager valida bytes r2 contra export CPU referencial, uploader Vulkan copia entrada bruta e pipeline host desenha apos `queue_wait_idle`. `GpuDrawBackend` continua falhando sem efeitos de guest render target.
+- **Validacao:** positivos/negativos e teste `spirv-val --target-env vulkan1.0` exigido no workflow Linux; execucao GPU real depende de ICD.
+- **Bloqueios:** formatos e instrucoes VS genericas, stage constants, render target/EDRAM guest, sincronizacao e primeiro frame real.
+
+
 ### 2026-12-14 — Fix: erro de upload nao implementa Copy
 - **Commit:** parent `2c66e9a6`; correcao e historico no mesmo commit.
 - **Pacotes/frentes:** P26/P28 / B10 (parciais).

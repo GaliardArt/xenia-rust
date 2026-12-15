@@ -52,6 +52,11 @@ jobs:
           XENIA_REQUIRE_SPIRV_VAL: "1"
         run: cargo test --locked -p xenia-vulkan spirv_val_vulkan_1_0_on_generated_shader_subsets -- --nocapture
 
+      - name: Validate fetched Xenos VS SPIR-V with spirv-val
+        env:
+          XENIA_REQUIRE_SPIRV_VAL: "1"
+        run: cargo test --locked -p xenia-vulkan validates_spirv_1_0_with_spirv_val_when_ci_requires -- --nocapture
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

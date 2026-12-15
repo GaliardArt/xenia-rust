@@ -12,6 +12,7 @@ pub enum DiagnosticDrawError {
     VertexTranslation(crate::vertex_spirv::VertexSpirvError),
     InvalidSpirv(crate::spirv_validation::SpirvStructureError),
     InvalidPreparation,
+    InvalidVertexShader(crate::vertex_fetch_spirv::VertexFetchSpirvError),
     Upload(crate::vertex_buffer::VertexBufferUploadError),
     MissingVertexBuffer,
     UnsupportedVertexCount,
@@ -250,6 +251,39 @@ impl VulkanBackend {
         self.upload_vertex_positions(&prepared.vertices)
             .map_err(DiagnosticDrawError::Upload)?;
         self.draw_uploaded_triangle_with_shaders(&vertex_spirv(), &prepared.pixel_spirv)
+    }
+
+
+    /// Real host-only Vulkan transaction: uploads fetched RGBA32 vertices,
+    /// executes guest ALU temp/export operations on GPU, and waits for queue
+    /// completion. This does NOT target guest EDRAM or retire any PM4 draw.
+    pub fn draw_guest_fetch_triangle_diagnostic(
+        &mut self,
+        prepared: &crate::guest_draw_preflight::GuestGpuFetchTriangle,
+    ) -> Result<(), DiagnosticDrawError> {
+        if self.offscreen_target.is_none() {
+            return Err(DiagnosticDrawError::MissingTarget);
+        }
+        if prepared.input_bytes.len() != 3 * POSITION_STRIDE_BYTES
+            || prepared.expected_position_bytes.len() != 3 * POSITION_STRIDE_BYTES
+        {
+            return Err(DiagnosticDrawError::UnsupportedVertexCount);
+        }
+        crate::spirv_validation::validate_spirv_structure(&prepared.vertex_spirv)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        crate::spirv_validation::validate_spirv_structure(&prepared.pixel_spirv)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        for chunk in prepared.input_bytes.chunks_exact(4) {
+            let value = f32::from_le_bytes(chunk.try_into().expect("exact f32 chunk"));
+            if !value.is_finite() {
+                return Err(DiagnosticDrawError::InvalidPreparation);
+            }
+        }
+        // Upload is the actual fetched r2, not the precomputed CPU reference
+        // position. Both OpFAdd operations must be performed by the VS.
+        self.upload_position_bytes(&prepared.input_bytes)
+            .map_err(DiagnosticDrawError::Upload)?;
+        self.draw_uploaded_triangle_with_shaders(&prepared.vertex_spirv, &prepared.pixel_spirv)
     }
 
     fn draw_uploaded_triangle_with_shaders(
