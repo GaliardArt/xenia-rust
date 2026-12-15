@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Clippy do contrato EDRAM atomico
+- **Commit:** parent `a3f18e87`; código e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Alteracoes:** agrupar parametros em GuestColorCommitRequest, criar AtomicGuestWriteError tipado e remover parenteses superfluos, sem suppressao de lints.
+- **Validação:** tests/fmt/spirv-val passaram no run 49445650140; Clippy falhou nessas tres questoes; revalidar SHA.
+- **RPTR/fence:** permanecem bloqueados.
+
+
 ### 2026-12-14 — Formatar bridge EDRAM e testes de commit atomico
 - **Commit:** parent `8fe707f8`; correcoes rustfmt e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28/P29/P30 ainda parciais.
