@@ -124,7 +124,14 @@ impl PersistentEdramRgba8 {
         request: GuestColorCommitRequest<'_>,
         memory: &mut M,
     ) -> Result<u64, PersistentEdramError> {
-        let GuestColorCommitRequest { target, registers, width, height, readback, proof } = request;
+        let GuestColorCommitRequest {
+            target,
+            registers,
+            width,
+            height,
+            readback,
+            proof,
+        } = request;
         let destination = decode_copy_destination(registers, width, height)?;
         let mut candidate = self.clone();
         let generation = candidate.store_verified(target, width, height, readback, proof)?;
@@ -207,10 +214,15 @@ pub fn decode_copy_destination(
 /// A guest-memory implementation must either commit *all* words or commit
 /// none. The existing PM4 per-word callback cannot satisfy this guarantee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtomicGuestWriteError { Rejected }
+pub enum AtomicGuestWriteError {
+    Rejected,
+}
 
 pub trait AtomicGuestColorMemory {
-    fn commit_words_atomically(&mut self, writes: &[GuestColorWrite]) -> Result<(), AtomicGuestWriteError>;
+    fn commit_words_atomically(
+        &mut self,
+        writes: &[GuestColorWrite],
+    ) -> Result<(), AtomicGuestWriteError>;
 }
 
 pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
@@ -254,7 +266,10 @@ mod tests {
         reject: bool,
     }
     impl AtomicGuestColorMemory for Memory {
-        fn commit_words_atomically(&mut self, writes: &[GuestColorWrite]) -> Result<(), AtomicGuestWriteError> {
+        fn commit_words_atomically(
+            &mut self,
+            writes: &[GuestColorWrite],
+        ) -> Result<(), AtomicGuestWriteError> {
             if self.reject {
                 return Err(AtomicGuestWriteError::Rejected);
             }
@@ -437,7 +452,17 @@ mod tests {
         };
         memory.words.insert(0x2000, 0xdead_beef);
         assert_eq!(
-            state.persist_resolve_and_commit(GuestColorCommitRequest { target, registers: &r, width: 2, height: 2, readback: &pixels(), proof: proof() }, &mut memory),
+            state.persist_resolve_and_commit(
+                GuestColorCommitRequest {
+                    target,
+                    registers: &r,
+                    width: 2,
+                    height: 2,
+                    readback: &pixels(),
+                    proof: proof()
+                },
+                &mut memory
+            ),
             Err(PersistentEdramError::AtomicWriteRejected)
         );
         assert_eq!(state.generation(), 0);
@@ -446,7 +471,17 @@ mod tests {
         assert_eq!(memory.words[&0x2000], 0xdead_beef);
         memory.reject = false;
         assert_eq!(
-            state.persist_resolve_and_commit(GuestColorCommitRequest { target, registers: &r, width: 2, height: 2, readback: &pixels(), proof: proof() }, &mut memory),
+            state.persist_resolve_and_commit(
+                GuestColorCommitRequest {
+                    target,
+                    registers: &r,
+                    width: 2,
+                    height: 2,
+                    readback: &pixels(),
+                    proof: proof()
+                },
+                &mut memory
+            ),
             Ok(1)
         );
         assert_eq!(state.generation(), 1);
@@ -463,7 +498,14 @@ mod tests {
         registers[RB_COPY_DEST_INFO] |= 1;
         assert_eq!(
             state.persist_resolve_and_commit(
-                GuestColorCommitRequest { target, registers: &registers, width: 2, height: 2, readback: &pixels(), proof: proof() },
+                GuestColorCommitRequest {
+                    target,
+                    registers: &registers,
+                    width: 2,
+                    height: 2,
+                    readback: &pixels(),
+                    proof: proof()
+                },
                 &mut memory
             ),
             Err(PersistentEdramError::UnsupportedCopyEndian)

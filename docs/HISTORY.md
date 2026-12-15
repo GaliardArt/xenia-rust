@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Formatar request e erro de commit atomico
+- **Commit:** parent `5dab9898`, com HISTORY.md e codigo no mesmo commit.
+- **Pacotes:** P27/P29/P30 parciais.
+- **Alteracoes:** rustfmt em GuestColorCommitRequest, AtomicGuestWriteError e testes de rollback.
+- **Validação:** rustfmt falhou em 49445814002; nova matriz necessaria.
+- **RPTR/fence:** sem mudanca.
+
+
 ### 2026-12-14 — Clippy do contrato EDRAM atomico
 - **Commit:** parent `a3f18e87`; código e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P29/P30 parciais.
