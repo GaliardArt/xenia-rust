@@ -360,13 +360,13 @@ impl SynchronizedVulkanDrawBackend {
             if let Some(write_mask) = physical_write_mask {
                 renderer
                     .draw_guest_fetch_triangle_with_raster_diagnostic(
-                    &prepared,
-                    false,
-                    write_mask,
-                    physical_raster.ok_or(GuestDiagnosticError::Vulkan(
-                        DiagnosticDrawError::InvalidPreparation,
-                    ))?,
-                )
+                        &prepared,
+                        false,
+                        write_mask,
+                        physical_raster.ok_or(GuestDiagnosticError::Vulkan(
+                            DiagnosticDrawError::InvalidPreparation,
+                        ))?,
+                    )
                     .map_err(GuestDiagnosticError::Vulkan)?;
             } else {
                 renderer

@@ -19,6 +19,12 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-15 — Rustfmt do pipeline scissor/cull Xenos
+- **Commit:** parent `a8430370`; codigo Vulkan e HISTORY.md no mesmo commit.
+- **Alteracoes:** aplicar diferencas exatas do rustfmt do workflow 49470366945; nenhum efeito semantico.
+- **Validacao:** sete workflows do novo SHA a revalidar; PM4 ainda bloqueado.
+
+
 ### 2026-12-15 — P28: aplicar scissor/cull do Xenos ao pipeline Vulkan de EDRAM
 - **Commit:** parent `bdd48376`; Rust, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes:** P27/P28/P29/P30 parciais; 2/36 formais.

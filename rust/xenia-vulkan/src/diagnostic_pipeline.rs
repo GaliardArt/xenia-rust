@@ -332,8 +332,14 @@ impl VulkanBackend {
         let Some(target) = self.offscreen_target.as_ref() else {
             return Err(DiagnosticDrawError::MissingTarget);
         };
-        if raster.x.checked_add(raster.width).is_none_or(|end| end > target.width)
-            || raster.y.checked_add(raster.height).is_none_or(|end| end > target.height)
+        if raster
+            .x
+            .checked_add(raster.width)
+            .is_none_or(|end| end > target.width)
+            || raster
+                .y
+                .checked_add(raster.height)
+                .is_none_or(|end| end > target.height)
             || raster.width == 0
             || raster.height == 0
             || (preserve && target.layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -797,16 +803,30 @@ mod tests {
             ])
             .unwrap();
         let full = SupportedRasterSubset {
-            x: 0, y: 0, width: 32, height: 32,
-            cull_front: false, cull_back: false, front_clockwise: false,
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
         };
         let base = [21_u8; 32 * 32 * 4];
         backend.upload_offscreen_rgba8(&base).unwrap();
-        let clipped = SupportedRasterSubset { x: 24, y: 24, width: 8, height: 8, ..full };
+        let clipped = SupportedRasterSubset {
+            x: 24,
+            y: 24,
+            width: 8,
+            height: 8,
+            ..full
+        };
         backend
             .draw_uploaded_triangle_with_raster(
-                &vertex_spirv(), &fragment_spirv(), true,
-                vk::ColorComponentFlags::RGBA, Some(clipped),
+                &vertex_spirv(),
+                &fragment_spirv(),
+                true,
+                vk::ColorComponentFlags::RGBA,
+                Some(clipped),
             )
             .unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
@@ -814,16 +834,25 @@ mod tests {
         assert_eq!(&pixels[center..center + 4], &[21, 21, 21, 21]);
         backend
             .draw_uploaded_triangle_with_raster(
-                &vertex_spirv(), &fragment_spirv(), true,
+                &vertex_spirv(),
+                &fragment_spirv(),
+                true,
                 vk::ColorComponentFlags::RGBA,
-                Some(SupportedRasterSubset { cull_front: true, cull_back: true, ..full }),
+                Some(SupportedRasterSubset {
+                    cull_front: true,
+                    cull_back: true,
+                    ..full
+                }),
             )
             .unwrap();
         assert_eq!(backend.read_offscreen_rgba8().unwrap(), pixels);
         backend
             .draw_uploaded_triangle_with_raster(
-                &vertex_spirv(), &fragment_spirv(), true,
-                vk::ColorComponentFlags::RGBA, Some(full),
+                &vertex_spirv(),
+                &fragment_spirv(),
+                true,
+                vk::ColorComponentFlags::RGBA,
+                Some(full),
             )
             .unwrap();
         let image = backend.read_offscreen_rgba8().unwrap();
