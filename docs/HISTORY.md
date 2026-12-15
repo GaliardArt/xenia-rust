@@ -19,6 +19,14 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt bridge de Mutex P29
+- **Commit:** parent `5640f153`; ajuste de formatacao e HISTORY.md no mesmo commit.
+- **Pacotes/frentes:** P24/P26/P28/P29, parciais.
+- **Alteracoes:** aplicar diffs rustfmt exatos de gpu_draw_bridge e ordenacao de modulo do lib.rs.
+- **Validacao:** primeiro run da bridge falhou em formatacao; nova CI requerida.
+- **Bloqueios:** PM4 guest render target/EDRAM, fences e frame.
+
+
 ### 2026-12-14 — P29: bridge Mutex para transacao Vulkan host, guest fail-closed
 - **Commit:** parent `e6b7fa62`; codigo, testes, GPU.md e HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P24/P26/P28/P29 / B10 (parciais).

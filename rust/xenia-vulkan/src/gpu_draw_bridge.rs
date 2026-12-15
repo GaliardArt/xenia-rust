@@ -2,11 +2,9 @@
 //! real graphics queue transaction, but the PM4 trait is deliberately closed
 //! until guest EDRAM target mappings and completion semantics are implemented.
 
-use crate::diagnostic_pipeline::DiagnosticDrawError;
-use crate::guest_draw_preflight::{
-    GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle,
-};
 use crate::VulkanBackend;
+use crate::diagnostic_pipeline::DiagnosticDrawError;
+use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use std::sync::Mutex;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 
@@ -43,7 +41,12 @@ impl SynchronizedVulkanDrawBackend {
         read_physical: &mut dyn FnMut(u32) -> Option<u32>,
     ) -> Result<(), GuestDiagnosticError> {
         let prepared = prepare_guest_gpu_fetch_triangle(
-            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
         )
         .map_err(GuestDiagnosticError::Preflight)?;
         self.renderer
@@ -58,7 +61,7 @@ fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
     match error {
         GuestDrawPreflightError::Resource(
             crate::draw_resources::DrawPreparationError::MissingVertexShader
-                | crate::draw_resources::DrawPreparationError::MissingPixelShader,
+            | crate::draw_resources::DrawPreparationError::MissingPixelShader,
         ) => GpuDrawBackendError::MissingShader,
         GuestDrawPreflightError::UnsupportedPrimitive => GpuDrawBackendError::UnsupportedPrimitive,
         GuestDrawPreflightError::VertexReference(_)
@@ -98,7 +101,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // pipeline state and resource visibility are not yet implemented.
         // Returning success here would allow false RPTR/fence advancement.
         prepare_guest_gpu_fetch_triangle(
-            draw, vertex_microcode, pixel_microcode, indices, registers, read_physical,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            read_physical,
         )
         .map_err(map_preflight_error)?;
         Err(GpuDrawBackendError::UnsupportedState)
@@ -147,9 +155,8 @@ mod tests {
             Err(GpuDrawBackendError::UnsupportedState)
         );
         assert_ne!(
-            backend.execute_draw_with_guest_memory(
-                &draw, &[], &[], &[0, 1, 2], &[], &mut |_| None,
-            ),
+            backend
+                .execute_draw_with_guest_memory(&draw, &[], &[], &[0, 1, 2], &[], &mut |_| None,),
             Ok(())
         );
     }
