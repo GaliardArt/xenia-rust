@@ -1,3 +1,10 @@
+### 2026-12-15 — P27/P29/P30: estágio atômico EDRAM/cor/RPTR sem aceite diagnóstico
+- **Base:** ad04660f. Código, testes, GPU.md e HISTORY.md no mesmo commit.
+- **Código:** commit conjunto de todos os pixels físicos e RPTR, com instalação de geração EDRAM apenas após confirmação do batch; rejeição de RPTR inválido/alias. Bridge implementa o método transacional de PM4 com preflight físico, ainda fail-closed enquanto não houver prova guest Vulkan independente.
+- **Testes:** sucesso de batch com RPTR, rollback quando memória rejeita, RPTR desalinhado/fora do aperture/sobreposto, prova de cor forjada e bridge sem confirmação de draw.
+- **Limites:** nenhuma amostra diagnóstica externa é aceita como prova PM4. DRAW_INDX_2, RPTR/fence e frames seguem bloqueados.
+- **CI:** validar sete workflows no SHA final e corrigir regressões.
+
 ### 2026-12-15 — Ajustar mocks ao contrato de retire físico e rustfmt
 - Base: 2ad3d50a. Corrigida a formatação assinalada pelo workflow e adaptado o mock PhysicalOnly para testar o novo método transacional `execute_draw_with_physical_memory_and_rptr`, preservando o assert de RPTR e a rejeição de draw.
 - Produção mantém default UnsupportedState; documentação incluída no mesmo commit.

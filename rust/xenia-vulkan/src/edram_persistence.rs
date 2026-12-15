@@ -27,6 +27,7 @@ pub enum PersistentEdramError {
     UnverifiedReadback,
     Edram(EdramColorError),
     AtomicWriteRejected,
+    InvalidReadPointerWriteback,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,6 +176,36 @@ impl PersistentEdramRgba8 {
         *self = candidate;
         Ok(generation)
     }
+
+    /// Stage the already independently verified diagnostic resolve, then
+    /// atomically publish the guest pixels and RPTR in one physical batch.
+    /// The EDRAM generation is installed ONLY after the batch succeeds.
+    ///
+    /// This method intentionally takes the diagnostic proof contract: it is
+    /// not callable as PM4 completion evidence until Vulkan provides an
+    /// independently verified, guest-derived rendering result. Never invent
+    /// PixelSample values from the readback itself.
+    pub fn persist_resolve_and_commit_with_rptr<M: AtomicGuestColorMemory>(
+        &mut self,
+        request: GuestColorCommitRequest<'_>,
+        memory: &mut M,
+        rptr_address: u32,
+        next_read_index: u32,
+    ) -> Result<u64, PersistentEdramError> {
+        let destination = decode_copy_destination(request.registers, request.width, request.height)?;
+        let mut candidate = self.clone();
+        let generation = candidate.store_verified(
+            request.target,
+            request.width,
+            request.height,
+            request.readback,
+            request.proof,
+        )?;
+        let plan = candidate.resolve_persistent(request.target, destination, request.proof)?;
+        writeback_guest_resolve_with_rptr(&plan, memory, rptr_address, next_read_index)?;
+        *self = candidate;
+        Ok(generation)
+    }
 }
 
 /// Borrowed inputs for an atomic EDRAM+guest-memory diagnostic writeback.
@@ -264,6 +295,26 @@ pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
     resolve: &StagedGuestColorResolve,
     memory: &mut M,
 ) -> Result<(), PersistentEdramError> {
+    writeback_guest_resolve_inner(resolve, memory, None)
+}
+
+/// Atomically publish an independently proven resolve and the next PM4 RPTR.
+/// This is a *commit primitive*, not a source of evidence: callers may not
+/// bypass the independent pixel proof or use diagnostic pixels to retire PM4.
+pub fn writeback_guest_resolve_with_rptr<M: AtomicGuestColorMemory>(
+    resolve: &StagedGuestColorResolve,
+    memory: &mut M,
+    rptr_address: u32,
+    next_read_index: u32,
+) -> Result<(), PersistentEdramError> {
+    writeback_guest_resolve_inner(resolve, memory, Some((rptr_address, next_read_index)))
+}
+
+fn writeback_guest_resolve_inner<M: AtomicGuestColorMemory>(
+    resolve: &StagedGuestColorResolve,
+    memory: &mut M,
+    rptr: Option<(u32, u32)>,
+) -> Result<(), PersistentEdramError> {
     if resolve.writes.is_empty() {
         return Err(PersistentEdramError::InvalidDestination);
     }
@@ -303,8 +354,24 @@ pub fn writeback_guest_resolve<M: AtomicGuestColorMemory>(
             return Err(PersistentEdramError::UnverifiedReadback);
         }
     }
+    // Stage the full batch *before* touching the memory backend. RPTR must
+    // not alias any color word and must be a valid aligned guest physical
+    // dword. There can be no second, fallible write after this commit.
+    let mut writes = resolve.writes.clone();
+    if let Some((address, value)) = rptr {
+        if address & 3 != 0
+            || address > 0x1fff_fffc
+            || writes.iter().any(|write| write.physical_address == address)
+        {
+            return Err(PersistentEdramError::InvalidReadPointerWriteback);
+        }
+        writes.push(GuestColorWrite {
+            physical_address: address,
+            value,
+        });
+    }
     memory
-        .commit_words_atomically(&resolve.writes)
+        .commit_words_atomically(&writes)
         .map_err(|_| PersistentEdramError::AtomicWriteRejected)
 }
 
@@ -462,6 +529,91 @@ mod tests {
             Err(PersistentEdramError::UnverifiedReadback)
         );
         assert_eq!(state.samples, before);
+    }
+
+    #[test]
+    fn physical_resolve_and_rptr_commit_as_one_batch_or_not_at_all() {
+        let regs = registers();
+        let target = decode_edram_color_target(&regs).unwrap();
+        let mut edram = PersistentEdramRgba8::default();
+        let mut memory = Memory::default();
+        memory.words.insert(0x10000, 0xfeed_cafe);
+        let readback = pixels();
+        let request = || GuestColorCommitRequest {
+            target,
+            registers: &regs,
+            width: 2,
+            height: 2,
+            readback: &readback,
+            proof: proof(),
+        };
+        // Rejection preserves *both* physical memory and EDRAM residency.
+        memory.reject = true;
+        assert_eq!(
+            edram.persist_resolve_and_commit_with_rptr(request(), &mut memory, 0x10000, 2),
+            Err(PersistentEdramError::AtomicWriteRejected)
+        );
+        assert_eq!(memory.words.len(), 1);
+        assert_eq!(memory.words[&0x10000], 0xfeed_cafe);
+        assert_eq!(edram.generation(), 0);
+        memory.reject = false;
+        assert_eq!(
+            edram.persist_resolve_and_commit_with_rptr(request(), &mut memory, 0x10000, 2),
+            Ok(1)
+        );
+        assert_eq!(memory.words[&0x10000], 2);
+        assert_eq!(memory.words[&0x2000], 0x0000_00ff);
+        assert_eq!(memory.words[&0x2004], 0xffff_ffff);
+        assert_eq!(memory.words[&0x2040], 0x0a14_1eff);
+        assert_eq!(edram.generation(), 1);
+    }
+
+    #[test]
+    fn invalid_rptr_or_forged_proof_cannot_commit_color_or_generation() {
+        let regs = registers();
+        let target = decode_edram_color_target(&regs).unwrap();
+        let mut edram = PersistentEdramRgba8::default();
+        let mut memory = Memory::default();
+        for address in [0x2000, 0x10001, 0x2000_0000] {
+            assert_eq!(
+                edram.persist_resolve_and_commit_with_rptr(
+                    GuestColorCommitRequest {
+                        target,
+                        registers: &regs,
+                        width: 2,
+                        height: 2,
+                        readback: &pixels(),
+                        proof: proof(),
+                    },
+                    &mut memory,
+                    address,
+                    2,
+                ),
+                Err(PersistentEdramError::InvalidReadPointerWriteback)
+            );
+            assert_eq!(edram.generation(), 0);
+            assert!(memory.words.is_empty());
+        }
+        let mut forged = proof();
+        forged[0].rgba = [7, 7, 7, 7];
+        assert_eq!(
+            edram.persist_resolve_and_commit_with_rptr(
+                GuestColorCommitRequest {
+                    target,
+                    registers: &regs,
+                    width: 2,
+                    height: 2,
+                    readback: &pixels(),
+                    proof: forged,
+                },
+                &mut memory,
+                0x10000,
+                2,
+            ),
+            Err(PersistentEdramError::UnverifiedReadback)
+        );
+        assert!(memory.words.is_empty());
+        assert_eq!(edram.generation(), 0);
     }
 
     #[test]

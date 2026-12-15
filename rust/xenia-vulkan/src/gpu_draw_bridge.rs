@@ -660,6 +660,44 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         Err(GpuDrawBackendError::UnsupportedState)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn execute_draw_with_physical_memory_and_rptr(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        next_read_index: u32,
+    ) -> Result<(), GpuDrawBackendError> {
+        // The atomic color+RPTR primitive exists but is not PM4 evidence.
+        // Before even preparing a Vulkan draw, prove the RPTR is mapped,
+        // writable and the supplied packet boundary is inside the ring.
+        let ring = snapshot.ring.ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let writeback = snapshot.writeback.ok_or(GpuDrawBackendError::UnsupportedState)?;
+        if next_read_index >= ring.size_bytes / 4
+            || memory
+                .validate_u32_be_batch_writable(&[writeback.physical_address])
+                .is_err()
+        {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        // This performs the existing Xenos RT, raster, shader and physical
+        // coherence guards, then fails closed. Never use a host diagnostic
+        // sample pair as the missing independent guest color proof.
+        self.execute_draw_with_physical_memory(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            snapshot,
+        )
+    }
+
     fn execute_draw_with_guest_memory(
         &self,
         draw: &GpuDrawCommand,
@@ -1337,6 +1375,9 @@ mod tests {
         space
             .map(GuestAddress(0xA003_0000), 16, MemoryPermissions::READ_WRITE)
             .unwrap();
+        space
+            .map(GuestAddress(0xA002_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let mut memory = GuestPhysicalMemory::new(&mut space);
         assert_eq!(
             backend.execute_draw_with_physical_memory(
@@ -1349,6 +1390,37 @@ mod tests {
                 &snapshot,
             ),
             Err(GpuDrawBackendError::UnsupportedState)
+        );
+        assert_eq!(memory.read_u32_be(0x30000), Ok(0));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+        // The new PM4 completion contract must not be satisfied by the
+        // available host-only diagnostic target, even with a valid RPTR.
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &[],
+                &[],
+                &[0, 1, 2],
+                &regs,
+                &mut memory,
+                &snapshot,
+                2,
+            ),
+            Err(GpuDrawBackendError::UnsupportedState)
+        );
+        // A malformed next RPTR fails even before resource preparation.
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_and_rptr(
+                &draw,
+                &[],
+                &[],
+                &[0, 1, 2],
+                &regs,
+                &mut memory,
+                &snapshot,
+                8192,
+            ),
+            Err(GpuDrawBackendError::ResourceUnavailable)
         );
         assert_eq!(memory.read_u32_be(0x30000), Ok(0));
         assert_eq!(backend.edram.lock().unwrap().generation(), 0);
