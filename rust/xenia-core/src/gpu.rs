@@ -631,6 +631,7 @@ pub struct GpuWritebackConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GpuInterruptCallback {
+    pub process_id: u32,
     pub callback: u32,
     pub argument: u32,
 }
@@ -1011,11 +1012,28 @@ impl GuestGpuState {
         Ok(())
     }
 
-    pub fn set_interrupt_callback(&self, callback: u32, argument: u32) {
+    pub fn set_interrupt_callback(&self, process_id: u32, callback: u32, argument: u32) {
         self.inner
             .lock()
             .expect("guest GPU state poisoned")
-            .interrupt = Some(GpuInterruptCallback { callback, argument });
+            .interrupt = (callback != 0).then_some(GpuInterruptCallback {
+            process_id,
+            callback,
+            argument,
+        });
+    }
+
+    pub fn clear_interrupt_callback_for_process(&self, process_id: u32) -> bool {
+        let mut state = self.inner.lock().expect("guest GPU state poisoned");
+        if state
+            .interrupt
+            .is_some_and(|callback| callback.process_id == process_id)
+        {
+            state.interrupt = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Register a host renderer. The backend must report completion only
@@ -3150,7 +3168,7 @@ mod tests {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
-        gpu.set_interrupt_callback(0x8234_8000, 0xAABB_CCDD);
+        gpu.set_interrupt_callback(7, 0x8234_8000, 0xAABB_CCDD);
         assert_eq!(
             gpu.snapshot().ring,
             Some(GpuRingConfig {
@@ -3170,6 +3188,7 @@ mod tests {
         assert_eq!(
             gpu.snapshot().interrupt,
             Some(GpuInterruptCallback {
+                process_id: 7,
                 callback: 0x8234_8000,
                 argument: 0xAABB_CCDD,
             })

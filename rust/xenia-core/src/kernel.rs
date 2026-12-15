@@ -2096,6 +2096,15 @@ pub struct KernelDpc {
     pub argument2: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingGraphicsInterrupt {
+    process_id: u32,
+    callback: u32,
+    user_data: u32,
+    source: u32,
+    target_cpu: u8,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GuestMemoryFault {
     address: GuestAddress,
@@ -2267,6 +2276,7 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
 enum GuestCallbackKind {
     Restore,
     Dpc,
+    GraphicsInterrupt { previous_process_type: u32 },
     KernelApc { process_id: u32, stack_address: u32 },
     ApcRundown,
 }
@@ -4235,6 +4245,7 @@ pub struct KernelRuntime {
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
+    pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4374,6 +4385,7 @@ impl KernelRuntime {
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
+            pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -5419,11 +5431,37 @@ impl KernelRuntime {
         )?;
 
         let gpu = self.gpu.clone();
-        let register_interrupt: ContextualKernelCall = Arc::new(move |_context, arguments| {
+        let processes = self.processes.clone();
+        let pending_graphics_interrupts = self.pending_graphics_interrupts.clone();
+        let register_interrupt: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 2 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            gpu.set_interrupt_callback(arguments[0] as u32, arguments[1] as u32);
+            let callback = guest_ppc_pointer(arguments[0])?;
+            let user_data = guest_ppc_pointer(arguments[1])?;
+            if callback != 0 {
+                if callback & 3 != 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let region = processes
+                    .query_memory(context.process_id, GuestAddress(callback))
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let callback_end = u64::from(callback) + 4;
+                let region_end = u64::from(region.base.0) + region.size as u64;
+                if callback_end > region_end {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                if !region.permissions.execute {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+            }
+            // Replacing or unregistering the callback invalidates queued events
+            // captured under the previous registration.
+            gpu.set_interrupt_callback(context.process_id, callback, user_data);
+            pending_graphics_interrupts
+                .lock()
+                .map_err(|_| STATUS_NOT_SUPPORTED)?
+                .retain(|event| event.process_id != context.process_id);
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -8967,6 +9005,11 @@ impl KernelRuntime {
             .ok_or(KernelError::InvalidParameter)?;
         if process.threads.is_empty() {
             self.processes.terminate_process(process_id, status)?;
+            self.gpu.clear_interrupt_callback_for_process(process_id);
+            self.pending_graphics_interrupts
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .retain(|event| event.process_id != process_id);
             self.pending_process_terminations
                 .lock()
                 .map_err(|_| KernelError::InvalidParameter)?
@@ -9426,9 +9469,48 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Queue a graphics interrupt only after the GPU backend has observed a
+    /// real interrupt source. PM4 EVENT_WRITE_SHD and RPTR retirement alone are
+    /// not interrupt events and must not call this method.
+    pub fn queue_graphics_interrupt(&self, source: u32, cpu: u32) -> Result<bool, KernelError> {
+        let Some(callback) = self.gpu.snapshot().interrupt else {
+            return Ok(false);
+        };
+        if callback.callback == 0 {
+            return Ok(false);
+        }
+        let target_cpu = if cpu == u32::MAX {
+            2
+        } else {
+            u8::try_from(cpu).map_err(|_| KernelError::InvalidParameter)?
+        };
+        if target_cpu >= XENON_HARDWARE_THREADS {
+            return Err(KernelError::InvalidParameter);
+        }
+        if self
+            .pending_process_terminations
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .contains_key(&callback.process_id)
+        {
+            return Ok(false);
+        }
+        self.pending_graphics_interrupts
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .push_back(PendingGraphicsInterrupt {
+                process_id: callback.process_id,
+                callback: callback.callback,
+                user_data: callback.argument,
+                source,
+                target_cpu,
+            });
+        Ok(true)
+    }
+
     /// Starts the next queued DPC as a guest PPC call on the selected Xenon
-    /// hardware thread. The callback returns through a private trampoline that
-    /// restores the interrupted guest context and previous IRQL.
+    /// hardware thread. Graphics interrupt callbacks share DPC_LEVEL delivery
+    /// and return through the same private trampoline.
     pub fn dispatch_next_dpc(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -9451,13 +9533,150 @@ impl KernelRuntime {
         if previous_irql >= 2 {
             return Ok(false);
         }
-        let Some(dpc) = self.scheduler.dequeue_dpc(hardware_thread)? else {
-            return Ok(false);
-        };
         let process_id = self
             .processes
             .thread_owner(thread_id)
             .ok_or(KernelError::InvalidHandle)?;
+        let terminating = self
+            .pending_process_terminations
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .contains_key(&process_id);
+        if !terminating {
+            let pending_interrupt = {
+                let mut pending = self
+                    .pending_graphics_interrupts
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)?;
+                let index = pending.iter().position(|event| {
+                    event.process_id == process_id && event.target_cpu == hardware_thread
+                });
+                index.and_then(|index| pending.remove(index))
+            };
+            if let Some(interrupt) = pending_interrupt {
+                let region = self
+                    .processes
+                    .query_memory(process_id, GuestAddress(interrupt.callback))
+                    .map_err(|_| KernelError::InvalidParameter)?;
+                let callback_end = u64::from(interrupt.callback) + 4;
+                let region_end = u64::from(region.base.0) + region.size as u64;
+                if interrupt.callback & 3 != 0
+                    || callback_end > region_end
+                    || !region.permissions.execute
+                {
+                    self.gpu.clear_interrupt_callback_for_process(process_id);
+                    return Err(KernelError::InvalidParameter);
+                }
+
+                let previous_process_type = *self
+                    .process_type
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)?;
+                let saved_context = interpreter.state.clone();
+                self.callback_frames
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)?
+                    .entry(thread_id)
+                    .or_default()
+                    .push(GuestCallbackFrame {
+                        return_address: DPC_RETURN_TRAMPOLINE,
+                        saved_context: saved_context.clone(),
+                        previous_irql,
+                        kind: GuestCallbackKind::GraphicsInterrupt {
+                            previous_process_type,
+                        },
+                    });
+                if update_guest_irql(
+                    &self.processes,
+                    &self.irql_by_thread,
+                    &self.kpcr_by_thread,
+                    thread_id,
+                    2,
+                    0,
+                )
+                .is_err()
+                {
+                    let mut frames = self.callback_frames.lock().unwrap();
+                    if let Some(stack) = frames.get_mut(&thread_id) {
+                        stack.pop();
+                        if stack.is_empty() {
+                            frames.remove(&thread_id);
+                        }
+                    }
+                    self.pending_graphics_interrupts
+                        .lock()
+                        .map_err(|_| KernelError::InvalidParameter)?
+                        .push_front(interrupt);
+                    return Err(KernelError::InvalidParameter);
+                }
+                if update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, true)
+                    .is_err()
+                {
+                    let _ = update_guest_irql(
+                        &self.processes,
+                        &self.irql_by_thread,
+                        &self.kpcr_by_thread,
+                        thread_id,
+                        previous_irql,
+                        0,
+                    );
+                    let mut frames = self.callback_frames.lock().unwrap();
+                    if let Some(stack) = frames.get_mut(&thread_id) {
+                        stack.pop();
+                        if stack.is_empty() {
+                            frames.remove(&thread_id);
+                        }
+                    }
+                    self.pending_graphics_interrupts
+                        .lock()
+                        .map_err(|_| KernelError::InvalidParameter)?
+                        .push_front(interrupt);
+                    return Err(KernelError::InvalidParameter);
+                }
+                *self
+                    .process_type
+                    .lock()
+                    .map_err(|_| KernelError::InvalidParameter)? = 1; // X_PROCTYPE_TITLE.
+                interpreter.state.pc = interrupt.callback;
+                interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
+                interpreter.state.gpr[3] = interrupt.source as u64;
+                interpreter.state.gpr[4] = interrupt.user_data as u64;
+                if let Err(error) = self.scheduler.save_interpreter_state(thread_id, interpreter) {
+                    interpreter.state = saved_context;
+                    let _ = update_guest_dpc_active(
+                        &self.processes,
+                        &self.kpcr_by_thread,
+                        thread_id,
+                        false,
+                    );
+                    let _ = update_guest_irql(
+                        &self.processes,
+                        &self.irql_by_thread,
+                        &self.kpcr_by_thread,
+                        thread_id,
+                        previous_irql,
+                        0,
+                    );
+                    *self.process_type.lock().unwrap() = previous_process_type;
+                    let mut frames = self.callback_frames.lock().unwrap();
+                    if let Some(stack) = frames.get_mut(&thread_id) {
+                        stack.pop();
+                        if stack.is_empty() {
+                            frames.remove(&thread_id);
+                        }
+                    }
+                    self.pending_graphics_interrupts
+                        .lock()
+                        .map_err(|_| KernelError::InvalidParameter)?
+                        .push_front(interrupt);
+                    return Err(error);
+                }
+                return Ok(true);
+            }
+        }
+        let Some(dpc) = self.scheduler.dequeue_dpc(hardware_thread)? else {
+            return Ok(false);
+        };
         let bytes = match self.processes.read_guest_bytes(
             process_id,
             GuestAddress(dpc.dpc_address),
@@ -9849,7 +10068,20 @@ impl KernelRuntime {
             0,
         )
         .map_err(KernelExecutionError::Status)?;
-        if matches!(&frame.kind, GuestCallbackKind::Dpc) {
+        if let GuestCallbackKind::GraphicsInterrupt {
+            previous_process_type,
+        } = &frame.kind
+        {
+            *self
+                .process_type
+                .lock()
+                .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))? =
+                *previous_process_type;
+        }
+        if matches!(
+            &frame.kind,
+            GuestCallbackKind::Dpc | GuestCallbackKind::GraphicsInterrupt { .. }
+        ) {
             update_guest_dpc_active(&self.processes, &self.kpcr_by_thread, thread_id, false)
                 .map_err(KernelExecutionError::Status)?;
         }
