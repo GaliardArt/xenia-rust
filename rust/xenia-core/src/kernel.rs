@@ -43,7 +43,6 @@ const EX_LOADED_IMAGE_NAME_ORDINAL: u16 = 0x01AF;
 const XBOX_KRNL_VERSION_ORDINAL: u16 = 0x0158;
 const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.1888.0
 
-
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
 #[cfg(target_os = "linux")]
@@ -11267,18 +11266,34 @@ mod tests {
     #[test]
     fn xsdk_triangle_xboxkrnl_version_has_canary_layout_and_guest_backing() {
         let runtime = KernelRuntime::new().unwrap();
-        let address = runtime.modules
+        let address = runtime
+            .modules
             .resolve_variable_address("xboxkrnl.exe", XBOX_KRNL_VERSION_ORDINAL)
             .unwrap();
-        assert_eq!(runtime.processes.read_shared_kernel_bytes(
-            GuestAddress(address), XBOX_KRNL_VERSION_BYTES.len()).unwrap(),
-            XBOX_KRNL_VERSION_BYTES);
-        let process = runtime.create_process(0xCAFE, 0x8200_0000, 0x8200_1000).unwrap();
-        assert_eq!(runtime.processes.read_guest_bytes(
-            process, GuestAddress(address), 8).unwrap(),
-            XBOX_KRNL_VERSION_BYTES);
+        assert_eq!(
+            runtime
+                .processes
+                .read_shared_kernel_bytes(GuestAddress(address), XBOX_KRNL_VERSION_BYTES.len())
+                .unwrap(),
+            XBOX_KRNL_VERSION_BYTES
+        );
+        let process = runtime
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process, GuestAddress(address), 8)
+                .unwrap(),
+            XBOX_KRNL_VERSION_BYTES
+        );
         // Fail closed: adjacent ordinal is not silently treated as the version.
-        assert!(runtime.modules.resolve_variable_address("xboxkrnl.exe", 0x0159).is_err());
+        assert!(
+            runtime
+                .modules
+                .resolve_variable_address("xboxkrnl.exe", 0x0159)
+                .is_err()
+        );
     }
 
     #[test]
