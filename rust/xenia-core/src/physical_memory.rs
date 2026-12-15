@@ -17,7 +17,9 @@ pub enum PhysicalGuestMemoryError {
     Mapping(AddressSpaceError),
 }
 
-pub fn gpu_physical_to_guest_address(physical: u32) -> Result<GuestAddress, PhysicalGuestMemoryError> {
+pub fn gpu_physical_to_guest_address(
+    physical: u32,
+) -> Result<GuestAddress, PhysicalGuestMemoryError> {
     if physical >= GPU_PHYSICAL_APERTURE_SIZE {
         return Err(PhysicalGuestMemoryError::OutOfAperture);
     }
@@ -43,7 +45,9 @@ impl<'a> GuestPhysicalMemory<'a> {
         if physical > GPU_PHYSICAL_APERTURE_SIZE - 4 {
             return Err(PhysicalGuestMemoryError::OutOfAperture);
         }
-        self.address_space.read_u32_be(address).map_err(PhysicalGuestMemoryError::Mapping)
+        self.address_space
+            .read_u32_be(address)
+            .map_err(PhysicalGuestMemoryError::Mapping)
     }
 
     pub fn write_u32_be_batch_atomic(
@@ -60,7 +64,8 @@ impl<'a> GuestPhysicalMemory<'a> {
             }
             mapped.push((gpu_physical_to_guest_address(physical)?, word));
         }
-        self.address_space.write_u32_be_batch_atomic(&mapped)
+        self.address_space
+            .write_u32_be_batch_atomic(&mapped)
             .map_err(PhysicalGuestMemoryError::Mapping)
     }
 }
@@ -73,27 +78,46 @@ mod tests {
     #[test]
     fn gpu_aperture_words_roundtrip_only_through_mapped_alias() {
         let mut memory = GuestAddressSpace::new();
-        memory.map(GuestAddress(0xA000_1000), 8, MemoryPermissions::READ_WRITE).unwrap();
-        memory.map(GuestAddress(0xA000_2000), 4, MemoryPermissions::READ_WRITE).unwrap();
+        memory
+            .map(GuestAddress(0xA000_1000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map(GuestAddress(0xA000_2000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
         let mut physical = GuestPhysicalMemory::new(&mut memory);
-        physical.write_u32_be_batch_atomic(&[
-            (0x1000, 0x1234_5678), (0x2000, 0xAABB_CCDD),
-        ]).unwrap();
+        physical
+            .write_u32_be_batch_atomic(&[(0x1000, 0x1234_5678), (0x2000, 0xAABB_CCDD)])
+            .unwrap();
         assert_eq!(physical.read_u32_be(0x1000), Ok(0x1234_5678));
         assert_eq!(physical.read_u32_be(0x2000), Ok(0xAABB_CCDD));
-        assert_eq!(memory.read_bytes(GuestAddress(0xA000_1000), 4).unwrap(), &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(
+            memory.read_bytes(GuestAddress(0xA000_1000), 4).unwrap(),
+            &[0x12, 0x34, 0x56, 0x78]
+        );
     }
 
     #[test]
     fn physical_batch_rejects_unmapped_readonly_misaligned_and_aperture_without_partial_write() {
         let mut memory = GuestAddressSpace::new();
-        memory.map(GuestAddress(0xA000_1000), 8, MemoryPermissions::READ_WRITE).unwrap();
-        memory.map(GuestAddress(0xA000_2000), 4, MemoryPermissions::READ_ONLY).unwrap();
-        memory.write_u32_be(GuestAddress(0xA000_1000), 0xDEAD_BEEF).unwrap();
+        memory
+            .map(GuestAddress(0xA000_1000), 8, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        memory
+            .map(GuestAddress(0xA000_2000), 4, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        memory
+            .write_u32_be(GuestAddress(0xA000_1000), 0xDEAD_BEEF)
+            .unwrap();
         let mut physical = GuestPhysicalMemory::new(&mut memory);
         for (second, expected) in [
-            (0x2000, PhysicalGuestMemoryError::Mapping(AddressSpaceError::PermissionDenied)),
-            (0x3000, PhysicalGuestMemoryError::Mapping(AddressSpaceError::UnmappedAddress)),
+            (
+                0x2000,
+                PhysicalGuestMemoryError::Mapping(AddressSpaceError::PermissionDenied),
+            ),
+            (
+                0x3000,
+                PhysicalGuestMemoryError::Mapping(AddressSpaceError::UnmappedAddress),
+            ),
             (0x1002, PhysicalGuestMemoryError::Misaligned),
             (0x2000_0000, PhysicalGuestMemoryError::OutOfAperture),
         ] {
@@ -103,6 +127,9 @@ mod tests {
             );
             assert_eq!(physical.read_u32_be(0x1000), Ok(0xDEAD_BEEF));
         }
-        assert_eq!(physical.read_u32_be(0x2000_0000), Err(PhysicalGuestMemoryError::OutOfAperture));
+        assert_eq!(
+            physical.read_u32_be(0x2000_0000),
+            Err(PhysicalGuestMemoryError::OutOfAperture)
+        );
     }
 }

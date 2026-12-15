@@ -288,7 +288,6 @@ impl AtomicGuestColorMemory for GuestAddressSpace {
     }
 }
 
-
 impl AtomicGuestColorMemory for GuestPhysicalMemory<'_> {
     fn commit_words_atomically(
         &mut self,

@@ -19,6 +19,13 @@ Manter entradas em ordem **mais recente primeiro**. Não alterar os totais de ta
 
 ## Registros
 
+### 2026-12-14 — Rustfmt do adaptador GPU physical aperture
+- **Commit:** parent `10617114`; arquivo Rust e HISTORY.md no mesmo commit.
+- **Pacotes:** P27/P29/P30 continuam parciais.
+- **Alteracoes:** aplicar diffs rustfmt do mapeamento fisico explicitamente associado a GuestAddressSpace e bridge diagnostica.
+- **Validacao:** run 49447998996 falhou em formatacao; reexecutar todos sete workflows.
+
+
 ### 2026-12-14 — P27/P29/P30: adaptador de endereco fisico para alias guest
 - **Commit:** parent `51a13d48`; codigo, testes, GPU.md, HISTORY.md no mesmo commit.
 - **Pacotes/frentes:** P27/P29/P30 B10 parciais, checklist 2/36, 1/12, 0/8.
