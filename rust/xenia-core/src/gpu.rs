@@ -658,7 +658,11 @@ const DISPLAY_MMIO_INDICES: [u32; 11] = [
 /// assert the origin of a register value or a completed hardware transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DisplayCausalEvent {
-    Mmio { register: u32, value: u32, write: bool },
+    Mmio {
+        register: u32,
+        value: u32,
+        write: bool,
+    },
     EngineExport(&'static str),
 }
 
