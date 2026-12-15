@@ -4329,7 +4329,7 @@ const VD_SWAP_BUFFER_DWORDS: usize = 64;
 const VD_SWAP_BUFFER_BYTES: usize = VD_SWAP_BUFFER_DWORDS * 4;
 const XENON_GPU_REG_SHADER_CONSTANT_FETCH_00_0: u32 = 0x4800;
 const PM4_XE_SWAP: u32 = 0x64;
-const XE_SWAP_SIGNATURE: u32 = u32::from_le_bytes(*b"SWAP");
+const XE_SWAP_SIGNATURE: u32 = u32::from_be_bytes(*b"SWAP");
 
 /// Builds the exact 64-dword command buffer emitted by Canary's VdSwap HLE.
 /// The fetch's virtual base is replaced with its validated physical address.
@@ -11152,7 +11152,7 @@ mod tests {
         assert_eq!(words[2], 0x0001_0006);
         assert_eq!(words[3], (WIDTH - 1) | ((HEIGHT - 1) << 13));
         assert_eq!(words[7], 0xC003_6400);
-        assert_eq!(words[8], 0x5041_5753);
+        assert_eq!(words[8], 0x5357_4150);
         assert_eq!(words[9], 0x0001_0000);
         assert_eq!(words[10], WIDTH);
         assert_eq!(words[11], HEIGHT);
