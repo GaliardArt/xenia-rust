@@ -1554,8 +1554,7 @@ impl GuestGpuState {
                             words,
                         }) => {
                             engine.progress.indirect_words = words;
-                            engine.progress.indirect_position =
-                                Some((arguments[0], offset_dwords));
+                            engine.progress.indirect_position = Some((arguments[0], offset_dwords));
                             engine.progress.indirect_header = Some(nested_header);
                             engine.progress.stalled =
                                 Some(GpuCommandBlocker::WaitConditionNotMet {
