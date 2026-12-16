@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/m3-xsdk-rect-probe.yml"
       - "tools/m3/prepare_rect_fixture.py"
+      - "rust/xenia-core/src/kernel.rs"
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +38,7 @@ jobs:
         with:
           path: xsdk-gcc
           key: xsdk-toolchain-linux-9e6de98f6b5d737bce0fecd2864edae94bdd2637-${{ hashFiles('upstream-xsdk/tools/toolchain/build.sh', 'upstream-xsdk/tools/toolchain/*.patch') }}
+          save-always: true
       - name: Build the pinned Linux PowerPC XSDK toolchain
         if: steps.xsdk-toolchain-cache.outputs.cache-hit != 'true'
         timeout-minutes: 75

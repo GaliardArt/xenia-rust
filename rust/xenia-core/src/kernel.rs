@@ -5344,6 +5344,23 @@ impl KernelRuntime {
             query_video_mode,
         )?;
 
+        // Canary's VdCallGraphicsNotificationRoutines accepts the display event
+        // (1), ignores its opaque scaling payload, and returns success. XSDK
+        // uses this notification while opening its front buffers; it does not
+        // program scanout or execute GPU work.
+        let display_notification: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            if arguments.len() < 2 || arguments[0] as u32 != 1 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("VdCallGraphicsNotificationRoutines".to_owned()),
+            display_notification,
+        )?;
+
         // Matches the Canary stub: a 0x94-byte system command header
         // initialized with the sentinel identifier 0xBEEF0000 and a
         // secondary identifier at p1. No graphics commands are executed.
@@ -17976,6 +17993,49 @@ mod guest_apc_dpc_export_tests {
                 .lock()
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn vd_call_graphics_notification_routines_matches_canary_display_event() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let export = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("VdCallGraphicsNotificationRoutines".to_owned()),
+            )
+            .unwrap();
+        assert!(export.implemented);
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdCallGraphicsNotificationRoutines",
+                &[1, 0xDEAD_BEEF],
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdCallGraphicsNotificationRoutines",
+                &[2, 0xDEAD_BEEF],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "VdCallGraphicsNotificationRoutines",
+                &[1],
+            ),
+            Err(STATUS_INVALID_PARAMETER)
         );
     }
 

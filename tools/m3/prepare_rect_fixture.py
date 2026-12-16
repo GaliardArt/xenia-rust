@@ -23,6 +23,21 @@ replacements = [
      '\t\t\treturn;\n'
      '\t\t}',
      '\t\tuint32_t address = xsdk_present_buffer_address(frame % BUFFERS);'),
+    ('\t\txsdk_present_end();', '\t\txsdk_present_end();\n\t\treturn;'),
+    ('\trun(&vertex, &pixel, vertices, width, height);\n'
+     '\txsdk_present_close();\n'
+     '\txsdk_gpu_free(vertices);\n'
+     '\txsdk_shader_free(&pixel);\n'
+     '\txsdk_shader_free(&vertex);\n'
+     '\tstatus = xsdk_gpu_close();\n'
+     '\tif (!NT_SUCCESS(status))\n'
+     '\t\txsdk_log_write("triangle: xsdk_gpu_close failed: 0x%08X", (unsigned)status);\n'
+     '\txsdk_log_write("triangle: done");\n'
+     '\tlog_checks();\n'
+     '\treturn 0;',
+     '\trun(&vertex, &pixel, vertices, width, height);\n'
+     '\tlog_checks();\n'
+     '\treturn 0;'),
     ('\txsdk_log_write("triangle: a triangle whose colours move round once a second; press Back to end");\n'
      '\tconst NTSTATUS splash = xsdk_splash_show(SPLASH_MS);\n'
      '\tif (!NT_SUCCESS(splash))\n'
@@ -56,6 +71,7 @@ cmake.write_text(text)
 assert 'xsdk_splash_show' not in source.read_text()
 assert 'xsdk_present_begin' not in source.read_text()
 assert 'xsdk_present_buffer_address(frame % BUFFERS)' in source.read_text()
+assert 'xsdk_present_end();\n\t\treturn;' in source.read_text()
 assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
 assert 'xsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);' in source.read_text()
 assert 'xsdk_present_end();' in source.read_text()
