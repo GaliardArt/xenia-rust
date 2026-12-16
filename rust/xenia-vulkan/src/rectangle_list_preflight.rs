@@ -12,6 +12,7 @@ use crate::rectangle_list::{
     RectangleListExpansionError, RectangleListStrip, expand_rectangle_list,
 };
 use crate::shader_exports::VertexExportFile;
+use crate::pm4_raster_state::SupportedRasterSubset;
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
 use crate::vertex_shader_reference::{VertexReferenceError, evaluate_vertex_shader_reference};
 use xenia_core::GpuDrawCommand;
@@ -20,7 +21,8 @@ use xenia_core::GpuDrawCommand;
 pub enum RectangleListPreflightError {
     UnsupportedPrimitive,
     InvalidRectangleCount,
-    HostClipPositionCount,
+    InvalidRasterViewport,
+    InvalidHostPosition,
     Resource(DrawPreparationError),
     PixelTranslation(PixelSpirvError),
     InvalidSpirv(SpirvStructureError),
@@ -44,20 +46,45 @@ pub struct StagedGuestRectangleList {
     pub reference_pixel_rgba8: Option<[u8; 4]>,
 }
 
+/// Convert an accepted guest clip position to host pixel-space XY.
+/// The restricted z=0,w=1 form and positive viewport make this affine mapping
+/// sufficient for longest-edge selection; it is not a complete Xenos rasterizer.
+pub fn guest_clip_position_to_host_xy(
+    exports: &VertexExportFile,
+    raster: &SupportedRasterSubset,
+) -> Result<[f32; 2], RectangleListPreflightError> {
+    if raster.viewport_width == 0 || raster.viewport_height == 0
+        || raster.viewport_x.checked_add(raster.viewport_width).is_none()
+        || raster.viewport_y.checked_add(raster.viewport_height).is_none()
+    {
+        return Err(RectangleListPreflightError::InvalidRasterViewport);
+    }
+    let position = exports.slots[62]
+        .ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
+    if !position.iter().all(|value| value.is_finite()) || position[2] != 0.0 || position[3] != 1.0 {
+        return Err(RectangleListPreflightError::InvalidHostPosition);
+    }
+    let x = raster.viewport_x as f32 + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
+    let y = raster.viewport_y as f32 + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(RectangleListPreflightError::InvalidHostPosition);
+    }
+    Ok([x, y])
+}
+
 /// Stage a RECTANGLE_LIST draw using the restricted CPU guest-VS executor.
 ///
-/// host_clip_xy must contain one already-converted host clip-space XY pair
-/// per guest index, in draw order. The caller owns NDC/viewport/Y conversion;
-/// this function deliberately does not guess it. Three guest indices form
-/// one rectangle. Unsupported shaders, exports, positions and partial groups
-/// are rejected before any GPU/PM4 side effect.
+/// Host positions are derived internally from VS export 62 and the validated
+/// raster viewport; callers cannot inject strip-selection geometry. Three
+/// guest indices form one rectangle. Unsupported shaders, exports, positions,
+/// raster viewports and partial groups fail before GPU/PM4 side effects.
 pub fn prepare_guest_rectangle_list_staged(
     draw: &GpuDrawCommand,
     vertex_microcode: &[u32],
     pixel_microcode: &[u32],
     indices: &[u32],
     registers: &[u32],
-    host_clip_xy: &[[f32; 2]],
+    raster: &SupportedRasterSubset,
     read_physical: &mut dyn FnMut(u32) -> Option<u32>,
 ) -> Result<StagedGuestRectangleList, RectangleListPreflightError> {
     if draw.primitive_type != 8 {
@@ -66,8 +93,11 @@ pub fn prepare_guest_rectangle_list_staged(
     if draw.index_count as usize != indices.len() || indices.is_empty() || indices.len() % 3 != 0 {
         return Err(RectangleListPreflightError::InvalidRectangleCount);
     }
-    if host_clip_xy.len() != indices.len() {
-        return Err(RectangleListPreflightError::HostClipPositionCount);
+    if raster.viewport_width == 0 || raster.viewport_height == 0
+        || raster.viewport_x.checked_add(raster.viewport_width).is_none()
+        || raster.viewport_y.checked_add(raster.viewport_height).is_none()
+    {
+        return Err(RectangleListPreflightError::InvalidRasterViewport);
     }
 
     let plan = prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers)
@@ -97,9 +127,9 @@ pub fn prepare_guest_rectangle_list_staged(
             guest_vertices[base + 2].exports.clone(),
         ];
         let host_positions = [
-            host_clip_xy[base],
-            host_clip_xy[base + 1],
-            host_clip_xy[base + 2],
+            guest_clip_position_to_host_xy(&guest_vertices[base].exports, raster)?,
+            guest_clip_position_to_host_xy(&guest_vertices[base + 1].exports, raster)?,
+            guest_clip_position_to_host_xy(&guest_vertices[base + 2].exports, raster)?,
         ];
         let strip = expand_rectangle_list(&guest_exports, host_positions)
             .map_err(RectangleListPreflightError::Expansion)?;
@@ -200,7 +230,6 @@ mod tests {
             [0.20, -0.20, 0.0, 0.25],
             [0.0, 0.20, 0.0, 0.25],
         ];
-        let host_xy = [[-0.8, -0.8], [0.8, -0.8], [0.0, 0.8]];
         let mut reads = 0;
         let staged = prepare_guest_rectangle_list_staged(
             &draw(8, 3),
@@ -208,7 +237,7 @@ mod tests {
             &pixel_shader(),
             &[0, 1, 2],
             &registers,
-            &host_xy,
+            &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
             &mut |address| {
                 reads += 1;
                 let index = address.checked_sub(0x1000)? as usize / 4;
@@ -238,7 +267,7 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1, 2],
                 &registers,
-                &[[0.0, 0.0]; 3],
+                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -251,7 +280,7 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1],
                 &registers,
-                &[[0.0, 0.0]; 2],
+                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -264,11 +293,27 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1, 2],
                 &registers,
-                &[[0.0, 0.0]; 2],
+                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 1, height: 1, viewport_x: 0, viewport_y: 0, viewport_width: 0, viewport_height: 1, cull_front: false, cull_back: false, front_clockwise: false },
                 &mut |_| None
             )
             .unwrap_err(),
-            RectangleListPreflightError::HostClipPositionCount
+            RectangleListPreflightError::InvalidRasterViewport
         );
     }
+    #[test]
+    fn derives_host_xy_from_guest_clip_position_and_validated_viewport() {
+        let mut exports = VertexExportFile::default();
+        exports.slots[62] = Some([-1.0, 1.0, 0.0, 1.0]);
+        let raster = crate::pm4_raster_state::SupportedRasterSubset {
+            x: 0, y: 0, width: 64, height: 32,
+            viewport_x: 4, viewport_y: 6, viewport_width: 16, viewport_height: 12,
+            cull_front: false, cull_back: false, front_clockwise: false,
+        };
+        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Ok([4.0, 18.0]));
+        exports.slots[62] = Some([0.0, f32::NAN, 0.0, 1.0]);
+        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Err(RectangleListPreflightError::InvalidHostPosition));
+        exports.slots[62] = Some([0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Err(RectangleListPreflightError::InvalidHostPosition));
+    }
+
 }
