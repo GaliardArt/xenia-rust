@@ -8,10 +8,10 @@
 
 use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
 use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
+use crate::pm4_raster_state::SupportedRasterSubset;
 use crate::rectangle_list::{
     RectangleListExpansionError, RectangleListStrip, expand_rectangle_list,
 };
-use crate::pm4_raster_state::SupportedRasterSubset;
 use crate::shader_exports::VertexExportFile;
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
 use crate::vertex_shader_reference::{VertexReferenceError, evaluate_vertex_shader_reference};
@@ -318,18 +318,18 @@ mod tests {
                 &[0, 1],
                 &registers,
                 &crate::pm4_raster_state::SupportedRasterSubset {
-                x: 0,
-                y: 0,
-                width: 64,
-                height: 64,
-                viewport_x: 0,
-                viewport_y: 0,
-                viewport_width: 64,
-                viewport_height: 64,
-                cull_front: false,
-                cull_back: false,
-                front_clockwise: false,
-            },
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                    viewport_x: 0,
+                    viewport_y: 0,
+                    viewport_width: 64,
+                    viewport_height: 64,
+                    cull_front: false,
+                    cull_back: false,
+                    front_clockwise: false,
+                },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -388,7 +388,9 @@ mod tests {
             Err(RectangleListPreflightError::InvalidHostPosition)
         );
         exports.slots[62] = Some([0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Err(RectangleListPreflightError::InvalidHostPosition));
+        assert_eq!(
+            guest_clip_position_to_host_xy(&exports, &raster),
+            Err(RectangleListPreflightError::InvalidHostPosition)
+        );
     }
-
 }
