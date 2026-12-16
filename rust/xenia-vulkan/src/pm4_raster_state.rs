@@ -35,6 +35,9 @@ pub struct SupportedRasterSubset {
     pub viewport_y: u32,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    /// Xenos permits a negative Y viewport scale; RECTANGLE_LIST staging
+    /// flips clip-space Y before Vulkan's positive-height viewport.
+    pub flip_y: bool,
     pub cull_front: bool,
     pub cull_back: bool,
     pub front_clockwise: bool,
@@ -66,17 +69,18 @@ pub fn decode_supported_raster_subset(
             value: vte,
         });
     }
-    let (viewport_x, viewport_y, viewport_width, viewport_height) = if vte == 0 {
-        (0, 0, width, height)
+    let (viewport_x, viewport_y, viewport_width, viewport_height, flip_y) = if vte == 0 {
+        (0, 0, width, height, false)
     } else {
         let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
         let xo = f32::from_bits(registers[PA_CL_VPORT_XOFFSET]);
         let ys = f32::from_bits(registers[PA_CL_VPORT_YSCALE]);
         let yo = f32::from_bits(registers[PA_CL_VPORT_YOFFSET]);
         let x0 = xo - xs;
-        let y0 = yo - ys;
+        let y0 = if ys < 0.0 { yo + ys } else { yo - ys };
         let w = 2.0 * xs;
-        let h = 2.0 * ys;
+        let h = 2.0 * ys.abs();
+        let flip_y = ys < 0.0;
         if ![xs, xo, ys, yo, x0, y0, w, h].iter().all(|v| v.is_finite())
             || w <= 0.0
             || h <= 0.0
@@ -91,7 +95,7 @@ pub fn decode_supported_raster_subset(
         {
             return Err(RasterStateError::InvalidViewport);
         }
-        (x0 as u32, y0 as u32, w as u32, h as u32)
+        (x0 as u32, y0 as u32, w as u32, h as u32, flip_y)
     };
     let tl = registers[PA_SC_WINDOW_SCISSOR_TL];
     let br = registers[PA_SC_WINDOW_SCISSOR_BR];
@@ -120,6 +124,7 @@ pub fn decode_supported_raster_subset(
         viewport_y,
         viewport_width,
         viewport_height,
+        flip_y,
         cull_front: mode & 1 != 0,
         cull_back: mode & 2 != 0,
         front_clockwise: mode & 4 != 0,
