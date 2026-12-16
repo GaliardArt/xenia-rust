@@ -110,6 +110,10 @@ pub enum GpuCommandBlocker {
         header: u32,
         error: GpuDrawIndexError,
     },
+    InvalidSwapPacket {
+        read_index: u32,
+        header: u32,
+    },
 }
 
 /// Causal evidence of a guest draw which had no rasterizable surface.
@@ -122,6 +126,18 @@ pub struct GpuSurfaceLessDrawEvidence {
     pub mode: u32,
     pub surface_info: u32,
     pub color_info: u32,
+}
+
+/// A validated Xenia-specific XE_SWAP packet consumed from the guest ring.
+/// This records the guest's presentation request; it does not claim that a
+/// host surface was presented or that a display interrupt was delivered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuSwapRequest {
+    pub ring_physical_base: u32,
+    pub read_index: u32,
+    pub frontbuffer_physical_address: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// Provenance of a PM4 IM_LOAD_IMMEDIATE packet whose RPTR was committed.
@@ -170,6 +186,12 @@ pub struct GpuCommandProgress {
     /// First 64 no-surface draws whose PM4 writeback has completed.
     pub surface_less_draw_history: Vec<GpuSurfaceLessDrawEvidence>,
     pub surface_less_draw_history_truncated: bool,
+    /// XE_SWAP packets validated and retired by the PM4 command processor.
+    pub observed_swap_requests_total: u64,
+    pub last_swap_request: Option<GpuSwapRequest>,
+    /// First 64 validated guest swap requests, retained across ring resets.
+    pub swap_request_history: Vec<GpuSwapRequest>,
+    pub swap_request_history_truncated: bool,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
@@ -1503,6 +1525,7 @@ impl GuestGpuState {
             // per-packet RPTR writeback has succeeded.
             let mut uploaded_shader = None;
             let mut surface_less_evidence = None;
+            let mut observed_swap_request = None;
             match packet.kind {
                 GpuPm4PacketKind::Nop => {}
                 GpuPm4PacketKind::RegisterWrite {
@@ -2151,6 +2174,36 @@ impl GuestGpuState {
                     }
                 }
                 GpuPm4PacketKind::Command {
+                    opcode: 0x64,
+                    predicated: false,
+                } if arguments.len() >= 4 => {
+                    // Xenia's VdSwap emits XE_SWAP with the exact "SWAP"
+                    // signature followed by physical frontbuffer, width and
+                    // height. Canary consumes the first four payload words;
+                    // any remaining words are reserved padding.
+                    let frontbuffer = arguments[1];
+                    let width = arguments[2];
+                    let height = arguments[3];
+                    if arguments[0] != 0x5357_4150
+                        || frontbuffer >= crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE
+                        || width == 0
+                        || height == 0
+                    {
+                        engine.progress.stalled = Some(GpuCommandBlocker::InvalidSwapPacket {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    }
+                    observed_swap_request = Some(GpuSwapRequest {
+                        ring_physical_base: ring.physical_base,
+                        read_index: index,
+                        frontbuffer_physical_address: frontbuffer,
+                        width,
+                        height,
+                    });
+                }
+                GpuPm4PacketKind::Command {
                     opcode: 0x58,
                     predicated: false,
                 } if arguments.len() == 3 && arguments[0] & 0x8000_0000 == 0 => {
@@ -2324,6 +2377,15 @@ impl GuestGpuState {
                     engine.progress.shader_upload_history.push(upload);
                 } else {
                     engine.progress.shader_uploads_truncated = true;
+                }
+            }
+            if let Some(request) = observed_swap_request {
+                engine.progress.observed_swap_requests_total += 1;
+                engine.progress.last_swap_request = Some(request);
+                if engine.progress.swap_request_history.len() < 64 {
+                    engine.progress.swap_request_history.push(request);
+                } else {
+                    engine.progress.swap_request_history_truncated = true;
                 }
             }
         }
@@ -2562,6 +2624,60 @@ mod tests {
             })
         );
         assert!(blocked.pending_draw.is_some());
+    }
+
+    #[test]
+    fn pm4_xe_swap_validates_signature_and_records_guest_presentation_request() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 32).unwrap();
+        let ring = [0xC003_6400, 0x5357_4150, 0x0002_0000, 640, 480];
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.read_index, ring.len() as u32);
+        assert_eq!(progress.packets_executed, 1);
+        assert_eq!(progress.observed_swap_requests_total, 1);
+        let request = GpuSwapRequest {
+            ring_physical_base: 0,
+            read_index: 0,
+            frontbuffer_physical_address: 0x0002_0000,
+            width: 640,
+            height: 480,
+        };
+        assert_eq!(progress.last_swap_request, Some(request));
+        assert_eq!(progress.swap_request_history, vec![request]);
+    }
+
+    #[test]
+    fn pm4_xe_swap_rejects_bad_signature_and_invalid_surface_extent() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 32).unwrap();
+        for ring in [
+            [0xC003_6400, 0x4E4F_5045, 0x0002_0000, 640, 480],
+            [0xC003_6400, 0x5357_4150, 0x2000_0000, 640, 480],
+            [0xC003_6400, 0x5357_4150, 0x0002_0000, 0, 480],
+            [0xC003_6400, 0x5357_4150, 0x0002_0000, 640, 0],
+        ] {
+            let progress = gpu.execute_known_pm4_prefix(
+                ring.len() as u32,
+                |address| ring.get((address / 4) as usize).copied(),
+                |_, _| true,
+            );
+            assert_eq!(progress.read_index, 0);
+            assert_eq!(progress.packets_executed, 0);
+            assert_eq!(
+                progress.stalled,
+                Some(GpuCommandBlocker::InvalidSwapPacket {
+                    read_index: 0,
+                    header: ring[0],
+                })
+            );
+            assert_eq!(progress.observed_swap_requests_total, 0);
+            assert_eq!(progress.last_swap_request, None);
+        }
     }
 
     #[test]
