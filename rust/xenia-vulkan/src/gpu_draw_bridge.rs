@@ -320,11 +320,9 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let prepared = prepared.map_err(map_preflight_error)?;
-        if prepared.reference_pixel_rgba8.is_none()
-            && !prepared.reference_interpolator0_double
-        {
-            return Err(GpuDrawBackendError::UnsupportedState);
-        }
+        let color = prepared
+            .reference_pixel_rgba8
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
         let mut edram = self
             .edram
             .lock()
@@ -342,11 +340,9 @@ impl SynchronizedVulkanDrawBackend {
         // A host sentinel that differs from EVERY predicted guest channel
         // prevents a stale, unrendered attachment from satisfying the
         // full-overwrite proof. This is not a guest EDRAM clear.
-        let color = prepared
-            .reference_pixel_rgba8
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let sentinel = color.map(|channel| if channel == 0 { 1.0 } else { 0.0 });
         renderer
-            .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
+            .clear_offscreen_target(sentinel)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_guest_fetch_triangle_with_raster_diagnostic(&prepared, true, mask, raster)
