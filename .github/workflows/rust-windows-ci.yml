@@ -2,7 +2,7 @@ name: Rust Windows CI
 
 on:
   push:
-    branches: [rust-rewrite, test/clean-rebuild]
+    branches: [rust-rewrite]
     paths:
       - "rust/**"
       - "Cargo.toml"
@@ -13,7 +13,7 @@ on:
       - "docs/TRACKER.md"
       - ".github/workflows/rust-windows-ci.yml"
   pull_request:
-    branches: [rust-rewrite, test/clean-rebuild]
+    branches: [rust-rewrite]
     paths:
       - "rust/**"
       - "Cargo.toml"
