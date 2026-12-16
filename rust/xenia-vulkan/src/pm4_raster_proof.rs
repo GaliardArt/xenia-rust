@@ -786,6 +786,7 @@ mod rectangle_list_tests {
                 let vertices = std::array::from_fn(|i| {
                     let mut exports = VertexExportFile::default();
                     exports.slots[62] = Some(positions[i]);
+                    exports.slots[0] = Some([1.0, 0.0, 0.0, 1.0]);
                     exports
                 });
                 RectangleListStrip {
@@ -828,6 +829,43 @@ mod rectangle_list_tests {
             cull_back: false,
             front_clockwise: false,
         }
+    }
+
+    #[test]
+    fn interpolator_pixel_reference_proves_flat_bootstrap_and_rgb_gradient() {
+        let mut flat = prepared(&[[-1.0, -1.0, 1.0, 1.0]]);
+        flat.reference_pixel_rgba8 = None;
+        flat.reference_interpolator0_double = true;
+        let pixels = [255, 0, 0, 255].repeat(64);
+        assert_eq!(
+            verify_guest_rectangle_list_full_overwrite_readback(
+                &flat,
+                raster(),
+                0xf,
+                8,
+                8,
+                &pixels,
+            ),
+            Ok([255, 0, 0, 255])
+        );
+
+        let mut gradient = prepared(&[[-1.0, -1.0, 1.0, 1.0]]);
+        gradient.reference_pixel_rgba8 = None;
+        gradient.reference_interpolator0_double = true;
+        let colors = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0, 1.0],
+        ];
+        for (vertex, color) in gradient.strips[0].vertices.iter_mut().zip(colors) {
+            vertex.slots[0] = Some(color);
+        }
+        let quads = rectangle_quads(&gradient, raster(), 8, 8).unwrap();
+        assert_eq!(
+            reference_rectangle_pixel(&gradient, &quads, (4.5, 4.5)).unwrap(),
+            RectanglePixelReference::Inside([0, 255, 255, 255])
+        );
     }
 
     #[test]
