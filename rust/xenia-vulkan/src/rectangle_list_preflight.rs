@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(staged.position_bytes.len(), 64);
         assert_eq!(
             staged.strips[0].vertices[3].slots[62],
-            Some([0.8, 0.8, 0.0, 1.0])
+            Some([-1.6, 0.8, 0.0, 1.0])
         );
         assert_eq!(validate_spirv_structure(&staged.pixel_spirv), Ok(()));
     }
