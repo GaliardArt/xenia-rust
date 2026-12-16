@@ -4,7 +4,10 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestColorLayout {
+    /// Physical guest bytes are R, G, B, A.
     LinearRgba8,
+    /// XSDK COPY_DEST_SWAP output is A, R, G, B in big-endian guest memory.
+    LinearArgb8,
     EdRamTiled,
 }
 
@@ -57,7 +60,10 @@ pub enum GuestColorResolveError {
 pub fn validate_guest_color_surface(
     surface: GuestColorSurface,
 ) -> Result<usize, GuestColorResolveError> {
-    if surface.layout != GuestColorLayout::LinearRgba8 {
+    if !matches!(
+        surface.layout,
+        GuestColorLayout::LinearRgba8 | GuestColorLayout::LinearArgb8
+    ) {
         return Err(GuestColorResolveError::UnsupportedEdRamLayout);
     }
     if surface.width == 0 || surface.height == 0 {
@@ -118,11 +124,15 @@ pub fn stage_guest_color_resolve(
     for y in 0..surface.height {
         for x in 0..surface.width {
             let index = (y as usize * surface.width as usize + x as usize) * 4;
-            let value = u32::from_be_bytes(
-                rgba8[index..index + 4]
-                    .try_into()
-                    .expect("four RGBA8 bytes"),
-            );
+            let rgba: [u8; 4] = rgba8[index..index + 4]
+                .try_into()
+                .expect("four RGBA8 bytes");
+            let memory_bytes = match surface.layout {
+                GuestColorLayout::LinearRgba8 => rgba,
+                GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
+                GuestColorLayout::EdRamTiled => unreachable!("layout validated above"),
+            };
+            let value = u32::from_be_bytes(memory_bytes);
             let address = u64::from(surface.physical_base)
                 + u64::from(y) * u64::from(surface.pitch_bytes)
                 + u64::from(x) * 4;
@@ -200,6 +210,18 @@ mod tests {
             }
         );
         assert_eq!(plan.writes[3].physical_address, 0x1014);
+    }
+
+    #[test]
+    fn xdk_copy_swap_stages_argb_guest_memory_bytes() {
+        let surface = GuestColorSurface {
+            layout: GuestColorLayout::LinearArgb8,
+            ..surface()
+        };
+        let plan = stage_guest_color_resolve(surface, &rgba(), samples()).unwrap();
+        assert_eq!(plan.writes[0].value, 0xff00_0000);
+        assert_eq!(plan.writes[1].value, 0xffff_ffff);
+        assert_eq!(plan.writes[2].value, 0xff0a_141e);
     }
 
     #[test]
