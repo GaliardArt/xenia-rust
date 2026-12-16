@@ -545,6 +545,7 @@ impl VulkanBackend {
     pub fn draw_staged_guest_rectangle_list_diagnostic(
         &mut self,
         prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+        guest_raster: crate::pm4_raster_state::SupportedRasterSubset,
     ) -> Result<(), DiagnosticDrawError> {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
@@ -587,7 +588,7 @@ impl VulkanBackend {
             &prepared.pixel_spirv,
             true,
             vk::ColorComponentFlags::RGBA,
-            None,
+            Some(guest_raster),
             vk::PrimitiveTopology::TRIANGLE_STRIP,
             crate::rectangle_list_vertex_stream::RECTANGLE_LIST_VERTEX_STRIDE_BYTES,
             crate::rectangle_list_vertex_stream::RECTANGLE_LIST_ATTRIBUTE_COUNT,
@@ -1070,8 +1071,21 @@ mod tests {
             pixel_spirv: crate::rectangle_list_spirv::rectangle_list_fragment_spirv(),
             reference_pixel_rgba8: Some([255, 0, 0, 255]),
         };
+        let guest_raster = crate::pm4_raster_state::SupportedRasterSubset {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 32,
+            viewport_height: 32,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
+        };
         backend
-            .draw_staged_guest_rectangle_list_diagnostic(&prepared)
+            .draw_staged_guest_rectangle_list_diagnostic(&prepared, guest_raster)
             .unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
         for x in [8_usize, 24] {
