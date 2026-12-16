@@ -473,10 +473,7 @@ fn rectangle_quads(
     Ok(quads)
 }
 
-fn classify_rectangle_quad(
-    quad: &[(f32, f32); 4],
-    point: (f32, f32),
-) -> RectanglePixelCoverage {
+fn classify_rectangle_quad(quad: &[(f32, f32); 4], point: (f32, f32)) -> RectanglePixelCoverage {
     let mut area = 0.0;
     for index in 0..4 {
         let a = quad[index];
@@ -534,14 +531,14 @@ fn interpolated_pixel_color(
     quad: &[(f32, f32); 4],
     point: (f32, f32),
 ) -> Result<[u8; 4], RectangleListRasterProofError> {
-    let first = strip.vertices[0].slots[0]
-        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
-    let second = strip.vertices[1].slots[0]
-        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
-    let third = strip.vertices[2].slots[0]
-        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
-    let fourth = strip.vertices[3].slots[0]
-        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let first =
+        strip.vertices[0].slots[0].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let second =
+        strip.vertices[1].slots[0].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let third =
+        strip.vertices[2].slots[0].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let fourth =
+        strip.vertices[3].slots[0].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
     if !first
         .iter()
         .chain(second.iter())
@@ -661,8 +658,7 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
         || raster.viewport_width != width
         || raster.viewport_height != height
         || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
-        || (prepared.reference_pixel_rgba8.is_none()
-            && !prepared.reference_interpolator0_double)
+        || (prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double)
     {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
@@ -724,11 +720,7 @@ pub fn verify_guest_rectangle_list_update_readback(
                 && y >= raster.y
                 && y < raster.y + raster.height;
             let coverage = if in_scissor {
-                reference_rectangle_pixel(
-                    prepared,
-                    &quads,
-                    (x as f32 + 0.5, y as f32 + 0.5),
-                )?
+                reference_rectangle_pixel(prepared, &quads, (x as f32 + 0.5, y as f32 + 0.5))?
             } else {
                 RectanglePixelReference::Outside
             };
