@@ -2140,7 +2140,12 @@ impl GuestGpuState {
                             engine.progress.pending_draw = Some(diagnostic.draw);
                             engine.pending_draw_diagnostic = Some(diagnostic);
                         }
-                        engine.indirect_resume = Some(resume);
+                        if resume.cursor != 0
+                            || resume.pending_draw.is_some()
+                            || !resume.event_words.is_empty()
+                        {
+                            engine.indirect_resume = Some(resume);
+                        }
                         engine.progress.stalled = Some(blocker);
                         break;
                     }
