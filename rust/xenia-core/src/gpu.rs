@@ -413,13 +413,13 @@ where
                         words,
                     });
                 };
-                let byte_count = size.checked_mul(4).ok_or_else(|| {
-                    IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(packet.offset_dwords as u32),
-                        header: Some(packet.header),
-                        words: words.clone(),
-                    }
-                })?;
+                let byte_count =
+                    size.checked_mul(4)
+                        .ok_or_else(|| IndirectDecodeFailure::Unsupported {
+                            offset_dwords: Some(packet.offset_dwords as u32),
+                            header: Some(packet.header),
+                            words: words.clone(),
+                        })?;
                 if start != 0
                     || size == 0
                     || address & 3 != 0
@@ -436,8 +436,8 @@ where
                 let mut microcode = Vec::with_capacity(size as usize);
                 for dword in 0..size {
                     let physical = address + dword * 4;
-                    let value = read_physical(physical)
-                        .ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    let value =
+                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
                     microcode.push(value);
                 }
                 prepared.shaders.push((stage, microcode));
@@ -2354,9 +2354,7 @@ mod tests {
             let error = match prepare_indirect_list(
                 0x0002_0000,
                 list.len() as u32,
-                &mut |address| {
-                    list.get(((address - 0x0002_0000) / 4) as usize).copied()
-                },
+                &mut |address| list.get(((address - 0x0002_0000) / 4) as usize).copied(),
                 &registers,
             ) {
                 Err(error) => error,
@@ -2378,7 +2376,9 @@ mod tests {
                 unreadable.len() as u32,
                 &mut |address| {
                     if address < 0x0002_000C {
-                        unreadable.get(((address - 0x0002_0000) / 4) as usize).copied()
+                        unreadable
+                            .get(((address - 0x0002_0000) / 4) as usize)
+                            .copied()
                     } else {
                         None
                     }
