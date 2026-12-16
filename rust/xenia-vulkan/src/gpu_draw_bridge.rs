@@ -19,9 +19,6 @@ use crate::guest_color_target::{
     stage_guest_color_resolve, validate_guest_color_surface,
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
-use crate::rectangle_list_preflight::{
-    RectangleListPreflightError, prepare_guest_rectangle_list_staged,
-};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
 use crate::pm4_color_clear::{
     GuestColorClearCandidate, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_MODECONTROL,
@@ -31,6 +28,9 @@ use crate::pm4_raster_proof::{
     verify_guest_first_triangle_readback, verify_guest_full_overwrite_readback,
 };
 use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
+use crate::rectangle_list_preflight::{
+    RectangleListPreflightError, prepare_guest_rectangle_list_staged,
+};
 use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
