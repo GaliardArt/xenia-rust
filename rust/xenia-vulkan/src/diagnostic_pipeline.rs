@@ -1040,7 +1040,7 @@ mod tests {
         let prepared = crate::rectangle_list_preflight::StagedGuestRectangleList {
             strips: vec![crate::rectangle_list::RectangleListStrip {
                 guest_vertex_order: [0, 1, 2],
-                vertices,
+                vertices: vertices.clone(),
             }],
             expanded_exports: vertices.to_vec(),
             position_bytes,
