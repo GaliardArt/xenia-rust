@@ -2192,7 +2192,10 @@ mod tests {
         // A nested indirect buffer is not authenticated; do not publish
         // any register writes or RPTR from the preceding entries.
         memory
-            .write_u32_be_batch_atomic(&[(0x0044_0010, 0xC001_3F00)])
+            .write_u32_be_batch_atomic(&[
+                (8, 7),
+                (0x0044_0010, 0xC001_3F00),
+            ])
             .unwrap();
         let nested = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
         assert_eq!(nested.read_index, 0);
@@ -2206,10 +2209,10 @@ mod tests {
         );
         assert_eq!(nested.indirect_context_available, Some(true));
         assert_eq!(nested.indirect_base, Some(0x0044_0000));
-        assert_eq!(nested.indirect_dwords, Some(8));
+        assert_eq!(nested.indirect_dwords, Some(7));
         assert_eq!(nested.indirect_position, Some((0x0044_0000, 4)));
         assert_eq!(nested.indirect_header, Some(0xC001_3F00));
-        assert_eq!(nested.indirect_words.len(), 8);
+        assert_eq!(nested.indirect_words.len(), 7);
     }
 
     #[test]
