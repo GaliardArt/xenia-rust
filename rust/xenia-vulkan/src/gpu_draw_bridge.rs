@@ -19,6 +19,9 @@ use crate::guest_color_target::{
     stage_guest_color_resolve, validate_guest_color_surface,
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
+use crate::rectangle_list_preflight::{
+    RectangleListPreflightError, prepare_guest_rectangle_list_staged,
+};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
 use crate::pm4_color_clear::{
     GuestColorClearCandidate, RB_COLOR_CLEAR, RB_COPY_CONTROL, RB_MODECONTROL,
@@ -36,6 +39,8 @@ use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestDiagnosticError {
     Preflight(GuestDrawPreflightError),
+    RectangleListPreflight(RectangleListPreflightError),
+    UnsupportedRasterState,
     Poisoned,
     Vulkan(DiagnosticDrawError),
     Surface(GuestColorResolveError),
@@ -408,6 +413,59 @@ impl SynchronizedVulkanDrawBackend {
             .draw_guest_fetch_triangle_diagnostic(&prepared)
             .map_err(GuestDiagnosticError::Vulkan)
     }
+    /// Submit a real guest RECTANGLE_LIST staging result to Vulkan using
+    /// the decoded guest viewport/scissor/cull subset. This is deliberately
+    /// host-diagnostic: it returns readback bytes but never commits guest
+    /// EDRAM, physical memory, RPTR or fences.
+    pub fn draw_guest_rectangle_list_diagnostic(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<Vec<u8>, GuestDiagnosticError> {
+        let pitch = *registers
+            .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+            .ok_or(GuestDiagnosticError::MismatchedTargetExtent)?;
+        let width = pitch & 0xffff;
+        let height = pitch >> 16;
+        if width < 3 || height < 3 || width > 1024 || height > 1024 {
+            return Err(GuestDiagnosticError::MismatchedTargetExtent);
+        }
+        let raster = decode_supported_raster_subset(registers, width, height)
+            .map_err(|_| GuestDiagnosticError::UnsupportedRasterState)?;
+        let prepared = prepare_guest_rectangle_list_staged(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            &raster,
+            read_physical,
+        )
+        .map_err(GuestDiagnosticError::RectangleListPreflight)?;
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GuestDiagnosticError::Poisoned)?;
+        renderer
+            .create_offscreen_target(width, height)
+            .map_err(GuestDiagnosticError::Readback)?;
+        // A diagnostic background is host-owned and is never interpreted as
+        // guest EDRAM initialization or as evidence for PM4 completion.
+        renderer
+            .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
+            .map_err(GuestDiagnosticError::Vulkan)?;
+        renderer
+            .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
+            .map_err(GuestDiagnosticError::Vulkan)?;
+        renderer
+            .read_offscreen_rgba8()
+            .map_err(GuestDiagnosticError::Readback)
+    }
+
     /// Host-only proof path: submit a diagnostic triangle, synchronize, read
     /// actual GPU pixels, and stage a validated *linear* guest surface resolve.
     /// This does not commit any guest word, model Xenos tiled EDRAM, or signal
