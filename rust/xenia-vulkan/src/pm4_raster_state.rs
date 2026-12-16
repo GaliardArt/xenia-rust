@@ -15,6 +15,8 @@ pub const RASTER_STATE_END: usize = 0x2400;
 pub const RB_COLOR_MASK: usize = 0x2104;
 pub const PA_SC_WINDOW_SCISSOR_TL: usize = 0x2081;
 pub const PA_SC_WINDOW_SCISSOR_BR: usize = 0x2082;
+pub const PA_SC_WINDOW_OFFSET: usize = 0x2080;
+pub const PA_CL_CLIP_CNTL: usize = 0x2204;
 pub const PA_SU_SC_MODE_CNTL: usize = 0x2205;
 pub const PA_CL_VTE_CNTL: usize = 0x2206;
 pub const PA_CL_VPORT_XSCALE: usize = 0x210f;
@@ -151,7 +153,9 @@ pub fn decode_supported_raster_subset(
             value: vte,
         });
     }
-    let (viewport_x, viewport_y, viewport_width, viewport_height, flip_y) = if vte == 0 {
+    let (viewport_x, viewport_y, viewport_width, viewport_height, flip_y) = if vte == 0
+        || vte == 0x300
+    {
         (0, 0, width, height, false)
     } else {
         let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
@@ -213,7 +217,7 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 16] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 18] = [
     0x2208, // RB_MODECONTROL: 0 (no-op) or 4 (color/depth), never COPY 6 here.
     0x2000,
     0x2001,
@@ -225,6 +229,8 @@ const VERIFIED_COLOR_REGISTERS: [usize; 16] = [
     PA_CL_VTE_CNTL,
     PA_SC_WINDOW_SCISSOR_TL,
     PA_SC_WINDOW_SCISSOR_BR,
+    PA_SC_WINDOW_OFFSET,
+    PA_CL_CLIP_CNTL,
     PA_SU_SC_MODE_CNTL,
     0x2318,
     0x2319,
@@ -275,7 +281,9 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         }
     }
     let vte = registers[PA_CL_VTE_CNTL];
-    if vte != 0 && vte != 0xf {
+    let clip = registers[PA_CL_CLIP_CNTL];
+    let sc_mode = registers[PA_SU_SC_MODE_CNTL];
+    if vte != 0 && vte != 0xf && vte != 0x300 {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_CL_VTE_CNTL,
             value: vte,
@@ -295,11 +303,28 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
                 });
             }
         }
-    }
-    if registers[PA_SU_SC_MODE_CNTL] & !0x7 != 0 {
+        if clip != 0 || sc_mode & !0x7 != 0 {
+            return Err(RasterStateError::UnsupportedRegister {
+                index: PA_SU_SC_MODE_CNTL,
+                value: sc_mode,
+            });
+        }
+    } else if vte == 0x300 {
+        // XSDK's resolve rectangle emits screen-space XY with clipping
+        // disabled and window offset enabled. The window offset must be zero.
+        if clip != (1 << 16)
+            || sc_mode != (1 << 16)
+            || registers[PA_SC_WINDOW_OFFSET] != 0
+        {
+            return Err(RasterStateError::UnsupportedRegister {
+                index: PA_CL_VTE_CNTL,
+                value: vte,
+            });
+        }
+    } else if clip != 0 || sc_mode & !0x7 != 0 {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_SU_SC_MODE_CNTL,
-            value: registers[PA_SU_SC_MODE_CNTL],
+            value: sc_mode,
         });
     }
     for (offset, &value) in bank.iter().enumerate() {
