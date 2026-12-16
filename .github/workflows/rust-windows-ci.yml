@@ -1,0 +1,54 @@
+name: Rust Windows CI
+
+on:
+  push:
+    branches: [rust-rewrite, test/clean-rebuild]
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/check_branch_purity.py"
+      - "docs/GPU.md"
+      - "docs/TRACKER.md"
+      - ".github/workflows/rust-windows-ci.yml"
+  pull_request:
+    branches: [rust-rewrite, test/clean-rebuild]
+    paths:
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/check_branch_purity.py"
+      - "docs/GPU.md"
+      - "docs/TRACKER.md"
+      - ".github/workflows/rust-windows-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Format, Clippy and tests / Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Rust branch purity
+        run: python tools/check_branch_purity.py
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --all-targets --locked
