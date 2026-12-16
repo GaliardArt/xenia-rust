@@ -75,6 +75,12 @@ pub enum GpuCommandBlocker {
         read_index: u32,
         header: u32,
     },
+    /// A draw decoded inside an indirect list and captured for diagnostics;
+    /// execution remains pending until indirect draw submission is supported.
+    IndirectDrawPending {
+        read_index: u32,
+        header: u32,
+    },
     DrawBackendUnavailable {
         read_index: u32,
         header: u32,
@@ -287,6 +293,7 @@ struct PreparedIndirect {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
     shaders: Vec<(GpuShaderStage, Vec<u32>)>,
+    pending_draw: Option<GpuPendingDrawDiagnostic>,
     packets: u64,
     last_event: Option<u8>,
     requires_coherence: bool,
@@ -312,6 +319,8 @@ fn prepare_indirect_list<R>(
     count: u32,
     read_physical: &mut R,
     register_snapshot: &[u32],
+    active_vertex_shader: &[u32],
+    active_pixel_shader: &[u32],
 ) -> Result<PreparedIndirect, IndirectDecodeFailure>
 where
     R: FnMut(u32) -> Option<u32>,
@@ -361,12 +370,15 @@ where
         registers: Vec::new(),
         physical: Vec::new(),
         shaders: Vec::new(),
+        pending_draw: None,
         packets: packets.len() as u64,
         last_event: None,
         requires_coherence: false,
     };
     let mut register_values = register_snapshot.to_vec();
     register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
+    let mut vertex_shader = active_vertex_shader.to_vec();
+    let mut pixel_shader = active_pixel_shader.to_vec();
     for packet in packets {
         let start = packet.offset_dwords + 1;
         let args = &words[start..start + packet.payload_dwords];
@@ -441,7 +453,33 @@ where
                         read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
                     microcode.push(value);
                 }
+                match stage {
+                    GpuShaderStage::Vertex => vertex_shader = microcode.clone(),
+                    GpuShaderStage::Pixel => pixel_shader = microcode.clone(),
+                }
                 prepared.shaders.push((stage, microcode));
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x22 | 0x36,
+                predicated: false,
+            } => {
+                let draw = decode_gpu_draw_packet(
+                    ((packet.header >> 8) & 0x7F) as u8,
+                    args,
+                )
+                .map_err(|_| IndirectDecodeFailure::Unsupported {
+                    offset_dwords: Some(packet.offset_dwords as u32),
+                    header: Some(packet.header),
+                    words: words.clone(),
+                })?;
+                if prepared.pending_draw.is_none() {
+                    prepared.pending_draw = Some(GpuPendingDrawDiagnostic {
+                        draw,
+                        registers: register_values.clone(),
+                        vertex_microcode: vertex_shader.clone(),
+                        pixel_microcode: pixel_shader.clone(),
+                    });
+                }
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x3C,
@@ -722,6 +760,7 @@ struct GpuCommandEngine {
     micro_engine_data: Vec<u32>,
     active_vertex_shader: Vec<u32>,
     active_pixel_shader: Vec<u32>,
+    pending_draw_diagnostic: Option<GpuPendingDrawDiagnostic>,
 }
 
 impl GpuPm4Packet {
@@ -1287,6 +1326,7 @@ impl GuestGpuState {
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         engine.progress.stalled = None;
         engine.progress.pending_draw = None;
+        engine.pending_draw_diagnostic = None;
         engine.progress.indirect_context_available = None;
         engine.progress.indirect_base = None;
         engine.progress.indirect_dwords = None;
@@ -1657,6 +1697,8 @@ impl GuestGpuState {
                         arguments[1],
                         &mut read_physical,
                         &register_snapshot,
+                        &engine.active_vertex_shader,
+                        &engine.active_pixel_shader,
                     ) {
                         Ok(prepared) => prepared,
                         Err(IndirectDecodeFailure::Physical(address)) => {
@@ -1709,6 +1751,16 @@ impl GuestGpuState {
                             read_index: index,
                             header,
                         });
+                        break;
+                    }
+                    if let Some(diagnostic) = prepared.pending_draw {
+                        engine.progress.pending_draw = Some(diagnostic.draw);
+                        engine.pending_draw_diagnostic = Some(diagnostic);
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::IndirectDrawPending {
+                                read_index: index,
+                                header,
+                            });
                         break;
                     }
                     let mut writes = prepared.physical;
@@ -2038,6 +2090,9 @@ impl GuestGpuState {
 
     pub fn pending_draw_diagnostic(&self) -> Option<GpuPendingDrawDiagnostic> {
         let engine = self.command_engine.lock().expect("GPU processor poisoned");
+        if let Some(diagnostic) = &engine.pending_draw_diagnostic {
+            return Some(diagnostic.clone());
+        }
         let draw = engine.progress.pending_draw?;
         let registers = self
             .registers
@@ -2314,6 +2369,47 @@ mod tests {
         assert_eq!(commit.dwords, 112);
         assert_eq!(commit.parent_rptr, 876);
         assert_eq!(commit.event_words, vec![(0x0043_0020, 2)]);
+    }
+
+    #[test]
+    fn indirect_draw_captures_guest_registers_and_shaders_without_retiring_parent() {
+        let registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        let list = [
+            0x0000_2000,
+            0x1234_5678,
+            0xC001_2700,
+            0x0003_0000,
+            0x0000_0002,
+            0xC000_3600,
+            0x0003_0088,
+        ];
+        let shader = [0xAABB_CCDD, 0x1122_3344];
+        let prepared = prepare_indirect_list(
+            0x0002_0000,
+            list.len() as u32,
+            &mut |address| {
+                if (0x0002_0000..0x0002_001C).contains(&address) {
+                    list.get(((address - 0x0002_0000) / 4) as usize).copied()
+                } else if (0x0003_0000..0x0003_0008).contains(&address) {
+                    shader.get(((address - 0x0003_0000) / 4) as usize).copied()
+                } else {
+                    None
+                }
+            },
+            &registers,
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        let diagnostic = prepared.pending_draw.unwrap();
+        assert_eq!(diagnostic.draw.header_opcode, 0x36);
+        assert_eq!(diagnostic.draw.primitive_type, 8);
+        assert_eq!(diagnostic.draw.index_count, 3);
+        assert_eq!(diagnostic.draw.index_source, GpuDrawIndexSource::AutoIndex);
+        assert_eq!(diagnostic.registers[0x2000], 0x1234_5678);
+        assert_eq!(diagnostic.vertex_microcode, shader);
+        assert!(diagnostic.pixel_microcode.is_empty());
     }
 
     #[test]
