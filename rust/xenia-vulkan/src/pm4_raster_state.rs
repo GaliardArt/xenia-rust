@@ -358,6 +358,30 @@ mod tests {
     }
 
     #[test]
+    fn accepts_negative_xenos_viewport_y_scale_as_vertical_flip() {
+        let mut registers = vec![0_u32; RASTER_STATE_END];
+        registers[0x2208] = 4;
+        registers[RB_COLOR_MASK] = 0xf;
+        registers[PA_CL_VTE_CNTL] = 0xf;
+        registers[PA_CL_VPORT_XSCALE] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_XOFFSET] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_YSCALE] = (-360.0_f32).to_bits();
+        registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
+
+        let raster = decode_supported_raster_subset(&registers, 1280, 720).unwrap();
+        assert_eq!(
+            (
+                raster.viewport_x,
+                raster.viewport_y,
+                raster.viewport_width,
+                raster.viewport_height,
+                raster.flip_y,
+            ),
+            (0, 0, 1280, 720, true)
+        );
+    }
+
+    #[test]
     fn rejects_scissor_overflow_and_unimplemented_depth_blend_viewport() {
         let mut regs = vec![0; RASTER_STATE_END];
         regs[PA_SC_WINDOW_SCISSOR_BR] = 65 | (32 << 16);
