@@ -108,6 +108,69 @@ pub fn translate_pixel_add_export(
     Ok(words)
 }
 
+/// Translate the pinned XSDK RECTANGLE_LIST diagnostic pixel shader.
+///
+/// The shader exports interpolator 0 doubled in RGB and constant-one alpha.
+/// Matching the complete microcode is intentional: this does not claim a
+/// general implementation of Xenos pixel inputs, previous-scalar state or
+/// export co-issue.
+pub fn translate_pixel_interpolator0_double_export(
+    microcode: &[u32],
+) -> Result<Vec<u32>, PixelSpirvError> {
+    const XSDK_RECTANGLE_LIST_PS: [u32; 9] = [
+        0x0000_0000,
+        0x2001_C400,
+        0x2200_0000,
+        0xC888_8000,
+        0x0000_0000,
+        0xE200_0000,
+        0xC807_8000,
+        0x0000_0000,
+        0xE200_0000,
+    ];
+    if microcode != XSDK_RECTANGLE_LIST_PS {
+        return Err(PixelSpirvError::UnsupportedInstruction);
+    }
+
+    // Fragment input location 0 is guest interpolator 0. The two guest
+    // exports combine into RGB=2*input.rgb and A=1 (overlapping export masks
+    // encode constant-one for the alpha lane).
+    const MAIN: u32 = 10;
+    const LABEL: u32 = 11;
+    const INPUT: u32 = 7;
+    const OUTPUT: u32 = 8;
+    const ONE: u32 = 9;
+    const INPUT_VALUE: u32 = 12;
+    const DOUBLED: u32 = 13;
+    const RESULT: u32 = 14;
+    let mut words = vec![0x0723_0203, 0x0001_0000, 0, 15, 0];
+    emit(&mut words, 17, &[1]); // OpCapability Shader
+    emit(&mut words, 14, &[0, 1]); // Logical GLSL450
+    let mut entry = vec![4, MAIN, 0x6e69_616d, 0, INPUT, OUTPUT];
+    emit(&mut words, 15, &entry); // Fragment main
+    emit(&mut words, 16, &[MAIN, 7]); // OriginUpperLeft
+    emit(&mut words, 71, &[INPUT, 30, 0]); // Location 0
+    emit(&mut words, 71, &[OUTPUT, 30, 0]); // Location 0
+    emit(&mut words, 19, &[1]); // void
+    emit(&mut words, 33, &[2, 1]); // function type
+    emit(&mut words, 22, &[3, 32]); // float
+    emit(&mut words, 23, &[4, 3, 4]); // vec4
+    emit(&mut words, 32, &[5, 1, 4]); // ptr Input vec4
+    emit(&mut words, 32, &[6, 3, 4]); // ptr Output vec4
+    emit(&mut words, 59, &[5, INPUT, 1]);
+    emit(&mut words, 59, &[6, OUTPUT, 3]);
+    emit(&mut words, 43, &[3, ONE, 1.0_f32.to_bits()]);
+    emit(&mut words, 54, &[1, MAIN, 0, 2]);
+    emit(&mut words, 248, &[LABEL]);
+    emit(&mut words, 61, &[4, INPUT_VALUE, INPUT]);
+    emit(&mut words, 129, &[4, DOUBLED, INPUT_VALUE, INPUT_VALUE]); // OpFAdd
+    emit(&mut words, 82, &[4, RESULT, ONE, DOUBLED, 3]); // alpha = 1
+    emit(&mut words, 62, &[OUTPUT, RESULT]);
+    emit(&mut words, 253, &[]);
+    emit(&mut words, 56, &[]);
+    Ok(words)
+}
+
 /// CPU reference for the *already accepted* one-ADD guest PS subset.
 /// This does not read Vulkan pixels, and never accepts host-supplied samples.
 /// Restrict the reference to exactly representable UNORM8 endpoints to avoid
