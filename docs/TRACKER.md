@@ -500,3 +500,5 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Teste positivo valida 12 leituras de guest (três vértices × quatro componentes), quatro posições de saída, posição do quarto vértice e estrutura SPIR-V do PS. Testes negativos cobrem primitiva errada, grupo incompleto e quantidade de posições host incompatível.
 - **Limite:** esta é integração de preparação CPU. Não foi conectada à submissão Vulkan, não cria pipeline TRIANGLE_STRIP, não rasteriza interpoladores no PS, não escreve EDRAM e não autoriza RPTR/fence/retirement. O caminho do backend permanece fail-closed.
 - Plataforma: Linux exclusivamente.
+
+- **Validação final Linux:** [run 49924777552](https://github.com/GaliardArt/xenia-rust/actions/runs/49924777552), success — branch purity, rustfmt, Clippy, workspace tests (548 xenia-core; 191 xenia-vulkan; suites adicionais 6, 0 e 1) e SPIR-V validation. Os dois testes específicos de RECTANGLE_LIST preflight passaram. Correções de formatação, MSRV 1.85 e fixture PS foram incorporadas antes deste run.
