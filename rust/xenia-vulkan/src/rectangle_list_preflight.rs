@@ -63,10 +63,7 @@ pub fn prepare_guest_rectangle_list_staged(
     if draw.primitive_type != 8 {
         return Err(RectangleListPreflightError::UnsupportedPrimitive);
     }
-    if draw.index_count as usize != indices.len()
-        || indices.is_empty()
-        || indices.len() % 3 != 0
-    {
+    if draw.index_count as usize != indices.len() || indices.is_empty() || indices.len() % 3 != 0 {
         return Err(RectangleListPreflightError::InvalidRectangleCount);
     }
     if host_clip_xy.len() != indices.len() {
