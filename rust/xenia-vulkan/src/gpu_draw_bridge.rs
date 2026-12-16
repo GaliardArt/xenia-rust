@@ -225,8 +225,17 @@ impl SynchronizedVulkanDrawBackend {
         for y in 0..height {
             for x in 0..width {
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                let value =
-                    u32::from_be_bytes(previous[offset..offset + 4].try_into().expect("RGBA8"));
+                let rgba: [u8; 4] = previous[offset..offset + 4]
+                    .try_into()
+                    .expect("RGBA8");
+                let memory_bytes = match surface.layout {
+                    GuestColorLayout::LinearRgba8 => rgba,
+                    GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
+                    GuestColorLayout::EdRamTiled => {
+                        return Err(GpuDrawBackendError::UnsupportedState);
+                    }
+                };
+                let value = u32::from_be_bytes(memory_bytes);
                 let address = u64::from(surface.physical_base)
                     + u64::from(y) * u64::from(surface.pitch_bytes)
                     + u64::from(x) * 4;
