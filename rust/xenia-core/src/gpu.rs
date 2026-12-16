@@ -2629,7 +2629,7 @@ mod tests {
     #[test]
     fn pm4_xe_swap_validates_signature_and_records_guest_presentation_request() {
         let gpu = GuestGpuState::default();
-        gpu.initialize_ring(0, 32).unwrap();
+        gpu.initialize_ring(0, 12).unwrap();
         let ring = [0xC003_6400, 0x5357_4150, 0x0002_0000, 640, 480];
         let progress = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
@@ -2654,7 +2654,7 @@ mod tests {
     #[test]
     fn pm4_xe_swap_rejects_bad_signature_and_invalid_surface_extent() {
         let gpu = GuestGpuState::default();
-        gpu.initialize_ring(0, 32).unwrap();
+        gpu.initialize_ring(0, 12).unwrap();
         for ring in [
             [0xC003_6400, 0x4E4F_5045, 0x0002_0000, 640, 480],
             [0xC003_6400, 0x5357_4150, 0x2000_0000, 640, 480],
