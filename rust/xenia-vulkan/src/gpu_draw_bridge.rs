@@ -182,6 +182,7 @@ impl SynchronizedVulkanDrawBackend {
         copy_regs[RB_MODECONTROL] = 0;
         copy_regs[RB_COPY_CONTROL] = 0;
         copy_regs[RB_COLOR_CLEAR] = 0;
+        copy_regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0;
         let raster = decode_supported_raster_subset(&copy_regs, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         if raster.x != 0
