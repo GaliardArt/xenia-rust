@@ -249,9 +249,9 @@ mod tests {
     #[test]
     fn rejects_nonfinite_expanded_interpolators() {
         let guest = [
-            exports([0.0, 0.0, 0.0, 1.0], Some([f32::MAX; 4])),
+            exports([0.0, 0.0, 0.0, 1.0], Some([-f32::MAX; 4])),
             exports([1.0, 0.0, 0.0, 1.0], Some([f32::MAX; 4])),
-            exports([0.0, 1.0, 0.0, 1.0], Some([-f32::MAX; 4])),
+            exports([0.0, 1.0, 0.0, 1.0], Some([f32::MAX; 4])),
         ];
         assert_eq!(
             expand_rectangle_list(&guest, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
