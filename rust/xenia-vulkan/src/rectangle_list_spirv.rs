@@ -13,9 +13,10 @@ fn name_words(name: &str) -> Vec<u32> {
     let mut bytes = name.as_bytes().to_vec();
     bytes.push(0);
     bytes.resize(bytes.len().div_ceil(4) * 4, 0);
-    bytes.chunks_exact(4).map(|chunk| {
-        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-    }).collect()
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
 /// Location 0 is clip position; locations 1..=16 are guest interpolators.
@@ -139,7 +140,13 @@ mod tests {
         assert!(vertex.windows(4).any(|w| w == [0x0004_0047, 55, 30, 15]));
         assert!(fragment.windows(4).any(|w| w == [0x0004_0047, 20, 30, 0]));
         assert!(fragment.windows(4).any(|w| w == [0x0004_0047, 35, 30, 15]));
-        assert_eq!(crate::spirv_validation::validate_spirv_structure(&vertex), Ok(()));
-        assert_eq!(crate::spirv_validation::validate_spirv_structure(&fragment), Ok(()));
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&vertex),
+            Ok(())
+        );
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&fragment),
+            Ok(())
+        );
     }
 }
