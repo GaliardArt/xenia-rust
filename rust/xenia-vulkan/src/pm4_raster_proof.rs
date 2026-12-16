@@ -651,9 +651,6 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
     height: u32,
     pixels: &[u8],
 ) -> Result<[u8; 4], RectangleListRasterProofError> {
-    let color = prepared
-        .reference_pixel_rgba8
-        .ok_or(RectangleListRasterProofError::UnsupportedRaster)?;
     if mask != 0xf
         || raster.x != 0
         || raster.y != 0
@@ -664,24 +661,36 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
         || raster.viewport_width != width
         || raster.viewport_height != height
         || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
+        || (prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double)
     {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
-    let triangles = rectangle_quads(prepared, raster, width, height)?;
+    let quads = rectangle_quads(prepared, raster, width, height)?;
+    let mut uniform_color = None;
     for y in 0..height {
         for x in 0..width {
-            if classify_rectangle_pixel(&triangles, (x as f32 + 0.5, y as f32 + 0.5))
-                != RectanglePixelCoverage::Inside
-            {
+            let expected = match reference_rectangle_pixel(
+                prepared,
+                &quads,
+                (x as f32 + 0.5, y as f32 + 0.5),
+            )? {
+                RectanglePixelReference::Inside(color) => color,
+                RectanglePixelReference::Outside | RectanglePixelReference::Ambiguous => {
+                    return Err(RectangleListRasterProofError::InsufficientCoverage);
+                }
+            };
+            if uniform_color.is_some_and(|color| color != expected) {
                 return Err(RectangleListRasterProofError::InsufficientCoverage);
             }
+            uniform_color.get_or_insert(expected);
             let at = (y as usize * width as usize + x as usize) * 4;
-            if pixels[at..at + 4] != color {
+            if !readback_matches_reference(&pixels[at..at + 4], expected) {
                 return Err(RectangleListRasterProofError::PixelMismatch);
             }
         }
     }
-    Ok(color)
+    uniform_color.ok_or(RectangleListRasterProofError::InsufficientCoverage)
 }
 
 /// Prove a subsequent draw against authenticated EDRAM. All pixel centers
@@ -696,14 +705,16 @@ pub fn verify_guest_rectangle_list_update_readback(
     previous: &[u8],
     pixels: &[u8],
 ) -> Result<[PixelSample; 2], RectangleListRasterProofError> {
-    let color = prepared
-        .reference_pixel_rgba8
-        .ok_or(RectangleListRasterProofError::UnsupportedRaster)?;
     let byte_count = u64::from(width) * u64::from(height) * 4;
-    if mask != 0xf || byte_count != previous.len() as u64 || byte_count != pixels.len() as u64 {
+    if mask != 0xf
+        || byte_count != previous.len() as u64
+        || byte_count != pixels.len() as u64
+        || (prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double)
+    {
         return Err(RectangleListRasterProofError::InvalidReadback);
     }
-    let triangles = rectangle_quads(prepared, raster, width, height)?;
+    let quads = rectangle_quads(prepared, raster, width, height)?;
     let mut foreground = None;
     let mut background = None;
     for y in 0..height {
@@ -713,30 +724,35 @@ pub fn verify_guest_rectangle_list_update_readback(
                 && y >= raster.y
                 && y < raster.y + raster.height;
             let coverage = if in_scissor {
-                classify_rectangle_pixel(&triangles, (x as f32 + 0.5, y as f32 + 0.5))
+                reference_rectangle_pixel(
+                    prepared,
+                    &quads,
+                    (x as f32 + 0.5, y as f32 + 0.5),
+                )?
             } else {
-                RectanglePixelCoverage::Outside
+                RectanglePixelReference::Outside
             };
             let at = (y as usize * width as usize + x as usize) * 4;
             let old: [u8; 4] = previous[at..at + 4].try_into().expect("RGBA8 pixel");
             let expected = match coverage {
-                RectanglePixelCoverage::Inside => color,
-                RectanglePixelCoverage::Outside => old,
-                RectanglePixelCoverage::Ambiguous => {
+                RectanglePixelReference::Inside(color) => color,
+                RectanglePixelReference::Outside => old,
+                RectanglePixelReference::Ambiguous => {
                     return Err(RectangleListRasterProofError::InsufficientCoverage);
                 }
             };
-            if pixels[at..at + 4] != expected {
+            let actual = &pixels[at..at + 4];
+            if !readback_matches_reference(actual, expected) {
                 return Err(RectangleListRasterProofError::PixelMismatch);
             }
             let sample = PixelSample {
                 x,
                 y,
-                rgba: expected,
+                rgba: actual.try_into().expect("RGBA8 pixel"),
             };
-            if coverage == RectanglePixelCoverage::Inside && expected != old {
+            if matches!(coverage, RectanglePixelReference::Inside(_)) && sample.rgba != old {
                 foreground.get_or_insert(sample);
-            } else if coverage == RectanglePixelCoverage::Outside {
+            } else if coverage == RectanglePixelReference::Outside {
                 background.get_or_insert(sample);
             }
         }
