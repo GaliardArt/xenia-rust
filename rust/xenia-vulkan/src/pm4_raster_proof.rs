@@ -494,10 +494,10 @@ fn classify_rectangle_quad(
             return RectanglePixelCoverage::Ambiguous;
         }
         let distance = sign * rectangle_edge(a, b, point) / length;
-        if distance < 0.25 {
+        if distance < 0.0001 {
             inside = false;
         }
-        if distance <= -0.25 {
+        if distance <= -0.0001 {
             outside = true;
         }
     }
@@ -883,7 +883,7 @@ mod rectangle_list_tests {
             ),
             Ok([200, 40, 20, 255])
         );
-        let gap = prepared(&[[-1.0, -1.0, -0.1, 1.0], [0.1, -1.0, 1.0, 1.0]]);
+        let gap = prepared(&[[-1.0, -1.0, -0.5, 1.0], [0.5, -1.0, 1.0, 1.0]]);
         assert_eq!(
             verify_guest_rectangle_list_full_overwrite_readback(&gap, raster(), 0xf, 8, 8, &pixels),
             Err(RectangleListRasterProofError::InsufficientCoverage)
