@@ -455,13 +455,13 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let target = validate_edram_target_extent(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-target"))?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-surface"))?;
         let raster = decode_supported_raster_subset(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-raster"))?;
         if decode_rt0_color_write_mask(registers)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-color-mask"))?
             != 0xf
         {
             return Err(GpuDrawBackendError::UnsupportedState);
@@ -509,7 +509,7 @@ impl SynchronizedVulkanDrawBackend {
         if aliased {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
-        let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-preflight"))?;
         let mut edram = self
             .edram
             .lock()
@@ -529,7 +529,7 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-vulkan-submit"))?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
@@ -537,10 +537,10 @@ impl SynchronizedVulkanDrawBackend {
             crate::pm4_raster_proof::verify_guest_rectangle_list_full_overwrite_readback(
                 &prepared, raster, 0xf, width, height, &readback,
             )
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-readback-proof"))?;
         let next = edram
             .staged_first_verified_overwrite(target, width, height, &readback, expected)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage"))?;
         let mut writes = Vec::with_capacity(destinations.len() + 1);
         for (index, address) in destinations.iter().enumerate() {
             let offset = index * 4;
@@ -584,16 +584,16 @@ impl SynchronizedVulkanDrawBackend {
         let width = binding.surface.width;
         let height = binding.surface.height;
         let target = validate_edram_target_extent(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-target"))?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-surface"))?;
         if binding.target != target || binding.surface != surface {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let raster = decode_supported_raster_subset(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-raster"))?;
         if decode_rt0_color_write_mask(registers)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-color-mask"))?
             != 0xf
         {
             return Err(GpuDrawBackendError::UnsupportedState);
@@ -626,7 +626,7 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let previous = edram
             .read_visible_rgba8(target, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-edram-read"))?;
         let expected_physical = binding
             .last_resolved_physical
             .as_deref()
@@ -659,7 +659,7 @@ impl SynchronizedVulkanDrawBackend {
         if aliased {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
-        let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-preflight"))?;
         if prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
@@ -675,14 +675,14 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-vulkan-submit"))?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let proof = crate::pm4_raster_proof::verify_guest_rectangle_list_update_readback(
             &prepared, raster, 0xf, width, height, &previous, &readback,
         )
-        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-readback-proof"))?;
         edram
             .persist_resolve_and_commit_with_rptr(
                 GuestColorCommitRequest {
