@@ -491,3 +491,12 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Não integrado:** ainda falta executar o VS guest três vezes por retângulo, conectar os quatro outputs ao pipeline Vulkan, suportar os interpoladores no PS e provar pixels/EDRAM antes de liberar RPTR.
 - Plataforma: Linux exclusivamente. O workflow Windows foi removido; CI e probes ativos permanecem Linux-only.
 
+
+## M3 Task 9 — staging guest RECTANGLE_LIST por VS reference — IMPLEMENTADA (CPU, não Vulkan)
+
+- Novo módulo `rust/xenia-vulkan/src/rectangle_list_preflight.rs` conecta o plano de recursos PM4, o executor CPU de vertex shader guest e o expansor de retângulos.
+- Para cada índice do draw, executa uma instância independente do VS guest; agrupa os exports em trios; expande cada primitiva para quatro vértices em triangle strip; preserva todos os exports/interpoladores aceitos pelo helper; produz um fluxo de posições float32 e mantém os exports expandidos disponíveis para a próxima etapa.
+- A conversão host clip XY é entrada obrigatória do chamador. O módulo não presume viewport, inversão de Y ou conversão NDC. A primeira versão continua limitada a posição z=0/w=1, exports 0–15 completos e pixel shader aceito pelo tradutor restrito atual.
+- Teste positivo valida 12 leituras de guest (três vértices × quatro componentes), quatro posições de saída, posição do quarto vértice e estrutura SPIR-V do PS. Testes negativos cobrem primitiva errada, grupo incompleto e quantidade de posições host incompatível.
+- **Limite:** esta é integração de preparação CPU. Não foi conectada à submissão Vulkan, não cria pipeline TRIANGLE_STRIP, não rasteriza interpoladores no PS, não escreve EDRAM e não autoriza RPTR/fence/retirement. O caminho do backend permanece fail-closed.
+- Plataforma: Linux exclusivamente.
