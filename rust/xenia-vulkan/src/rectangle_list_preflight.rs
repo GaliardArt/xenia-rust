@@ -80,8 +80,7 @@ pub fn prepare_guest_rectangle_list_staged(
     });
     let pixel_spirv = translate_pixel_add_export(pixel_microcode, &constants)
         .map_err(RectangleListPreflightError::PixelTranslation)?;
-    validate_spirv_structure(&pixel_spirv)
-        .map_err(RectangleListPreflightError::InvalidSpirv)?;
+    validate_spirv_structure(&pixel_spirv).map_err(RectangleListPreflightError::InvalidSpirv)?;
 
     // Each index is evaluated independently with a fresh guest register bank.
     let guest_vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
@@ -108,8 +107,8 @@ pub fn prepare_guest_rectangle_list_staged(
         let strip = expand_rectangle_list(&guest_exports, host_positions)
             .map_err(RectangleListPreflightError::Expansion)?;
         for exports in &strip.vertices {
-            let position = exports.slots[62]
-                .ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
+            let position =
+                exports.slots[62].ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
             for value in position {
                 if !value.is_finite() {
                     return Err(RectangleListPreflightError::NonFiniteExpandedPosition);
@@ -229,23 +228,41 @@ mod tests {
         let registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         assert_eq!(
             prepare_guest_rectangle_list_staged(
-                &draw(4, 3), &vertex_shader(), &pixel_shader(), &[0, 1, 2],
-                &registers, &[[0.0, 0.0]; 3], &mut |_| None
-            ).unwrap_err(),
+                &draw(4, 3),
+                &vertex_shader(),
+                &pixel_shader(),
+                &[0, 1, 2],
+                &registers,
+                &[[0.0, 0.0]; 3],
+                &mut |_| None
+            )
+            .unwrap_err(),
             RectangleListPreflightError::UnsupportedPrimitive
         );
         assert_eq!(
             prepare_guest_rectangle_list_staged(
-                &draw(8, 2), &vertex_shader(), &pixel_shader(), &[0, 1],
-                &registers, &[[0.0, 0.0]; 2], &mut |_| None
-            ).unwrap_err(),
+                &draw(8, 2),
+                &vertex_shader(),
+                &pixel_shader(),
+                &[0, 1],
+                &registers,
+                &[[0.0, 0.0]; 2],
+                &mut |_| None
+            )
+            .unwrap_err(),
             RectangleListPreflightError::InvalidRectangleCount
         );
         assert_eq!(
             prepare_guest_rectangle_list_staged(
-                &draw(8, 3), &vertex_shader(), &pixel_shader(), &[0, 1, 2],
-                &registers, &[[0.0, 0.0]; 2], &mut |_| None
-            ).unwrap_err(),
+                &draw(8, 3),
+                &vertex_shader(),
+                &pixel_shader(),
+                &[0, 1, 2],
+                &registers,
+                &[[0.0, 0.0]; 2],
+                &mut |_| None
+            )
+            .unwrap_err(),
             RectangleListPreflightError::HostClipPositionCount
         );
     }
