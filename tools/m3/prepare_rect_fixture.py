@@ -15,6 +15,8 @@ replacements = [
     ('\tSPLASH_MS = 2000,\n', ''),
     ('\tMAX_WIDTH = 1280,', '\tMAX_WIDTH = 1280,\n\tM3_RECTANGLE_LIST = 0x08,'),
     ('\tCLEAR_ARGB = 0xFF202020,', '\tCLEAR_ARGB = 0xFF000000,'),
+    ('\tBEGIN_TIMEOUT_MS = 5000,\n', ''),
+    ('\tTURN_FRAMES = 60,\n', ''),
     ('\txsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, CORNERS);',
      '\txsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);'),
     ('\t\tINPUT_STATE input = { 0 };\n'
@@ -94,7 +96,6 @@ run = r"""static void run(
 
     // Exercise the real guest interpolator path after EDRAM has a known clear.
     write_vertices(vertices, 0);
-    address = xsdk_present_buffer_address(1);
     draw(vertex, pixel, xsdk_gpu_address(vertices), address, width, height);
     check_frame(address, width, height, 0, "M3_RECT_PROBE: the frame shows red, green and blue corners on black");
     xsdk_present_end();
@@ -126,7 +127,6 @@ cmake.write_text(text)
 assert 'xsdk_splash_show' not in source.read_text()
 assert 'xsdk_present_begin' not in source.read_text()
 assert 'xsdk_present_buffer_address(0)' in source.read_text()
-assert 'xsdk_present_buffer_address(1)' in source.read_text()
 assert 'write_bootstrap_vertices(vertices);' in source.read_text()
 assert 'xsdk_present_end();' in source.read_text()
 assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
