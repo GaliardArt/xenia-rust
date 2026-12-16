@@ -128,7 +128,7 @@ pub fn translate_pixel_interpolator0_double_export(
         0x0000_0000,
         0xE200_0000,
     ];
-    if microcode != XSDK_RECTANGLE_LIST_PS {
+    if microcode != XSDK_RECTANGLE_LIST_PS.as_slice() {
         return Err(PixelSpirvError::UnsupportedInstruction);
     }
 
