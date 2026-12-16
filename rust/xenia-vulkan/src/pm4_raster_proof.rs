@@ -393,38 +393,29 @@ fn rectangle_edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
     (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
 }
 
-fn rectangle_triangles(
+fn rectangle_quads(
     prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
     raster: SupportedRasterSubset,
     width: u32,
     height: u32,
-) -> Result<Vec<[(f32, f32); 3]>, RectangleListRasterProofError> {
+) -> Result<Vec<[(f32, f32); 4]>, RectangleListRasterProofError> {
     if width == 0
         || height == 0
         || raster.width == 0
         || raster.height == 0
         || raster.x.checked_add(raster.width).is_none_or(|v| v > width)
-        || raster
-            .y
-            .checked_add(raster.height)
-            .is_none_or(|v| v > height)
+        || raster.y.checked_add(raster.height).is_none_or(|v| v > height)
         || raster.viewport_width == 0
         || raster.viewport_height == 0
-        || raster
-            .viewport_x
-            .checked_add(raster.viewport_width)
-            .is_none_or(|v| v > width)
-        || raster
-            .viewport_y
-            .checked_add(raster.viewport_height)
-            .is_none_or(|v| v > height)
+        || raster.viewport_x.checked_add(raster.viewport_width).is_none_or(|v| v > width)
+        || raster.viewport_y.checked_add(raster.viewport_height).is_none_or(|v| v > height)
         || raster.cull_front
         || raster.cull_back
         || prepared.strips.is_empty()
     {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
-    let mut triangles = Vec::with_capacity(prepared.strips.len() * 2);
+    let mut quads = Vec::with_capacity(prepared.strips.len());
     for strip in &prepared.strips {
         let mut positions = [(0.0_f32, 0.0_f32); 4];
         for (index, vertex) in strip.vertices.iter().enumerate() {
@@ -443,35 +434,54 @@ fn rectangle_triangles(
                 raster.viewport_y as f32 + (y + 1.0) * 0.5 * raster.viewport_height as f32,
             );
         }
-        // Vulkan TRIANGLE_STRIP parity: (0,1,2), then (2,1,3).
-        for indices in [[0, 1, 2], [2, 1, 3]] {
-            let triangle = [
-                positions[indices[0]],
-                positions[indices[1]],
-                positions[indices[2]],
-            ];
-            let area = rectangle_edge(triangle[0], triangle[1], triangle[2]);
-            if !area.is_finite() || area.abs() < 0.0001 {
+        // The expansion contract makes vertex 3 the parallelogram completion
+        // of 0, 1 and 2. Validate that invariant before using the convex quad
+        // as the coverage oracle; the internal strip diagonal is not an edge.
+        let expected_fourth = (
+            positions[1].0 - positions[0].0 + positions[2].0,
+            positions[1].1 - positions[0].1 + positions[2].1,
+        );
+        if (positions[3].0 - expected_fourth.0).abs() > 0.0001
+            || (positions[3].1 - expected_fourth.1).abs() > 0.0001
+        {
+            return Err(RectangleListRasterProofError::InvalidVertexReference);
+        }
+        let quad = [positions[0], positions[1], positions[3], positions[2]];
+        let mut area = 0.0;
+        for index in 0..4 {
+            let a = quad[index];
+            let b = quad[(index + 1) % 4];
+            if (b.0 - a.0).hypot(b.1 - a.1) <= 0.0001 {
                 return Err(RectangleListRasterProofError::InvalidVertexReference);
             }
-            triangles.push(triangle);
+            area += a.0 * b.1 - a.1 * b.0;
         }
+        if !area.is_finite() || area.abs() < 0.0001 {
+            return Err(RectangleListRasterProofError::InvalidVertexReference);
+        }
+        quads.push(quad);
     }
-    Ok(triangles)
+    Ok(quads)
 }
 
 fn classify_rectangle_pixel(
-    triangles: &[[(f32, f32); 3]],
+    quads: &[[(f32, f32); 4]],
     point: (f32, f32),
 ) -> RectanglePixelCoverage {
     let mut uncertain = false;
-    for triangle in triangles {
-        let sign = rectangle_edge(triangle[0], triangle[1], triangle[2]).signum();
+    for quad in quads {
+        let mut area = 0.0;
+        for index in 0..4 {
+            let a = quad[index];
+            let b = quad[(index + 1) % 4];
+            area += a.0 * b.1 - a.1 * b.0;
+        }
+        let sign = area.signum();
         let mut inside = true;
         let mut outside = false;
-        for index in 0..3 {
-            let a = triangle[index];
-            let b = triangle[(index + 1) % 3];
+        for index in 0..4 {
+            let a = quad[index];
+            let b = quad[(index + 1) % 4];
             let length = (b.0 - a.0).hypot(b.1 - a.1);
             if !length.is_finite() || length <= 0.0 {
                 return RectanglePixelCoverage::Ambiguous;
@@ -524,7 +534,7 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
     {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
-    let triangles = rectangle_triangles(prepared, raster, width, height)?;
+    let triangles = rectangle_quads(prepared, raster, width, height)?;
     for y in 0..height {
         for x in 0..width {
             if classify_rectangle_pixel(&triangles, (x as f32 + 0.5, y as f32 + 0.5))
