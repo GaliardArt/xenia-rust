@@ -77,10 +77,7 @@ pub fn expand_rectangle_list(
         squared_distance(host_clip_xy[2], host_clip_xy[0]),
         squared_distance(host_clip_xy[0], host_clip_xy[1]),
     ];
-    if edge_length_squared
-        .iter()
-        .any(|length| !length.is_finite())
-    {
+    if edge_length_squared.iter().any(|length| !length.is_finite()) {
         return Err(RectangleListExpansionError::InvalidHostPosition);
     }
     let first = if edge_length_squared[0] > edge_length_squared[1]
@@ -127,9 +124,7 @@ pub fn expand_rectangle_list(
                 vertices[3].slots[slot] = Some(expanded);
             }
             _ => {
-                return Err(RectangleListExpansionError::PartialInterpolator(
-                    slot as u8,
-                ));
+                return Err(RectangleListExpansionError::PartialInterpolator(slot as u8));
             }
         }
     }
@@ -146,11 +141,7 @@ fn squared_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     x * x + y * y
 }
 
-fn parallelogram_completion(
-    v0: [f32; 4],
-    v1: [f32; 4],
-    v2: [f32; 4],
-) -> [f32; 4] {
+fn parallelogram_completion(v0: [f32; 4], v1: [f32; 4], v2: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|lane| (v1[lane] - v0[lane]) + v2[lane])
 }
 
@@ -172,8 +163,7 @@ mod tests {
             exports([4.0, 0.0, 0.0, 1.0], Some([5.0, 6.0, 7.0, 8.0])),
             exports([0.0, 3.0, 0.0, 1.0], Some([9.0, 10.0, 11.0, 12.0])),
         ];
-        let expanded = expand_rectangle_list(&guest, [[0.0, 0.0], [4.0, 0.0], [0.0, 3.0]])
-            .unwrap();
+        let expanded = expand_rectangle_list(&guest, [[0.0, 0.0], [4.0, 0.0], [0.0, 3.0]]).unwrap();
 
         assert_eq!(expanded.guest_vertex_order, [0, 1, 2]);
         assert_eq!(
@@ -197,8 +187,7 @@ mod tests {
             exports([2.5, 0.1, 0.0, 1.0], None),
             exports([5.0, 0.0, 0.0, 1.0], None),
         ];
-        let expanded = expand_rectangle_list(&guest, [[0.0, 0.0], [2.5, 0.1], [5.0, 0.0]])
-            .unwrap();
+        let expanded = expand_rectangle_list(&guest, [[0.0, 0.0], [2.5, 0.1], [5.0, 0.0]]).unwrap();
         assert_eq!(expanded.guest_vertex_order, [1, 2, 0]);
         assert_eq!(
             expanded.vertices[3].slots[POSITION_EXPORT],
