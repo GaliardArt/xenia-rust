@@ -528,9 +528,8 @@ impl SynchronizedVulkanDrawBackend {
         renderer
             .create_offscreen_target(width, height)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        let sentinel = color.map(|channel| if channel == 0 { 1.0 } else { 0.0 });
         renderer
-            .clear_offscreen_target(sentinel)
+            .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
@@ -665,7 +664,9 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        if prepared.reference_pixel_rgba8.is_none() {
+        if prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double
+        {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let mut renderer = self
