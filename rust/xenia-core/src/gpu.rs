@@ -714,6 +714,7 @@ pub enum GpuDrawBackendError {
     MissingShader,
     UnsupportedPrimitive,
     UnsupportedState,
+    UnsupportedStateAt(&'static str),
     ResourceUnavailable,
     DeviceLost,
 }
