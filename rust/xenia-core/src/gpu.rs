@@ -295,12 +295,15 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 /// Supported commands are register writes, pointer-based IM_LOAD, WAIT_REG_MEM,
 /// EVENT_WRITE_SHD, NOP and decodable draws. Draws are captured with their
 /// guest state but remain pending; they are not retired or rendered here.
-struct PreparedIndirect {
+struct PreparedIndirectSegment {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
     shaders: Vec<(GpuShaderStage, Vec<u32>)>,
     pending_draw: Option<GpuPendingDrawDiagnostic>,
+    /// Number of packets actually consumed in this segment (not the tail length).
     packets: u64,
+    /// First dword after the consumed segment, relative to the list base.
+    next_offset: u32,
     last_event: Option<u8>,
     requires_coherence: bool,
 }
@@ -327,7 +330,7 @@ fn prepare_indirect_list<R>(
     register_snapshot: &[u32],
     active_vertex_shader: &[u32],
     active_pixel_shader: &[u32],
-) -> Result<PreparedIndirect, IndirectDecodeFailure>
+) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
 where
     R: FnMut(u32) -> Option<u32>,
 {
@@ -372,12 +375,13 @@ where
             });
         }
     };
-    let mut prepared = PreparedIndirect {
+    let mut prepared = PreparedIndirectSegment {
         registers: Vec::new(),
         physical: Vec::new(),
         shaders: Vec::new(),
         pending_draw: None,
-        packets: packets.len() as u64,
+        packets: 0,
+        next_offset: 0,
         last_event: None,
         requires_coherence: false,
     };
@@ -386,6 +390,9 @@ where
     let mut vertex_shader = active_vertex_shader.to_vec();
     let mut pixel_shader = active_pixel_shader.to_vec();
     for packet in packets {
+        let packet_end = packet.offset_dwords + packet.payload_dwords + 1;
+        prepared.packets += 1;
+        prepared.next_offset = packet_end as u32;
         let start = packet.offset_dwords + 1;
         let args = &words[start..start + packet.payload_dwords];
         match packet.kind {
