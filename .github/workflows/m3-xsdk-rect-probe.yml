@@ -110,14 +110,14 @@ jobs:
           target/release/xenia-rust probe-title "$XEX" --diagnostic-instruction-limit 10000000 > m3-rect-probe.log 2>&1
           status=$?
           echo "probe-title exit=$status"
-          grep -E 'M3_RECT_PROBE|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu ring (word|tail word)=|gpu command read_index|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -180 || true
+          grep -E 'M3_RECT_PROBE|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu ring (word|tail word)=|gpu indirect raw word=|gpu command read_index|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -220 || true
           test "$status" -eq 0 || exit "$status"
           grep -Fq 'gpu first-draw state' m3-rect-probe.log || { echo "BLOCKED: no captured pending guest draw"; exit 1; }
           grep -Eq 'gpu pending draw type=8 index_count=3 .*source=AutoIndex' m3-rect-probe.log || { echo "BLOCKED: guest DRAW_INDX_2 was not RECTANGLE_LIST/0x08"; exit 1; }
           grep -Eq 'gpu first-draw state .*surface=0x[0-9A-Fa-f]*[1-9A-Fa-f][0-9A-Fa-f]* color=0x[0-9A-Fa-f]*[1-9A-Fa-f][0-9A-Fa-f]*' m3-rect-probe.log || { echo "BLOCKED: explicit nonzero RT state not captured"; exit 1; }
           grep -Fq 'gpu first-draw shader stage=vs dwords=24' m3-rect-probe.log || { echo "BLOCKED: guest VS not captured"; exit 1; }
           grep -Fq 'gpu first-draw shader stage=ps dwords=9' m3-rect-probe.log || { echo "BLOCKED: guest PS not captured"; exit 1; }
-          grep -Eq 'gpu ring (word|tail word)=.*value=Some\((0x)?(C0036400|53574150)\)' m3-rect-probe.log || { echo "BLOCKED: VdSwap PM4 marker not present in guest ring capture"; exit 1; }
+          grep -Eq 'gpu indirect raw word=.*value=Some\((0x)?(C0036400|53574150)\)' m3-rect-probe.log || { echo "BLOCKED: VdSwap PM4 marker not present in captured indirect command buffer"; exit 1; }
           echo "M3_RECTANGLE_LIST_GUEST_TRACE_OK: RT + guest shaders + RECTANGLE_LIST + VdSwap ring marker"
       - name: Upload diagnostic fixture, original provenance and traces
         if: always()
