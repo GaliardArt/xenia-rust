@@ -670,6 +670,7 @@ mod rectangle_list_tests {
             position_bytes,
             pixel_spirv: Vec::new(),
             reference_pixel_rgba8: Some([200, 40, 20, 255]),
+            reference_interpolator0_double: false,
         }
     }
 
