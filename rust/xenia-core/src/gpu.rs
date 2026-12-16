@@ -4425,7 +4425,9 @@ mod tests {
             0x0003_0084,     // auto-index draw
             0x8000_0000,     // NOP after draw, not part of this segment
         ];
+        let mut reads = Vec::new();
         let mut read = |address: u32| {
+            reads.push(address);
             let offset = address.checked_sub(base)? as usize;
             words.get(offset / 4).copied()
         };
@@ -4440,10 +4442,12 @@ mod tests {
             &[],
         )
         .expect("well-formed indirect segment");
+        drop(read);
 
         assert_eq!(segment.packets, 2);
         assert_eq!(segment.next_offset, 3);
         assert!(segment.pending_draw.is_some());
+        assert_eq!(reads, vec![base, base + 4, base + 8]);
     }
 
     #[test]
