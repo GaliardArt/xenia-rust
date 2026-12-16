@@ -384,8 +384,8 @@ where
     while packet_cursor < remaining {
         let packet_offset = packet_cursor as usize;
         let header_address = segment_base + packet_cursor * 4;
-        let packet_header = read_physical(header_address)
-            .ok_or(IndirectDecodeFailure::Physical(header_address))?;
+        let packet_header =
+            read_physical(header_address).ok_or(IndirectDecodeFailure::Physical(header_address))?;
         words.push(packet_header);
         let packet = GpuPm4Packet::from_header(packet_header, packet_offset);
         let available_payload = remaining - packet_cursor - 1;
@@ -398,8 +398,7 @@ where
         }
         for payload_index in 0..packet.payload_dwords {
             let address = header_address + (payload_index as u32 + 1) * 4;
-            let value = read_physical(address)
-                .ok_or(IndirectDecodeFailure::Physical(address))?;
+            let value = read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?;
             words.push(value);
         }
         let packet_end = packet_cursor as usize + packet.payload_dwords + 1;
