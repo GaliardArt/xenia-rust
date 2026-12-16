@@ -60,6 +60,7 @@ pub enum GuestDiagnosticError {
 fn first_stale_physical_resolve(
     addresses: &[u32],
     previous: &[u8],
+    layout: GuestColorLayout,
     mut read: impl FnMut(u32) -> Option<u32>,
 ) -> Option<u32> {
     for (index, &address) in addresses.iter().enumerate() {
@@ -70,7 +71,12 @@ fn first_stale_physical_resolve(
         let Some(&[r, g, b, a]) = pixel else {
             return Some(address);
         };
-        if read(address) != Some(u32::from_be_bytes([r, g, b, a])) {
+        let expected = match layout {
+            GuestColorLayout::LinearRgba8 => u32::from_be_bytes([r, g, b, a]),
+            GuestColorLayout::LinearArgb8 => u32::from_be_bytes([a, r, g, b]),
+            GuestColorLayout::EdRamTiled => return Some(address),
+        };
+        if read(address) != Some(expected) {
             return Some(address);
         }
     }
@@ -892,7 +898,7 @@ impl SynchronizedVulkanDrawBackend {
                 .read_visible_rgba8(target, checked.width, checked.height)
                 .map_err(GuestDiagnosticError::PersistentEdram)?;
             if let Some(physical_address) =
-                first_stale_physical_resolve(&addresses, &previous, |address| {
+                first_stale_physical_resolve(&addresses, &previous, request.surface.layout, |address| {
                     memory.read_u32_be(address).ok()
                 })
             {
@@ -1272,7 +1278,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             let previous = edram
                 .read_visible_rgba8(target, width, height)
                 .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-            if first_stale_physical_resolve(&destinations, &previous, |address| {
+            if first_stale_physical_resolve(&destinations, &previous, surface.layout, |address| {
                 memory.read_u32_be(address).ok()
             })
             .is_some()
@@ -1452,7 +1458,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .last_resolved_physical
             .as_deref()
             .unwrap_or(&initial);
-        if first_stale_physical_resolve(&destinations, expected_physical, |address| {
+        if first_stale_physical_resolve(&destinations, expected_physical, surface.layout, |address| {
             memory.read_u32_be(address).ok()
         })
         .is_some()
@@ -1643,7 +1649,7 @@ mod tests {
         let words = [0x1234_5678, 0xaabb_ccdd, 0x0000_00ff];
         let mut reads = 0;
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels, |address| {
+            first_stale_physical_resolve(&addresses, &pixels, GuestColorLayout::LinearRgba8, |address| {
                 reads += 1;
                 Some(words[((address - 0x30000) / 4) as usize])
             }),
@@ -1671,7 +1677,7 @@ mod tests {
             Some(0x30008)
         );
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels[..4], |address| {
+            first_stale_physical_resolve(&addresses, &pixels[..4], GuestColorLayout::LinearRgba8, |address| {
                 Some(words[((address - 0x30000) / 4) as usize])
             }),
             Some(0x30004)
