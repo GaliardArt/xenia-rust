@@ -1000,6 +1000,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                     progress.stalled,
                 );
                 println!(
+                    "probe-title: gpu XE_SWAP requests_observed={}",
+                    progress.observed_swap_requests_total
+                );
+                if let Some(request) = progress.last_swap_request {
+                    println!(
+                        "probe-title: gpu XE_SWAP consumed ring=0x{:08X} rptr={} frontbuffer=0x{:08X} extent={}x{}",
+                        request.ring_physical_base,
+                        request.read_index,
+                        request.frontbuffer_physical_address,
+                        request.width,
+                        request.height
+                    );
+                }
+                println!(
                     "probe-title: gpu indirect context_available={:?} base={:?} dwords={:?} indirect_position={:?} indirect_header={:?}",
                     progress.indirect_context_available,
                     progress.indirect_base.map(|value| format!("0x{value:08X}")),

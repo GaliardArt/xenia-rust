@@ -110,7 +110,7 @@ jobs:
           target/release/xenia-rust probe-title "$XEX" --diagnostic-instruction-limit 10000000 > m3-rect-probe.log 2>&1
           status=$?
           echo "probe-title exit=$status"
-          grep -E 'M3_RECT_PROBE|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -220 || true
+          grep -E 'M3_RECT_PROBE|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -220 || true
           test "$status" -eq 0 || exit "$status"
           grep -Fq 'gpu first-draw state' m3-rect-probe.log || { echo "BLOCKED: no captured pending guest draw"; exit 1; }
           grep -Eq 'gpu pending draw type=8 index_count=3 .*source=AutoIndex' m3-rect-probe.log || { echo "BLOCKED: guest DRAW_INDX_2 was not RECTANGLE_LIST/0x08"; exit 1; }

@@ -2681,6 +2681,72 @@ mod tests {
     }
 
     #[test]
+    fn pm4_xe_swap_is_not_consumed_until_preceding_draw_completes() {
+        struct DrawBackend {
+            accept: bool,
+        }
+        impl GpuDrawBackend for DrawBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                if self.accept {
+                    Ok(())
+                } else {
+                    Err(GpuDrawBackendError::UnsupportedState)
+                }
+            }
+        }
+
+        let ring = [
+            0xC000_3600, // DRAW_INDX_2: triangle list, auto-indexed 0,1,2
+            0x0003_0084,
+            0xC003_6400, // XE_SWAP
+            0x5357_4150, // SWAP
+            0x0002_0000,
+            640,
+            480,
+        ];
+
+        let completed_gpu = GuestGpuState::default();
+        completed_gpu.initialize_ring(0, 12).unwrap();
+        completed_gpu.set_draw_backend(Some(Arc::new(DrawBackend { accept: true })));
+        let completed = completed_gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(completed.stalled, None);
+        assert_eq!(completed.read_index, ring.len() as u32);
+        assert_eq!(completed.packets_executed, 2);
+        assert_eq!(completed.observed_swap_requests_total, 1);
+        assert_eq!(
+            completed.last_swap_request.map(|request| request.frontbuffer_physical_address),
+            Some(0x0002_0000)
+        );
+
+        let rejected_gpu = GuestGpuState::default();
+        rejected_gpu.initialize_ring(0, 12).unwrap();
+        rejected_gpu.set_draw_backend(Some(Arc::new(DrawBackend { accept: false })));
+        let rejected = rejected_gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| ring.get((address / 4) as usize).copied(),
+            |_, _| true,
+        );
+        assert_eq!(rejected.read_index, 0);
+        assert_eq!(rejected.observed_swap_requests_total, 0);
+        assert_eq!(rejected.last_swap_request, None);
+        assert!(matches!(
+            rejected.stalled,
+            Some(GpuCommandBlocker::DrawBackendRejected { .. })
+        ));
+    }
+
+    #[test]
     fn pm4_renderer_receives_shaders_and_commits_only_completed_draws() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
