@@ -280,9 +280,9 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 }
 
 /// Validate a complete guest indirect list before applying any effects.
-/// This deliberately accepts only register writes and EVENT_WRITE_SHD: the
-/// actual XSDK 112-DWORD list contains exactly those packet shapes. Unknown
-/// operations (including nested indirect buffers and draws) fail closed.
+/// Supported commands are register writes, pointer-based IM_LOAD, WAIT_REG_MEM,
+/// EVENT_WRITE_SHD and NOP. Unknown operations (including nested indirect
+/// buffers and draws) fail closed.
 struct PreparedIndirect {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
@@ -1422,6 +1422,71 @@ impl GuestGpuState {
                         or_mask
                     };
                     registers[destination] = (registers[destination] & lhs) | rhs;
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x27,
+                    predicated: false,
+                } if arguments.len() == 2 => {
+                    // Pointer-based IM_LOAD reads shader microcode from guest
+                    // physical memory; its address low bits encode the stage.
+                    let address_type = arguments[0];
+                    let shader_type = address_type & 3;
+                    let address = address_type & !3;
+                    let start = arguments[1] >> 16;
+                    let size = arguments[1] & 0xFFFF;
+                    let stage = match shader_type {
+                        0 => Some(GpuShaderStage::Vertex),
+                        1 => Some(GpuShaderStage::Pixel),
+                        _ => None,
+                    };
+                    let byte_count = size.saturating_mul(4);
+                    if start != 0
+                        || size == 0
+                        || stage.is_none()
+                        || address
+                            .checked_add(byte_count)
+                            .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+                    {
+                        engine.progress.stalled = Some(GpuCommandBlocker::InvalidShaderPayload {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    }
+                    let mut code = Vec::with_capacity(size as usize);
+                    let mut failed = None;
+                    for dword in 0..size {
+                        let physical = address + dword * 4;
+                        match read_physical(physical) {
+                            Some(value) => code.push(value),
+                            None => {
+                                failed = Some(physical);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(physical) = failed {
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                        break;
+                    }
+                    let stage = stage.expect("validated IM_LOAD shader stage");
+                    match stage {
+                        GpuShaderStage::Vertex => {
+                            engine.active_vertex_shader = code.clone();
+                            engine.progress.vertex_shader_dwords = code.len();
+                        }
+                        GpuShaderStage::Pixel => {
+                            engine.active_pixel_shader = code.clone();
+                            engine.progress.pixel_shader_dwords = code.len();
+                        }
+                    }
+                    uploaded_shader = Some(GpuShaderUpload {
+                        stage,
+                        ring_physical_base: ring.physical_base,
+                        read_index: index,
+                        microcode: code,
+                    });
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x2B,
