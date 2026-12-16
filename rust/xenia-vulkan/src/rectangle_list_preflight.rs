@@ -76,7 +76,11 @@ pub fn guest_clip_position_to_host_xy(
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
     let x = raster.viewport_x as f32 + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
-    let y = raster.viewport_y as f32 + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
+    let y = if raster.flip_y {
+        raster.viewport_y as f32 + (1.0 - position[1]) * 0.5 * raster.viewport_height as f32
+    } else {
+        raster.viewport_y as f32 + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32
+    };
     if !x.is_finite() || !y.is_finite() {
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
@@ -410,6 +414,30 @@ mod tests {
         assert_eq!(
             guest_clip_position_to_host_xy(&exports, &raster),
             Err(RectangleListPreflightError::InvalidHostPosition)
+        );
+    }
+
+    #[test]
+    fn derives_host_xy_with_negative_guest_viewport_y_scale() {
+        let mut exports = VertexExportFile::default();
+        exports.slots[62] = Some([0.0, 0.5, 0.0, 1.0]);
+        let raster = crate::pm4_raster_state::SupportedRasterSubset {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 1280,
+            viewport_height: 720,
+            flip_y: true,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
+        };
+        assert_eq!(
+            guest_clip_position_to_host_xy(&exports, &raster),
+            Ok([640.0, 180.0])
         );
     }
 }
