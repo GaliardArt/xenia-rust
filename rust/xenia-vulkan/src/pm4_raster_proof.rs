@@ -579,7 +579,7 @@ pub fn verify_guest_rectangle_list_update_readback(
     if mask != 0xf || byte_count != previous.len() as u64 || byte_count != pixels.len() as u64 {
         return Err(RectangleListRasterProofError::InvalidReadback);
     }
-    let triangles = rectangle_triangles(prepared, raster, width, height)?;
+    let triangles = rectangle_quads(prepared, raster, width, height)?;
     let mut foreground = None;
     let mut background = None;
     for y in 0..height {
