@@ -287,8 +287,8 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 
 /// Validate a complete guest indirect list before applying any effects.
 /// Supported commands are register writes, pointer-based IM_LOAD, WAIT_REG_MEM,
-/// EVENT_WRITE_SHD and NOP. Unknown operations (including nested indirect
-/// buffers and draws) fail closed.
+/// EVENT_WRITE_SHD, NOP and decodable draws. Draws are captured with their
+/// guest state but remain pending; they are not retired or rendered here.
 struct PreparedIndirect {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
@@ -463,15 +463,12 @@ where
                 opcode: 0x22 | 0x36,
                 predicated: false,
             } => {
-                let draw = decode_gpu_draw_packet(
-                    ((packet.header >> 8) & 0x7F) as u8,
-                    args,
-                )
-                .map_err(|_| IndirectDecodeFailure::Unsupported {
-                    offset_dwords: Some(packet.offset_dwords as u32),
-                    header: Some(packet.header),
-                    words: words.clone(),
-                })?;
+                let draw = decode_gpu_draw_packet(((packet.header >> 8) & 0x7F) as u8, args)
+                    .map_err(|_| IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words: words.clone(),
+                    })?;
                 if prepared.pending_draw.is_none() {
                     prepared.pending_draw = Some(GpuPendingDrawDiagnostic {
                         draw,
@@ -1756,11 +1753,10 @@ impl GuestGpuState {
                     if let Some(diagnostic) = prepared.pending_draw {
                         engine.progress.pending_draw = Some(diagnostic.draw);
                         engine.pending_draw_diagnostic = Some(diagnostic);
-                        engine.progress.stalled =
-                            Some(GpuCommandBlocker::IndirectDrawPending {
-                                read_index: index,
-                                header,
-                            });
+                        engine.progress.stalled = Some(GpuCommandBlocker::IndirectDrawPending {
+                            read_index: index,
+                            header,
+                        });
                         break;
                     }
                     let mut writes = prepared.physical;
