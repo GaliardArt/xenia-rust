@@ -292,6 +292,7 @@ struct PreparedIndirect {
     requires_coherence: bool,
 }
 
+#[derive(Debug)]
 enum IndirectDecodeFailure {
     Unsupported {
         offset_dwords: Option<u32>,
