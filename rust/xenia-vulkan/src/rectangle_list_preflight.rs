@@ -11,8 +11,8 @@ use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
 use crate::rectangle_list::{
     RectangleListExpansionError, RectangleListStrip, expand_rectangle_list,
 };
-use crate::shader_exports::VertexExportFile;
 use crate::pm4_raster_state::SupportedRasterSubset;
+use crate::shader_exports::VertexExportFile;
 use crate::spirv_validation::{SpirvStructureError, validate_spirv_structure};
 use crate::vertex_shader_reference::{VertexReferenceError, evaluate_vertex_shader_reference};
 use xenia_core::GpuDrawCommand;
@@ -66,15 +66,12 @@ pub fn guest_clip_position_to_host_xy(
     {
         return Err(RectangleListPreflightError::InvalidRasterViewport);
     }
-    let position = exports.slots[62]
-        .ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
+    let position = exports.slots[62].ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
     if !position.iter().all(|value| value.is_finite()) || position[2] != 0.0 || position[3] != 1.0 {
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
-    let x = raster.viewport_x as f32
-        + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
-    let y = raster.viewport_y as f32
-        + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
+    let x = raster.viewport_x as f32 + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
+    let y = raster.viewport_y as f32 + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
     if !x.is_finite() || !y.is_finite() {
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
@@ -296,18 +293,18 @@ mod tests {
                 &[0, 1, 2],
                 &registers,
                 &crate::pm4_raster_state::SupportedRasterSubset {
-                x: 0,
-                y: 0,
-                width: 64,
-                height: 64,
-                viewport_x: 0,
-                viewport_y: 0,
-                viewport_width: 64,
-                viewport_height: 64,
-                cull_front: false,
-                cull_back: false,
-                front_clockwise: false,
-            },
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                    viewport_x: 0,
+                    viewport_y: 0,
+                    viewport_width: 64,
+                    viewport_height: 64,
+                    cull_front: false,
+                    cull_back: false,
+                    front_clockwise: false,
+                },
                 &mut |_| None
             )
             .unwrap_err(),
