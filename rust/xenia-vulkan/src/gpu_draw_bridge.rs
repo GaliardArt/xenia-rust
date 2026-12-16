@@ -27,7 +27,9 @@ use crate::pm4_color_clear::{
 use crate::pm4_raster_proof::{
     verify_guest_first_triangle_readback, verify_guest_full_overwrite_readback,
 };
-use crate::pm4_raster_state::{decode_rt0_color_write_mask, decode_supported_raster_subset};
+use crate::pm4_raster_state::{
+    decode_guest_render_target_extent, decode_rt0_color_write_mask, decode_supported_raster_subset,
+};
 use crate::rectangle_list_preflight::{
     RectangleListPreflightError, prepare_guest_rectangle_list_staged,
 };
@@ -2220,7 +2222,9 @@ mod tests {
             .seed_authenticated_black_clear_for_test(target, 32, 32);
         *backend.guest_render_target.lock().unwrap() = Some(GuestRenderTargetBinding {
             target,
-            surface,
+            width: 32,
+            height: 32,
+            surface: Some(surface),
             last_resolved_physical: None,
         });
         let clear_words: Vec<_> = (0..32 * 32)
@@ -2498,16 +2502,18 @@ mod tests {
         let surface = decode_copy_destination(&registers, 32, 32).unwrap();
         let binding = GuestRenderTargetBinding {
             target,
-            surface,
+            width: 32,
+            height: 32,
+            surface: Some(surface),
             last_resolved_physical: None,
         };
         assert_eq!(binding.target, target);
-        assert_eq!(binding.surface, surface);
+        assert_eq!(binding.surface, Some(surface));
         let mut changed = binding.clone();
         changed.target.base_tile += 1;
         assert_ne!(changed, binding);
         let mut changed = binding.clone();
-        changed.surface.physical_base += 4096;
+        changed.surface.as_mut().unwrap().physical_base += 4096;
         assert_ne!(changed, binding);
     }
 
