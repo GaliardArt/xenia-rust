@@ -1955,14 +1955,6 @@ impl GuestGpuState {
                                         }
                                     }
                                 }
-                                IndirectDrawState::Confirmed => {
-                                    resume.pending_draw = None;
-                                    resume.draw_state = IndirectDrawState::NotSubmitted;
-                                    engine.progress.packets_executed += 1;
-                                    engine.progress.pending_draw = None;
-                                    engine.pending_draw_diagnostic = None;
-                                    continue;
-                                }
                             }
                         }
 
@@ -2699,6 +2691,7 @@ mod tests {
         let prepared = prepare_indirect_list(
             0x0002_0000,
             list.len() as u32,
+            0,
             &mut |address| {
                 if (0x0002_0000..0x0002_001C).contains(&address) {
                     list.get(((address - 0x0002_0000) / 4) as usize).copied()
@@ -2732,6 +2725,7 @@ mod tests {
         let prepared = prepare_indirect_list(
             0x0002_0000,
             list.len() as u32,
+            0,
             &mut |address| {
                 if (0x0002_0000..0x0002_000C).contains(&address) {
                     list.get(((address - 0x0002_0000) / 4) as usize).copied()
@@ -2765,6 +2759,7 @@ mod tests {
             let error = match prepare_indirect_list(
                 0x0002_0000,
                 list.len() as u32,
+            0,
                 &mut |address| list.get(((address - 0x0002_0000) / 4) as usize).copied(),
                 &registers,
                 &[],
@@ -2787,6 +2782,7 @@ mod tests {
             prepare_indirect_list(
                 0x0002_0000,
                 unreadable.len() as u32,
+            0,
                 &mut |address| {
                     if address < 0x0002_000C {
                         unreadable
@@ -2813,6 +2809,7 @@ mod tests {
         let prepared = prepare_indirect_list(
             0x0002_0000,
             list.len() as u32,
+            0,
             &mut |address| {
                 reads += 1;
                 list.get((address - 0x0002_0000) as usize / 4).copied()
