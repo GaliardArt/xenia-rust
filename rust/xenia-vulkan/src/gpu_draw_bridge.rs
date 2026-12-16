@@ -460,7 +460,7 @@ impl SynchronizedVulkanDrawBackend {
         // guest EDRAM initialization or as evidence for PM4 completion.
         renderer
             .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
-            .map_err(GuestDiagnosticError::Vulkan)?;
+            .map_err(GuestDiagnosticError::Readback)?;
         renderer
             .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
             .map_err(GuestDiagnosticError::Vulkan)?;
