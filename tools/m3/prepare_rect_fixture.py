@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Create a clearly labelled M3-only XSDK guest fixture from the pinned triangle sample."""
+from pathlib import Path
+
+root = Path("samples/m3_rect_probe")
+root.mkdir(parents=True, exist_ok=True)
+import shutil
+shutil.copytree(Path("samples/triangle"), root, dirs_exist_ok=True)
+
+source = root / "main.c"
+text = source.read_text()
+replacements = [
+    ('#include "triangle_shaders.h"', '#include "m3_rect_probe_shaders.h"'),
+    ('#include "xsdk/splash.h"\n', ''),
+    ('\tSPLASH_MS = 2000,\n', ''),
+    ('\tMAX_WIDTH = 1280,', '\tMAX_WIDTH = 1280,\n\tM3_RECTANGLE_LIST = 0x08,'),
+    ('\txsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, CORNERS);',
+     '\txsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);'),
+    ('\txsdk_log_write("triangle: a triangle whose colours move round once a second; press Back to end");\n'
+     '\tconst NTSTATUS splash = xsdk_splash_show(SPLASH_MS);\n'
+     '\tif (!NT_SUCCESS(splash))\n'
+     '\t\txsdk_log_write("triangle: xsdk_splash_show failed: 0x%08X", (unsigned)splash);',
+     '\txsdk_log_write("M3_RECT_PROBE: guest shader + geometry, explicit RT, RECTANGLE_LIST=0x08; no splash");'),
+    ('"triangle:', '"M3_RECT_PROBE:'),
+    ('triangle: ', 'M3_RECT_PROBE: '),
+]
+for old, new in replacements:
+    if old not in text:
+        raise SystemExit(f"expected source fragment missing: {old!r}")
+    text = text.replace(old, new)
+source.write_text(text)
+
+cmake = root / "CMakeLists.txt"
+text = cmake.read_text()
+for old, new in [
+    ("project(triangle C)", "project(m3_rect_probe C)"),
+    ("add_executable(triangle main.c)", "add_executable(m3_rect_probe main.c)"),
+    ("target_compile_options(triangle PRIVATE", "target_compile_options(m3_rect_probe PRIVATE"),
+    ("target_compile_definitions(triangle PRIVATE", "target_compile_definitions(m3_rect_probe PRIVATE"),
+    ("xsdk_add_shaders(triangle ", "xsdk_add_shaders(m3_rect_probe "),
+    ("xsdk_add_xex(triangle)", 'xsdk_add_xex(m3_rect_probe TITLE_ID 0x58534D33 NAME "M3 XSDK RECTANGLE_LIST diagnostic fixture")'),
+]:
+    if old not in text:
+        raise SystemExit(f"expected CMake fragment missing: {old!r}")
+    text = text.replace(old, new)
+cmake.write_text(text)
+
+assert 'xsdk_splash_show' not in source.read_text()
+assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
+assert 'xsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);' in source.read_text()
+assert 'xsdk_present_end();' in source.read_text()
+print("M3_FIXTURE_SOURCE_OK: pinned XSDK triangle adapted; splash removed; RT setup and VdSwap path retained; primitive=0x08")
