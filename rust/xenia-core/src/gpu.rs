@@ -288,6 +288,7 @@ struct PreparedIndirect {
     physical: Vec<(u32, u32)>,
     packets: u64,
     last_event: Option<u8>,
+    requires_coherence: bool,
 }
 
 enum IndirectDecodeFailure {
@@ -297,12 +298,18 @@ enum IndirectDecodeFailure {
         words: Vec<u32>,
     },
     Physical(u32),
+    WaitCondition {
+        offset_dwords: u32,
+        header: u32,
+        words: Vec<u32>,
+    },
 }
 
 fn prepare_indirect_list<R>(
     base: u32,
     count: u32,
     read_physical: &mut R,
+    register_snapshot: &[u32],
 ) -> Result<PreparedIndirect, IndirectDecodeFailure>
 where
     R: FnMut(u32) -> Option<u32>,
@@ -353,7 +360,10 @@ where
         physical: Vec::new(),
         packets: packets.len() as u64,
         last_event: None,
+        requires_coherence: false,
     };
+    let mut register_values = register_snapshot.to_vec();
+    register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
     for packet in packets {
         let start = packet.offset_dwords + 1;
         let args = &words[start..start + packet.payload_dwords];
@@ -373,9 +383,56 @@ where
                     });
                 }
                 for (offset, value) in args.iter().copied().enumerate() {
-                    prepared
-                        .registers
-                        .push((index + if repeated { 0 } else { offset }, value));
+                    let target = index + if repeated { 0 } else { offset };
+                    prepared.registers.push((target, value));
+                    register_values[target] = value;
+                }
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x3C,
+                predicated: false,
+            } if args.len() == 5 => {
+                let wait_info = args[0];
+                let location = args[1];
+                let reference = args[2];
+                let mask = args[3];
+                let value = if wait_info & 0x10 != 0 {
+                    let physical = location & !3;
+                    if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
+                        return Err(IndirectDecodeFailure::Physical(physical));
+                    }
+                    let guest_word = read_physical(physical)
+                        .ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    xenos_gpu_swap32(guest_word.swap_bytes(), location & 3)
+                } else {
+                    let register = location as usize;
+                    if register >= XENON_GPU_REGISTER_COUNT {
+                        return Err(IndirectDecodeFailure::Unsupported {
+                            offset_dwords: Some(packet.offset_dwords as u32),
+                            header: Some(packet.header),
+                            words,
+                        });
+                    }
+                    let mut observed = register_values[register];
+                    if register == 0x0A31 && observed & 0x8000_0000 != 0 {
+                        // Defer the actual device barrier until the complete
+                        // indirect list has passed validation. The temporary
+                        // register view models MakeCoherent's status clear;
+                        // no guest state is committed unless the backend
+                        // subsequently confirms the barrier.
+                        prepared.requires_coherence = true;
+                        observed &= !0x8000_0000;
+                        register_values[register] = observed;
+                        prepared.registers.push((register, observed));
+                    }
+                    observed
+                };
+                if !gpu_wait_condition(value & mask, reference, wait_info) {
+                    return Err(IndirectDecodeFailure::WaitCondition {
+                        offset_dwords: packet.offset_dwords as u32,
+                        header: packet.header,
+                        words,
+                    });
                 }
             }
             GpuPm4PacketKind::Command {
@@ -1470,9 +1527,17 @@ impl GuestGpuState {
                         });
                         break;
                     };
-                    let prepared =
-                        match prepare_indirect_list(arguments[0], arguments[1], &mut read_physical)
-                        {
+                    let register_snapshot = self
+                        .registers
+                        .lock()
+                        .expect("GPU registers poisoned")
+                        .clone();
+                    let prepared = match prepare_indirect_list(
+                        arguments[0],
+                        arguments[1],
+                        &mut read_physical,
+                        &register_snapshot,
+                    ) {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
                                 if address >= arguments[0] {
@@ -1481,6 +1546,22 @@ impl GuestGpuState {
                                 }
                                 let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
                                 engine.progress.stalled = Some(blocker);
+                                break;
+                            }
+                            Err(IndirectDecodeFailure::WaitCondition {
+                                offset_dwords,
+                                header: nested_header,
+                                words,
+                            }) => {
+                                engine.progress.indirect_words = words;
+                                engine.progress.indirect_position =
+                                    Some((arguments[0], offset_dwords));
+                                engine.progress.indirect_header = Some(nested_header);
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::WaitConditionNotMet {
+                                        read_index: index,
+                                        header,
+                                    });
                                 break;
                             }
                             Err(IndirectDecodeFailure::Unsupported {
@@ -1500,6 +1581,17 @@ impl GuestGpuState {
                                 break;
                             }
                         };
+                    if prepared.requires_coherence
+                        && !backend
+                            .as_ref()
+                            .is_some_and(|backend| backend.make_coherent().is_ok())
+                    {
+                        engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
+                            read_index: index,
+                            header,
+                        });
+                        break;
+                    }
                     let mut writes = prepared.physical;
                     let committed_events = writes.clone();
                     let next_rptr = (index + total_packet_dwords) % total_dwords;
@@ -2079,6 +2171,29 @@ mod tests {
         assert_eq!(commit.dwords, 112);
         assert_eq!(commit.parent_rptr, 876);
         assert_eq!(commit.event_words, vec![(0x0043_0020, 2)]);
+    }
+
+    #[test]
+    fn indirect_wait_reg_mem_defers_coher_status_clear_until_backend_barrier() {
+        let mut registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        registers[0x0A31] = 0x8100_0000;
+        let list = [0xC004_3C00, 3, 0x0A31, 0, 0x8000_0000, 8];
+        let mut reads = 0;
+        let prepared = prepare_indirect_list(
+            0x0002_0000,
+            list.len() as u32,
+            &mut |address| {
+                reads += 1;
+                list.get((address - 0x0002_0000) as usize / 4).copied()
+            },
+            &registers,
+        )
+        .unwrap();
+
+        assert_eq!(reads, list.len());
+        assert!(prepared.requires_coherence);
+        assert_eq!(prepared.registers, vec![(0x0A31, 0x0100_0000)]);
+        assert!(prepared.physical.is_empty());
     }
 
     #[test]
