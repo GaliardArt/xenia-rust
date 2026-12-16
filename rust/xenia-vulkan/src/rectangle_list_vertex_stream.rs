@@ -73,8 +73,13 @@ pub fn encode_rectangle_list_strips(
                     vertex: vertex_index,
                 })?;
             append_vec4(&mut bytes, position, strip_index, vertex_index, 0)?;
-            for location in 0..RECTANGLE_LIST_INTERPOLATOR_COUNT {
-                let value = exports.slots[location].unwrap_or([0.0; 4]);
+            for (location, slot) in exports
+                .slots
+                .iter()
+                .enumerate()
+                .take(RECTANGLE_LIST_INTERPOLATOR_COUNT)
+            {
+                let value = slot.unwrap_or([0.0; 4]);
                 append_vec4(
                     &mut bytes,
                     value,
@@ -145,7 +150,9 @@ mod tests {
     fn packs_position_and_all_interpolators_in_stable_locations() {
         let encoded = encode_rectangle_list_strips(&[strip()]).unwrap();
         assert_eq!(encoded.bytes.len(), 4 * RECTANGLE_LIST_VERTEX_STRIDE_BYTES);
-        assert_eq!(encoded.strip_ranges, [0..4]);
+        assert_eq!(encoded.strip_ranges.len(), 1);
+        assert_eq!(encoded.strip_ranges[0].start, 0);
+        assert_eq!(encoded.strip_ranges[0].end, 4);
         assert_eq!(read_vec4(&encoded.bytes, 2, 0), [2.0, 2.0, 0.0, 1.0]);
         assert_eq!(read_vec4(&encoded.bytes, 2, 1), [12.0, 11.0, 12.0, 13.0]);
         assert_eq!(read_vec4(&encoded.bytes, 2, 16), [22.0, 21.0, 22.0, 23.0]);
