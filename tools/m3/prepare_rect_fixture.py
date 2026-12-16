@@ -16,6 +16,13 @@ replacements = [
     ('\tMAX_WIDTH = 1280,', '\tMAX_WIDTH = 1280,\n\tM3_RECTANGLE_LIST = 0x08,'),
     ('\txsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, CORNERS);',
      '\txsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);'),
+    ('\t\tuint32_t address;\n'
+     '\t\tconst NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);\n'
+     '\t\tif (!NT_SUCCESS(status)) {\n'
+     '\t\t\txsdk_log_write("triangle: xsdk_present_begin failed: 0x%08X", (unsigned)status);\n'
+     '\t\t\treturn;\n'
+     '\t\t}',
+     '\t\tuint32_t address = xsdk_present_buffer_address(frame % BUFFERS);'),
     ('\txsdk_log_write("triangle: a triangle whose colours move round once a second; press Back to end");\n'
      '\tconst NTSTATUS splash = xsdk_splash_show(SPLASH_MS);\n'
      '\tif (!NT_SUCCESS(splash))\n'
@@ -47,6 +54,8 @@ for old, new in [
 cmake.write_text(text)
 
 assert 'xsdk_splash_show' not in source.read_text()
+assert 'xsdk_present_begin' not in source.read_text()
+assert 'xsdk_present_buffer_address(frame % BUFFERS)' in source.read_text()
 assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
 assert 'xsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);' in source.read_text()
 assert 'xsdk_present_end();' in source.read_text()

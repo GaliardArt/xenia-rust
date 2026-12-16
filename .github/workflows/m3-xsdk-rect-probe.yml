@@ -31,7 +31,14 @@ jobs:
           ref: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
           path: upstream-xsdk
           persist-credentials: false
+      - name: Cache the installed XSDK PowerPC toolchain
+        id: xsdk-toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: xsdk-gcc
+          key: xsdk-toolchain-linux-9e6de98f6b5d737bce0fecd2864edae94bdd2637-${{ hashFiles('upstream-xsdk/tools/toolchain/build.sh', 'upstream-xsdk/tools/toolchain/*.patch') }}
       - name: Build the pinned Linux PowerPC XSDK toolchain
+        if: steps.xsdk-toolchain-cache.outputs.cache-hit != 'true'
         timeout-minutes: 75
         env:
           PREFIX: ${{ github.workspace }}/xsdk-gcc
@@ -41,7 +48,8 @@ jobs:
           set -euxo pipefail
           cd upstream-xsdk
           bash tools/toolchain/build.sh
-          "${PREFIX}/bin/powerpc-xsdk-elf-gcc" --version
+      - name: Verify the XSDK PowerPC compiler
+        run: xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version
       - name: Build XSDK runtime and host shader compiler
         env:
           PREFIX: ${{ github.workspace }}/xsdk-gcc
