@@ -193,7 +193,10 @@ mod tests {
             validate_vertex_stream(&[0; 15], POSITION_STRIDE_BYTES),
             Err(VertexBufferUploadError::EmptyStream)
         );
-        assert_eq!(validate_vertex_stream(&[0; 32], POSITION_STRIDE_BYTES), Ok(2));
+        assert_eq!(
+            validate_vertex_stream(&[0; 32], POSITION_STRIDE_BYTES),
+            Ok(2)
+        );
     }
 
     #[test]
