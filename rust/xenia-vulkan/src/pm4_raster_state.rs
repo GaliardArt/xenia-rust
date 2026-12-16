@@ -51,7 +51,7 @@ pub fn decode_guest_render_target_extent(
 ) -> Result<(u32, u32), RasterStateError> {
     let surface_info = *registers
         .get(crate::edram_tiled::RB_SURFACE_INFO)
-        .ok_or(RasterStateError::MissingRegister)?;
+        .ok_or(RasterStateError::MissingStateBank)?;
     let width = surface_info & 0x3fff;
     if width == 0 || width > 4096 {
         return Err(RasterStateError::InvalidViewport);
@@ -59,19 +59,19 @@ pub fn decode_guest_render_target_extent(
 
     let vte = *registers
         .get(PA_CL_VTE_CNTL)
-        .ok_or(RasterStateError::MissingRegister)?;
+        .ok_or(RasterStateError::MissingStateBank)?;
     let viewport_bottom = if vte == 0 {
         0
     } else if vte == 0xf {
         let scale = f32::from_bits(
             *registers
                 .get(PA_CL_VPORT_YSCALE)
-                .ok_or(RasterStateError::MissingRegister)?,
+                .ok_or(RasterStateError::MissingStateBank)?,
         );
         let offset = f32::from_bits(
             *registers
                 .get(PA_CL_VPORT_YOFFSET)
-                .ok_or(RasterStateError::MissingRegister)?,
+                .ok_or(RasterStateError::MissingStateBank)?,
         );
         let origin = if scale < 0.0 {
             offset + scale
@@ -96,10 +96,10 @@ pub fn decode_guest_render_target_extent(
 
     let scissor_tl = *registers
         .get(PA_SC_WINDOW_SCISSOR_TL)
-        .ok_or(RasterStateError::MissingRegister)?;
+        .ok_or(RasterStateError::MissingStateBank)?;
     let scissor_br = *registers
         .get(PA_SC_WINDOW_SCISSOR_BR)
-        .ok_or(RasterStateError::MissingRegister)?;
+        .ok_or(RasterStateError::MissingStateBank)?;
     let scissor_bottom = if scissor_tl == 0 && scissor_br == 0 {
         0
     } else {
@@ -115,7 +115,7 @@ pub fn decode_guest_render_target_extent(
     if height == 0 {
         let copy_pitch = *registers
             .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
-            .ok_or(RasterStateError::MissingRegister)?;
+            .ok_or(RasterStateError::MissingStateBank)?;
         height = copy_pitch >> 16;
     }
     let byte_count = u64::from(width) * u64::from(height) * 4;
