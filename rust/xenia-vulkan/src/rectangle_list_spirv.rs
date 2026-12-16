@@ -31,7 +31,7 @@ pub fn rectangle_list_vertex_spirv() -> Vec<u32> {
     const FIRST_INTERPOLATOR_OUTPUT: u32 = 40;
     const FIRST_INTERPOLATOR_VALUE: u32 = 60;
     let bound = FIRST_INTERPOLATOR_VALUE + 16;
-    let mut w = vec![0x0723_0203, 0x0001_0000, 0, BOUND, 0];
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, bound, 0];
     emit(&mut w, 17, &[1]); // Shader
     emit(&mut w, 14, &[0, 1]); // Logical GLSL450
     let mut entry = vec![0, MAIN];
@@ -90,7 +90,7 @@ pub fn rectangle_list_fragment_spirv() -> Vec<u32> {
     const COLOR_OUTPUT: u32 = 60;
     const VALUE: u32 = 61;
     const BOUND: u32 = 62;
-    let mut w = vec![0x0723_0203, 0x0001_0000, 0, bound, 0];
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, BOUND, 0];
     emit(&mut w, 17, &[1]);
     emit(&mut w, 14, &[0, 1]);
     let mut entry = vec![4, MAIN];
