@@ -2430,6 +2430,8 @@ mod tests {
                 }
             },
             &registers,
+            &[],
+            &[],
         )
         .unwrap();
 
@@ -2453,6 +2455,8 @@ mod tests {
                 list.len() as u32,
                 &mut |address| list.get(((address - 0x0002_0000) / 4) as usize).copied(),
                 &registers,
+                &[],
+                &[],
             ) {
                 Err(error) => error,
                 Ok(_) => panic!("invalid IM_LOAD packet was accepted"),
