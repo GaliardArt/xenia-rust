@@ -477,6 +477,10 @@ where
                         pixel_microcode: pixel_shader.clone(),
                     });
                 }
+                // Diagnostic capture stops at the first draw. No packet in
+                // this list has been committed, so later operations cannot
+                // be observed as completed before the draw is actually run.
+                return Ok(prepared);
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x3C,
