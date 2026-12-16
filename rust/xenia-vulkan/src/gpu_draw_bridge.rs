@@ -104,7 +104,11 @@ pub struct GuestDrawReadbackRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GuestRenderTargetBinding {
     target: EdramColorTarget,
-    surface: GuestColorSurface,
+    width: u32,
+    height: u32,
+    // Resolve destinations are selected by later COPY packets and may
+    // change between frames; they are not the identity of the EDRAM target.
+    surface: Option<GuestColorSurface>,
     // COPY-mode writes the PRE-clear EDRAM to guest physical memory and
     // only then clears EDRAM. Until the next color draw's commit, these
     // two versions must NOT be assumed equal.
@@ -161,8 +165,8 @@ impl SynchronizedVulkanDrawBackend {
         let binding = binding_guard
             .as_ref()
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let width = binding.surface.width;
-        let height = binding.surface.height;
+        let width = binding.width;
+        let height = binding.height;
         let mut copy_regs = registers.to_vec();
         // The existing surface/overlap decoder supports raw non-clear
         // copies. Mask only the copy-clear-only fields for the *preflight*,
@@ -194,7 +198,7 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let surface = validate_guest_pm4_copy_target(&copy_regs, width, height, snapshot)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        if target != binding.target || surface != binding.surface {
+        if target != binding.target || surface.width != width || surface.height != height {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let mut edram = self
@@ -230,7 +234,9 @@ impl SynchronizedVulkanDrawBackend {
         *edram = cleared;
         *binding_guard = Some(GuestRenderTargetBinding {
             target,
-            surface,
+            width,
+            height,
+            surface: Some(surface),
             last_resolved_physical: Some(previous),
         });
         Ok(())
