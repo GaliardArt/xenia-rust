@@ -2725,7 +2725,9 @@ mod tests {
         assert_eq!(completed.packets_executed, 2);
         assert_eq!(completed.observed_swap_requests_total, 1);
         assert_eq!(
-            completed.last_swap_request.map(|request| request.frontbuffer_physical_address),
+            completed
+                .last_swap_request
+                .map(|request| request.frontbuffer_physical_address),
             Some(0x0002_0000)
         );
 
