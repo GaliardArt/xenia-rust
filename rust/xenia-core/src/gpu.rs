@@ -804,7 +804,13 @@ pub trait GpuDrawBackend: Send + Sync {
         snapshot: &GuestGpuSnapshot,
     ) -> GpuDrawSubmissionOutcome {
         match self.execute_draw_with_physical_memory(
-            draw, vertex_microcode, pixel_microcode, indices, registers, memory, snapshot,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            snapshot,
         ) {
             Ok(()) => GpuDrawSubmissionOutcome::Completed,
             Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
@@ -4431,16 +4437,9 @@ mod tests {
             words.get(offset / 4).copied()
         };
         let registers = vec![0; XENON_GPU_REGISTER_COUNT];
-        let segment = prepare_indirect_list(
-            base,
-            words.len() as u32,
-            0,
-            &mut read,
-            &registers,
-            &[],
-            &[],
-        )
-        .expect("well-formed indirect segment");
+        let segment =
+            prepare_indirect_list(base, words.len() as u32, 0, &mut read, &registers, &[], &[])
+                .expect("well-formed indirect segment");
         drop(read);
 
         assert_eq!(segment.packets, 2);
@@ -4458,16 +4457,9 @@ mod tests {
             words.get(offset / 4).copied()
         };
         let registers = vec![0; XENON_GPU_REGISTER_COUNT];
-        let segment = prepare_indirect_list(
-            base,
-            words.len() as u32,
-            1,
-            &mut read,
-            &registers,
-            &[],
-            &[],
-        )
-        .expect("remaining NOP segment");
+        let segment =
+            prepare_indirect_list(base, words.len() as u32, 1, &mut read, &registers, &[], &[])
+                .expect("remaining NOP segment");
 
         assert_eq!(segment.packets, 1);
         assert_eq!(segment.next_offset, 2);
