@@ -584,6 +584,21 @@ mod tests {
     }
 
     #[test]
+    fn copy_dest_swap_decodes_to_argb_guest_memory() {
+        let mut r = registers();
+        r[RB_COPY_DEST_INFO] |= 1 << 24;
+        let surface = decode_copy_destination(&r, 2, 2).unwrap();
+        assert_eq!(surface.layout, GuestColorLayout::LinearArgb8);
+        let mut state = PersistentEdramRgba8::default();
+        state.store_verified(decode_edram_color_target(&r).unwrap(), 2, 2, &pixels(), proof())
+            .unwrap();
+        let plan = state.resolve_persistent(decode_edram_color_target(&r).unwrap(), surface, proof())
+            .unwrap();
+        assert_eq!(plan.writes[0].value, 0xff00_0000);
+        assert_eq!(plan.writes[2].value, 0xff0a_141e);
+    }
+
+    #[test]
     fn bad_pixels_and_aliases_roll_back_persistent_tiles() {
         let r = registers();
         let t = decode_edram_color_target(&r).unwrap();
