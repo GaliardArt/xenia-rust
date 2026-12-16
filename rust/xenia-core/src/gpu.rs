@@ -363,21 +363,10 @@ where
     }
     let remaining = count - cursor;
     let segment_base = base + cursor * 4;
-    let mut words = Vec::with_capacity(remaining as usize);
-    for i in 0..remaining {
-        let address = segment_base + i * 4;
-        words.push(read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?);
-    }
-    let packets = match decode_pm4_packets(&words) {
-        Ok(packets) => packets,
-        Err(GpuPm4DecodeError::TruncatedPacket { offset_dwords, .. }) => {
-            return Err(IndirectDecodeFailure::Unsupported {
-                offset_dwords: Some(cursor + offset_dwords as u32),
-                header: words.get(offset_dwords).copied(),
-                words,
-            });
-        }
-    };
+    // Read and decode one packet at a time. In particular, never touch bytes
+    // after an internal draw until that draw has completed and execution resumes.
+    let mut words = Vec::with_capacity(remaining.min(64) as usize);
+    let mut packet_cursor = 0_u32;
     let mut prepared = PreparedIndirectSegment {
         registers: Vec::new(),
         physical: Vec::new(),
@@ -392,11 +381,31 @@ where
     register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
     let mut vertex_shader = active_vertex_shader.to_vec();
     let mut pixel_shader = active_pixel_shader.to_vec();
-    for packet in packets {
-        let packet_end = packet.offset_dwords + packet.payload_dwords + 1;
+    while packet_cursor < remaining {
+        let packet_offset = packet_cursor as usize;
+        let header_address = segment_base + packet_cursor * 4;
+        let packet_header = read_physical(header_address)
+            .ok_or(IndirectDecodeFailure::Physical(header_address))?;
+        words.push(packet_header);
+        let packet = GpuPm4Packet::from_header(packet_header, packet_offset);
+        let available_payload = remaining - packet_cursor - 1;
+        if packet.payload_dwords > available_payload as usize {
+            return Err(IndirectDecodeFailure::Unsupported {
+                offset_dwords: Some(cursor + packet_cursor),
+                header: Some(packet_header),
+                words,
+            });
+        }
+        for payload_index in 0..packet.payload_dwords {
+            let address = header_address + (payload_index as u32 + 1) * 4;
+            let value = read_physical(address)
+                .ok_or(IndirectDecodeFailure::Physical(address))?;
+            words.push(value);
+        }
+        let packet_end = packet_cursor as usize + packet.payload_dwords + 1;
         prepared.packets += 1;
         prepared.next_offset = cursor + packet_end as u32;
-        let start = packet.offset_dwords + 1;
+        let start = packet_offset + 1;
         let args = &words[start..start + packet.payload_dwords];
         match packet.kind {
             GpuPm4PacketKind::RegisterWrite {
@@ -567,6 +576,7 @@ where
                 });
             }
         }
+        packet_cursor = packet_end as u32;
     }
     Ok(prepared)
 }
