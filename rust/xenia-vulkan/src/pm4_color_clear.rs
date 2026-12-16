@@ -58,6 +58,12 @@ pub fn decode_guest_color_clear_candidate(
     let raw_clear_color = *registers
         .get(RB_COLOR_CLEAR)
         .ok_or(GuestColorClearDecodeError::MissingRegister)?;
+    let raw_clear_color_lo = *registers
+        .get(RB_COLOR_CLEAR_LO)
+        .ok_or(GuestColorClearDecodeError::MissingRegister)?;
+    if raw_clear_color_lo != raw_clear_color {
+        return Err(GuestColorClearDecodeError::UnsupportedCopyControl);
+    }
     Ok(Some(GuestColorClearCandidate { raw_clear_color }))
 }
 
@@ -342,6 +348,7 @@ mod tests {
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
         regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE;
         regs[RB_COLOR_CLEAR] = 0x0000_00ff;
+        regs[RB_COLOR_CLEAR_LO] = 0x0000_00ff;
         assert_eq!(
             decode_guest_color_clear_candidate(&regs),
             Ok(Some(GuestColorClearCandidate {
@@ -349,6 +356,7 @@ mod tests {
             }))
         );
         regs[RB_COLOR_CLEAR] = 0x1122_3344;
+        regs[RB_COLOR_CLEAR_LO] = 0x1122_3344;
         assert_eq!(
             decode_guest_color_clear_candidate(&regs),
             Ok(Some(GuestColorClearCandidate {
