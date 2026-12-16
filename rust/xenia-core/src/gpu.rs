@@ -1463,10 +1463,8 @@ impl GuestGpuState {
                                 words,
                             }) => {
                                 engine.progress.indirect_words = words;
-                                engine.progress.indirect_position = Some((
-                                    arguments[0],
-                                    offset_dwords.unwrap_or(0),
-                                ));
+                                engine.progress.indirect_position =
+                                    Some((arguments[0], offset_dwords.unwrap_or(0)));
                                 engine.progress.indirect_header = nested_header;
                                 let blocker = GpuCommandBlocker::UnsupportedPacket {
                                     read_index: index,

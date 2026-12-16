@@ -1004,11 +1004,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                     progress.indirect_context_available,
                     progress.indirect_base.map(|value| format!("0x{value:08X}")),
                     progress.indirect_dwords,
-                    progress.indirect_position.map(|(base, offset)| format!("(0x{base:08X}, {offset})")),
-                    progress.indirect_header.map(|value| format!("0x{value:08X}")),
+                    progress
+                        .indirect_position
+                        .map(|(base, offset)| format!("(0x{base:08X}, {offset})")),
+                    progress
+                        .indirect_header
+                        .map(|value| format!("0x{value:08X}")),
                 );
                 for (offset, word) in progress.indirect_words.iter().enumerate() {
-                    let physical = progress.indirect_base.unwrap_or_default()
+                    let physical = progress
+                        .indirect_base
+                        .unwrap_or_default()
                         .saturating_add((offset as u32).saturating_mul(4));
                     println!(
                         "probe-title: gpu indirect dword offset={} physical=0x{:08X} value=0x{:08X}",
