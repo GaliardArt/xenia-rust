@@ -17,7 +17,10 @@ pub const RECTANGLE_LIST_VERTEX_STRIDE_BYTES: usize = RECTANGLE_LIST_ATTRIBUTE_C
 pub enum RectangleListVertexStreamError {
     Empty,
     SizeOverflow,
-    MissingPosition { strip: usize, vertex: usize },
+    MissingPosition {
+        strip: usize,
+        vertex: usize,
+    },
     NonFiniteAttribute {
         strip: usize,
         vertex: usize,
@@ -64,19 +67,12 @@ pub fn encode_rectangle_list_strips(
         strip_ranges.push(first..end);
 
         for (vertex_index, exports) in strip.vertices.iter().enumerate() {
-            let position = exports.slots[62].ok_or(
-                RectangleListVertexStreamError::MissingPosition {
+            let position =
+                exports.slots[62].ok_or(RectangleListVertexStreamError::MissingPosition {
                     strip: strip_index,
                     vertex: vertex_index,
-                },
-            )?;
-            append_vec4(
-                &mut bytes,
-                position,
-                strip_index,
-                vertex_index,
-                0,
-            )?;
+                })?;
+            append_vec4(&mut bytes, position, strip_index, vertex_index, 0)?;
             for location in 0..RECTANGLE_LIST_INTERPOLATOR_COUNT {
                 let value = exports.slots[location].unwrap_or([0.0; 4]);
                 append_vec4(
@@ -91,7 +87,10 @@ pub fn encode_rectangle_list_strips(
     }
 
     debug_assert_eq!(bytes.len(), byte_count);
-    Ok(RectangleListVertexStream { bytes, strip_ranges })
+    Ok(RectangleListVertexStream {
+        bytes,
+        strip_ranges,
+    })
 }
 
 fn append_vec4(
