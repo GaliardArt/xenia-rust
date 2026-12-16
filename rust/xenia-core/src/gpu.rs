@@ -156,6 +156,18 @@ pub struct GpuCommandProgress {
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
+    /// Whether the current indirect-buffer dispatch had an exclusive physical
+    /// guest-memory context. None means no indirect packet was reached.
+    pub indirect_context_available: Option<bool>,
+    /// Physical base and dword count from the parent INDIRECT_BUFFER packet.
+    pub indirect_base: Option<u32>,
+    pub indirect_dwords: Option<u32>,
+    /// (indirect-list physical base, failing dword offset), when known.
+    pub indirect_position: Option<(u32, u32)>,
+    /// Header of the failing packet inside the indirect list, when readable.
+    pub indirect_header: Option<u32>,
+    /// Bounded snapshot of the indirect list, retained when decoding fails.
+    pub indirect_words: Vec<u32>,
     pub last_event_initiator: Option<u8>,
 }
 
@@ -279,7 +291,11 @@ struct PreparedIndirect {
 }
 
 enum IndirectDecodeFailure {
-    Unsupported,
+    Unsupported {
+        offset_dwords: Option<u32>,
+        header: Option<u32>,
+        words: Vec<u32>,
+    },
     Physical(u32),
 }
 
@@ -294,23 +310,44 @@ where
     // Canary's length field has 20 bits. Bound our supported subset to
     // prevent enormous allocations on malformed guest PM4.
     if base & 3 != 0 || count == 0 || count > 4096 {
-        return Err(IndirectDecodeFailure::Unsupported);
+        return Err(IndirectDecodeFailure::Unsupported {
+            offset_dwords: None,
+            header: None,
+            words: Vec::new(),
+        });
     }
     let byte_count = count
         .checked_mul(4)
-        .ok_or(IndirectDecodeFailure::Unsupported)?;
+        .ok_or(IndirectDecodeFailure::Unsupported {
+            offset_dwords: None,
+            header: None,
+            words: Vec::new(),
+        })?;
     if base
         .checked_add(byte_count)
         .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
     {
-        return Err(IndirectDecodeFailure::Unsupported);
+        return Err(IndirectDecodeFailure::Unsupported {
+            offset_dwords: None,
+            header: None,
+            words: Vec::new(),
+        });
     }
     let mut words = Vec::with_capacity(count as usize);
     for i in 0..count {
         let address = base + i * 4;
         words.push(read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?);
     }
-    let packets = decode_pm4_packets(&words).map_err(|_| IndirectDecodeFailure::Unsupported)?;
+    let packets = match decode_pm4_packets(&words) {
+        Ok(packets) => packets,
+        Err(GpuPm4DecodeError::TruncatedPacket { offset_dwords, .. }) => {
+            return Err(IndirectDecodeFailure::Unsupported {
+                offset_dwords: Some(offset_dwords as u32),
+                header: words.get(offset_dwords).copied(),
+                words,
+            });
+        }
+    };
     let mut prepared = PreparedIndirect {
         registers: Vec::new(),
         physical: Vec::new(),
@@ -329,7 +366,11 @@ where
                 if index >= XENON_GPU_REGISTER_COUNT
                     || (!repeated && args.len() > XENON_GPU_REGISTER_COUNT - index)
                 {
-                    return Err(IndirectDecodeFailure::Unsupported);
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
                 }
                 for (offset, value) in args.iter().copied().enumerate() {
                     prepared
@@ -351,7 +392,13 @@ where
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Nop => {}
-            _ => return Err(IndirectDecodeFailure::Unsupported),
+            _ => {
+                return Err(IndirectDecodeFailure::Unsupported {
+                    offset_dwords: Some(packet.offset_dwords as u32),
+                    header: Some(packet.header),
+                    words,
+                });
+            }
         }
     }
     Ok(prepared)
@@ -1121,6 +1168,12 @@ impl GuestGpuState {
         let mut engine = self.command_engine.lock().expect("GPU processor poisoned");
         engine.progress.stalled = None;
         engine.progress.pending_draw = None;
+        engine.progress.indirect_context_available = None;
+        engine.progress.indirect_base = None;
+        engine.progress.indirect_dwords = None;
+        engine.progress.indirect_position = None;
+        engine.progress.indirect_header = None;
+        engine.progress.indirect_words.clear();
         if write_index >= total_dwords {
             engine.progress.stalled = Some(GpuCommandBlocker::InvalidWritePointer(write_index));
             return engine.progress.clone();
@@ -1381,6 +1434,9 @@ impl GuestGpuState {
                     // XSDK list has 54 Type-0 writes plus EVENT_WRITE_SHD.
                     // Validate the *entire* list before changing any register
                     // or memory location; unknown nested commands stall.
+                    engine.progress.indirect_context_available = Some(physical_context.is_some());
+                    engine.progress.indirect_base = Some(arguments[0]);
+                    engine.progress.indirect_dwords = Some(arguments[1]);
                     let Some(context) = physical_context else {
                         engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
                             read_index: index,
@@ -1393,11 +1449,25 @@ impl GuestGpuState {
                         {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
+                                if address >= arguments[0] {
+                                    engine.progress.indirect_position =
+                                        Some((arguments[0], (address - arguments[0]) / 4));
+                                }
                                 let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
                                 engine.progress.stalled = Some(blocker);
                                 break;
                             }
-                            Err(IndirectDecodeFailure::Unsupported) => {
+                            Err(IndirectDecodeFailure::Unsupported {
+                                offset_dwords,
+                                header: nested_header,
+                                words,
+                            }) => {
+                                engine.progress.indirect_words = words;
+                                engine.progress.indirect_position = Some((
+                                    arguments[0],
+                                    offset_dwords.unwrap_or(0),
+                                ));
+                                engine.progress.indirect_header = nested_header;
                                 let blocker = GpuCommandBlocker::UnsupportedPacket {
                                     read_index: index,
                                     header,
@@ -2136,6 +2206,12 @@ mod tests {
                 header: 0xC001_3F00,
             })
         );
+        assert_eq!(nested.indirect_context_available, Some(true));
+        assert_eq!(nested.indirect_base, Some(0x0044_0000));
+        assert_eq!(nested.indirect_dwords, Some(8));
+        assert_eq!(nested.indirect_position, Some((0x0044_0000, 4)));
+        assert_eq!(nested.indirect_header, Some(0xC001_3F00));
+        assert_eq!(nested.indirect_words.len(), 8);
     }
 
     #[test]
