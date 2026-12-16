@@ -65,7 +65,7 @@ pub fn prepare_guest_rectangle_list_staged(
     }
     if draw.index_count as usize != indices.len()
         || indices.is_empty()
-        || !indices.len().is_multiple_of(3)
+        || indices.len() % 3 != 0
     {
         return Err(RectangleListPreflightError::InvalidRectangleCount);
     }
