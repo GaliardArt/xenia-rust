@@ -552,6 +552,25 @@ impl VulkanBackend {
         let stream =
             crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(&prepared.strips)
                 .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        let staged_exports: Vec<_> = prepared
+            .strips
+            .iter()
+            .flat_map(|strip| strip.vertices.iter().cloned())
+            .collect();
+        let mut staged_positions = Vec::with_capacity(stream.strip_ranges.len() * 4 * 16);
+        for strip in &prepared.strips {
+            for vertex in &strip.vertices {
+                let position = vertex.slots[62].ok_or(DiagnosticDrawError::InvalidPreparation)?;
+                for component in position {
+                    staged_positions.extend_from_slice(&component.to_le_bytes());
+                }
+            }
+        }
+        if staged_exports != prepared.expanded_exports
+            || staged_positions != prepared.position_bytes
+        {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
         crate::spirv_validation::validate_spirv_structure(
             &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
         )
@@ -1013,28 +1032,38 @@ mod tests {
             .unwrap();
 
         let positions = [
-            [-0.8_f32, -0.8, 0.0, 1.0],
-            [0.8, -0.8, 0.0, 1.0],
-            [-0.8, 0.8, 0.0, 1.0],
-            [0.8, 0.8, 0.0, 1.0],
+            [-0.9_f32, -0.8, 0.0, 1.0],
+            [-0.1, -0.8, 0.0, 1.0],
+            [-0.9, 0.8, 0.0, 1.0],
+            [-0.1, 0.8, 0.0, 1.0],
+            [0.1, -0.8, 0.0, 1.0],
+            [0.9, -0.8, 0.0, 1.0],
+            [0.1, 0.8, 0.0, 1.0],
+            [0.9, 0.8, 0.0, 1.0],
         ];
-        let vertices: [VertexExportFile; 4] = std::array::from_fn(|index| {
+        let vertices: [VertexExportFile; 8] = std::array::from_fn(|index| {
             let mut exports = VertexExportFile::default();
             exports.slots[62] = Some(positions[index]);
             exports.slots[0] = Some([1.0, 0.0, 0.0, 1.0]);
             exports
         });
-        let mut position_bytes = Vec::with_capacity(4 * 16);
+        let mut position_bytes = Vec::with_capacity(8 * 16);
         for position in positions {
             for component in position {
                 position_bytes.extend_from_slice(&component.to_le_bytes());
             }
         }
         let prepared = crate::rectangle_list_preflight::StagedGuestRectangleList {
-            strips: vec![crate::rectangle_list::RectangleListStrip {
-                guest_vertex_order: [0, 1, 2],
-                vertices: vertices.clone(),
-            }],
+            strips: vec![
+                crate::rectangle_list::RectangleListStrip {
+                    guest_vertex_order: [0, 1, 2],
+                    vertices: std::array::from_fn(|index| vertices[index].clone()),
+                },
+                crate::rectangle_list::RectangleListStrip {
+                    guest_vertex_order: [3, 4, 5],
+                    vertices: std::array::from_fn(|index| vertices[index + 4].clone()),
+                },
+            ],
             expanded_exports: vertices.to_vec(),
             position_bytes,
             pixel_spirv: crate::rectangle_list_spirv::rectangle_list_fragment_spirv(),
@@ -1044,12 +1073,16 @@ mod tests {
             .draw_staged_guest_rectangle_list_diagnostic(&prepared)
             .unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
-        let center = (16 * 32 + 16) * 4;
-        assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+        for x in [8_usize, 24] {
+            let sample = (16 * 32 + x) * 4;
+            assert_eq!(&pixels[sample..sample + 4], &[255, 0, 0, 255]);
+        }
+        let gap = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[gap..gap + 4], &background);
         let corner = 0;
         assert_eq!(&pixels[corner..corner + 4], &background);
         eprintln!(
-            "RECTANGLE_LIST physical GPU PASS: 17 attributes, one four-vertex TRIANGLE_STRIP, center pixel rgba=ff0000ff"
+            "RECTANGLE_LIST physical GPU PASS: 17 attributes, two independent four-vertex TRIANGLE_STRIP draws, interpolated red pixels and untouched gap"
         );
     }
 
