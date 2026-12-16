@@ -1657,7 +1657,7 @@ mod tests {
         );
         assert_eq!(reads, 3);
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels, |address| {
+            first_stale_physical_resolve(&addresses, &pixels, GuestColorLayout::LinearRgba8, |address| {
                 if address == 0x30004 {
                     None
                 } else {
