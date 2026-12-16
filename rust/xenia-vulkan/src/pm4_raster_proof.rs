@@ -439,9 +439,14 @@ fn rectangle_quads(
             {
                 return Err(RectangleListRasterProofError::InvalidVertexReference);
             }
+            let host_y = if raster.flip_y {
+                raster.viewport_y as f32 + (1.0 - y) * 0.5 * raster.viewport_height as f32
+            } else {
+                raster.viewport_y as f32 + (y + 1.0) * 0.5 * raster.viewport_height as f32
+            };
             positions[index] = (
                 raster.viewport_x as f32 + (x + 1.0) * 0.5 * raster.viewport_width as f32,
-                raster.viewport_y as f32 + (y + 1.0) * 0.5 * raster.viewport_height as f32,
+                host_y,
             );
         }
         // The expansion contract makes vertex 3 the parallelogram completion
