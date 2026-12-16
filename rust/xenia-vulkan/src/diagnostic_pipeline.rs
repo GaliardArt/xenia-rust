@@ -4,6 +4,7 @@
 
 use crate::{VulkanBackend, vertex_position_stream::POSITION_STRIDE_BYTES};
 use ash::{Device, vk};
+use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagnosticDrawError {
@@ -539,6 +540,43 @@ impl VulkanBackend {
         )
     }
 
+    /// Rasterize staged guest RECTANGLE_LIST strips through a real Vulkan
+    /// vertex-input layout. This remains diagnostic and never retires PM4.
+    pub fn draw_staged_guest_rectangle_list_diagnostic(
+        &mut self,
+        prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    ) -> Result<(), DiagnosticDrawError> {
+        if self.offscreen_target.is_none() {
+            return Err(DiagnosticDrawError::MissingTarget);
+        }
+        let stream = crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(
+            &prepared.strips,
+        )
+        .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        crate::spirv_validation::validate_spirv_structure(
+            &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
+        )
+        .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        crate::spirv_validation::validate_spirv_structure(&prepared.pixel_spirv)
+            .map_err(DiagnosticDrawError::InvalidSpirv)?;
+        self.upload_interleaved_vertex_bytes(
+            &stream.bytes,
+            crate::rectangle_list_vertex_stream::RECTANGLE_LIST_VERTEX_STRIDE_BYTES,
+        )
+        .map_err(DiagnosticDrawError::Upload)?;
+        self.draw_uploaded_with_vertex_layout(
+            &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
+            &prepared.pixel_spirv,
+            false,
+            vk::ColorComponentFlags::RGBA,
+            None,
+            vk::PrimitiveTopology::TRIANGLE_STRIP,
+            crate::rectangle_list_vertex_stream::RECTANGLE_LIST_VERTEX_STRIDE_BYTES,
+            crate::rectangle_list_vertex_stream::RECTANGLE_LIST_ATTRIBUTE_COUNT,
+            &stream.strip_ranges,
+        )
+    }
+
     fn draw_uploaded_with_raster(
         &mut self,
         vertex_words: &[u32],
@@ -549,11 +587,45 @@ impl VulkanBackend {
         topology_and_vertices: (vk::PrimitiveTopology, u32),
     ) -> Result<(), DiagnosticDrawError> {
         let (topology, vertex_count) = topology_and_vertices;
+        self.draw_uploaded_with_vertex_layout(
+            vertex_words,
+            pixel_words,
+            preserve,
+            color_mask,
+            guest_raster,
+            topology,
+            POSITION_STRIDE_BYTES,
+            1,
+            &[0..vertex_count],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_uploaded_with_vertex_layout(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        preserve: bool,
+        color_mask: vk::ColorComponentFlags,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+        topology: vk::PrimitiveTopology,
+        vertex_stride: usize,
+        attribute_count: usize,
+        draw_ranges: &[Range<u32>],
+    ) -> Result<(), DiagnosticDrawError> {
         let buffer = self
             .vertex_position_buffer
             .as_ref()
             .ok_or(DiagnosticDrawError::MissingVertexBuffer)?;
-        if buffer.byte_len != 3 * POSITION_STRIDE_BYTES {
+        if vertex_stride == 0
+            || attribute_count == 0
+            || buffer.byte_len == 0
+            || buffer.byte_len % vertex_stride != 0
+            || draw_ranges.is_empty()
+            || draw_ranges.iter().any(|range| {
+                range.start >= range.end || range.end as usize > buffer.byte_len / vertex_stride
+            })
+        {
             return Err(DiagnosticDrawError::UnsupportedVertexCount);
         }
         let target = self
@@ -633,18 +705,20 @@ impl VulkanBackend {
         ];
         let binding = [vk::VertexInputBindingDescription {
             binding: 0,
-            stride: POSITION_STRIDE_BYTES as u32,
+            stride: vertex_stride as u32,
             input_rate: vk::VertexInputRate::VERTEX,
         }];
-        let attribute = [vk::VertexInputAttributeDescription {
-            location: 0,
-            binding: 0,
-            format: vk::Format::R32G32B32A32_SFLOAT,
-            offset: 0,
-        }];
+        let attributes: Vec<_> = (0..attribute_count)
+            .map(|location| vk::VertexInputAttributeDescription {
+                location: location as u32,
+                binding: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+                offset: (location * 16) as u32,
+            })
+            .collect();
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&binding)
-            .vertex_attribute_descriptions(&attribute);
+            .vertex_attribute_descriptions(&attributes);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
         let viewport = [if let Some(guest) = guest_raster {
             vk::Viewport {
@@ -762,7 +836,15 @@ impl VulkanBackend {
                     objects.pipeline,
                 );
                 device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
-                device.cmd_draw(objects.command, vertex_count, 1, 0, 0);
+                for range in draw_ranges {
+                    device.cmd_draw(
+                        objects.command,
+                        range.end - range.start,
+                        1,
+                        range.start,
+                        0,
+                    );
+                }
                 device.cmd_end_render_pass(objects.command);
                 device.end_command_buffer(objects.command)
             }
