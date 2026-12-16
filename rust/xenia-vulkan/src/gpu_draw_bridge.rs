@@ -375,7 +375,9 @@ impl SynchronizedVulkanDrawBackend {
         *edram = next;
         *binding = Some(GuestRenderTargetBinding {
             target,
-            surface,
+            width,
+            height,
+            surface: Some(surface),
             last_resolved_physical: None,
         });
         Ok(())
@@ -1471,13 +1473,13 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone()
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let width = binding.surface.width;
-        let height = binding.surface.height;
+        let width = binding.width;
+        let height = binding.height;
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        if binding.target != target || binding.surface != surface {
+        if binding.target != target || binding.surface != Some(surface) {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let raster = decode_supported_raster_subset(registers, width, height)
