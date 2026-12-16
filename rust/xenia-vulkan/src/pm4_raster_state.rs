@@ -43,6 +43,88 @@ pub struct SupportedRasterSubset {
     pub front_clockwise: bool,
 }
 
+/// Derive the active Xenos color target extent from surface pitch and
+/// guest viewport/scissor state. RB_COPY_DEST_PITCH belongs to resolve/copy
+/// packets and is not a reliable source for the draw target dimensions.
+pub fn decode_guest_render_target_extent(
+    registers: &[u32],
+) -> Result<(u32, u32), RasterStateError> {
+    let surface_info = *registers
+        .get(crate::edram_tiled::RB_SURFACE_INFO)
+        .ok_or(RasterStateError::MissingRegister)?;
+    let width = surface_info & 0x3fff;
+    if width == 0 || width > 4096 {
+        return Err(RasterStateError::InvalidViewport);
+    }
+
+    let vte = *registers
+        .get(PA_CL_VTE_CNTL)
+        .ok_or(RasterStateError::MissingRegister)?;
+    let viewport_bottom = if vte == 0 {
+        0
+    } else if vte == 0xf {
+        let scale = f32::from_bits(
+            *registers
+                .get(PA_CL_VPORT_YSCALE)
+                .ok_or(RasterStateError::MissingRegister)?,
+        );
+        let offset = f32::from_bits(
+            *registers
+                .get(PA_CL_VPORT_YOFFSET)
+                .ok_or(RasterStateError::MissingRegister)?,
+        );
+        let origin = if scale < 0.0 {
+            offset + scale
+        } else {
+            offset - scale
+        };
+        let bottom = origin + 2.0 * scale.abs();
+        if ![scale, offset, origin, bottom].iter().all(|value| value.is_finite())
+            || scale == 0.0
+            || origin < 0.0
+            || bottom <= 0.0
+            || bottom > 4096.0
+            || origin.fract() != 0.0
+            || bottom.fract() != 0.0
+        {
+            return Err(RasterStateError::InvalidViewport);
+        }
+        bottom as u32
+    } else {
+        return Err(RasterStateError::UnsupportedRasterState);
+    };
+
+    let scissor_tl = *registers
+        .get(PA_SC_WINDOW_SCISSOR_TL)
+        .ok_or(RasterStateError::MissingRegister)?;
+    let scissor_br = *registers
+        .get(PA_SC_WINDOW_SCISSOR_BR)
+        .ok_or(RasterStateError::MissingRegister)?;
+    let scissor_bottom = if scissor_tl == 0 && scissor_br == 0 {
+        0
+    } else {
+        let right = scissor_br & 0x3fff;
+        let bottom = (scissor_br >> 16) & 0x3fff;
+        if right == 0 || right > width || bottom == 0 {
+            return Err(RasterStateError::InvalidScissor);
+        }
+        bottom
+    };
+
+    let mut height = viewport_bottom.max(scissor_bottom);
+    if height == 0 {
+        let copy_pitch = *registers
+            .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+            .ok_or(RasterStateError::MissingRegister)?;
+        height = copy_pitch >> 16;
+    }
+    let byte_count = u64::from(width) * u64::from(height) * 4;
+    if height == 0 || height > 4096 || byte_count > 16 * 1024 * 1024 {
+        return Err(RasterStateError::InvalidViewport);
+    }
+    Ok((width, height))
+}
+
 pub fn decode_supported_raster_subset(
     registers: &[u32],
     width: u32,
