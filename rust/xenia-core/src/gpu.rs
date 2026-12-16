@@ -2902,6 +2902,128 @@ mod tests {
     }
 
     #[test]
+    fn indirect_draw_submission_is_polled_before_later_events_and_parent_rptr() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::AtomicUsize;
+
+        struct AsyncBackend {
+            submissions: AtomicUsize,
+            polls: AtomicUsize,
+        }
+
+        impl GpuDrawBackend for AsyncBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn execute_draw_with_physical_memory_only(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+                _memory: &mut GuestPhysicalMemory<'_>,
+                _snapshot: &GuestGpuSnapshot,
+            ) -> GpuDrawSubmissionOutcome {
+                self.submissions.fetch_add(1, Ordering::SeqCst);
+                GpuDrawSubmissionOutcome::Submitted { submission_id: 7 }
+            }
+
+            fn poll_draw_submission(&self, submission_id: u64) -> GpuDrawCompletionStatus {
+                assert_eq!(submission_id, 7);
+                if self.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    GpuDrawCompletionStatus::Pending
+                } else {
+                    GpuDrawCompletionStatus::Completed
+                }
+            }
+        }
+
+        let mut space = GuestAddressSpace::new();
+        for (address, size) in [
+            (0xA000_0000, 0x1000),
+            (0xA044_0000, 0x1000),
+            (0xA043_0000, 0x1000),
+        ] {
+            space
+                .map(GuestAddress(address), size, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        let backend = Arc::new(AsyncBackend {
+            submissions: AtomicUsize::new(0),
+            polls: AtomicUsize::new(0),
+        });
+        gpu.set_draw_backend(Some(backend.clone()));
+
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        memory
+            .write_u32_be_batch_atomic(&[
+                (0, 0xC001_3F00),
+                (4, 0x0044_0000),
+                (8, 6),
+                (0x0044_0000, 0xC000_3600),
+                (0x0044_0004, 0x0003_0088),
+                (0x0044_0008, 0xC002_5800),
+                (0x0044_000C, 3),
+                (0x0044_0010, 0x0043_0022),
+                (0x0044_0014, 2),
+            ])
+            .unwrap();
+
+        let submitted = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert!(matches!(
+            submitted.stalled,
+            Some(GpuCommandBlocker::DrawSubmissionPending {
+                submission_id: 7,
+                ..
+            })
+        ));
+        assert_eq!(submitted.read_index, 0);
+        assert_eq!(memory.read_u32_be(0x100), Ok(0));
+        assert_eq!(memory.read_u32_be(0x0043_0020), Ok(0));
+
+        let pending = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert!(matches!(
+            pending.stalled,
+            Some(GpuCommandBlocker::DrawSubmissionPending {
+                submission_id: 7,
+                ..
+            })
+        ));
+        assert_eq!(pending.read_index, 0);
+        assert_eq!(memory.read_u32_be(0x100), Ok(0));
+        assert_eq!(memory.read_u32_be(0x0043_0020), Ok(0));
+
+        let completed = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        assert_eq!(completed.stalled, None);
+        assert_eq!(completed.read_index, 3);
+        assert_eq!(completed.packets_executed, 3);
+        assert_eq!(completed.event_writes, 1);
+        assert_eq!(memory.read_u32_be(0x100), Ok(3));
+        assert_eq!(memory.read_u32_be(0x0043_0020), Ok(2));
+        assert_eq!(backend.submissions.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.polls.load(Ordering::SeqCst), 2);
+        let commit = completed.last_indirect_commit.unwrap();
+        assert_eq!(commit.parent_rptr, 3);
+        assert_eq!(commit.event_words, vec![(0x0043_0020, 2)]);
+    }
+
+    #[test]
     fn indirect_unwritable_event_and_unknown_nested_packet_are_fail_closed() {
         use crate::address_space::{GuestAddressSpace, MemoryPermissions};
         use crate::memory::GuestAddress;
