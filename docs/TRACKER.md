@@ -474,9 +474,20 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limite:** o probe do splash não comprova `xsdk_present_open`, primeiro draw, vblank, flip, scanout físico, pixels, RPTR/fence de apresentação ou frame. Nenhum desses efeitos é simulado. A sequência temporal de splash/sleep permanece fora deste objetivo GPU.
 - **Estado:** CONCLUÍDO somente para o perfil HLE de display e sua validação Linux. M3 global permanece aberto.
 
-## M3 Task 7 — guest XSDK mínimo sem splash, RT explícito e RECTANGLE_LIST — PRÓXIMO
+## M3 Task 7 — guest XSDK mínimo sem splash, RT explícito e RECTANGLE_LIST — CONCLUÍDO (trace causal)
 
-- Criar um probe homebrew próprio baseado no XSDK fixado, sem splash/sleep, para alcançar diretamente `xsdk_present_open`, configurar `RB_SURFACE_INFO`/`RB_COLOR_INFO`, emitir `DRAW_INDX_2` com `kRectangleList = 0x08` e chamar `VdSwap`.
-- Preservar o XEX original como evidência de proveniência separada; o novo binário será rotulado como fixture diagnóstica customizada, nunca como XEX upstream original.
-- Aceite: trace Linux do guest com RT explícito, primitiva 0x08, shader/geometry originados do guest, command buffer VdSwap observado e pending draw capturado. Rasterização, pixels, RPTR/fence e frame continuam fail-closed até backend real.
-- Evitar a dependência temporal do splash sem alterar o scheduler/kernel M5. Usar a definição Canary de `kRectangleList` como referência e documentar a fonte.
+- Fixture diagnóstica customizada criada a partir do XSDK fixado, sem splash/sleep, preservando o XEX upstream original como evidência de proveniência separada.
+- O trace Linux captura RT explícito, `DRAW_INDX_2` com primitiva `RECTANGLE_LIST=0x08`, VS/PS guest, chamada `VdSwap` e marcador `XE_SWAP` no ring. O marcador foi emitido e observado no buffer; isso não prova consumo nem apresentação.
+- Probe aprovado: [run 49921158822](https://github.com/GaliardArt/xenia-rust/actions/runs/49921158822), SHA `1ef43a6169fd5fc4bfed31dc5dbe0fb6b5329b68`. O gate exige pending draw e shader guest, RT explícito, tipo 8 e marcador VdSwap.
+- Limites: draw ainda não é submetido/renderizado; não há pixels guest, EDRAM persistente, RPTR/fence de conclusão ou frame apresentado. O XEX customizado não é rotulado como XEX upstream autêntico.
+
+## M3 Task 8 — referência CPU para expansão Xenos RECTANGLE_LIST — IMPLEMENTADA (não integrada ao backend)
+
+- Implementada em `rust/xenia-vulkan/src/rectangle_list.rs` a expansão de um grupo de três exports guest para quatro vértices em triangle strip.
+- A ordem inicial seleciona o vértice oposto à maior aresta, com desempate determinístico compatível com a implementação de referência. O quarto valor de posição/interpolador é calculado por `v1 - v0 + v2`.
+- A transformação recebe posições XY já convertidas para o espaço de clip do host; não inventa NDC/viewport. A primeira versão aceita apenas posição com `z=0`, `w=1`, interpoladores completos e sem exports especiais não suportados.
+- Testes cobrem geometria, ordenação, interpoladores, valores não finitos e rejeições fail-closed.
+- Referência diferencial: [Xenia primitive processor](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/primitive_processor.cc) e [fallback SPIR-V RECTANGLE_LIST](https://github.com/Fabxx/xenia-edge/blob/edge/src/xenia/gpu/spirv_shader_translator.cc).
+- **Não integrado:** ainda falta executar o VS guest três vezes por retângulo, conectar os quatro outputs ao pipeline Vulkan, suportar os interpoladores no PS e provar pixels/EDRAM antes de liberar RPTR.
+- Plataforma: Linux exclusivamente. O workflow Windows foi removido; CI e probes ativos permanecem Linux-only.
+
