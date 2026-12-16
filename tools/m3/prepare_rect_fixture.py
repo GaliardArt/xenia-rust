@@ -16,6 +16,10 @@ replacements = [
     ('\tMAX_WIDTH = 1280,', '\tMAX_WIDTH = 1280,\n\tM3_RECTANGLE_LIST = 0x08,'),
     ('\txsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, CORNERS);',
      '\txsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);'),
+    ('\t\tINPUT_STATE input = { 0 };\n'
+     '\t\tif (XamInputGetState(0, 0, &input) == ERROR_SUCCESS && input.gamepad.buttons & INPUT_GAMEPAD_BACK)\n'
+     '\t\t\tbreak;\n',
+     '\t\t// One-frame diagnostic: avoid an unrelated controller HLE dependency.\n'),
     ('\t\tuint32_t address;\n'
      '\t\tconst NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);\n'
      '\t\tif (!NT_SUCCESS(status)) {\n'
@@ -74,5 +78,6 @@ assert 'xsdk_present_buffer_address(frame % BUFFERS)' in source.read_text()
 assert 'xsdk_present_end();\n\t\treturn;' in source.read_text()
 assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
 assert 'xsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);' in source.read_text()
+assert 'XamInputGetState' not in source.read_text()
 assert 'xsdk_present_end();' in source.read_text()
 print("M3_FIXTURE_SOURCE_OK: pinned XSDK triangle adapted; splash removed; RT setup and VdSwap path retained; primitive=0x08")
