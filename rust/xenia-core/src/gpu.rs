@@ -286,6 +286,7 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 struct PreparedIndirect {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
+    shaders: Vec<(GpuShaderStage, Vec<u32>)>,
     packets: u64,
     last_event: Option<u8>,
     requires_coherence: bool,
@@ -358,6 +359,7 @@ where
     let mut prepared = PreparedIndirect {
         registers: Vec::new(),
         physical: Vec::new(),
+        shaders: Vec::new(),
         packets: packets.len() as u64,
         last_event: None,
         requires_coherence: false,
@@ -387,6 +389,58 @@ where
                     prepared.registers.push((target, value));
                     register_values[target] = value;
                 }
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x27,
+                predicated: false,
+            } if args.len() == 2 => {
+                // IM_LOAD fetches sequencer microcode from guest physical
+                // memory. The low two address bits select the shader stage;
+                // the second dword contains start (high 16) and size (low 16).
+                let address_type = args[0];
+                let shader_type = address_type & 3;
+                let address = address_type & !3;
+                let start = args[1] >> 16;
+                let size = args[1] & 0xFFFF;
+                let Some(stage) = (match shader_type {
+                    0 => Some(GpuShaderStage::Vertex),
+                    1 => Some(GpuShaderStage::Pixel),
+                    _ => None,
+                }) else {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                };
+                let byte_count = size.checked_mul(4).ok_or_else(|| {
+                    IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words: words.clone(),
+                    }
+                })?;
+                if start != 0
+                    || size == 0
+                    || address & 3 != 0
+                    || address
+                        .checked_add(byte_count)
+                        .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+                {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                }
+                let mut microcode = Vec::with_capacity(size as usize);
+                for dword in 0..size {
+                    let physical = address + dword * 4;
+                    let value = read_physical(physical)
+                        .ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    microcode.push(value);
+                }
+                prepared.shaders.push((stage, microcode));
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x3C,
@@ -1623,6 +1677,30 @@ impl GuestGpuState {
                             registers[register] = value;
                         }
                     }
+                    for (stage, microcode) in prepared.shaders {
+                        match stage {
+                            GpuShaderStage::Vertex => {
+                                engine.active_vertex_shader = microcode.clone();
+                                engine.progress.vertex_shader_dwords = microcode.len();
+                            }
+                            GpuShaderStage::Pixel => {
+                                engine.active_pixel_shader = microcode.clone();
+                                engine.progress.pixel_shader_dwords = microcode.len();
+                            }
+                        }
+                        let upload = GpuShaderUpload {
+                            stage,
+                            ring_physical_base: ring.physical_base,
+                            read_index: index,
+                            microcode,
+                        };
+                        engine.progress.shader_uploads_total += 1;
+                        if engine.progress.shader_upload_history.len() < 64 {
+                            engine.progress.shader_upload_history.push(upload);
+                        } else {
+                            engine.progress.shader_uploads_truncated = true;
+                        }
+                    }
                     let completed_indirect = GpuIndirectCommit {
                         base: arguments[0],
                         dwords: arguments[1],
@@ -2170,6 +2248,78 @@ mod tests {
         assert_eq!(commit.dwords, 112);
         assert_eq!(commit.parent_rptr, 876);
         assert_eq!(commit.event_words, vec![(0x0043_0020, 2)]);
+    }
+
+    #[test]
+    fn indirect_im_load_reads_guest_microcode_and_prepares_shader_upload() {
+        let mut registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        let list = [0xC001_2700, 0x0003_0000, 0x0000_0003];
+        let shader = [0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D];
+        let prepared = prepare_indirect_list(
+            0x0002_0000,
+            list.len() as u32,
+            &mut |address| {
+                if (0x0002_0000..0x0002_000C).contains(&address) {
+                    list.get(((address - 0x0002_0000) / 4) as usize).copied()
+                } else if (0x0003_0000..0x0003_000C).contains(&address) {
+                    shader.get(((address - 0x0003_0000) / 4) as usize).copied()
+                } else {
+                    None
+                }
+            },
+            &registers,
+        )
+        .unwrap();
+
+        assert_eq!(
+            prepared.shaders,
+            vec![(GpuShaderStage::Vertex, shader.to_vec())]
+        );
+        assert!(prepared.registers.is_empty());
+        assert!(prepared.physical.is_empty());
+    }
+
+    #[test]
+    fn indirect_im_load_rejects_invalid_stage_start_and_unreadable_microcode() {
+        let registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        for (list, expected_offset) in [
+            ([0xC001_2700, 0x0003_0002, 0x0000_0001], 0),
+            ([0xC001_2700, 0x0003_0000, 0x0001_0001], 0),
+        ] {
+            let error = prepare_indirect_list(
+                0x0002_0000,
+                list.len() as u32,
+                &mut |address| {
+                    list.get(((address - 0x0002_0000) / 4) as usize).copied()
+                },
+                &registers,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                IndirectDecodeFailure::Unsupported {
+                    offset_dwords: Some(offset),
+                    ..
+                } if offset == expected_offset
+            ));
+        }
+
+        let unreadable = [0xC001_2700, 0x0003_0000, 0x0000_0001];
+        assert!(matches!(
+            prepare_indirect_list(
+                0x0002_0000,
+                unreadable.len() as u32,
+                &mut |address| {
+                    if address < 0x0002_000C {
+                        unreadable.get(((address - 0x0002_0000) / 4) as usize).copied()
+                    } else {
+                        None
+                    }
+                },
+                &registers,
+            ),
+            Err(IndirectDecodeFailure::Physical(0x0003_0000))
+        ));
     }
 
     #[test]
