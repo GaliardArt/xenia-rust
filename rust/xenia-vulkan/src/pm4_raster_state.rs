@@ -217,7 +217,7 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 18] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 20] = [
     0x2208, // RB_MODECONTROL: 0 (no-op) or 4 (color/depth), never COPY 6 here.
     0x2000,
     0x2001,
@@ -236,6 +236,8 @@ const VERIFIED_COLOR_REGISTERS: [usize; 18] = [
     0x2319,
     0x231a,
     0x231b,
+    crate::pm4_color_clear::RB_COLOR_CLEAR,
+    crate::pm4_color_clear::RB_COLOR_CLEAR_LO,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
