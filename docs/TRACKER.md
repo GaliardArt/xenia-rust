@@ -528,11 +528,12 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limite:** esta é prova física do pipeline diagnóstico de RECTANGLE_LIST, não do draw guest real. Ainda não conecta o fluxo de execução PM4 à preparação/submissão de RECTANGLE_LIST, EDRAM guest persistente, retirement PM4, RPTR, fence ou IRQ.
 
 
-## M3 Task 13 — integrar RECTANGLE_LIST ao caminho de draw guest — PLANEJADA
+## M3 Task 13 — integrar RECTANGLE_LIST ao caminho de draw guest — EM ANDAMENTO
 
-- Conectar o dispatcher de `GpuDrawBackend::execute_draw_with_physical_memory_and_rptr` ao preflight `prepare_guest_rectangle_list_staged` quando `primitive_type == 8`, mantendo as demais primitivas no caminho atual.
-- Derivar as coordenadas usadas para selecionar a ordem do strip a partir dos exports VS e do viewport Xenos validado; não aceitar `host_clip_xy` arbitrário vindo de fora do estado guest.
-- Submeter o staging real ao método Vulkan de RECTANGLE_LIST com viewport/scissor/cull equivalentes ao subconjunto validado, e preservar os 16 interpoladores no vertex input.
-- Adicionar testes CPU para a conversão viewport/clip, testes negativos para estado não suportado e teste de integração que prove que um pacote guest RECTANGLE_LIST chega à submissão Vulkan.
-- **Gate de segurança:** esta tarefa não deve liberar retirement/RPTR apenas porque houve submissão. A conclusão PM4 continua bloqueada até existir prova independente de cobertura/pixels guest, carga e persistência correta do EDRAM tiled, resolve físico atômico e estado de render target autenticado.
-- Plataforma: Linux exclusivamente; trabalhar diretamente na branch `rust-rewrite`.
+- O preflight agora deriva as coordenadas de seleção do strip diretamente do export 62 do VS guest e do viewport produzido por `decode_supported_raster_subset`. O chamador não fornece mais `host_clip_xy`; posições ausentes, não finitas, z/w fora do subset e viewport inválido são rejeitados.
+- O dispatcher de `execute_draw_with_physical_memory_and_rptr` reconhece `primitive_type == 8`, valida modo color/depth e viewport e executa o staging CPU do VS/PS guest. O caminho ainda retorna `UnsupportedState` deliberadamente: não grava EDRAM, memória física, RPTR ou fence.
+- O método Vulkan de RECTANGLE_LIST agora recebe o raster subset validado e aplica viewport, scissor e cull ao pipeline `TRIANGLE_STRIP`. O bridge diagnóstico `draw_guest_rectangle_list_diagnostic` conecta leitura guest, staging, submissão Vulkan e readback, sem promover o resultado a conclusão PM4.
+- Testes CPU novos cobrem conversão clip/viewport e rejeição de posições/viewport inválidos. O teste físico existente de RECTANGLE_LIST continua exercitando os 17 atributos e strips independentes; a nova API de bridge ainda precisa de cobertura de integração com fixture guest.
+- **Ainda pendente:** ligar a submissão/readback ao dispatcher de forma segura, adicionar prova independente de cobertura/pixels para RECTANGLE_LIST e provar EDRAM tiled/persistência/resolve antes de permitir retirement. A simples submissão Vulkan não autoriza RPTR/fence.
+- **CI Linux:** aguarda validação do SHA atual; tentativas anteriores foram canceladas ou falharam somente na formatação enquanto os ajustes estavam sendo aplicados. Não marcar a etapa como concluída antes do CI verde.
+- Plataforma: Linux exclusivamente; alterações diretamente na branch `rust-rewrite`.
