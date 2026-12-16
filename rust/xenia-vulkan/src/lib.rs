@@ -29,6 +29,7 @@ pub mod pm4_color_clear;
 pub mod pm4_raster_proof;
 pub mod pm4_raster_state;
 pub mod rectangle_list;
+pub mod rectangle_list_preflight;
 pub mod scalar_alu;
 pub mod shader;
 pub mod shader_addressing;
