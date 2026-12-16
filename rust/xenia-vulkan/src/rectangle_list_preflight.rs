@@ -2,8 +2,8 @@
 //!
 //! This executes the bounded guest VS reference once for each input index,
 //! expands every group of three exports to a four-vertex strip, and retains
-//! all supported interpolators. Host clip XY is an explicit input: callers
-//! must provide the same conversion used by the eventual Vulkan raster path.
+//! all supported interpolators. Host clip XY is derived from guest VS export
+//! 62 and the validated PM4 viewport.
 //! This module does not submit Vulkan work or authorize PM4 retirement.
 
 use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
@@ -53,9 +53,16 @@ pub fn guest_clip_position_to_host_xy(
     exports: &VertexExportFile,
     raster: &SupportedRasterSubset,
 ) -> Result<[f32; 2], RectangleListPreflightError> {
-    if raster.viewport_width == 0 || raster.viewport_height == 0
-        || raster.viewport_x.checked_add(raster.viewport_width).is_none()
-        || raster.viewport_y.checked_add(raster.viewport_height).is_none()
+    if raster.viewport_width == 0
+        || raster.viewport_height == 0
+        || raster
+            .viewport_x
+            .checked_add(raster.viewport_width)
+            .is_none()
+        || raster
+            .viewport_y
+            .checked_add(raster.viewport_height)
+            .is_none()
     {
         return Err(RectangleListPreflightError::InvalidRasterViewport);
     }
@@ -64,8 +71,10 @@ pub fn guest_clip_position_to_host_xy(
     if !position.iter().all(|value| value.is_finite()) || position[2] != 0.0 || position[3] != 1.0 {
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
-    let x = raster.viewport_x as f32 + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
-    let y = raster.viewport_y as f32 + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
+    let x = raster.viewport_x as f32
+        + (position[0] + 1.0) * 0.5 * raster.viewport_width as f32;
+    let y = raster.viewport_y as f32
+        + (position[1] + 1.0) * 0.5 * raster.viewport_height as f32;
     if !x.is_finite() || !y.is_finite() {
         return Err(RectangleListPreflightError::InvalidHostPosition);
     }
@@ -93,9 +102,16 @@ pub fn prepare_guest_rectangle_list_staged(
     if draw.index_count as usize != indices.len() || indices.is_empty() || indices.len() % 3 != 0 {
         return Err(RectangleListPreflightError::InvalidRectangleCount);
     }
-    if raster.viewport_width == 0 || raster.viewport_height == 0
-        || raster.viewport_x.checked_add(raster.viewport_width).is_none()
-        || raster.viewport_y.checked_add(raster.viewport_height).is_none()
+    if raster.viewport_width == 0
+        || raster.viewport_height == 0
+        || raster
+            .viewport_x
+            .checked_add(raster.viewport_width)
+            .is_none()
+        || raster
+            .viewport_y
+            .checked_add(raster.viewport_height)
+            .is_none()
     {
         return Err(RectangleListPreflightError::InvalidRasterViewport);
     }
@@ -237,7 +253,19 @@ mod tests {
             &pixel_shader(),
             &[0, 1, 2],
             &registers,
-            &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
+            &crate::pm4_raster_state::SupportedRasterSubset {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+                viewport_x: 0,
+                viewport_y: 0,
+                viewport_width: 64,
+                viewport_height: 64,
+                cull_front: false,
+                cull_back: false,
+                front_clockwise: false,
+            },
             &mut |address| {
                 reads += 1;
                 let index = address.checked_sub(0x1000)? as usize / 4;
@@ -267,7 +295,19 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1, 2],
                 &registers,
-                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
+                &crate::pm4_raster_state::SupportedRasterSubset {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+                viewport_x: 0,
+                viewport_y: 0,
+                viewport_width: 64,
+                viewport_height: 64,
+                cull_front: false,
+                cull_back: false,
+                front_clockwise: false,
+            },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -280,7 +320,19 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1],
                 &registers,
-                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 64, height: 64, viewport_x: 0, viewport_y: 0, viewport_width: 64, viewport_height: 64, cull_front: false, cull_back: false, front_clockwise: false },
+                &crate::pm4_raster_state::SupportedRasterSubset {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+                viewport_x: 0,
+                viewport_y: 0,
+                viewport_width: 64,
+                viewport_height: 64,
+                cull_front: false,
+                cull_back: false,
+                front_clockwise: false,
+            },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -293,7 +345,19 @@ mod tests {
                 &pixel_shader(),
                 &[0, 1, 2],
                 &registers,
-                &crate::pm4_raster_state::SupportedRasterSubset { x: 0, y: 0, width: 1, height: 1, viewport_x: 0, viewport_y: 0, viewport_width: 0, viewport_height: 1, cull_front: false, cull_back: false, front_clockwise: false },
+                &crate::pm4_raster_state::SupportedRasterSubset {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    viewport_x: 0,
+                    viewport_y: 0,
+                    viewport_width: 0,
+                    viewport_height: 1,
+                    cull_front: false,
+                    cull_back: false,
+                    front_clockwise: false,
+                },
                 &mut |_| None
             )
             .unwrap_err(),
@@ -305,13 +369,27 @@ mod tests {
         let mut exports = VertexExportFile::default();
         exports.slots[62] = Some([-1.0, 1.0, 0.0, 1.0]);
         let raster = crate::pm4_raster_state::SupportedRasterSubset {
-            x: 0, y: 0, width: 64, height: 32,
-            viewport_x: 4, viewport_y: 6, viewport_width: 16, viewport_height: 12,
-            cull_front: false, cull_back: false, front_clockwise: false,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 32,
+            viewport_x: 4,
+            viewport_y: 6,
+            viewport_width: 16,
+            viewport_height: 12,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
         };
-        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Ok([4.0, 18.0]));
+        assert_eq!(
+            guest_clip_position_to_host_xy(&exports, &raster),
+            Ok([4.0, 18.0])
+        );
         exports.slots[62] = Some([0.0, f32::NAN, 0.0, 1.0]);
-        assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Err(RectangleListPreflightError::InvalidHostPosition));
+        assert_eq!(
+            guest_clip_position_to_host_xy(&exports, &raster),
+            Err(RectangleListPreflightError::InvalidHostPosition)
+        );
         exports.slots[62] = Some([0.0, 0.0, 1.0, 1.0]);
         assert_eq!(guest_clip_position_to_host_xy(&exports, &raster), Err(RectangleListPreflightError::InvalidHostPosition));
     }
