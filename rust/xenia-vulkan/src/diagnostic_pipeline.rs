@@ -1045,12 +1045,12 @@ mod tests {
         let positions = [
             [-0.9_f32, -0.8, 0.0, 1.0],
             [-0.1, -0.8, 0.0, 1.0],
-            [-0.9, 0.8, 0.0, 1.0],
-            [-0.1, 0.8, 0.0, 1.0],
+            [-0.9, 0.0, 0.0, 1.0],
+            [-0.1, 0.0, 0.0, 1.0],
             [0.1, -0.8, 0.0, 1.0],
             [0.9, -0.8, 0.0, 1.0],
-            [0.1, 0.8, 0.0, 1.0],
-            [0.9, 0.8, 0.0, 1.0],
+            [0.1, 0.0, 0.0, 1.0],
+            [0.9, 0.0, 0.0, 1.0],
         ];
         let vertices: [VertexExportFile; 8] = std::array::from_fn(|index| {
             let mut exports = VertexExportFile::default();
@@ -1090,7 +1090,7 @@ mod tests {
             viewport_y: 0,
             viewport_width: 32,
             viewport_height: 32,
-            flip_y: false,
+            flip_y: true,
             cull_front: false,
             cull_back: false,
             front_clockwise: false,
@@ -1100,7 +1100,7 @@ mod tests {
             .unwrap();
         let pixels = backend.read_offscreen_rgba8().unwrap();
         for x in [8_usize, 24] {
-            let sample = (16 * 32 + x) * 4;
+            let sample = (24 * 32 + x) * 4;
             assert_eq!(&pixels[sample..sample + 4], &[255, 0, 0, 255]);
         }
         let gap = (16 * 32 + 16) * 4;
