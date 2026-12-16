@@ -605,6 +605,7 @@ impl VulkanBackend {
         topology_and_vertices: (vk::PrimitiveTopology, u32),
     ) -> Result<(), DiagnosticDrawError> {
         let (topology, vertex_count) = topology_and_vertices;
+        let draw_range = 0..vertex_count;
         self.draw_uploaded_with_vertex_layout(
             vertex_words,
             pixel_words,
@@ -614,7 +615,7 @@ impl VulkanBackend {
             topology,
             POSITION_STRIDE_BYTES,
             1,
-            &[0..vertex_count],
+            std::slice::from_ref(&draw_range),
         )
     }
 
