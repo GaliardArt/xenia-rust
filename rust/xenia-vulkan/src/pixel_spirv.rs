@@ -146,7 +146,7 @@ pub fn translate_pixel_interpolator0_double_export(
     let mut words = vec![0x0723_0203, 0x0001_0000, 0, 15, 0];
     emit(&mut words, 17, &[1]); // OpCapability Shader
     emit(&mut words, 14, &[0, 1]); // Logical GLSL450
-    let mut entry = vec![4, MAIN, 0x6e69_616d, 0, INPUT, OUTPUT];
+    let entry = vec![4, MAIN, 0x6e69_616d, 0, INPUT, OUTPUT];
     emit(&mut words, 15, &entry); // Fragment main
     emit(&mut words, 16, &[MAIN, 7]); // OriginUpperLeft
     emit(&mut words, 71, &[INPUT, 30, 0]); // Location 0
@@ -219,6 +219,32 @@ mod tests {
             (u32::from(src0) << 16) | (u32::from(src1) << 8),
         ]);
         code
+    }
+
+    #[test]
+    fn translates_pinned_xsdk_interpolator_zero_export_shader() {
+        let shader = [
+            0x0000_0000,
+            0x2001_C400,
+            0x2200_0000,
+            0xC888_8000,
+            0x0000_0000,
+            0xE200_0000,
+            0xC807_8000,
+            0x0000_0000,
+            0xE200_0000,
+        ];
+        let spirv = translate_pixel_interpolator0_double_export(&shader).unwrap();
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&spirv),
+            Ok(())
+        );
+        assert!(spirv.windows(5).any(|w| w == [0x0005_0081, 4, 13, 12, 12]));
+        assert!(spirv.windows(5).any(|w| w == [0x0005_0052, 4, 14, 9, 13]));
+        assert_eq!(
+            translate_pixel_interpolator0_double_export(&shader[..8]),
+            Err(PixelSpirvError::UnsupportedInstruction)
+        );
     }
 
     #[test]
