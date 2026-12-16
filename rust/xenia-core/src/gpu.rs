@@ -2759,7 +2759,7 @@ mod tests {
             let error = match prepare_indirect_list(
                 0x0002_0000,
                 list.len() as u32,
-            0,
+                0,
                 &mut |address| list.get(((address - 0x0002_0000) / 4) as usize).copied(),
                 &registers,
                 &[],
@@ -2782,7 +2782,7 @@ mod tests {
             prepare_indirect_list(
                 0x0002_0000,
                 unreadable.len() as u32,
-            0,
+                0,
                 &mut |address| {
                     if address < 0x0002_000C {
                         unreadable
