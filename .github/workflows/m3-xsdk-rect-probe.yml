@@ -1,7 +1,7 @@
 name: M3 XSDK RECTANGLE_LIST guest fixture probe
 on:
   push:
-    branches: [rust-rewrite, test/clean-rebuild]
+    branches: [rust-rewrite]
     paths:
       - ".github/workflows/m3-xsdk-rect-probe.yml"
       - "tools/m3/prepare_rect_fixture.py"
