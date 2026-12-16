@@ -549,10 +549,9 @@ impl VulkanBackend {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
         }
-        let stream = crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(
-            &prepared.strips,
-        )
-        .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
+        let stream =
+            crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(&prepared.strips)
+                .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
         crate::spirv_validation::validate_spirv_structure(
             &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
         )
@@ -837,13 +836,7 @@ impl VulkanBackend {
                 );
                 device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
                 for range in draw_ranges {
-                    device.cmd_draw(
-                        objects.command,
-                        range.end - range.start,
-                        1,
-                        range.start,
-                        0,
-                    );
+                    device.cmd_draw(objects.command, range.end - range.start, 1, range.start, 0);
                 }
                 device.cmd_end_render_pass(objects.command);
                 device.end_command_buffer(objects.command)
