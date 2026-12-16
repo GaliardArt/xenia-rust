@@ -2318,7 +2318,7 @@ mod tests {
 
     #[test]
     fn indirect_im_load_reads_guest_microcode_and_prepares_shader_upload() {
-        let mut registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        let registers = vec![0; XENON_GPU_REGISTER_COUNT];
         let list = [0xC001_2700, 0x0003_0000, 0x0000_0003];
         let shader = [0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D];
         let prepared = prepare_indirect_list(
