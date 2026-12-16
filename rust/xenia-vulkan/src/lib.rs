@@ -30,6 +30,7 @@ pub mod pm4_raster_proof;
 pub mod pm4_raster_state;
 pub mod rectangle_list;
 pub mod rectangle_list_preflight;
+pub mod rectangle_list_spirv;
 pub mod rectangle_list_vertex_stream;
 pub mod scalar_alu;
 pub mod shader;
