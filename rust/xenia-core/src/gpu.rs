@@ -90,6 +90,12 @@ pub enum GpuCommandBlocker {
         header: u32,
         error: GpuDrawBackendError,
     },
+    /// The backend accepted or may have accepted an indirect draw, but cannot
+    /// yet prove completion. Automatic resubmission could duplicate GPU work.
+    DrawIndeterminate {
+        read_index: u32,
+        header: u32,
+    },
     WaitConditionNotMet {
         read_index: u32,
         header: u32,
@@ -666,6 +672,25 @@ pub enum GpuDrawBackendError {
     DeviceLost,
 }
 
+/// Result of submitting a draw inside an INDIRECT_BUFFER list.
+/// Submitted is distinct from Completed: it must be polled, never resubmitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuDrawSubmissionOutcome {
+    Completed,
+    Submitted { submission_id: u64 },
+    Rejected(GpuDrawBackendError),
+    Indeterminate,
+}
+
+/// Completion query for an asynchronous draw submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuDrawCompletionStatus {
+    Pending,
+    Completed,
+    Rejected(GpuDrawBackendError),
+    Indeterminate,
+}
+
 pub trait GpuDrawBackend: Send + Sync {
     /// Complete a Xenos MakeCoherent operation before the command processor
     /// observes COHER_STATUS_HOST. Implementations must establish a real
@@ -744,6 +769,34 @@ pub trait GpuDrawBackend: Send + Sync {
     ) -> Result<(), GpuDrawBackendError> {
         Err(GpuDrawBackendError::UnsupportedState)
     }
+
+    /// Submit an indirect draw without retiring the parent ring packet.
+    /// The default adapter is synchronous; Ok means the draw is fully complete.
+    /// Asynchronous backends must return a stable identifier and override poll.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_draw_with_physical_memory_only(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+    ) -> GpuDrawSubmissionOutcome {
+        match self.execute_draw_with_physical_memory(
+            draw, vertex_microcode, pixel_microcode, indices, registers, memory, snapshot,
+        ) {
+            Ok(()) => GpuDrawSubmissionOutcome::Completed,
+            Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+        }
+    }
+
+    /// Poll an asynchronous submission. The default fails closed and never
+    /// authorizes replay when the backend cannot establish completion.
+    fn poll_draw_submission(&self, _submission_id: u64) -> GpuDrawCompletionStatus {
+        GpuDrawCompletionStatus::Indeterminate
+    }
 }
 
 /// Read-only state observed at a blocked guest draw. Never completes PM4.
@@ -755,6 +808,30 @@ pub struct GpuPendingDrawDiagnostic {
     pub pixel_microcode: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndirectDrawState {
+    NotSubmitted,
+    Submitted { submission_id: u64 },
+    Confirmed,
+    Rejected(GpuDrawBackendError),
+    Indeterminate,
+}
+
+/// Persistent cursor for an INDIRECT_BUFFER dispatch. Cursor denotes effects
+/// already committed, not merely packets already decoded. Parent RPTR remains
+/// withheld until the entire indirect list has completed.
+#[derive(Clone, Debug)]
+struct IndirectResume {
+    base: u32,
+    dwords: u32,
+    cursor: u32,
+    parent_next_rptr: u32,
+    pending_draw: Option<GpuPendingDrawDiagnostic>,
+    draw_state: IndirectDrawState,
+    pending_event: Option<(u32, u32)>,
+    committed_packets: u64,
+}
+
 #[derive(Default)]
 struct GpuCommandEngine {
     progress: GpuCommandProgress,
@@ -762,6 +839,7 @@ struct GpuCommandEngine {
     active_vertex_shader: Vec<u32>,
     active_pixel_shader: Vec<u32>,
     pending_draw_diagnostic: Option<GpuPendingDrawDiagnostic>,
+    indirect_resume: Option<IndirectResume>,
 }
 
 impl GpuPm4Packet {
