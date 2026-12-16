@@ -378,7 +378,6 @@ impl SynchronizedVulkanDrawBackend {
         Ok(())
     }
 
-
     /// RECTANGLE_LIST guest path. The transaction lock covers guest fetch,
     /// Vulkan submission/readback, independent raster proof, tiled EDRAM
     /// staging, physical resolve and RPTR publication.
@@ -405,13 +404,25 @@ impl SynchronizedVulkanDrawBackend {
             .is_none();
         if uninitialized {
             self.execute_guest_first_rectangle_list_overwrite(
-                draw, vertex_microcode, pixel_microcode, indices, registers,
-                memory, snapshot, next_read_index,
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+                snapshot,
+                next_read_index,
             )
         } else {
             self.execute_guest_rectangle_list_update(
-                draw, vertex_microcode, pixel_microcode, indices, registers,
-                memory, snapshot, next_read_index,
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+                snapshot,
+                next_read_index,
             )
         }
     }
@@ -428,13 +439,18 @@ impl SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         next_read_index: u32,
     ) -> Result<(), GpuDrawBackendError> {
-        let writeback = snapshot.writeback.ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let mut binding = self.guest_render_target.lock()
+        let writeback = snapshot
+            .writeback
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let mut binding = self
+            .guest_render_target
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if binding.is_some() {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
-        let pitch = *registers.get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+        let pitch = *registers
+            .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
         let width = pitch & 0xffff;
         let height = pitch >> 16;
@@ -458,13 +474,19 @@ impl SynchronizedVulkanDrawBackend {
                 let address = u64::from(surface.physical_base)
                     + u64::from(y) * u64::from(surface.pitch_bytes)
                     + u64::from(x) * 4;
-                destinations.push(u32::try_from(address)
-                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?);
+                destinations.push(
+                    u32::try_from(address)
+                        .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?,
+                );
             }
+        }
+        if destinations.binary_search(&writeback.physical_address).is_ok() {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let mut writable = destinations.clone();
         writable.push(writeback.physical_address);
-        memory.validate_u32_be_batch_writable(&writable)
+        memory
+            .validate_u32_be_batch_writable(&writable)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         let mut aliased = false;
         let mut reader = |address| {
@@ -482,28 +504,44 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        let color = prepared.reference_pixel_rgba8
+        let color = prepared
+            .reference_pixel_rgba8
             .ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let mut edram = self.edram.lock()
+        let mut edram = self
+            .edram
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if edram.generation() != 0 {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
-        let mut renderer = self.renderer.lock()
+        let mut renderer = self
+            .renderer
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        renderer.create_offscreen_target(width, height)
+        renderer
+            .create_offscreen_target(width, height)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         let sentinel = color.map(|channel| if channel == 0 { 1.0 } else { 0.0 });
-        renderer.clear_offscreen_target(sentinel)
+        renderer
+            .clear_offscreen_target(sentinel)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        renderer.draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
+        renderer
+            .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        let readback = renderer.read_offscreen_rgba8()
+        let readback = renderer
+            .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let expected = crate::pm4_raster_proof::verify_guest_rectangle_list_full_overwrite_readback(
-            &prepared, raster, 0xf, width, height, &readback,
-        ).map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        let next = edram.staged_first_verified_overwrite(target, width, height, &readback, expected)
+            &prepared,
+            raster,
+            0xf,
+            width,
+            height,
+            &readback,
+        )
+        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        let next = edram
+            .staged_first_verified_overwrite(target, width, height, &readback, expected)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let mut writes = Vec::with_capacity(destinations.len() + 1);
         for (index, address) in destinations.iter().enumerate() {
@@ -512,7 +550,8 @@ impl SynchronizedVulkanDrawBackend {
             writes.push((*address, value));
         }
         writes.push((writeback.physical_address, next_read_index));
-        memory.write_u32_be_batch_atomic(&writes)
+        memory
+            .write_u32_be_batch_atomic(&writes)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         *edram = next;
         *binding = Some(GuestRenderTargetBinding {
@@ -535,10 +574,15 @@ impl SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         next_read_index: u32,
     ) -> Result<(), GpuDrawBackendError> {
-        let writeback = snapshot.writeback.ok_or(GpuDrawBackendError::UnsupportedState)?;
-        let binding = self.guest_render_target.lock()
+        let writeback = snapshot
+            .writeback
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let binding = self
+            .guest_render_target
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
-            .clone().ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .clone()
+            .ok_or(GpuDrawBackendError::UnsupportedState)?;
         let width = binding.surface.width;
         let height = binding.surface.height;
         let target = validate_edram_target_extent(registers, width, height)
@@ -561,22 +605,32 @@ impl SynchronizedVulkanDrawBackend {
                 let address = u64::from(surface.physical_base)
                     + u64::from(y) * u64::from(surface.pitch_bytes)
                     + u64::from(x) * 4;
-                destinations.push(u32::try_from(address)
-                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?);
+                destinations.push(
+                    u32::try_from(address)
+                        .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?,
+                );
             }
+        }
+        if destinations.binary_search(&writeback.physical_address).is_ok() {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let mut writable = destinations.clone();
         writable.push(writeback.physical_address);
-        memory.validate_u32_be_batch_writable(&writable)
+        memory
+            .validate_u32_be_batch_writable(&writable)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        let mut edram = self.edram.lock()
+        let mut edram = self
+            .edram
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let previous = edram.read_visible_rgba8(target, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         let expected_physical = binding.last_resolved_physical.as_deref().unwrap_or(&previous);
         if first_stale_physical_resolve(&destinations, expected_physical, |address| {
             memory.read_u32_be(address).ok()
-        }).is_some() {
+        })
+        .is_some()
+        {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let mut aliased = false;
@@ -598,19 +652,32 @@ impl SynchronizedVulkanDrawBackend {
         if prepared.reference_pixel_rgba8.is_none() {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
-        let mut renderer = self.renderer.lock()
+        let mut renderer = self
+            .renderer
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        renderer.create_offscreen_target(width, height)
+        renderer
+            .create_offscreen_target(width, height)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        renderer.upload_offscreen_rgba8(&previous)
+        renderer
+            .upload_offscreen_rgba8(&previous)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        renderer.draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
+        renderer
+            .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        let readback = renderer.read_offscreen_rgba8()
+        let readback = renderer
+            .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let proof = crate::pm4_raster_proof::verify_guest_rectangle_list_update_readback(
-            &prepared, raster, 0xf, width, height, &previous, &readback,
-        ).map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            &prepared,
+            raster,
+            0xf,
+            width,
+            height,
+            &previous,
+            &readback,
+        )
+        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         edram.persist_resolve_and_commit_with_rptr(
             GuestColorCommitRequest {
                 target,
@@ -623,10 +690,13 @@ impl SynchronizedVulkanDrawBackend {
             memory,
             writeback.physical_address,
             next_read_index,
-        ).map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        self.guest_render_target.lock()
+        )
+        .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        self.guest_render_target
+            .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
-            .as_mut().ok_or(GpuDrawBackendError::UnsupportedState)?
+            .as_mut()
+            .ok_or(GpuDrawBackendError::UnsupportedState)?
             .last_resolved_physical = None;
         Ok(())
     }
