@@ -4405,4 +4405,59 @@ mod tests {
             (1_u32 << 19) >> 2
         );
     }
+
+    #[test]
+    fn indirect_segment_cursor_counts_only_consumed_packets_and_stops_at_draw() {
+        let base = 0x20_000;
+        let words = [
+            0x8000_0000_u32, // NOP before draw
+            0xC000_3600,     // DRAW_INDX, one argument
+            0x0003_0084,     // auto-index draw
+            0x8000_0000,     // NOP after draw, not part of this segment
+        ];
+        let mut read = |address: u32| {
+            let offset = address.checked_sub(base)? as usize;
+            words.get(offset / 4).copied()
+        };
+        let registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        let segment = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut read,
+            &registers,
+            &[],
+            &[],
+        )
+        .expect("well-formed indirect segment");
+
+        assert_eq!(segment.packets, 2);
+        assert_eq!(segment.next_offset, 3);
+        assert!(segment.pending_draw.is_some());
+    }
+
+    #[test]
+    fn indirect_segment_cursor_resumes_at_requested_dword() {
+        let base = 0x20_000;
+        let words = [0x8000_0000_u32, 0x8000_0000];
+        let mut read = |address: u32| {
+            let offset = address.checked_sub(base)? as usize;
+            words.get(offset / 4).copied()
+        };
+        let registers = vec![0; XENON_GPU_REGISTER_COUNT];
+        let segment = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            1,
+            &mut read,
+            &registers,
+            &[],
+            &[],
+        )
+        .expect("remaining NOP segment");
+
+        assert_eq!(segment.packets, 1);
+        assert_eq!(segment.next_offset, 2);
+        assert!(segment.pending_draw.is_none());
+    }
 }
