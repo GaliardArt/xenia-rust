@@ -1,0 +1,514 @@
+# TRACKER — Xenia Rust / planejamento ativo
+
+> Linux exclusivamente | Revisão 2026-12-15 | [Contrato de execução](CONTRATO_EXECUCAO.md) · [CHANGELOG](CHANGELOG.md)
+
+## Objetivo
+
+Boot de homebrew Xbox 360 legal, com loop/menu e frame **guest real** na GPU física Linux. Windows está integralmente **fora do escopo ativo**: sem jobs, tarefas ou critérios de aceite. A portabilidade já existente não será removida.
+
+## Regra: um objetivo até o fim
+
+O trabalho ativo possui objetivo observável, critério de aceite e escopo fechado. Corrigir apenas dependências diretamente bloqueadoras. Todo problema lateral é backlog, sem aumentar a quantidade de tarefas durante a entrega. Validar localmente antes do push, integrar mudança funcional em vez de microcommits, e encerrar como **CONCLUÍDO**, **BLOQUEADO** ou **SUBSTITUÍDO**, sempre com evidência. CI verde não equivale a boot. Sem bypass, no-op inventado, fence fictício ou RPTR adiantado.
+
+## Marcos — indicador principal
+
+| Marco | Resultado verificável | Pacotes legados | Situação |
+| --- | --- | --- | --- |
+| M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
+| M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
+| M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **CONCLUÍDO para o XEX homebrew observado** |
+| M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | **BLOQUEADO — XSDK triangle ainda sem trace guest** |
+| M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
+| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | NÃO INICIADO |
+| M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | NÃO INICIADO |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | NÃO INICIADO |
+
+M5/M6 podem avançar em paralelo **somente** em outro fluxo isolado, sem expandir o objetivo corrente. M7 ocorre continuamente, não apenas ao fim da GPU.
+
+## Critério do primeiro objetivo pós-M0: M1
+
+O primeiro `DRAW_INDX_2` do homebrew no RPTR 769 é primitiva **1 (ponto)**, count 1, AutoIndex, VS 24 dwords e PS 9 dwords. A tarefa não é inventar um triângulo fullscreen. Capturar dump de estado real (PM4, registradores RT/raster, constantes e microcódigo), comparar o comportamento do mesmo XEX com Canary e decidir **com prova** se o comando é no-op legítimo ou produz pixels. Ultrapassar RPTR 769 apenas após implementar a semântica correspondente; RPTR/fence causalmente coerentes. Tradutor genérico, EDRAM avançada e UI ficam fora de M1.
+
+## Evidência M1 concluído — Linux (2026-12-15)
+
+- XEX homebrew público: `Homebrew-App-Store-Xbox360-0.1.0.0` (XSDK), executado no probe Rust sem bypass.
+- Estado capturado antes da correção: `DRAW_INDX_2`, primitiva 1, 1 índice AutoIndex, `RB_MODECONTROL=0x4`, `RB_SURFACE_INFO=0`, `RB_COLOR_INFO=0`, `RB_COLOR_MASK=0`, VS 24 DWORDs, PS 9 DWORDs, RPTR=769 e fence=0.
+- Semântica comparada com código da branch `canary_experimental`: tanto `VulkanCommandProcessor::IssueDraw` quanto `D3D12CommandProcessor::IssueDraw` retornam sem rasterizar quando `surface_pitch==0` e o modo COPY não está ativo. **Comparação de código-fonte**, não trace dinâmico de execução do mesmo título no Canary; esta limitação é explícita.
+- Condição implementada de forma restrita ao point-list AutoIndex de 1 índice em Color/Depth com pitch zero; modo COPY e draw com pitch válido continuam falhando fechados.
+- Evidência autêntica no SHA `9af5cd55`: **24** draws sem superfície concluídos, `RPTR engine=826`, writeback guest `RPTR=826`, `fence=0`, `206` pacotes executados. Primeiro DRAW em 769 foi ultrapassado sem clear, draw Vulkan ou efeito EDRAM artificial. [Execução Linux com artefato de prova](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535092).
+- Próximo bloqueio **fora do M1**: pacote `0xC0043C00` no RPTR **826**, classificado `UnsupportedPacket`. Nenhuma nova tarefa foi iniciada.
+- CI Linux do código SHA `9af5cd55`: [run 49588535005](https://github.com/GaliardArt/xenia-rust/actions/runs/49588535005), verde (fmt, Clippy, testes Rust, SPIR-V).
+
+## Medição legada — rastreabilidade apenas
+
+**2/36** pacotes aceitos (P01, P25), **1/12** frentes (B01), **0/8** objetivos finais, **0 frames** guest demonstrados. Esses denominadores não medem progresso diário e não serão ampliados por bugs.
+
+## Checklist legado congelado — 36 pacotes
+
+Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais permanecem `[ ]`.
+
+### A. CPU / kernel / runtime
+- [x] **P01** — Bootstrap MSR/FPU/VMX, prova negativa (B01).
+- [ ] **P02** — ISA PPC 64-bit, FP/FPSCR, VMX/VMX128, CR/XER e atomização multicore (B02/B05).
+- [ ] **P03** — Traces diferenciais PPC, TB/TBU, regressões por causa/forma/opcode (B02/B05).
+- [ ] **P04** — Traps, SRR0/SRR1/MSR, DAR/DSISR, alinhamento, decrementer e retorno (B09).
+- [ ] **P05** — Exports e ABI kernel/XAM, dispatcher, objetos, callbacks e ciclo de vida (B03).
+- [ ] **P06** — APC rundown, DPC, IPI, IRQL, FIFO e shutdown anormal (B03/B09).
+- [ ] **P07** — Tempo monotônico, timers, boost/decay, quantum e preempção (B03/B08).
+- [ ] **P08** — Runtime persistente, seis threads, traps, yield e shutdown (B08).
+- [ ] **P09** — Integração runtime/frontend e ciclo de vida do processo (B08).
+
+### B. Loader / memória / serviços
+- [ ] **P10** — XEX: compressão/encriptação, módulos, patches, relocations, imports e rollback (B06).
+- [ ] **P11** — Reserva/commit/decommit, protect, aliases, física, MMIO e coerência (B04).
+- [ ] **P12** — VFS: montagens, paths, volumes, diretórios, dispositivos, handles e limpeza (B07).
+- [ ] **P13** — NT I/O: query, seek, offset, overlapped/async, status e ABI (B07).
+- [ ] **P14** — HID, controles, entrada e eventos guest (B11).
+- [ ] **P15** — APU e áudio funcional sincronizado ao runtime (B11).
+- [ ] **P16** — XAM, perfis, conteúdo, serviços e efeitos reais (B03/B11).
+
+### C. GPU Xenos
+- [ ] **P17** — PM4 real: registradores, indiretos, DMA, waits, eventos, writes e IRQ (B10).
+- [ ] **P18** — Índices, vertex buffers, fetch, endian, formatos/tiling e memória (B10).
+- [ ] **P19** — Fluxo de shader: branch, loop, predicação, call/return e terminação (B10).
+- [ ] **P20** — ALU escalar/vetorial, constantes, máscaras, clamp e exports (B10).
+- [ ] **P21** — Vertex shader funcional (B10).
+- [ ] **P22** — Pixel shader funcional (B10).
+- [ ] **P23** — Texturas, samplers, mipmaps e formatos (B10).
+- [ ] **P24** — Tradutor Xenos -> SPIR-V, validação, cache e invalidation (B10).
+- [x] **P25** — Bootstrap Vulkan, clear/readback offscreen inicial e build Linux (**infraestrutura somente**).
+- [ ] **P26** — Vulkan: recursos, uploads, buffers/imagens, barriers e sync (B10).
+- [ ] **P27** — EDRAM, render targets, resolve, depth/stencil e memória guest (B10).
+- [ ] **P28** — Pipeline de rasterização: assembly, viewport, scissor, depth/blend/cull (B10).
+- [ ] **P29** — DRAW_INDX / DRAW_INDX_2 com efeitos renderizados (B10).
+- [ ] **P30** — RPTR/fences/writeback/eventos/IRQ somente após trabalho real (B10).
+- [ ] **P31** — Swapchain, framebuffer, present e primeiro frame guest (B10).
+- [ ] **P32** — Vulkan físico Linux, device loss, frame e sync (B10).
+
+### D. Integração / evidências
+- [ ] **P33** — Diferencial dinâmico CPU/kernel/loader contra Canary (objetivo 6).
+- [ ] **P34** — Diferencial GPU contra Canary: estado, pixels, erros e sincronização (B10).
+- [ ] **P35** — Título end-to-end: XEX, syscalls, callbacks, dispositivos, GPU, loop e shutdown (objetivo 7).
+- [ ] **P36** — Homebrew legal real, sem bypass, menu/loop, frame, SHA, traces e vídeo/imagem em Linux (B12).
+
+**Total estático: 2/36 pacotes aceitos.** Subtarefas técnicas não alteram o número de pacotes.
+
+## Aceite e relatório
+
+- Testes positivos e negativos proporcionais ao comportamento, com falha explícita quando não suportado.
+- `sh scripts/check.sh` e CI Linux verde no SHA final; diferencial Canary quando necessário.
+- Captura de GPU **física Linux** para aceitar raster, readback e frame guest. Nenhuma prova diagnóstica externa substitui efeito guest real.
+- Preservar causalidade de EDRAM, RPTR e fences. `instruction_limit` não equivale a boot.
+- Relatório: SHA, objetivo, evidência do resultado, estado de encerramento, CI Linux e próximo objetivo somente depois da conclusão/encerramento.
+
+## Backlog (não ampliar o objetivo ativo)
+
+EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu.rs`/`kernel.rs`, apresentação gráfica não pertinente ao bloqueio atual. Windows está suspenso por decisão de escopo, sem acompanhamento ativo.
+
+[CPU](CPU.md) · [GPU](GPU.md) · [KERNEL](KERNEL.md)
+
+## Continuidade observada após M1 (objetivo fechado)
+
+- **WAIT_REG_MEM no RPTR 826 — CONCLUÍDO** em código `2aaf7ac8`, com leitura de `COHER_STATUS_HOST=0x01000000`, bit31 limpo, igualdade com referência zero sob máscara `0x80000000`. O Canary retorna de MakeCoherent sem efeitos nesse estado; sem cache fictício, o Rust avalia o wait, mantendo condição e tratamento de status31 ativo fail-closed.
+- Homebrew real Linux: `RPTR engine=873`, writeback `RPTR=873`, 217 pacotes, fence final 1 produzido no lote posterior; testes confirmam que o wait isolado escreve apenas RPTR. [Prova XEX](https://github.com/GaliardArt/xenia-rust/actions/runs/49590485345) · [CI Linux](https://github.com/GaliardArt/xenia-rust/actions/runs/49590485216).
+- **Próximo bloqueio para uma nova entrega:** RPTR 873, `INDIRECT_BUFFER 0x3F` com destino físico `0x00440000` e comprimento `0x70` DWORDs. Não incluído nesta entrega; a próxima execução deverá tratar somente a chamada indireta real e seus comandos, mantendo RPTR/fence fail-closed.
+
+## Objetivo focado após M1 — RPTR 873 / INDIRECT_BUFFER — CONCLUÍDO
+
+- Conteúdo original do XEX em `0x00440000`: 112 DWORDs, 54 Type-0 + EVENT_WRITE_SHD. Fixture fiel integrada ao teste com ring físico `0x00420000`, offset 873; o teste executa os 112 DWORDs, grava o evento `0x00430020=2`, e confirma RPTR físico 876 sem alterar fence não relacionado.
+- Execução Linux real: após reinicialização do ring pelo guest, a lista ativa foi observada em `0x00020000`, evento em `0x00010020=2`. Resultado `RPTR=876`, `stalled=None`, 273 pacotes. **Não confundir as localizações**: teste da fixture no endereço original + execução autêntica na lista realocada. [Prova XEX](https://github.com/GaliardArt/xenia-rust/actions/runs/49594484296) · [CI](https://github.com/GaliardArt/xenia-rust/actions/runs/49594484160).
+- Executor não faz skip: transação atômica de evento e RPTR depois da validação de todos os pacotes, sem aceitar conteúdo desconhecido. Testes de memória não mapeada e indireto aninhado preservam RPTR e registradores. Workflow temporário removido após a prova.
+- O objetivo PM4 está encerrado; **M2 ainda não foi iniciado**. Não inflar o placar histórico de 36 pacotes por esta fatia.
+
+## 2026-12-15 — M2, primeira entrega: VS XSDK autêntico — CONCLUÍDO
+
+- **Objeto fechado:** somente o primeiro vertex shader de **24 DWORDs** observado no XEX Homebrew App Store no `DRAW_INDX_2` do RPTR 769. Os DWORDs são iguais ao dump do [run 49587952076](https://github.com/GaliardArt/xenia-rust/actions/runs/49587952076), fixados em `rust/xenia-vulkan/src/xsdk_first_vertex.rs`.
+- **Diferencial semântico:** interpretação estrutural das 6 instruções CF (`EXEC, ALLOC, EXEC, ALLOC, EXEC, EXEC_END`) e das quatro cláusulas ALU conforme `ucode.h` e `shader_translator.cc` da branch Canary. Em todas, vector opcode `MAXv=2` e scalar opcode `RETAIN_PREV=50`. Nenhum resultado independente das ALUs é gravado, porque os masks são zero ou se sobrepõem. Seguindo exatamente `GetConstant0WriteMask` e `GetConstant1WriteMask` do Canary, o VS escreve **export0=(0,0,0,0)** e **export62/gl_Position=(0,0,0,1)**. A referência CPU calcula as lanes a partir desses masks (não de um triângulo inventado).
+- **SPIR-V 1.0 produzido:** shader de vértices com os dois outputs de interface; `gl_PerVertex.Position` com BuiltIn e `Location 0` para interpolator0. Tradução é **estrita aos 24 DWORDs**: microcódigo diferente, predicação, máscaras diferentes e CF alterado são rejeitados; não se afirma suporte geral a shaders Xenos. O caminho gera módulo válido, **sem renderizar, submeter draws ou avançar RPTR/fence**.
+- **Prova XEX Linux:** [workflow 49597200495](https://github.com/GaliardArt/xenia-rust/actions/runs/49597200495) executou o XEX original e registrou `guest_dwords=24 spirv_dwords=110 checksum=0x18D57426D86BC382 structure=Ok(()) canary_position=Ok([0.0, 0.0, 0.0, 1.0])`. O workflow também validou o shader pelo `spirv-val --target-env vulkan1.0`.
+- **CI Linux:** [run 49597502623](https://github.com/GaliardArt/xenia-rust/actions/runs/49597502623), código `56be6f90`, aprovado (formatação, Clippy, testes do workspace e SPIR-V). Testes negativos exercitam alterações de ALU, CF e tamanho. Workflow temporário de probe removido após a prova.
+- **Limite explícito da comparação Canary:** diferencial baseado em regras e fórmulas do **código-fonte do Canary**, não trace dinâmico do mesmo shader executado no Canary. Validar SPIR-V via `spirv-val` não é validar saída de raster Vulkan.
+- Esta **entrega única está CONCLUÍDA**. O **marco M2 completo permanece EM ANDAMENTO**, pois exige outros shaders VS/PS e diferencial CPU×GPU. Checklist formal de pacotes permanece **2/36**. Não incluir PS, EDRAM ou outras frentes neste escopo.
+
+## 2026-12-15 — M2: primeiro Pixel Shader XSDK — CONCLUÍDO
+
+- Escopo: microcódigo PS autêntico de **9 DWORDs** capturado no homebrew XEX, RPTR 769, [run 49587952076](https://github.com/GaliardArt/xenia-rust/actions/runs/49587952076): `00000000 1001C400 22000000 C80F8000 00000000 C2000000 00000000 00000000 00000000`.
+- Diferencial do código Canary `ucode.h`: CF `ALLOC, EXEC_END`; cláusula ALU `MAXv=2` / `RETAIN_PREV=50`, exportação de 4 lanes para PS color0, fontes temporárias **r0 e r0**, swizzle identidade. `MAXv(x,x)` seleciona um operando idêntico, inclusive para NaN ou zero com sinal; o resultado é o interpolador r0, **não** uma cor fixa.
+- Novo módulo `xsdk_first_pixel.rs`: tradução estrita dos 9 DWORDs para SPIR-V 1.0 Fragment, `Location 0` de entrada e saída, carga e gravação do vetor sem reinterpretar seus bits. Microcódigo alterado é rejeitado; o caminho não executa renderização, nem modifica EDRAM, RPTR ou fence.
+- Testes: caso positivo com bits IEEE-754 (incluindo NaN payload e -0.0); negativos de CF, máscaras, fonte, opcode e tamanho; verificação do módulo com `spirv-val --target-env vulkan1.0`; prova do XEX Linux e CI **concluídos**.
+- Limite: comparação **semântica baseada no código-fonte Canary**, não execução diferencial do shader no binário Canary; o M2 completo requer ainda outras traduções e diferencial CPU×GPU. O placar formal de 36 pacotes não muda.
+
+### Resultado verificado do primeiro PS
+
+- **XEX real Linux:** [Actions 49599323142](https://github.com/GaliardArt/xenia-rust/actions/runs/49599323142) concluiu `probe-title: M2 first-pixel translated guest_dwords=9 spirv_dwords=72 checksum=0x950364CA46EC525E structure=Ok(()) canary_max_bits=Ok([1065353216, 2147483648, 2143294004, 3204448256])`. No mesmo workflow, o `spirv-val --target-env vulkan1.0` aceitou o módulo gerado.
+- **CI Rust Linux:** [run 49599434800](https://github.com/GaliardArt/xenia-rust/actions/runs/49599434800), SHA `2048a16a`: rustfmt, Clippy, testes workspace e validação SPIR-V **aprovados**. Testes negativos recusam alteração de CF, máscara, fonte e microcódigo incompleto.
+- **Semântica:** `MAXv(r0,r0)` equivale à cópia exata do interpolador 0 para o color export 0; caso NaN, a comparação seleciona a segunda entrada, que contém o mesmo padrão binário, e `-0.0` também é preservado. O módulo SPIR-V usa `OpLoad` seguido de `OpStore`; não inventa cor.
+- **Ressalvas:** não houve execução diferencial binária no Canary, execução gráfica em GPU física, rasterização ou pixel lido da EDRAM. A saída foi validada por semântica do código-fonte, referência CPU bit-exata e pelo validador SPIR-V, não por captura de pixels.
+- **Status da entrega: CONCLUÍDO.** M2 completo **permanece EM ANDAMENTO** até diferencial CPU×GPU e cobertura dos demais shaders. Nenhum pacote legado adicional foi aceito; **2/36**.
+
+## 2026-12-15 — M2 diferencial CPU×GPU dos primeiros VS/PS — BLOQUEADO (GPU física ausente)
+
+- **Objetivo fechado:** executar *os módulos SPIR-V autênticos* de VS (24 DWORDs) e PS (9 DWORDs), não shaders de diagnóstico substitutos, no Vulkan Linux; fazer readback independente e confrontar a posição do VS e o export de cor do PS com a semântica estabelecida pelo Canary e pelas referências CPU.
+- **Código implementado:** `VulkanBackend::draw_first_xsdk_shader_pair_diagnostic` valida os dois microcódigos reais, usa os módulos gerados por `translate_first_xsdk_vertex` e `translate_first_xsdk_pixel`, submete `POINT_LIST` com um vértice (o VS exporta posição constante, portanto um triângulo seria degenerado), e permite readback RGBA8 no alvo de diagnóstico. A regressão exige um único ponto central RGBA=(0,0,0,0), fundo preservado; referência CPU deriva a posição `(0,0,0,1)` e a cor da saída constante zero do VS seguida da cópia `MAXv(r0,r0)` do PS. Qualquer pixel fora da cobertura ou cor divergente reprova. Este fluxo não modifica RPTR, fence ou EDRAM guest.
+- **Proteção fail-closed:** a regressão de hardware só aceita dispositivos Vulkan `DISCRETE_GPU` ou `INTEGRATED_GPU`. Microcódigos alterados são recusados. Nenhuma validação apenas de SPIR-V, CPU ou llvmpipe conta como prova de execução física.
+- **Bloqueio reproduzido:** [Actions 49600365738](https://github.com/GaliardArt/xenia-rust/actions/runs/49600365738), runner `ubuntu-latest`: `vulkaninfo` identificou somente `llvmpipe (LLVM 22.1.2, 256 bits)`, `deviceType=PHYSICAL_DEVICE_TYPE_CPU`; o teste de hardware falhou intencionalmente **antes da submissão**: `BLOCKED: Vulkan device is not a physical discrete/integrated GPU`. Ambiente de execução deste agente também não expõe `/dev/dri`.
+- **Resultado real:** **BLOQUEADO**, sem execução GPU física, readback físico ou prova de saída rasterizada. O resultado não encerra o marco M2 nem aceita pacote extra; placar legado permanece 2/36.
+- **Reprodução em Linux com GPU física:** `XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL=1 cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture`. Exigir o nome/tipo da GPU no log e leitura sincronizada verificável, não somente compilação ou `spirv-val`. Se o dispositivo físico falhar na rasterização, tratar o erro real no mesmo objetivo, sem ampliar escopo.
+- **Referência diferencial:** `MAXv(r0,r0)` do PS copia os bits do interpolador 0; `gl_Position=(0,0,0,1)` e export0 zero vêm dos masks Canary do primeiro VS. Isso é uma referência derivada do código Canary, **não** uma captura diferencial do binário Canary.
+
+## 2026-12-15 — Atualização: primeiro diferencial VS/PS em GPU física Linux — CONCLUÍDO
+
+- **Evidência fornecida pelo desenvolvedor**, executada localmente na máquina Linux com `XENIA_REQUIRE_PHYSICAL_XSDK_DIFFERENTIAL=1 cargo test --locked -p xenia-vulkan authentic_xsdk_pair_requires_physical_vulkan_and_readback -- --nocapture`. Transcript publicado na conversa; não é log de GitHub Actions nem execução remotamente atestada pelo agente.
+- Dispositivo identificado pelo próprio teste Vulkan: `AMD Radeon RX 580 2048SP (RADV POLARIS10)`, `vendor=1002`, `device=6fdf`, GPU discreta real (diferente do `llvmpipe` da CI).
+- Resultado reportado: `XSDK physical differential PASS: one center pixel rgba=00000000; background intact` e `test diagnostic_pipeline::tests::authentic_xsdk_pair_requires_physical_vulkan_and_readback ... ok`, **1 passed, 0 failed**, em 0.55 s de execução do teste. O teste submete o **primeiro VS real de 24 DWORDs** e o **primeiro PS real de 9 DWORDs** como SPIR-V no pipeline diagnóstico `POINT_LIST`, sincroniza Vulkan e compara readback RGBA8 com as saídas CPU esperadas (posição central, cor zero e fundo inalterado).
+- **A entrega previamente BLOQUEADA está agora CONCLUÍDA** com base no transcript real recebido. O runner GitHub permanece sem GPU física; [bloqueio original](https://github.com/GaliardArt/xenia-rust/actions/runs/49600365738) é histórico, não o estado atual desta entrega.
+- CI de código no SHA `237923dc`: [Linux CI 49600641128](https://github.com/GaliardArt/xenia-rust/actions/runs/49600641128) **verde**, independentemente do teste físico local. A edição atual apenas documenta a prova do hardware.
+- **Limite mantido:** a prova física é do par de shaders no **pipeline diagnóstico isolado**, não é execução PM4 do DRAW do homebrew, frame real, EDRAM guest ou trace dinâmico do binário Canary. O marco M2 geral permanece **EM ANDAMENTO** para cobertura de outros microcódigos e diferencial abrangente; nenhum pacote legado inteiro adicional foi aceito (**2/36**).
+
+## 2026-12-15 — M2: inventário de microcódigos reais do XEX — CONCLUÍDO
+
+**Objetivo fechado:** determinar se o percurso real do XEX Homebrew App Store carrega outros VS/PS além dos dois já traduzidos e validados na RX 580. A execução PM4 agora preserva, em histórico limitado a 64 registros, os `IM_LOAD_IMMEDIATE` **somente após commit de RPTR**. Cada registro contém estágio, endereço físico do ring, RPTR do pacote e todos os DWORDs de microcódigo. Os registros persistem à reinicialização do ring; truncamento é sinalizado e não pode ser confundido com cobertura completa. Esse diagnóstico não modifica o efeito dos shaders, RPTR, fence nem EDRAM.
+
+**Prova no XEX original:** [Actions 49602828368](https://github.com/GaliardArt/xenia-rust/actions/runs/49602828368) — **4 uploads PM4, 4 capturados, 2 shaders únicos, 0 não suportados, nenhum truncamento**. A sequência real foi VS 24 DWORDs, PS 9 DWORDs, VS 24 DWORDs repetido, PS 9 DWORDs repetido. Ambos traduzem pelos módulos já testados: VS para 110 DWORDs SPIR-V, PS para 72 DWORDs SPIR-V. O inventário percorreu o probe de 5.000.000 de instruções e **não demonstra que outros títulos ou outros percursos do XEX não usem shaders adicionais**.
+
+**Regressões:** teste positivo confirma estágios, DWORDs e provenance dos dois uploads, RPTR associado e preservação após reinicialização do ring; testes negativos recusam uploads inválidos e não registram efeitos sem writeback. [CI Linux 49603119804](https://github.com/GaliardArt/xenia-rust/actions/runs/49603119804), código `965421cc`: rustfmt, Clippy, testes do workspace e validação SPIR-V verdes. O workflow temporário do XEX foi retirado após aprovação, mantendo seus logs no Actions.
+
+**Aceite do marco:** **M2 CONCLUÍDO estritamente para os shaders observados neste percurso do homebrew**: os dois microcódigos distintos foram traduzidos, o par foi executado na RX 580 RADV com readback e confronto com a referência CPU (transcript fornecido pelo desenvolvedor, registrado anteriormente), e o inventário não encontrou outras variantes. **Não alegar** tradutor Xenos genérico, diferencial binário com Canary, EDRAM/raster guest ou primeiro frame. Novos shaders em outros percursos/títulos ficam fora deste escopo. Checklist histórica de 36 pacotes permanece **2/36**, sem somar pacotes completos fictícios.
+
+## 2026-12-15 — M3, primeira operação PM4 com render target — BLOQUEADO por ausência de superfície guest
+
+- **Objetivo:** identificar a primeira operação efetivamente rasterizável do homebrew, verificar render target EDRAM guest antes de qualquer submissão Vulkan e produzir efeitos guest causalmente demonstráveis. **Não há draw rasterizável no percurso real observado**; não foi criado RT fictício, EDRAM inicial artificial, RPTR/fence antecipado ou pixel sintético.
+- **Prova autenticada:** [Actions 49604024113](https://github.com/GaliardArt/xenia-rust/actions/runs/49604024113), XEX Homebrew App Store original, probe Linux com 5.000.000 de instruções. **48 DRAW_INDX_2 com escrita RPTR concluída, 48 evidências capturadas, sem truncamento, `stalled=None`**. São duas sequências de 24 draws, RPTR 769..815 de dois em dois. Em todas: `raw_initiator=0x00010081`, `RB_MODECONTROL=4`, `RB_SURFACE_INFO=0`, `RB_COLOR_INFO=0`, `surface_pitch=0`. Nenhum desses comandos configura uma superfície EDRAM renderizável. A ausência refere-se **somente** ao percurso executado, não a outros XEX/paths. O Canary `src/xenia/gpu/draw_util.cc`, `IsRasterizationPotentiallyDone`, e `src/xenia/gpu/vulkan/vulkan_command_processor.cc` retornam sem raster quando `surface_pitch=0`.
+- **Código e testes:** `GpuSurfaceLessDrawEvidence` captura ring, RPTR, iniciador e registradores *somente após retorno bem-sucedido do writeback PM4*. Histórico persistente a resets de ring, limitado a 64 eventos com sinalização de truncamento, disponível no `probe-title`. Teste positivo verifica superfície vazia e persistência; negativos verificam que sem RPTR escrito não há prova causal e COPY mode/RT válido não recebe falsamente a classificação de surface-less. Nenhum efeito novo na GPU física é reivindicado.
+- **CI Linux:** [Actions 49604135445](https://github.com/GaliardArt/xenia-rust/actions/runs/49604135445), código `0f4251e4`: fmt, Clippy, testes workspace e validação SPIR-V **aprovados**. [Prova XEX 49604024113](https://github.com/GaliardArt/xenia-rust/actions/runs/49604024113) aprovada. Workflow de probe temporário removido após capturar resultado.
+- **Guest real escolhido para desbloquear M3, ainda não executado:** projeto público de código-fonte [`xenosworks/xsdk/samples/triangle`](https://github.com/xenosworks/xsdk/tree/main/samples/triangle) (`main.c`, `triangle.vert`, `triangle.frag`, `CMakeLists.txt`). A rotina `draw()` chama `xsdk_gpu_set_target(width,height)`, configura shaders e vértices, `xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST,3)` e `xsdk_gpu_resolve(...)`. O autor indica que o fundo do primeiro frame pode conter EDRAM anterior indefinida; nenhuma inicialização implícita é permitida. É **candidato real reproduzível a compilar e instrumentar**, não prova de que o Xenia Rust já o carrega ou desenha. Antes de qualquer raster, obter XEX autêntico desse sample, executá-lo no probe e verificar os registradores guest, geometria, conteúdos e efeitos de memória/EDRAM, comparando com Canary. Não criar novo shader/pipeline para um trace ainda não capturado.
+- **Estado desta entrega: BLOQUEADO para rasterização guest, diagnóstico real CONCLUÍDO.** M3 permanece aberto; M0–M2 concluídos; checklist formal **2/36**. A validação anterior de VS/PS na RX 580 usa pipeline diagnóstico e **não substitui o render guest PM4**.
+
+## 2026-12-15 — M3: tentativa de obter XEX do XSDK triangle — BLOQUEADO (sem artefato executado)
+
+- **Objetivo:** obter um .xex real de [xenosworks/xsdk/samples/triangle](https://github.com/xenosworks/xsdk/tree/main/samples/triangle), executá-lo no probe Linux e somente depois de comprovar RT/EDRAM guest implementar rasterização causal. O homebrew anterior permanece com 48 draws de pitch=0, sem superfície. **Nenhum primeiro quadro guest foi comprovado.**
+- **Proveniência:** upstream XSDK fixado no SHA `9e6de98f6b5d737bce0fecd2864edae94bdd2637`. Não há `samples/triangle/triangle.xex` pré-compilado no repositório. O build oficial requer GCC 15.3, binutils 2.47 e newlib 4.6 modificados para `powerpc-xsdk-elf`; não substituir por um cross-compiler comum. `.github/workflows/m3-xsdk-triangle-xex.yml` compila esse toolchain e o sample, valida XEX2 e SHA-256, executa `inspect-xex`/`probe-title` em Linux e exporta artefatos/logs.
+- **Tentativas:** [run 49605076647](https://github.com/GaliardArt/xenia-rust/actions/runs/49605076647) falhou antes de compilar, pois o script do XSDK não tinha permissão de execução; a invocação foi corrigida para `bash` em `3cabc1af`. [run 49605426749](https://github.com/GaliardArt/xenia-rust/actions/runs/49605426749) chegou à construção da toolchain oficial e **ainda estava em execução na última inspeção desta entrega**. Não existe prova nesta data de que o novo XEX tenha sido criado ou executado.
+- **Código fail-closed:** `tools/verify_xsdk_triangle_trace.py` verifica cabeçalho XEX2/hash e classifica um draw apenas como **CANDIDATE** se houver estado guest real, primitiva triangle-list com 3 vértices, modo 4 e `RB_SURFACE_INFO.surface_pitch > 0`. Ausência de snapshot, pitch=0, COPY mode ou primitiva incorreta é **BLOCKED**. Mesmo CANDIDATE **não** demonstra EDRAM, pixels, RPTR ou fence. `tools/tests/test_triangle_trace.py` contém seis testes positivos/negativos; [CI Linux 49605834637](https://github.com/GaliardArt/xenia-rust/actions/runs/49605834637) aprovado. Fixtures do parser não são trace guest.
+- **Estado da entrega: BLOQUEADO.** Nenhum XEX triangle executado, nenhum RT guest válido comprovado, nenhum draw Vulkan/EDRAM implementado. O job de compilação oficial poderá produzir outro resultado, mas não será declarado como sucesso sem logs. Próxima ação do mesmo objetivo: inspecionar resultado desse run, executar o XEX real se construído e só então avaliar o menor caminho causal. M3 aberto, 2/36 pacotes legados aceitos.
+
+
+## M3 — dependência direta do XSDK triangle (2026-12-15)
+
+O [run 49605426749](https://github.com/GaliardArt/xenia-rust/actions/runs/49605426749) terminou em falha **após** compilar toolchain XSDK upstream e o `triangle.xex` XEX2 autêntico (413696 bytes, SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`). `inspect-xex` passou; `probe-title` falhou na inicialização com `missing variable backing xboxkrnl.exe ordinal=0x0158` / `ExportNotFound`. Correção isolada: backing real de `XboxKrnlVersion` com layout 8 bytes BE u16 e versão padrão Canary `2.0.1888.0`, teste positivo de memória de processo e negativo de ordinal vizinho não respaldado. Novo CI necessário para conhecer a próxima operação guest; por enquanto M3 permanece **BLOQUEADO** e RPTR/fence/EDRAM continuam fail-closed. Nenhum pacote do checklist 36 foi aceito.
+
+
+## 2026-12-15 — M3 triangle: limite comprovado do controlador de vídeo
+
+- [Run 49610900045](https://github.com/GaliardArt/xenia-rust/actions/runs/49610900045): compilação PPC e `triangle.xex` autêntico bem-sucedidas; SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` (413696 bytes). `inspect-xex` **exit=0**; `probe-title` **exit=0**, mas o gate do workflow rejeita corretamente a ausência de captura de draw com RT.
+- Trace guest: `unresolved unique kernel imports=0`, `unbacked kernel variables=0`, processo com 83 imports e 69092 instruções até `guest_process_terminated`. Log do próprio título: `display: no display controller`; `xsdk_splash_show failed: 0xC00000BB`; `xsdk_present_open failed: 0xC00000BB`; `exit: status 1`.
+- Origem upstream confirmada em `xenosworks/xsdk@9e6de98f`, `src/display.c::xsdk_display_open`: a leitura de `gpu_registers[0x1961]` (AVIVO_D1MODE_VIEWPORT_SIZE) retorna zero, e o XSDK retorna `STATUS_NOT_SUPPORTED` **antes** de configurar o alvo; o sample termina sem chamar seu `draw()`. O estado inicial do MMIO Rust é zero; o ring PM4 não inicializa hardware de display.
+- PM4 observado: 273 pacotes, 48 `DRAW_INDX_2` sem superfície, `RB_SURFACE_INFO=0`, pitch 0 e `stalled=None`. `gpu ring physical=0` e leitura pós-término retornou `AddressSpace(UnmappedAddress)`; não é evidência de RT válido.
+- Não é lícito estabelecer `AVIVO_D1MODE_VIEWPORT_SIZE` a 1280x720 arbitrariamente, simular vblank/LUT ou tratar `probe-title exit=0` como sucesso gráfico. Próxima dependência direta: inicialização causal e verificável do controlador de vídeo e seus estados associados, sem injeção artificial de registradores. M3 **BLOQUEADO**, nenhum frame, pixel, RPTR ou fence adicional declarado.
+- Regressão positiva/negativa: sem estado de hardware evidenciado, viewport MMIO é zero inclusive após configuração do ring; somente uma escrita explícita altera bytes lidos. CI Linux continua obrigatório.
+
+
+## M3 — rastreio da origem do controlador de vídeo Xenos (2026-12-15)
+
+- [Canary `graphics_system.cc::GraphicsSystem::ReadRegister`](https://github.com/GaliardArt/xenia-rust/blob/canary_experimental/src/xenia/gpu/graphics_system.cc) trata `0x1961` retornando literalmente `0x050002D0` (1280x720). **É resposta fixa do emulador**, sem derivação de configuração efetiva do controlador guest; não serve como prova de inicialização causal. Esse valor não foi transplantado para o Rust.
+- [XSDK upstream `src/display.c::xsdk_display_open`](https://github.com/xenosworks/xsdk/blob/9e6de98f6b5d737bce0fecd2864edae94bdd2637/src/display.c) lê `AVIVO_D1MODE_VIEWPORT_SIZE (0x1961)`, falha com `STATUS_NOT_SUPPORTED` se zero; em seguida executa `fill_lut` gravando `DC_LUT_AUTOFILL (0x1928)=1` e espera o bit `AUTOFILL_DONE=2`, e depende ainda de `D1CRTC_DOUBLE_BUFFER_CONTROL (0x183B)`, scaler e vblank para a apresentação. Não é correto preencher só viewport e declarar display funcional.
+- [Canary `xboxkrnl_video.cc::VdQueryVideoMode`](https://github.com/GaliardArt/xenia-rust/blob/canary_experimental/src/xenia/kernel/xboxkrnl/xboxkrnl_video.cc) usa configuração XConfig para reportar modo; este resultado **não** alimenta o valor fixo de `0x1961` no caminho MMIO do Canary. Não presumir equivalência.
+- No trace `triangle.xex` genuíno do run [49610900045](https://github.com/GaliardArt/xenia-rust/actions/runs/49610900045), `probe-title exit=0` apenas significa que o diagnóstico terminou; `xsdk_display_open` ainda falha e não há `GuestRenderTargetBinding` nem operação PM4 com RT válido. O binário já foi compilado e reexecutado; não houve mudança causal que justificasse repetir a custosa toolchain nesta entrega.
+- Teste de regressão positivo/negativo limita o contrato: escritas explícitas de viewport e LUT são legíveis pelo guest, mas o banco MMIO não cria o bit de conclusão da LUT, flip nem eventos de display. Esta é uma **prova de ausência de efeitos inventados**, não implementação do controlador. M3 permanece **BLOQUEADO** até existir origem observável e transação temporal correta para estado de display, LUT e sinais; nenhum RPTR/fence foi liberado.
+
+
+## M3 — observação direta de MMIO guest (2026-12-15)
+
+- O Canary responde a `GraphicsSystem::ReadRegister(0x1961)` com `0x050002D0` fixo, não derivado do XConfig ou de uma escrita guest. Não há evidência para inicializar viewport no Rust dessa forma.
+- Instrumentação estritamente passiva adicionada a `GuestGpuState::read_mmio_bytes/write_mmio_bytes`: conta leituras/escritas diretas, e registra o último valor dos registradores `0x1961`, `0x1928`, `0x183B`, `0x1951` e `0x194C`. `probe-title` imprime a captura **antes** de suas próprias leituras diagnósticas. Contadores não representam estados de hardware, podem ignorar alterações por PM4 e não geram efeitos.
+- Testes positivos verificam contadores e leitura fiel do valor escrito no LUT, sem produzir `AUTOFILL_DONE`; testes negativos verificam rejeição de acesso MMIO fora do aperture sem observações. Ring, RPTR, fence e EDRAM permanecem inalterados pela instrumentação.
+- A reexecução do `triangle.xex` autêntico foi habilitada no workflow Linux ao alterar arquivos de observação. Gate do workflow continua exigindo draw guest com RT válido e reprova o encerramento prematuro do título. Sem origem autenticada para viewport/LUT/flip/vblank, **M3 permanece BLOQUEADO**; nenhuma resolução, conclusão de hardware ou pixel foi inventado.
+
+
+## M3 — reexecução Linux do XEX autêntico sem recompilar a toolchain (2026-12-15)
+
+O workflow `.github/workflows/m3-xsdk-display-probe.yml` reutiliza somente o `triangle.xex` de `run 49610900045`, validando SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` antes de `inspect-xex` e `probe-title`. Executa o core atual com instrumento passivo MMIO para registrar leituras e escritas efetivas de viewport, LUT, flip, vblank e contador de linha. O resultado `M3_BLOCKED_DIAGNOSTIC` significa diagnóstico executado, **não** rasterização aprovada. Se houver draw pendente, ainda é obrigatório demonstrar RT guest válido e prova causal; RPTR/fence seguem fechados. O workflow foi criado para obter evidência sem a recompilação de 20+ minutos do compilador PPC. 
+
+
+## M3 — resultado conclusivo do probe de display guest (2026-12-15)
+
+- [Workflow Linux 49618055643](https://github.com/GaliardArt/xenia-rust/actions/runs/49618055643) **SUCCESS exclusivamente como diagnóstico**, no código `34bfc39d`, reexecutou o `triangle.xex` original do artifact `49610900045`. O binário passou pelo gate SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` antes de `inspect-xex`/`probe-title`. Artefato `m3-authentic-display-mmio-probe-linux`, id `16917955634`, contém logs completos.
+- **Observação MMIO guest (antes das leituras diagnósticas):** `0x1961 viewport reads=2 writes=0 last_read=0`; `0x1928 LUT reads=0 writes=0`; `0x183B flip reads=0 writes=0`; `0x1951 interrupt reads=0 writes=0`; `0x194C line reads=0 writes=0`. Assim, a origem imediata do bloqueio é a **leitura guest de viewport zero**; os demais registradores nem chegam a ser consultados porque `xsdk_display_open` retorna primeiro.
+- Execução encerrou com `instructions=69309`, `reason=guest_process_terminated`. Log guest confirma duas mensagens `display: no display controller`, `xsdk_splash_show failed: 0xC00000BB` e `xsdk_present_open failed: 0xC00000BB`. Capturados `48` draws sem superfície, `stalled=None`, mas **nenhum DRAW com RT válido**. O resultado `M3_BLOCKED_DIAGNOSTIC` descreve corretamente o gate ainda não atingido.
+- Comparação diferencial: o Canary devolve `0x050002D0` diretamente na leitura de `0x1961`, sem origem física demonstrada, logo não constitui modelo causal que se possa simplesmente copiar para o Rust. O XSDK exige inicialização posterior de LUT, controle de flip e sinais temporais, que não podem ser marcados como completos sem prova. **M3 BLOQUEADO**. Nenhum pixel, render target, alteração fictícia de RPTR ou fence foi adicionada. Os contadores MMIO demonstram somente acessos diretos, não conclusões de hardware.
+
+
+## M3 — origem física comprovada, boot guest ainda ausente (2026-12-15)
+
+- Inspeção direta dos resultados públicos do XSDK upstream (`xenosworks/xsdk@9e6de98f6b5d737bce0fecd2864edae94bdd2637`): `results/2026-10-10-probe-swap-3/xsdk.log` relata na **entrada do título em console real**: `D1GRPH enable=1`, `control=2`, `surface=0`, `pitch=0x280`, `x end=0x280`, `y end=0x1E0`, `viewport=0x028001E0`, `scaler enable=1`. A mesma linha de log relata **saída de vídeo 1280x720**, distinta do viewport/front-buffer **640x480**. Esses valores foram **medidos no console**, não derivados de uma escrita do triangle.
+- `results/2026-10-10-probe-guide-2/xsdk.log` registra os valores iniciais e o handoff do Guide/XAM. `docs/HARDWARE.md` confirma que `VdInitializeEngines` transfere posse da GPU e que XAM já possuía seu display/scanout, enquanto `src/display.c` espera viewport não nulo. A fonte física desses valores é portanto o **estado pré-existente do subsistema de display do console na entrada do título**. **Não** há, porém, sequência de boot firmware/XAM reproduzida no Rust que constitua o mesmo estado com causalidade.
+- No Canary `graphics_system.cc::ReadRegister(0x1961)` retorna fixamente `0x050002D0` (1280x720), desacoplado de `VdQueryVideoMode`/XConfig. Não confundir saída física, front buffer, viewport e artefato do emulador.
+- Teste negativo/positivo novo: criar `GuestGpuState` e inicializar somente o ring deixa viewport/LUT/flip a zero; escrever explicitamente o valor de viewport **medido** torna esse valor legível, sem produzir LUT, flip, fence ou evento de vblank. Esta escrita ocorre **somente no teste**, não na inicialização da GPU nem durante o `triangle.xex`.
+- Já foi reexecutado o `triangle.xex` autêntico SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` no run Linux **49618055643**, com `0x1961 reads=2 writes=0 last_read=0`, nenhum acesso LUT/flip/vblank, 48 draws sem RT. Não repetir o mesmo XEX sem alteração causal da origem do estado. Sem implementação comprovada do boot/XAM de display, **M3 BLOQUEADO**, RPTR/fence e Vulkan/EDRAM permanecem fail-closed.
+
+
+## M3 — audit da transferência boot/XAM -> título (2026-12-15)
+
+- `KernelRuntime::with_clock_config` cria `ProcessTable`, MMIO GPU default zero e registra export shims; **não** executa firmware Xbox 360 ou uma sessão XAM que produza estado de scanout antes do XEX. `load_xex_process` instancia diretamente o processo do título. Assim, a ausência do viewport não decorre de uma escrita perdida: falta uma etapa anterior de boot/handoff no runtime.
+- `register_default_video_query_shims` fornece respostas fixas para `VdInitializeEngines=1` e `VdShutdownEngines=0`, mas não constrói estado do display. Novo teste positivo/negativo chama ambos os exports com contexto de processo e verifica que viewport/LUT/flip continuam zero e writeback não é modificado; uma escrita guest explícita de `0x028001E0` deve, em contraste, ser visível sem ativar LUT ou flip. Não se confundem sucesso do export e configuração real do dispositivo.
+- Evidência externa: `xenosworks/xsdk@9e6de98f`, `results/2026-10-10-probe-swap-3/xsdk.log` mostra D1GRPH=640x480 e viewport `0x028001E0` já no início do título; o mesmo log distingue saída 1280x720. `src/xenia/gpu/graphics_system.cc` do Canary retorna `0x050002D0` fixo, não uma derivação do handoff. A origem anterior ao título é comprovada; sua sequência detalhada de inicialização no firmware/XAM ainda não foi capturada.
+- XEX autêntico de SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` já reexecutado pelo workflow Linux `49619209357`: viewport lido duas vezes com zero, sem escrita, sem LUT/flip/vblank, nenhum RT válido; gate `M3_BLOCKED_DIAGNOSTIC`. Como nenhum estado causal novo foi ativado, o re-probe é controle negativo e não demonstra progresso de rasterização.
+- **M3 BLOQUEADO** enquanto não houver reprodução do bootstrap de vídeo XAM/kernel/firmware. Nenhum snapshot inicial foi injetado, nenhuma conclusão de LUT/vblank foi inventada, nenhum RPTR, fence, RT ou Vulkan/EDRAM foi liberado.
+
+
+## M3 — origem do handoff e cronologia observável (2026-12-15)
+
+- O XSDK upstream `src/gpu.c::xsdk_gpu_open` chama `VdInitializeEngines` antes de configurar ring e writeback; `xsdk_gpu_close` chama `VdShutdownEngines` apenas após sua espera de GPU. `docs/HARDWARE.md` relata uma transferência de posse real de XAM para o título nessas chamadas no console, mas não fornece execução do firmware anterior em nosso runtime.
+- No Rust, ambas as exports continuam sendo **shims de retorno**. Instrumentação nova registra somente a cronologia de despacho dos dois exports; `probe-title` apresenta `M3 engine handoff export requests` com `verified_handoff=false`. Não se infere transferência de posse do fato de um syscall ter retornado sucesso.
+- Testes positivos/negativos demonstram cronologia exata das chamadas, estado inicialmente vazio e preservação do viewport nulo e writeback sem configuração apesar do resultado positivo de `VdInitializeEngines`. Não foi inserido snapshot do console ou dado valor artificial a `0x1961`.
+- Necessidade pendente: guest real do boot/XAM, ou outra fonte reproduzível da programação inicial do display, incluindo a ordem causal e eventos de LUT/scanout. Sem isso, apenas os eventos de chamada são observáveis; o `triangle.xex` ainda não demonstra RT guest válido. RPTR/fence e Vulkan/EDRAM permanecem fail-closed. M3 **BLOQUEADO**.
+
+
+## M3 — dois ciclos reais de exports no triangle.xex (2026-12-15)
+
+- Reexecução Linux do XEX autêntico e SHA-256 conferido: [run 49621145316](https://github.com/GaliardArt/xenia-rust/actions/runs/49621145316) **SUCCESS apenas para a captura diagnóstica**. Saída concreta: `probe-title: M3 engine handoff export requests count=4 ordered=["VdInitializeEngines", "VdShutdownEngines", "VdInitializeEngines", "VdShutdownEngines"] verified_handoff=false`.
+- O título efetivamente chama os exports em **dois ciclos**; cada despacho pode retornar sucesso sem que o emulador tenha executado bootstrap do scanout no firmware/XAM. Este é o primeiro trace objetivo da ordem dessas chamadas no XEX original; não é prova de handoff físico.
+- MMIO guest continua `0x1961 reads=2 writes=0 last_read=0`, sem acessos a LUT/flip/vblank; nenhum PM4 com render target válido. O novo workflow exige **exatamente** a cronologia documentada e `verified_handoff=false`, além do controle negativo do viewport, até que uma implementação causal real torne apropriado revisar esses gates. Não se fabrica pixel, evento de controlador, RPTR ou fence.
+- Artefato: `m3-authentic-display-mmio-probe-linux` no run 49621145316. O teste positivo de cronologia e o negativo de ausência de inicialização automática estão no `kernel.rs`. **M3 BLOQUEADO**.
+
+
+## M3 — evidência do estado de scanout durante chamadas de Vd (2026-12-15)
+
+A referência em `xenosworks/xsdk@9e6de98f`, `docs/HARDWARE.md`, observa que `VdInitializeEngines` transfere o controle do *command processor* de XAM para o título, porém não alterou os registradores de display no teste físico `probe-guide-2`. O Guide/XAM efetivamente altera `D1GRPH_PRIMARY_SURFACE_ADDRESS` (0x1844), `D1GRPH_PITCH` (0x1848), viewport (0x1961) e controle de aplicação (0x183B), além de estado da LUT (0x1928). A configuração preexistente antes do título não é criada pelo XEX.
+
+O core Rust passou a registrar uma **amostra read-only do banco MMIO** em cada despacho dos exports `VdInitializeEngines`/`VdShutdownEngines`: viewport, superfície física, pitch, LUT e flip. A amostragem não chama `read_mmio_bytes`, logo não contamina a contagem de leituras do guest. O `probe-title` publica essas amostras ao lado da ordem já verificada; nenhuma delas prova que o hardware aceitou o controle ou mostrou pixels. Testes positivos demonstram que **somente uma escrita MMIO explícita** altera a amostra subsequente, sem aplicar LUT, avançar RPTR/fence ou criar RT; negativos comprovam amostras inicialmente nulas, sem leitura guest artificial.
+
+A ausência de bootstrap XAM/firmware no Rust permanece o bloqueio de M3. Nenhum snapshot de 640x480, valor fixo Canary, LUT_DONE ou sinal de vblank foi implantado.
+
+
+## M3 — prova diferencial nos quatro handoffs do XSDK (2026-12-15)
+
+O [run Linux 49632365741](https://github.com/GaliardArt/xenia-rust/actions/runs/49632365741), usando o XEX oficial autêntico validado pelo SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`, capturou na entrada de **cada um** dos quatro exports: viewport `0x00000000`, superfície primária `0x00000000`, pitch `0`, LUT `0x00000000`, flip `0x00000000`. Ordem observada: Initialize, Shutdown, Initialize, Shutdown; `verified_handoff=false`. Telemetria de acesso guest separada confirma duas leituras de `0x1961` devolvendo zero, sem escrita.
+
+A evidência física XSDK `docs/HARDWARE.md` (`probe-guide-2`) afirma que `VdInitializeEngines` não modificou os registradores do display de console já inicializado, embora tenha transferido o processador de comandos de XAM para o título. Consequentemente, o modelo Rust **não pode** implementar um fake de viewport em `VdInitializeEngines` nem atribuir a `VdShutdownEngines` a criação retroativa do estado de boot. O componente ausente é a programação anterior, por XAM/firmware, não observada em um bootstrap Rust. Novo gate assertivo em Linux fixa os cinco valores nulos **para cada export** até que uma implementação causal válida exija atualizar o teste e prove a nova origem. Nenhum evento LUT/flip/vblank, RT, RPTR ou fence declarado. **M3 BLOQUEADO**.
+
+
+## M3 — auditoria de escrita dos registradores que realmente alimentam o scanout (2026-12-15)
+
+- `xenosworks/xsdk@9e6de98f6b5d737bce0fecd2864edae94bdd2637`, `docs/HARDWARE.md` (seções *How XAM switches the display* e *What XAM writes to show the Guide*), identifica as transições reais do display: `D1GRPH_PRIMARY_SURFACE_ADDRESS` índice `0x1844`, pitch `0x1848`, X_END `0x184D`, Y_END `0x184E` e o par em `0x0A10/0x0A11` (endereços em bytes 0x2840/0x2844), além de viewport `0x1961` e flip `0x183B`. Esses valores são escritos por XAM ao exibir o Guide; o trace físico de `VdInitializeEngines` não mostrou a criação deles.
+- A observabilidade MMIO direta do core foi ampliada de cinco para **onze registradores**, cobrindo os dois caminhos de endereço/pitch do scanout. O novo gate do `triangle.xex` exige que o guest não tenha gerado nenhuma leitura/escrita desses seis índices extras antes do retorno prematuro. Assim se distingue *bootstrap ausente* de *escrita guest que deixou de ser observada*; a instrumentação continua passiva e não rastreia operações internas de firmware inexistente.
+- Testes positivos verificam observação de escrita explícita do pitch. Testes negativos verificam que o despacho de `VdInitializeEngines` não insere uma escrita falsa, não cria superfície, LUT ou writeback. O trace do XEX autenticado permanece obrigatório; RPTR/fence e Vulkan/EDRAM só podem avançar após RT real. M3 **BLOQUEADO** até existir programação causal do estado de display anterior ao título.
+
+
+## M3 — cronologia causal limitada de MMIO e exports (2026-12-15)
+
+- O XSDK upstream `docs/HARDWARE.md` registra scanout ativo antes da execução do título e uma transição real de posse do command processor em `VdInitializeEngines`, mas **não** entrega uma sequência completa de firmware/XAM inicializando o display que o Rust possa executar. O Canary devolve resolução fixa em `0x1961`; esse comportamento não foi copiado.
+- `GuestGpuState` agora armazena até 256 eventos de acesso direto MMIO a registradores de display e despacho de `VdInitializeEngines`/`VdShutdownEngines` em uma única ordem de observação. O limite explícito informa truncamento; **não** altera registradores, LUT, vblank, ring, RT, RPTR ou fence. A ordem observada não é prova de firmware boot: o diagnóstico imprime `firmware_boot_verified=false`.
+- Testes positivos com leitura MMIO zero, export, escrita explícita e segundo export comprovam a cronologia. Negativos cobrem endereço inválido, limite de eventos e impossibilidade de usar telemetria como conclusão de GPU. O workflow SHA-verificado do `triangle.xex` valida a ausência de escrita guest e a cronologia intercalada, mantendo M3 **BLOQUEADO** enquanto não houver código de boot/XAM com origem demonstrada.
+
+
+## M3 — sequência intercalada comprovada pelo XEX original (2026-12-15)
+
+- [Run 49635584706](https://github.com/GaliardArt/xenia-rust/actions/runs/49635584706): XEX autêntico confirmado por SHA-256; `M3 causal timeline count=6 truncated=false firmware_boot_verified=false`. Os seis eventos são, nesta ordem: `VdInitializeEngines`; leitura direta MMIO `0x1961=0`; `VdShutdownEngines`; `VdInitializeEngines`; leitura `0x1961=0`; `VdShutdownEngines`. Quatro exports, duas leituras e nenhuma escrita direta monitorada. O gate Linux agora compara a **sequência completa exata** como controle negativo, não como boot demonstrado.
+- Contraste factual: o XSDK documenta que o display já está configurado no console real quando o título começa e que os exports transferem o processador de comandos, não inicializam o scanout. O Rust não executa a sequência anterior de firmware/XAM; os eventos atuais, portanto, não autorizam assumir viewport, superfície, LUT, flip ou vblank. `M3_BLOCKED_DIAGNOSTIC` continua correto; nenhum RT com pitch guest válido, pixel, RPTR ou fence concluído.
+
+
+## M3 — amostra do scanout antes da criação do processo guest (2026-12-15)
+
+- A investigação do XSDK físico demonstra estado preexistente em console real, porém não identifica uma sequência de firmware/XAM que o Rust execute. O Canary responde com valor fixo para `0x1961` e não fornece uma fonte de boot para transplante.
+- Agora `probe-title` registra os valores de viewport, superfície primária, pitch, LUT, flip e superfície pareada **imediatamente após criar KernelRuntime e antes de carregar o XEX**. A amostragem é read-only do banco de registradores e não conta acessos guest ou events da linha do tempo. O campo `firmware_boot_verified=false` não se confunde com execução autêntica do firmware.
+- Teste positivo/negativo verifica banco inicial zerado, leitura sem efeitos, ausência de preenchimento por `VdInitializeEngines` e observação de escrita de pitch explícita; esse último controle não afirma RT válido nem scanout funcional. A primeira execução autenticada do `triangle.xex` com essa nova amostra deverá ser confirmada pelo CI Linux. O objetivo M3 segue **BLOQUEADO** por falta de programação anterior do display, não por tradução Vulkan; RPTR/fence permanecem fechados.
+
+## M3 — decisão de bootstrap de scanout, com fontes executáveis e hardware (2026-12-15)
+
+**Estado: BLOQUEADO. Nenhuma alteração de estado gráfico está autorizada a partir dessas fontes isoladamente.**
+
+1. **Início do título, console Xbox 360 real:** [XSDK probe-swap-3](https://github.com/xenosworks/xsdk/blob/9e6de98f6b5d737bce0fecd2864edae94bdd2637/docs/HARDWARE.md) observa D1GRPH habilitado, viewport `0x028001E0` (640×480), front buffer endereço 0 e saída física 1280×720. É amostra do estado existente, **não** registro das transações de firmware que o criaram.
+2. **XAM/Guide, console real:** probes `probe-guide` e `probe-guide-2` identificam mudanças em `0x6110/0x2840` (endereço), `0x6120/0x2844` (pitch), `0x6584` (viewport), scaler, `0x60EC` (commit) e LUT. São diferenças amostradas durante o Guide, **não** uma captura ordenada de todas as escritas no boot. `VdInitializeEngines` não alterou o display no probe, embora transfira o command processor.
+3. **Causalidade de exibição de pixels em hardware:** `probe-display` do XSDK só mostrou pixels após programar superfície/pitch e executar a sequência real de autofill da LUT; o bit de conclusão do hardware foi observado. Isso demonstra dependências de scanout e LUT, **não** autoriza sintetizar `AUTOFILL_DONE` sem uma operação implementada.
+4. **Bootstrap alternativo reproduzível:** [Free60Project/libxenon `xenos.c`](https://github.com/Free60Project/libxenon/blob/master/libxenon/drivers/xenos/xenos.c) implementa `xenos_init`, `xenos_set_mode_f1/f2` e `xenos_set_mode`: detecta modelo, seleciona modo por configuração/EDID, configura ANA/SMC e temporização, programa front buffer, pitch, viewport e scaler, e espera `DC_LUT_AUTOFILL_DONE`. É **uma implementação independente de inicialização libxenon**, não a ROM/firmware/XAM Microsoft que inicia o XEX. Copiar seus valores ou ativá-la na inicialização do `KernelRuntime` não provaria o handoff original.
+5. **Canary:** `GraphicsSystem::ReadRegister(0x1961)` retorna constante `0x050002D0` (1280×720); esse retorno emulado também **não** reproduz transações anteriores ao título.
+6. **Rust observado:** [run Linux 49636614347](https://github.com/GaliardArt/xenia-rust/actions/runs/49636614347), XEX original SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`: todos os seis registradores essenciais na amostra pré-título são zero; seis eventos alternam chamadas Vd e leituras de `0x1961=0`; não há escrita guest de display nem RT válido. O kernel Rust cria diretamente o processo XEX, sem carregar/executar firmware XAM que inicialize o scanout.
+
+**Critério objetivo para desbloquear:** obter um trace de boot/driver XAM que identifique a origem, a ordem e os valores das escritas que criam o estado de scanout **antes do título**, incluindo seleção de modo e sincronização do controlador; ou implementar explicitamente outro ambiente de boot guest com a mesma cadeia reproduzível, claramente distinto do XAM original. Só então implementar transições verificáveis e testar contra o trace positivo e um teste negativo sem essa origem. É indispensável observar depois no triangle.xex um PM4 com RT guest válido e provar rasterização Vulkan/EDRAM/readback antes de aceitar draw, RPTR ou fence.
+
+**Decisão de engenharia:** não adicionar mais telemetria genérica nem preencher a GPU com estado observado em snapshot; o bloqueio é a ausência de um **produtor causal de estado pré-título**, não a falta de saber o valor do viewport. Permanecem válidos os testes positivos/negativos de MMIO explícito e do fail-closed, com execução XEX e CI Linux. **M3 BLOQUEADO; zero pixels comprovados.**
+
+## M3 — delimitação do bootstrap original: kernel POST 0x70, antes de XAM POST 0x79 (2026-12-15)
+
+**Decisão de escopo que corrige a hipótese anterior:** o primeiro produtor do estado de vídeo preexistente ao título é prioritariamente o **driver de vídeo durante a inicialização do kernel**, não o handoff `VdInitializeEngines` e não necessariamente XAM. Segundo [Free60Project/wiki, Boot_Process.md, seção Kernel](https://github.com/Free60Project/wiki/blob/master/docs/System-Software/Boot_Process.md), a ordem de inicialização é **INIT_POWER_MODE → INIT_VIDEO_DRIVER → INIT_AUDIO_DRIVER → INIT_BOOT_ANIMATION → ... → LOAD_XAM**. A tabela de POST registra **0x70 INIT_VIDEO_DRIVER** e **0x79 LOAD_XAM** (consulte [POST](https://github.com/Free60Project/wiki/blob/master/docs/POST.md)). Essa evidência é sobre sequência de estágios, **não** sobre as instruções internas ou as escritas MMIO do driver. A documentação descreve inicialização em devkits; não assumir variante/modelo ou modo sem prova.
+
+**Confronto com fontes de implementação:**
+- [xenosworks/xsdk, HARDWARE.md](https://github.com/xenosworks/xsdk/blob/9e6de98f6b5d737bce0fecd2864edae94bdd2637/docs/HARDWARE.md): no início do título, `0x1961=0x028001E0` e front buffer 640×480, saída 1280×720. `VdInitializeEngines` transfere CP para o título, mas o teste em console real **não** mostrou esse export criando estado D1GRPH/LUT; XAM altera scanout ao mostrar Guide. Logo, o bootstrap anterior é uma dependência separada do handoff.
+- [xenia-canary, xboxkrnl_video.cc](https://github.com/xenia-canary/xenia-canary/blob/canary_experimental/src/xenia/kernel/xboxkrnl/xboxkrnl_video.cc) deixa `VdInitializeEngines` como shim retornando 1; `graphics_system.cc::ReadRegister(0x1961)` retorna valor fixo `0x050002D0`. Não há boot original reproduzido.
+- [xenon-emu/xenon, XenosState.h](https://github.com/xenon-emu/xenon/blob/main/Xenon/Core/XGPU/XenosState.h) inicializa `modeViewportSize=0x050002D0`, `dcLutAutofill=0x02000000` e `vblankStatus=0x1000`; [XenosState.cpp](https://github.com/xenon-emu/xenon/blob/main/Xenon/Core/XGPU/XenosState.cpp) gera resposta de LUT/autofill e vblank a partir de valores/temporizador simulados. O README do projeto lista XeLL, Linux e LK como programas funcionais, não boot kernel/XAM até o título. **Não utilizar esse emulador como prova causal do bootstrap.**
+- [libxenon `xenos.c`](https://github.com/Free60Project/libxenon/blob/master/libxenon/drivers/xenos/xenos.c) é inicialização alternativa e não captura da rotina proprietária `INIT_VIDEO_DRIVER`.
+
+**Local do bloqueio no Rust:** `KernelRuntime::with_clock_config` monta o banco GPU inicialmente vazio e shims de exports; `load_xex_process` cria diretamente o processo do título. O run Linux [49637209642](https://github.com/GaliardArt/xenia-rust/actions/runs/49637209642) validou o `triangle.xex` autêntico por SHA-256 e confirmou: pré-título com viewport, superfície, pitch e LUT zerados; seis eventos `VdInitializeEngines → read 0x1961=0 → VdShutdownEngines → VdInitializeEngines → read 0x1961=0 → VdShutdownEngines`; nenhum RT guest válido.
+
+**Critério concreto para abrir implementação de bootstrap:** encontrar uma rotina executável identificada como `INIT_VIDEO_DRIVER` do Xbox 360 ou um trace **anterior ao título** com gravações e leituras ordenadas em `0x6110/0x2840` (surface), `0x6120/0x2844` (pitch), `0x6584` (viewport), seleção de modo (AV pack/EDID ou configuração efetiva), scaler, LUT e a origem do framebuffer guest. Precisa ser possível diferenciar o estado original de um snapshot e associar efeitos de hardware aos eventos. Só depois reexecutar o XEX e exigir RT/pixels causais; não saltar para Vulkan/EDRAM nem liberar RPTR/fence.
+
+**Encerramento de investigação:** não foi localizada nestas fontes uma implementação do `INIT_VIDEO_DRIVER` original, nem trace ordenado de todas as suas transições. O trabalho desta entrega é **documentar o proprietário real do bloqueio e rejeitar falsos substitutos**. Nenhuma mudança de GPU/runtime, inicialização artificial ou telemetria adicional. As regressões positivas/negativas de MMIO e o gate XEX SHA-verificado permanecem obrigatórios. **M3 BLOQUEADO**.
+
+## M3 — auditoria de código do kernel INIT_VIDEO_DRIVER, POST 0x70 (2026-12-15)
+
+**Conclusão: BLOQUEADO (fonte causal não encontrada nas referências auditadas).** Nesta entrega não há transição de hardware original comprovada que autorize alterar o core GPU.
+
+### Evidência que identifica o estágio, não seus efeitos
+
+- [Free60, POST](https://github.com/Free60Project/wiki/blob/master/docs/POST.md): `0x6F INIT_POWER_MODE`, `0x70 INIT_VIDEO_DRIVER`, `0x71 INIT_AUDIO_DRIVER`, `0x72 INIT_BOOT_ANIMATION`, `0x79 LOAD_XAM`. A [página Boot_Process](https://github.com/Free60Project/wiki/blob/master/docs/System-Software/Boot_Process.md) descreve o fluxo em sistemas de desenvolvimento, ressalvando diferenças entre devkit e retail. **POST é um marcador de estágio**: nenhum destes textos fornece o endereço da rotina `INIT_VIDEO_DRIVER`, seu disassembly, parâmetros de AV pack/EDID, ordem de escritas MMIO, origem do framebuffer ou sequência de conclusão da LUT.
+- [x360-research, kernel/memory_map.md](https://github.com/InvoxiPlayGames/x360-research/blob/master/official-software/kernel/memory_map.md) confirma que o kernel mapeia Xenos em `0x7FC80000` (MMIO em `0xEC800000`), mas não fornece um traço da inicialização do controlador.
+- [XSDK, HARDWARE.md](https://github.com/xenosworks/xsdk/blob/9e6de98f6b5d737bce0fecd2864edae94bdd2637/docs/HARDWARE.md): o título encontra scanout já inicializado (640x480 no front buffer, saída 1280x720). `VdInitializeEngines` toma o command processor de XAM, mas não foi observado configurando a unidade de display. A observação das mudanças causadas pelo Guide e do autofill LUT não é equivalente a um trace da inicialização original do kernel.
+- [Xenia Canary, xboxkrnl_video.cc](https://github.com/GaliardArt/xenia-rust/blob/canary_experimental/src/xenia/kernel/xboxkrnl/xboxkrnl_video.cc): export `VdInitializeEngines` não executa o boot original; `graphics_system.cc` retorna a constante de viewport 1280x720. [Xenon LLE, XenosState.h](https://github.com/xenon-emu/xenon/blob/main/Xenon/Core/XGPU/XenosState.h) também inicializa viewport/LUT por constantes e simula conclusão de autofill/vblank em `XenosState.cpp`. **Nenhuma destas respostas é um trace do driver retail Microsoft.**
+- Pesquisa de código GitHub por `INIT_VIDEO_DRIVER`, `HalVideoInitialize`, `D1MODE_VIEWPORT_SIZE` e `VdInitializeEngines`: disponíveis códigos para drivers Radeon PC, libxenon, stubs de recompiladores e nomes POST, mas não se identificou nessas consultas a rotina original completa de programação do scanout do kernel Xbox 360. Isso **não** demonstra inexistência global; limita a alegação às fontes auditadas.
+- [Free60/xenosfb](https://github.com/Free60Project/xenosfb) declara que usa framebuffer já existente, com resolução herdada da configuração do Dashboard; é consumidor do modo atual, **não** bootstrap kernel/XAM.
+
+### Falha causal e critério para desbloquear
+
+`KernelRuntime` no Rust cria diretamente o processo XEX e o banco GPU zerado, **sem executar** os estágios do kernel até POST `0x70`. Isso explica por que o `triangle.xex` recebe `0x1961=0` apesar de no console físico o estado já existir. O teste autenticado de referência é [run 49637991278](https://github.com/GaliardArt/xenia-rust/actions/runs/49637991278), SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`, com seis eventos e zero RT.
+
+Uma implementação aceita exige: **(1)** rotina de boot genuína identificável por código/reversão, ou trace de hardware capturado **antes do título**; **(2)** provas da seleção do modo de vídeo e origem do framebuffer físico; **(3)** ordem de escrita e leitura de D1GRPH (`0x1844/0x1848/0x184D/0x184E`), par `0x0A10/0x0A11`, viewport `0x1961`, scaler, flip e LUT; **(4)** conclusão causal verificável sem bits ou vblank inventados; **(5)** testes positivos e negativos de variação de modo e sequência; **(6)** execução do XEX original chegando a PM4 com RT válido, seguida de prova Vulkan/EDRAM/readback/writeback **antes** de confirmar draw e liberar RPTR/fence.
+
+**Não implementar pseudo-boot no kernel em substituição ao código ausente.** Não foi adicionada telemetria. As regressões positivas/negativas atuais, CI Linux e probe de XEX permanecem o gate. M3 **BLOQUEADO** enquanto não surgir a fonte que preenche os requisitos 1 a 4.
+
+
+## M3 — original kernel symbol map: actionable analysis target, not boot implementation
+
+**BLOQUEADO.** New source: [xkrnl-decomp, pinned 21256.18_D symbols](https://github.com/AleBello7276/xkrnl-decomp/blob/cfe7a00b6f785eb212f20591070eda9e7987fb28/config/21256.18_D/symbols.txt), kernel 17489.0 development build. The repository README requires an existing kernel image; it does not distribute the executable. Its source tree at this revision has no video driver implementation. Symbol names/addresses are evidence of function identity in that build, not call order or register effects.
+
+| Symbol | Address | Size |
+|---|---|---|
+| Phase1Initialization | 0x800815C8 | 0x55C |
+| VdDriverEntry | 0x801B1D68 | 0x2A4 |
+| VdpOneTimeDeviceInitialize | 0x801B1C20 | 0x144 |
+| VdpInitialStateRegisterConfig | 0x801B1840 | 0x108 |
+| VdpGetCurrentAVPack | 0x800EF2A0 | 0x2C |
+| VdpEDIDDiscovery | 0x800F5468 | 0x2E8 |
+| VdpInitializeCRTController | 0x800F5B58 | 0x190 |
+| VdpInitializePrimarySurface | 0x800F5CE8 | 0x1C0 |
+| VdpInitializeBlankGamma | 0x800F7430 | 0x160 |
+| VdSetDisplayMode | 0x800F7630 | 0x4C4 |
+| VdInitializeScaler | 0x80101F88 | 0x344 |
+
+Next evidence required: legally obtained matching kernel image or authorized disassembly/trace of these functions; verify build identity (README SHA-1 xboxkrnld.exe a303e3404e8dd0b9e9defd38aa6c37e04eb19101), establish actual call graph from Phase1Initialization and POST 0x70, derive mode inputs, framebuffer allocation and ordered MMIO operations, then compare to retail hardware observations. Do not assume this devkit build is retail-equivalent, or that table order is execution order. No kernel binary, proprietary assembly or snapshot added to repository. No further generic triangle instrumentation or GPU state changes. Existing positive/negative regressions and authenticated XEX probe remain mandatory; no RT/pixels or completion fabricated. Previous verified baseline: run 49638802889, SHA-256 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90. Until actual function bodies or a pre-title trace are available, do not repeat the same source audit as a new implementation milestone.
+
+
+## M3 — mudança de estratégia: Vd* HLE (2026-12-15)
+
+**SUBSTITUÍDO:** o requisito de reproduzir o INIT_VIDEO_DRIVER original (POST 0x70) ou obter binários proprietários deixa de ser gate do M3. As investigações anteriores são histórico, não critérios vigentes. O M3 permanece aberto, sem rasterização guest comprovada nesta revisão.
+
+Objetivo observável: primeiro draw de XEX autêntico SHA-256 verificado, com RT válido, shader e geometria derivados do guest, rasterização Vulkan em GPU Linux, EDRAM persistente, resolve/readback e writeback físico atômico comprovados. Clear isolado não satisfaz o objetivo. RPTR/fence/IRQ somente conforme efeito causal verificado; manter fail-closed.
+
+Escopo: auditar exports VdInitializeEngines, VdInitializeRingBuffer, VdEnableRingBufferRPtrWriteBack, VdSetGraphicsInterruptCallback e VdSwap existentes; implementar somente comportamentos necessários ao guest, com validação de argumentos e memória. Estado de display/scaler/LUT pode ser modelado por HLE explícito e documentado, sem alegar reprodução do boot Microsoft nem inventar RT ou conclusão. Usar Canary (xboxkrnl_video.cc e command processor) como referência diferencial e libxenon como implementação alternativa, não como trace original. Reaproveitar P24–P30; priorizar guest com RT explícito e RECT_LIST, traduzindo shaders reais. Comparar PM4 e registradores para o mesmo guest, classificando divergências. Testes positivos/negativos, fmt, Clippy, CI Linux e prova de pixels obrigatórios conforme CONTRATO_EXECUCAO.md.
+
+Esta revisão é exclusivamente documental: nenhum código, teste, execução XEX ou resultado de CI novo é alegado. Baseline anterior preservada: run 49638802889, XEX SHA-256 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90. Próxima ação: localizar implementação Vd* e selecionar guest comparável, sem repetir auditoria do kernel proprietário.
+
+
+## M3 Task 1 — VdInitializeEngines: ownership HLE — CONCLUÍDO
+
+- **ABI auditada:** Canary declara cinco argumentos (flags, callback de shutdown, argumento do callback, microcode PFP e microcode ME), ignora-os e retorna `1`; `VdShutdownEngines` retorna void. O XSDK real chama com flags `0x4F810000`, callback válido e ponteiros PFP/ME nulos, antes de inicializar o ring. O comentário do XSDK confirma que, sem microcode fornecido, o command processor mantém o microcode próprio do kernel.
+- **HLE implementado:** `GpuCommandProcessorOwner` distingue `Unassigned`, `GuestTitle` e `System`. `VdInitializeEngines` registra a requisição e transfere o ownership lógico para `GuestTitle`; `VdShutdownEngines` registra o retorno para `System`. O estado é explícito e consultável em `GuestGpuSnapshot`.
+- **Regressões:** teste de dispatch usa a forma de cinco argumentos observada no XSDK, incluindo PFP/ME nulos; cobre inicialização repetida, transição de ownership e chamadas de shutdown. Testes negativos confirmam que o handoff não preenche viewport, LUT ou flip, não configura writeback e não conclui trabalho GPU/fence.
+- **Limites preservados:** isso modela ownership lógico do command processor, não prova execução física nem inicializa scanout. O callback de shutdown ainda não é invocado: depende do trampoline de callback guest, fora desta tarefa. Nenhuma conclusão de LUT/vblank, RT, pixel, RPTR ou fence é fabricada.
+- **Código:** SHA `03f57f123dc66015f19fcd132ae29017f3e96f03`. **CI Linux:** [run 49654849915](https://github.com/GaliardArt/xenia-rust/actions/runs/49654849915), aprovado — branch purity, rustfmt, Clippy, workspace tests e SPIR-V. **Probe de display:** [run 49654715505](https://github.com/GaliardArt/xenia-rust/actions/runs/49654715505), sucesso diagnóstico com o controle negativo de scanout preservado.
+- **Estado:** CONCLUÍDO para o ownership HLE de `VdInitializeEngines`/`VdShutdownEngines`. O M3 global permanece aberto. O workflow one-shot de rebuild do toolchain/XEX (`49654715489`) é uma validação adicional do guest e segue separado do aceite desta tarefa.
+- **Próxima tarefa:** auditar e fechar `VdInitializeRingBuffer`, incluindo endereço físico, tamanho em unidades de 8 bytes, alinhamento, faixa mapeada e efeitos do reset do ring.
+
+
+## M3 Task 2 — VdInitializeRingBuffer: physical range, alignment e reset — IMPLEMENTADO
+
+- **ABI e tamanho:** `VdInitializeRingBuffer(physical_base, size_log2)` recebe endereço físico e expoente RB_BUFSZ. O tamanho em bytes é `1 << (size_log2 + 3)`; `size_log2=12` representa 32 KiB. A faixa física deve permanecer integralmente dentro da GPU physical aperture de 512 MiB.
+- **Alinhamento:** corrigida a validação excessiva anterior, que exigia alinhamento à capacidade total do ring. `CP_RB_BASE` define o endereço nos bits [31:2], portanto o requisito é alinhamento de 4 bytes. Endereços desalinhados e intervalos que ultrapassam a aperture são rejeitados sem substituir a configuração válida anterior.
+- **Memória guest:** o export converte o endereço físico para o alias CPU `0xA0000000 + physical`, exige que todo o intervalo esteja em uma única região explicitamente mapeada e que ela permita leitura e escrita. Não cria mapeamentos implicitamente. Após validar a faixa inteira, zera o ring em blocos de 64 KiB, reproduzindo o `memset` do Canary, antes de confirmar a nova configuração.
+- **Reset:** `GuestGpuState::initialize_ring` reseta o estado de execução/progresso do command engine e o RPTR modelado; mantém o histórico causal limitado já preservado pelo projeto e não apaga a configuração independente de RPTR writeback. Não altera registradores de display, não executa PM4 e não fabrica fences/IRQs.
+- **Testes:** cobre alinhamento real de 4 bytes (incluindo base que não está alinhada ao tamanho total), rejeição de endereço desalinhado, limite superior da aperture e preservação da configuração anterior em falha. Teste do export pré-carrega o ring com `0xA5` e confirma que os 32 KiB são zerados. Regressões existentes verificam reset do read index e retenção do histórico de commits indiretos.
+- **CI Linux:** [run 49656512712](https://github.com/GaliardArt/xenia-rust/actions/runs/49656512712), **success** — branch purity, rustfmt, Clippy, workspace tests (524 testes em `xenia-core` e demais suites) e SPIR-V validation.
+- **Probe de display:** [run 49656512475](https://github.com/GaliardArt/xenia-rust/actions/runs/49656512475), **success** — controle negativo de scanout preservado; nenhuma inicialização de display foi inferida a partir do ring.
+- **Referências diferenciais:** Canary `CommandProcessor::InitializeRingBuffer` reinicia os índices, calcula `1 << (size_log2 + 3)` e zera o ring; Xenia documenta `CP_RB_BASE` como endereço com bits [31:2]. XSDK chama a export com o endereço retornado por `MmGetPhysicalAddress` e `size_log2=12`.
+- **Estado:** implementação e validações Rust/Linux concluídas no commit `fb8fe32ac41165e43555524fc9c9df88d68c8853`. O workflow adicional de rebuild/execução do XEX autêntico (`49656512695`) é acompanhado separadamente como prova integrada do M3; não é confundido com o aceite unitário desta export.
+- **Próxima tarefa:** auditar `VdEnableRingBufferRPtrWriteBack` — endereço físico de writeback, alinhamento, semântica de `block_size_log2` e atualização causal do RPTR.
+
+
+
+## M3 Task 3 — VdEnableRingBufferRPtrWriteBack — CONCLUÍDO
+
+- **ABI e validação:** a export recebe endereço físico do destino RPTR e `block_size_log2`. O destino precisa estar alinhado a 4 bytes, permanecer integralmente dentro da GPU physical aperture e corresponder a uma palavra de 32 bits integralmente mapeada e gravável no processo guest. Endereço inválido, região somente leitura, região ausente ou expoente fora do intervalo aceito retornam `STATUS_INVALID_PARAMETER`, sem substituir a configuração válida anterior.
+- **Conversão:** a frequência derivada é `(1 << block_size_log2) >> 2`; para o valor usual 6, são 16 dwords. Esse valor fica registrado na configuração, em correspondência com a conversão de `CommandProcessor::EnableReadPointerWriteBack` do Canary. Não se afirma throttling por frequência: o executor Rust mantém sua publicação causal após aposentadoria de pacotes.
+- **Causalidade:** habilitar o writeback apenas registra o destino; não grava RPTR inicial nem simula progresso. O valor guest só muda após trabalho PM4 ser efetivamente aposentado. Falhas preservam a configuração anterior.
+- **Testes:** alinhamento, limite da aperture, palavra mapeada e gravável, região somente leitura, endereço não mapeado, expoente inválido, preservação da configuração anterior e sentinela que prova ausência de escrita na habilitação.
+- **Código:** SHA `2aacea5d9932ba8136bce8691a655b5ed865594d`. **CI Linux:** [run 49658355548](https://github.com/GaliardArt/xenia-rust/actions/runs/49658355548), success — branch purity, rustfmt, Clippy, workspace tests e SPIR-V validation.
+- **Prova complementar:** [probe de display run 49658086236](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086236), success, no commit funcional `cd84b720`. O workflow one-shot do `triangle.xex`, [run 49658086378](https://github.com/GaliardArt/xenia-rust/actions/runs/49658086378), terminou em failure porque o XEX não apresentou um draw GPU pendente capturável; isso não invalida os testes da export, mas mantém o objetivo global de pixels guest M3 em aberto.
+- **Estado:** CONCLUÍDO para o comportamento HLE de `VdEnableRingBufferRPtrWriteBack`. Nenhuma escrita RPTR fictícia ou conclusão de GPU foi introduzida.
+- **Próxima tarefa:** auditar `VdSetGraphicsInterruptCallback`, incluindo ABI, registro/substituição do callback guest, argumento associado, condições de disparo, invocação por trampoline e limpeza/rundown seguro. Não disparar callback sem evento GPU causalmente concluído.
+
+
+## M3 Task 4 — VdSetGraphicsInterruptCallback — CONCLUÍDO
+
+- **ABI e registro:** a export recebe callback guest e argumento associado. Aceita unregister com callback nulo; callbacks não nulos precisam ser ponteiros PPC canônicos, alinhados, mapeados e executáveis. Registro é por processo.
+- **Substituição e rundown:** substituir ou remover o callback elimina eventos gráficos pendentes daquele processo, impedindo que eventos capturados sob a inscrição anterior invoquem um callback obsoleto.
+- **Entrega causal:** eventos gráficos são despachados pelo caminho DPC já existente, em IRQL DPC, preservando/restaurando contexto guest, LR, IRQL e estado KPCR. Registrar callback não fabrica evento, execução GPU, RPTR, fence ou IRQ.
+- **Testes:** registro, unregister, substituição, ponteiros inválidos/não executáveis, limpeza da fila e execução DPC com restauração de contexto.
+- **Código:** commits de implementação/auditoria `f7204d3`, `15771a0` e `8bd0317`. **CI Linux:** [run 49664875221](https://github.com/GaliardArt/xenia-rust/actions/runs/49664875221), success. **Probe de display:** [run 49664874552](https://github.com/GaliardArt/xenia-rust/actions/runs/49664874552), success.
+- **Limite:** o callback só é executado quando existe evento gráfico causalmente concluído. O callback guest não prova, por si só, apresentação de pixels.
+- **Estado:** CONCLUÍDO para registro, substituição, unregister e despacho DPC do callback. O M3 global permanece aberto.
+- **Próxima tarefa:** auditar e fechar `VdSwap`.
+
+## M3 Task 5 — VdSwap — CONCLUÍDO (HLE/export)
+
+- **ABI:** os dez argumentos de 32 bits são tratados; oito em r3-r10 e dois slots de stack PPC em r1+0x54 e r1+0x5C.
+- **Validação:** ponteiros alinhados/legíveis, fetch do tipo texture, formatos Xenos 6/54, color space 0, dimensões coerentes, front buffer associado a alocação física guest dentro da GPU aperture.
+- **Atomicidade:** o buffer de 64 DWORDs só é escrito após validar todos os metadados, endereço físico, faixa no primary ring e backing guest gravável; erros não deixam escrita parcial.
+- **Conteúdo:** Type-0 com os seis DWORDs do fetch no registro 0x4800, base convertida para endereço físico, Type-3 PM4_XE_SWAP opcode 0x64 com assinatura SWAP/endereço/dimensões e preenchimento Type-2 NOP.
+- **Regressões:** buffer completo, conversão virtual/física, argumentos PPC na stack, metadados inválidos, destino fora do ring e ausência de escrita parcial.
+- **CI Linux-only no SHA final de código 487f5d90:** [run 49677981962](https://github.com/GaliardArt/xenia-rust/actions/runs/49677981962), único job Linux concluído com sucesso: branch purity (101 arquivos), rustfmt, Clippy, testes workspace (532 xenia-core + suites 6, 0, 1 e 184) e SPIR-V validation. Nenhum job Windows foi executado.
+- **Probe/artefato de display no SHA final de código:** [run 49677982002](https://github.com/GaliardArt/xenia-rust/actions/runs/49677982002), sucesso diagnóstico. Artefato `m3-authentic-display-mmio-probe-linux` (ID 16943904361, SHA-256 `88bec68013b80305250152a523a38fab5f902d3b89b8f12a909ad620a83aacca`) foi baixado e inspecionado: scanout pré-título zerado, 48 draws sem superfície, sem frame guest.
+- **Limite funcional:** VdSwap prepara o command buffer; o executor PM4 ainda não processa PM4_XE_SWAP (0x64) nem apresenta frame. Não há pixels guest, swapchain, RPTR/fence de apresentação aceitos por esta tarefa.
+- **Probe XEX autêntico:** [run 49672590726](https://github.com/GaliardArt/xenia-rust/actions/runs/49672590726) compilou o toolchain e o XEX original (SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`), mas falhou no critério de captura do draw: 48 draws sem superfície foram observados, o ring estava não mapeado e nenhum estado de primeiro draw pendente foi capturado. O artefato `m3-authentic-xsdk-triangle-provenance-linux` (ID 16942259222, SHA-256 `cbbe355e64b1755714844a7dca360593dc57918287f119a7bea384c2513ef34a`) foi baixado e inspecionado; inclui o XEX, logs e logs do toolchain. Essa falha mantém M3 global bloqueado, mas não invalida os testes unitários/CI do export VdSwap.
+- **Plataforma:** Linux exclusivamente. Nenhum job Windows, build Windows ou critério Windows permanece no fluxo ativo.
+- **Estado:** CONCLUÍDO para a export HLE VdSwap e suas validações Linux. M3 permanece aberto até processar o pacote de swap no backend e comprovar pixels guest com causalidade real.
+
+
+
+## M3 Task 6 — perfil HLE explícito de display XSDK — CONCLUÍDO (escopo de compatibilidade)
+
+- **Implementação:** perfil HLE explícito com viewport 640x480, `VdQueryVideoMode` 1920x1080 progressivo/widescreen/HD a 59.94 Hz, LUT autofill e CRTC apply auto-clear. Efeitos limitados ao perfil; `GuestGpuState::default()` mantém semântica neutra.
+- **CI Linux:** [run 49680294246](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294246), SHA `25ba5f27`, sucesso: rustfmt, Clippy, 535 testes `xenia-core`, suites do workspace e SPIR-V validation.
+- **Probe de display:** [run 49680294231](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294231), sucesso. Artefato ID 16944854132, SHA-256 `3401ca92223dc391511751742130d12ec10d89c6625fd9f7af26adfceef51470`, baixado e inspecionado: viewport `0x028001E0`, LUT write 1/read 2, modo XSDK 1280x720 escalado para 1920x1080, `firmware_boot_verified=false`.
+- **XEX original:** SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`; toolchain e compilação do XEX passaram no run 49680294324. A execução desse run usou limite inválido de 500M (a CLI aceita no máximo 10M), então não é evidência de execução guest. O workflow de triângulo foi movido para acionamento manual, com limite corrigido e artefato upstream imutável.
+- **Limite:** o probe do splash não comprova `xsdk_present_open`, primeiro draw, vblank, flip, scanout físico, pixels, RPTR/fence de apresentação ou frame. Nenhum desses efeitos é simulado. A sequência temporal de splash/sleep permanece fora deste objetivo GPU.
+- **Estado:** CONCLUÍDO somente para o perfil HLE de display e sua validação Linux. M3 global permanece aberto.
+
+## M3 Task 7 — guest XSDK mínimo sem splash, RT explícito e RECTANGLE_LIST — CONCLUÍDO (trace causal)
+
+- Fixture diagnóstica customizada criada a partir do XSDK fixado, sem splash/sleep, preservando o XEX upstream original como evidência de proveniência separada.
+- O trace Linux captura RT explícito, `DRAW_INDX_2` com primitiva `RECTANGLE_LIST=0x08`, VS/PS guest, chamada `VdSwap` e marcador `XE_SWAP` no ring. O marcador foi emitido e observado no buffer; isso não prova consumo nem apresentação.
+- Probe aprovado: [run 49921158822](https://github.com/GaliardArt/xenia-rust/actions/runs/49921158822), SHA `1ef43a6169fd5fc4bfed31dc5dbe0fb6b5329b68`. O gate exige pending draw e shader guest, RT explícito, tipo 8 e marcador VdSwap.
+- Limites: draw ainda não é submetido/renderizado; não há pixels guest, EDRAM persistente, RPTR/fence de conclusão ou frame apresentado. O XEX customizado não é rotulado como XEX upstream autêntico.
+
+## M3 Task 8 — referência CPU para expansão Xenos RECTANGLE_LIST — IMPLEMENTADA (não integrada ao backend)
+
+- Implementada em `rust/xenia-vulkan/src/rectangle_list.rs` a expansão de um grupo de três exports guest para quatro vértices em triangle strip.
+- A ordem inicial seleciona o vértice oposto à maior aresta, com desempate determinístico compatível com a implementação de referência. O quarto valor de posição/interpolador é calculado por `v1 - v0 + v2`.
+- A transformação recebe posições XY já convertidas para o espaço de clip do host; não inventa NDC/viewport. A primeira versão aceita apenas posição com `z=0`, `w=1`, interpoladores completos e sem exports especiais não suportados.
+- Testes cobrem geometria, ordenação, interpoladores, overflow aritmético, valores não finitos e rejeições fail-closed.
+- Referência diferencial: [Xenia primitive processor](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/primitive_processor.cc) e [fallback SPIR-V RECTANGLE_LIST](https://github.com/Fabxx/xenia-edge/blob/edge/src/xenia/gpu/spirv_shader_translator.cc).
+- **Não integrado:** ainda falta executar o VS guest três vezes por retângulo, conectar os quatro outputs ao pipeline Vulkan, suportar os interpoladores no PS e provar pixels/EDRAM antes de liberar RPTR.
+- Plataforma: Linux exclusivamente. O workflow Windows foi removido; CI e probes ativos permanecem Linux-only.
+
+
+## M3 Task 9 — staging guest RECTANGLE_LIST por VS reference — IMPLEMENTADA (CPU, não Vulkan)
+
+- Novo módulo `rust/xenia-vulkan/src/rectangle_list_preflight.rs` conecta o plano de recursos PM4, o executor CPU de vertex shader guest e o expansor de retângulos.
+- Para cada índice do draw, executa uma instância independente do VS guest; agrupa os exports em trios; expande cada primitiva para quatro vértices em triangle strip; preserva todos os exports/interpoladores aceitos pelo helper; produz um fluxo de posições float32 e mantém os exports expandidos disponíveis para a próxima etapa.
+- A conversão host clip XY é entrada obrigatória do chamador. O módulo não presume viewport, inversão de Y ou conversão NDC. A primeira versão continua limitada a posição z=0/w=1, exports 0–15 completos e pixel shader aceito pelo tradutor restrito atual.
+- Teste positivo valida 12 leituras de guest (três vértices × quatro componentes), quatro posições de saída, posição do quarto vértice e estrutura SPIR-V do PS. Testes negativos cobrem primitiva errada, grupo incompleto e quantidade de posições host incompatível.
+- **Limite:** esta é integração de preparação CPU. Não foi conectada à submissão Vulkan, não cria pipeline TRIANGLE_STRIP, não rasteriza interpoladores no PS, não escreve EDRAM e não autoriza RPTR/fence/retirement. O caminho do backend permanece fail-closed.
+- Plataforma: Linux exclusivamente.
+
+- **Validação final Linux:** [run 49924777552](https://github.com/GaliardArt/xenia-rust/actions/runs/49924777552), success — branch purity, rustfmt, Clippy, workspace tests (548 xenia-core; 191 xenia-vulkan; suites adicionais 6, 0 e 1) e SPIR-V validation. Os dois testes específicos de RECTANGLE_LIST preflight passaram. Correções de formatação, MSRV 1.85 e fixture PS foram incorporadas antes deste run.
+
+## M3 Task 10 — stream interleaved de RECTANGLE_LIST — IMPLEMENTADA (CPU staging)
+
+- Novo módulo `rust/xenia-vulkan/src/rectangle_list_vertex_stream.rs`.
+- Layout interleaved fixo: posição guest export 62 na location 0 e interpoladores guest 0–15 nas locations 1–16; cada atributo é vec4 float32 little-endian; stride de 272 bytes.
+- Cada retângulo gera um range independente de quatro vértices. A API documenta que cada range deve ser submetido em seu próprio draw TRIANGLE_STRIP; concatenar ranges num único strip criaria triângulos conectores e é proibido.
+- Slots de interpolador ausentes em todo o primitivo são zerados no layout; o expansor anterior já rejeita exports parciais. Posição ausente e qualquer componente não finito são rejeitados.
+- Testes cobrem layout/offsets, 16 interpoladores, ranges independentes, valores ausentes e não finitos.
+- **Limite:** o stream ainda não foi ligado a bindings/attributes Vulkan nem a interfaces SPIR-V de VS/PS. Não há submissão, readback, EDRAM ou prova de rasterização guest nesta tarefa. PM4 continua fail-closed.
+- Plataforma: Linux exclusivamente.
