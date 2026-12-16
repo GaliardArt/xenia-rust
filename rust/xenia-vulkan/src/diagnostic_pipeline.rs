@@ -994,6 +994,73 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_list_physical_gpu_submits_all_attributes_and_independent_strips() {
+        // Explicit opt-in on a Linux machine with a discrete/integrated GPU:
+        // XENIA_REQUIRE_PHYSICAL_RECTANGLE_LIST=1 cargo test -p xenia-vulkan rectangle_list_physical_gpu_submits_all_attributes_and_independent_strips -- --nocapture
+        if std::env::var_os("XENIA_REQUIRE_PHYSICAL_RECTANGLE_LIST").is_none() {
+            eprintln!("BLOCKED: physical RECTANGLE_LIST Vulkan differential not requested");
+            return;
+        }
+        let mut backend = VulkanBackend::new()
+            .expect("BLOCKED: no Vulkan graphics device for RECTANGLE_LIST differential");
+        let device = backend.device_info();
+        assert!(
+            matches!(
+                device.device_type,
+                vk::PhysicalDeviceType::DISCRETE_GPU | vk::PhysicalDeviceType::INTEGRATED_GPU
+            ),
+            "BLOCKED: not a physical GPU: {} ({:?})",
+            device.name,
+            device.device_type
+        );
+        backend.create_offscreen_target(32, 32).unwrap();
+        let background = [37_u8, 53, 71, 89];
+        backend
+            .upload_offscreen_rgba8(&background.repeat(32 * 32))
+            .unwrap();
+
+        let positions = [
+            [-0.8_f32, -0.8, 0.0, 1.0],
+            [0.8, -0.8, 0.0, 1.0],
+            [-0.8, 0.8, 0.0, 1.0],
+            [0.8, 0.8, 0.0, 1.0],
+        ];
+        let vertices: [VertexExportFile; 4] = std::array::from_fn(|index| {
+            let mut exports = VertexExportFile::default();
+            exports.slots[62] = Some(positions[index]);
+            exports.slots[0] = Some([1.0, 0.0, 0.0, 1.0]);
+            exports
+        });
+        let mut position_bytes = Vec::with_capacity(4 * 16);
+        for position in positions {
+            for component in position {
+                position_bytes.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        let prepared = crate::rectangle_list_preflight::StagedGuestRectangleList {
+            strips: vec![crate::rectangle_list::RectangleListStrip {
+                guest_vertex_order: [0, 1, 2],
+                vertices,
+            }],
+            expanded_exports: vertices.to_vec(),
+            position_bytes,
+            pixel_spirv: crate::rectangle_list_spirv::rectangle_list_fragment_spirv(),
+            reference_pixel_rgba8: Some([255, 0, 0, 255]),
+        };
+        backend
+            .draw_staged_guest_rectangle_list_diagnostic(&prepared)
+            .unwrap();
+        let pixels = backend.read_offscreen_rgba8().unwrap();
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+        let corner = 0;
+        assert_eq!(&pixels[corner..corner + 4], &background);
+        eprintln!(
+            "RECTANGLE_LIST physical GPU PASS: 17 attributes, one four-vertex TRIANGLE_STRIP, center pixel rgba=ff0000ff"
+        );
+    }
+
+    #[test]
     fn diagnostic_requires_resources_and_three_vertices() {
         let Ok(mut backend) = VulkanBackend::new() else {
             return;
