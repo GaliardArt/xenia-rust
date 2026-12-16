@@ -7,7 +7,9 @@
 //! This module does not submit Vulkan work or authorize PM4 retirement.
 
 use crate::draw_resources::{DrawPreparationError, prepare_draw_resources};
-use crate::pixel_spirv::{PixelSpirvError, translate_pixel_add_export};
+use crate::pixel_spirv::{
+    PixelSpirvError, translate_pixel_add_export, translate_pixel_interpolator0_double_export,
+};
 use crate::pm4_raster_state::SupportedRasterSubset;
 use crate::rectangle_list::{
     RectangleListExpansionError, RectangleListStrip, expand_rectangle_list,
@@ -42,8 +44,11 @@ pub struct StagedGuestRectangleList {
     /// Tight little-endian float32 clip-space positions, four per primitive.
     pub position_bytes: Vec<u8>,
     pub pixel_spirv: Vec<u32>,
-    /// Independent constant-pixel reference; None means no pixel proof.
+    /// Independent constant-pixel reference; None when a supported guest
+    /// interpolator reference is used instead.
     pub reference_pixel_rgba8: Option<[u8; 4]>,
+    /// Exact XSDK PS subset: output is 2*interpolator0.rgb and alpha=1.
+    pub reference_interpolator0_double: bool,
 }
 
 /// Convert an accepted guest clip position to host pixel-space XY.
@@ -118,8 +123,15 @@ pub fn prepare_guest_rectangle_list_staged(
     let constants: [[f32; 4]; 256] = std::array::from_fn(|reg| {
         std::array::from_fn(|lane| f32::from_bits(plan.vertex_constant_bits[reg][lane]))
     });
-    let pixel_spirv = translate_pixel_add_export(pixel_microcode, &constants)
-        .map_err(RectangleListPreflightError::PixelTranslation)?;
+    let (pixel_spirv, reference_interpolator0_double) =
+        match translate_pixel_add_export(pixel_microcode, &constants) {
+            Ok(spirv) => (spirv, false),
+            Err(_) => (
+                translate_pixel_interpolator0_double_export(pixel_microcode)
+                    .map_err(RectangleListPreflightError::PixelTranslation)?,
+                true,
+            ),
+        };
     validate_spirv_structure(&pixel_spirv).map_err(RectangleListPreflightError::InvalidSpirv)?;
 
     // Each index is evaluated independently with a fresh guest register bank.
@@ -165,10 +177,12 @@ pub fn prepare_guest_rectangle_list_staged(
         expanded_exports,
         position_bytes,
         pixel_spirv,
-        reference_pixel_rgba8: crate::pixel_spirv::reference_pixel_add_export_rgba8(
-            pixel_microcode,
-            &constants,
-        ),
+        reference_pixel_rgba8: if reference_interpolator0_double {
+            None
+        } else {
+            crate::pixel_spirv::reference_pixel_add_export_rgba8(pixel_microcode, &constants)
+        },
+        reference_interpolator0_double,
     })
 }
 
