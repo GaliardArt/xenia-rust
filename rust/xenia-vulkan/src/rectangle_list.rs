@@ -61,8 +61,8 @@ pub fn expand_rectangle_list(
         }
         guest_positions[index] = position;
 
-        for slot in 16..64 {
-            if slot != POSITION_EXPORT && exports.slots[slot].is_some() {
+        for (slot, value) in exports.slots.iter().enumerate().skip(16) {
+            if slot != POSITION_EXPORT && value.is_some() {
                 return Err(RectangleListExpansionError::UnsupportedExportSlot(
                     slot as u8,
                 ));
