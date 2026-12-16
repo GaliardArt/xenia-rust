@@ -440,6 +440,19 @@ mod tests {
     }
 
     #[test]
+    fn derives_draw_extent_from_surface_pitch_and_viewport_not_copy_pitch() {
+        let mut registers = vec![0_u32; RASTER_STATE_END];
+        registers[crate::edram_tiled::RB_SURFACE_INFO] = 0x1400_0500;
+        registers[crate::edram_persistence::RB_COPY_DEST_PITCH] = 4;
+        registers[PA_CL_VTE_CNTL] = 0xf;
+        registers[PA_CL_VPORT_YSCALE] = (-360.0_f32).to_bits();
+        registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
+        registers[PA_SC_WINDOW_SCISSOR_BR] = 0x02D0_0500;
+
+        assert_eq!(decode_guest_render_target_extent(&registers), Ok((1280, 720)));
+    }
+
+    #[test]
     fn accepts_negative_xenos_viewport_y_scale_as_vertical_flip() {
         let mut registers = vec![0_u32; RASTER_STATE_END];
         registers[0x2208] = 4;
