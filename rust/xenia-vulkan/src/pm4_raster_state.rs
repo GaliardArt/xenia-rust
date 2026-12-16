@@ -91,7 +91,7 @@ pub fn decode_guest_render_target_extent(
         }
         bottom as u32
     } else {
-        return Err(RasterStateError::UnsupportedRasterState);
+        return Err(RasterStateError::InvalidViewport);
     };
 
     let scissor_tl = *registers
