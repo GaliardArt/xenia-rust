@@ -2286,15 +2286,17 @@ mod tests {
             ([0xC001_2700, 0x0003_0002, 0x0000_0001], 0),
             ([0xC001_2700, 0x0003_0000, 0x0001_0001], 0),
         ] {
-            let error = prepare_indirect_list(
+            let error = match prepare_indirect_list(
                 0x0002_0000,
                 list.len() as u32,
                 &mut |address| {
                     list.get(((address - 0x0002_0000) / 4) as usize).copied()
                 },
                 &registers,
-            )
-            .unwrap_err();
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("invalid IM_LOAD packet was accepted"),
+            };
             assert!(matches!(
                 error,
                 IndirectDecodeFailure::Unsupported {
