@@ -514,3 +514,6 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Testes verificam bound SPIR-V, locations de todos os extremos e estrutura dos dois módulos. CI com `spirv-val` deve confirmar validade Vulkan 1.0.
 - **Limite:** os módulos ainda não estão ligados ao pipeline Vulkan/vertex stream. Não prova draw guest, pixel interpolado, EDRAM persistente, nem conclusão PM4. A etapa seguinte é o binding real dos 17 atributos e a submissão de cada range TRIANGLE_STRIP.
 - Plataforma: Linux exclusivamente.
+
+- **Validação Linux final:** [Rust Linux CI run 49927160317](https://github.com/GaliardArt/xenia-rust/actions/runs/49927160317), success. Rustfmt, Clippy, workspace tests (548 xenia-core; 196 xenia-vulkan; suites adicionais 7) e SPIR-V validation com `spirv-val` aprovados. O teste `rectangle_list_spirv::tests::emits_complete_sixteen_slot_vertex_fragment_interface` passou; ambos os módulos gerados também passaram pela validação Vulkan 1.0 executada no job.
+- O módulo cria uma interface VS/FS de diagnóstico para 16 varyings, mas **ainda não está ligado ao pipeline Vulkan**. Não é evidência de execução de draw RECTANGLE_LIST ou de interpolação real na GPU.
