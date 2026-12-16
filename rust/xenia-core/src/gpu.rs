@@ -1443,9 +1443,9 @@ impl GuestGpuState {
                     if start != 0
                         || size == 0
                         || stage.is_none()
-                        || address
-                            .checked_add(byte_count)
-                            .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
+                        || address.checked_add(byte_count).is_none_or(|end| {
+                            end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE
+                        })
                     {
                         engine.progress.stalled = Some(GpuCommandBlocker::InvalidShaderPayload {
                             read_index: index,
