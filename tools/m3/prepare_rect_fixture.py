@@ -35,6 +35,7 @@ text = cmake.read_text()
 for old, new in [
     ("project(triangle C)", "project(m3_rect_probe C)"),
     ("add_executable(triangle main.c)", "add_executable(m3_rect_probe main.c)"),
+    ("set_target_properties(triangle PROPERTIES", "set_target_properties(m3_rect_probe PROPERTIES"),
     ("target_compile_options(triangle PRIVATE", "target_compile_options(m3_rect_probe PRIVATE"),
     ("target_compile_definitions(triangle PRIVATE", "target_compile_definitions(m3_rect_probe PRIVATE"),
     ("xsdk_add_shaders(triangle ", "xsdk_add_shaders(m3_rect_probe "),
