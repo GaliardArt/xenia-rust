@@ -146,7 +146,7 @@ impl SynchronizedVulkanDrawBackend {
         next_read_index: u32,
     ) -> Result<(), GpuDrawBackendError> {
         if candidate.raw_clear_color != 0xff00_0000
-            || draw.primitive_type != 4
+            || draw.primitive_type != 8
             || draw.index_count != 3
             || indices != [0, 1, 2]
         {
