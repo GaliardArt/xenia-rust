@@ -164,7 +164,15 @@ mod tests {
     }
 
     fn pixel_shader() -> Vec<u32> {
-        pack(2_u64 << 44, 0).to_vec()
+        let cf = (2_u64 << 44) | 1 | (1 << 12);
+        vec![
+            cf as u32,
+            (cf >> 32) as u32,
+            0,
+            (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (7 << 8),
+        ]
     }
 
     fn draw(primitive_type: u8, index_count: u16) -> GpuDrawCommand {
