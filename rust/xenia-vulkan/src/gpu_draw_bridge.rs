@@ -464,7 +464,8 @@ impl SynchronizedVulkanDrawBackend {
         let raster = decode_supported_raster_subset(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
         if decode_rt0_color_write_mask(registers)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)? != 0xf
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?
+            != 0xf
         {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
@@ -475,12 +476,14 @@ impl SynchronizedVulkanDrawBackend {
                     + u64::from(y) * u64::from(surface.pitch_bytes)
                     + u64::from(x) * 4;
                 destinations.push(
-                    u32::try_from(address)
-                        .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?,
+                    u32::try_from(address).map_err(|_| GpuDrawBackendError::ResourceUnavailable)?,
                 );
             }
         }
-        if destinations.binary_search(&writeback.physical_address).is_ok() {
+        if destinations
+            .binary_search(&writeback.physical_address)
+            .is_ok()
+        {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let mut writable = destinations.clone();
@@ -498,7 +501,13 @@ impl SynchronizedVulkanDrawBackend {
             }
         };
         let prepared = prepare_guest_rectangle_list_staged(
-            draw, vertex_microcode, pixel_microcode, indices, registers, &raster, &mut reader,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            &raster,
+            &mut reader,
         );
         if aliased {
             return Err(GpuDrawBackendError::ResourceUnavailable);
@@ -623,9 +632,13 @@ impl SynchronizedVulkanDrawBackend {
             .edram
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let previous = edram.read_visible_rgba8(target, width, height)
+        let previous = edram
+            .read_visible_rgba8(target, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        let expected_physical = binding.last_resolved_physical.as_deref().unwrap_or(&previous);
+        let expected_physical = binding
+            .last_resolved_physical
+            .as_deref()
+            .unwrap_or(&previous);
         if first_stale_physical_resolve(&destinations, expected_physical, |address| {
             memory.read_u32_be(address).ok()
         })
@@ -669,29 +682,24 @@ impl SynchronizedVulkanDrawBackend {
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let proof = crate::pm4_raster_proof::verify_guest_rectangle_list_update_readback(
-            &prepared,
-            raster,
-            0xf,
-            width,
-            height,
-            &previous,
-            &readback,
+            &prepared, raster, 0xf, width, height, &previous, &readback,
         )
         .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        edram.persist_resolve_and_commit_with_rptr(
-            GuestColorCommitRequest {
-                target,
-                registers,
-                width,
-                height,
-                readback: &readback,
-                proof,
-            },
-            memory,
-            writeback.physical_address,
-            next_read_index,
-        )
-        .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        edram
+            .persist_resolve_and_commit_with_rptr(
+                GuestColorCommitRequest {
+                    target,
+                    registers,
+                    width,
+                    height,
+                    readback: &readback,
+                    proof,
+                },
+                memory,
+                writeback.physical_address,
+                next_read_index,
+            )
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         self.guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
