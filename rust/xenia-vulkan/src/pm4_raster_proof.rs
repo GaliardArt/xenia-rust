@@ -372,3 +372,321 @@ mod tests {
         );
     }
 }
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RectangleListRasterProofError {
+    UnsupportedRaster,
+    InvalidReadback,
+    InvalidVertexReference,
+    PixelMismatch,
+    InsufficientCoverage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RectanglePixelCoverage {
+    Inside,
+    Outside,
+    Ambiguous,
+}
+
+fn rectangle_edge(a: (f32, f32), b: (f32, f32), p: (f32, f32)) -> f32 {
+    (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
+}
+
+fn rectangle_triangles(
+    prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    raster: SupportedRasterSubset,
+    width: u32,
+    height: u32,
+) -> Result<Vec<[(f32, f32); 3]>, RectangleListRasterProofError> {
+    if width == 0
+        || height == 0
+        || raster.width == 0
+        || raster.height == 0
+        || raster.x.checked_add(raster.width).is_none_or(|v| v > width)
+        || raster.y.checked_add(raster.height).is_none_or(|v| v > height)
+        || raster.viewport_width == 0
+        || raster.viewport_height == 0
+        || raster.viewport_x.checked_add(raster.viewport_width).is_none_or(|v| v > width)
+        || raster.viewport_y.checked_add(raster.viewport_height).is_none_or(|v| v > height)
+        || raster.cull_front
+        || raster.cull_back
+        || prepared.strips.is_empty()
+    {
+        return Err(RectangleListRasterProofError::UnsupportedRaster);
+    }
+    let mut triangles = Vec::with_capacity(prepared.strips.len() * 2);
+    for strip in &prepared.strips {
+        let mut positions = [(0.0_f32, 0.0_f32); 4];
+        for (index, vertex) in strip.vertices.iter().enumerate() {
+            let [x, y, z, w] = vertex.slots[62]
+                .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+            if ![x, y, z, w].iter().all(|v| v.is_finite())
+                || z != 0.0
+                || w != 1.0
+                || !(-8.0..=8.0).contains(&x)
+                || !(-8.0..=8.0).contains(&y)
+            {
+                return Err(RectangleListRasterProofError::InvalidVertexReference);
+            }
+            positions[index] = (
+                raster.viewport_x as f32 + (x + 1.0) * 0.5 * raster.viewport_width as f32,
+                raster.viewport_y as f32 + (y + 1.0) * 0.5 * raster.viewport_height as f32,
+            );
+        }
+        // Vulkan TRIANGLE_STRIP parity: (0,1,2), then (2,1,3).
+        for indices in [[0, 1, 2], [2, 1, 3]] {
+            let triangle = [
+                positions[indices[0]],
+                positions[indices[1]],
+                positions[indices[2]],
+            ];
+            let area = rectangle_edge(triangle[0], triangle[1], triangle[2]);
+            if !area.is_finite() || area.abs() < 0.0001 {
+                return Err(RectangleListRasterProofError::InvalidVertexReference);
+            }
+            triangles.push(triangle);
+        }
+    }
+    Ok(triangles)
+}
+
+fn classify_rectangle_pixel(
+    triangles: &[[(f32, f32); 3]],
+    point: (f32, f32),
+) -> RectanglePixelCoverage {
+    let mut uncertain = false;
+    for triangle in triangles {
+        let sign = rectangle_edge(triangle[0], triangle[1], triangle[2]).signum();
+        let mut inside = true;
+        let mut outside = false;
+        for index in 0..3 {
+            let a = triangle[index];
+            let b = triangle[(index + 1) % 3];
+            let length = (b.0 - a.0).hypot(b.1 - a.1);
+            if !length.is_finite() || length <= 0.0 {
+                return RectanglePixelCoverage::Ambiguous;
+            }
+            let distance = sign * rectangle_edge(a, b, point) / length;
+            if distance < 0.25 {
+                inside = false;
+            }
+            if distance <= -0.25 {
+                outside = true;
+            }
+        }
+        if inside {
+            return RectanglePixelCoverage::Inside;
+        }
+        if !outside {
+            uncertain = true;
+        }
+    }
+    if uncertain {
+        RectanglePixelCoverage::Ambiguous
+    } else {
+        RectanglePixelCoverage::Outside
+    }
+}
+
+/// Prove that a first RECTANGLE_LIST draw covers every pixel center and that
+/// every Vulkan pixel matches the independently evaluated flat guest PS.
+pub fn verify_guest_rectangle_list_full_overwrite_readback(
+    prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    raster: SupportedRasterSubset,
+    mask: u8,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+) -> Result<[u8; 4], RectangleListRasterProofError> {
+    let color = prepared
+        .reference_pixel_rgba8
+        .ok_or(RectangleListRasterProofError::UnsupportedRaster)?;
+    if mask != 0xf
+        || raster.x != 0
+        || raster.y != 0
+        || raster.width != width
+        || raster.height != height
+        || raster.viewport_x != 0
+        || raster.viewport_y != 0
+        || raster.viewport_width != width
+        || raster.viewport_height != height
+        || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
+    {
+        return Err(RectangleListRasterProofError::UnsupportedRaster);
+    }
+    let triangles = rectangle_triangles(prepared, raster, width, height)?;
+    for y in 0..height {
+        for x in 0..width {
+            if classify_rectangle_pixel(
+                &triangles,
+                (x as f32 + 0.5, y as f32 + 0.5),
+            ) != RectanglePixelCoverage::Inside
+            {
+                return Err(RectangleListRasterProofError::InsufficientCoverage);
+            }
+            let at = (y as usize * width as usize + x as usize) * 4;
+            if pixels[at..at + 4] != color {
+                return Err(RectangleListRasterProofError::PixelMismatch);
+            }
+        }
+    }
+    Ok(color)
+}
+
+/// Prove a subsequent draw against authenticated EDRAM. All pixel centers
+/// must be unambiguous under the conservative edge margin; unchanged pixels
+/// must match the prior EDRAM snapshot and covered pixels the guest PS output.
+pub fn verify_guest_rectangle_list_update_readback(
+    prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    raster: SupportedRasterSubset,
+    mask: u8,
+    width: u32,
+    height: u32,
+    previous: &[u8],
+    pixels: &[u8],
+) -> Result<[PixelSample; 2], RectangleListRasterProofError> {
+    let color = prepared
+        .reference_pixel_rgba8
+        .ok_or(RectangleListRasterProofError::UnsupportedRaster)?;
+    let byte_count = u64::from(width) * u64::from(height) * 4;
+    if mask != 0xf
+        || byte_count != previous.len() as u64
+        || byte_count != pixels.len() as u64
+    {
+        return Err(RectangleListRasterProofError::InvalidReadback);
+    }
+    let triangles = rectangle_triangles(prepared, raster, width, height)?;
+    let mut foreground = None;
+    let mut background = None;
+    for y in 0..height {
+        for x in 0..width {
+            let in_scissor = x >= raster.x
+                && x < raster.x + raster.width
+                && y >= raster.y
+                && y < raster.y + raster.height;
+            let coverage = if in_scissor {
+                classify_rectangle_pixel(
+                    &triangles,
+                    (x as f32 + 0.5, y as f32 + 0.5),
+                )
+            } else {
+                RectanglePixelCoverage::Outside
+            };
+            let at = (y as usize * width as usize + x as usize) * 4;
+            let old: [u8; 4] = previous[at..at + 4].try_into().expect("RGBA8 pixel");
+            let expected = match coverage {
+                RectanglePixelCoverage::Inside => color,
+                RectanglePixelCoverage::Outside => old,
+                RectanglePixelCoverage::Ambiguous => {
+                    return Err(RectangleListRasterProofError::InsufficientCoverage);
+                }
+            };
+            if pixels[at..at + 4] != expected {
+                return Err(RectangleListRasterProofError::PixelMismatch);
+            }
+            let sample = PixelSample { x, y, rgba: expected };
+            if coverage == RectanglePixelCoverage::Inside && expected != old {
+                foreground.get_or_insert(sample);
+            } else if coverage == RectanglePixelCoverage::Outside {
+                background.get_or_insert(sample);
+            }
+        }
+    }
+    let foreground = foreground.ok_or(RectangleListRasterProofError::InsufficientCoverage)?;
+    let background = background.ok_or(RectangleListRasterProofError::InsufficientCoverage)?;
+    if foreground.rgba == background.rgba {
+        return Err(RectangleListRasterProofError::InsufficientCoverage);
+    }
+    Ok([foreground, background])
+}
+
+#[cfg(test)]
+mod rectangle_list_tests {
+    use super::*;
+    use crate::rectangle_list::RectangleListStrip;
+    use crate::rectangle_list_preflight::StagedGuestRectangleList;
+    use crate::shader_exports::VertexExportFile;
+
+    fn prepared(rectangles: &[[f32; 4]]) -> StagedGuestRectangleList {
+        let strips = rectangles.iter().map(|bounds| {
+            let [left, top, right, bottom] = *bounds;
+            let positions = [
+                [left, top, 0.0, 1.0],
+                [right, top, 0.0, 1.0],
+                [left, bottom, 0.0, 1.0],
+                [right, bottom, 0.0, 1.0],
+            ];
+            let vertices = std::array::from_fn(|i| {
+                let mut exports = VertexExportFile::default();
+                exports.slots[62] = Some(positions[i]);
+                exports
+            });
+            RectangleListStrip { guest_vertex_order: [0, 1, 2], vertices }
+        }).collect::<Vec<_>>();
+        let expanded_exports = strips.iter().flat_map(|s| s.vertices.iter().cloned()).collect();
+        let position_bytes = strips.iter().flat_map(|s| s.vertices.iter())
+            .flat_map(|v| v.slots[62].unwrap())
+            .flat_map(f32::to_le_bytes).collect();
+        StagedGuestRectangleList {
+            strips, expanded_exports, position_bytes, pixel_spirv: Vec::new(),
+            reference_pixel_rgba8: Some([200, 40, 20, 255]),
+        }
+    }
+
+    fn raster() -> SupportedRasterSubset {
+        SupportedRasterSubset {
+            x: 0, y: 0, width: 8, height: 8,
+            viewport_x: 0, viewport_y: 0, viewport_width: 8, viewport_height: 8,
+            cull_front: false, cull_back: false, front_clockwise: false,
+        }
+    }
+
+    #[test]
+    fn full_overwrite_requires_union_of_rectangles_to_cover_every_pixel() {
+        let full = prepared(&[[-1.0, -1.0, 0.0, 1.0], [0.0, -1.0, 1.0, 1.0]]);
+        let pixels = [200, 40, 20, 255].repeat(64);
+        assert_eq!(
+            verify_guest_rectangle_list_full_overwrite_readback(&full, raster(), 0xf, 8, 8, &pixels),
+            Ok([200, 40, 20, 255])
+        );
+        let gap = prepared(&[[-1.0, -1.0, -0.1, 1.0], [0.1, -1.0, 1.0, 1.0]]);
+        assert_eq!(
+            verify_guest_rectangle_list_full_overwrite_readback(&gap, raster(), 0xf, 8, 8, &pixels),
+            Err(RectangleListRasterProofError::InsufficientCoverage)
+        );
+    }
+
+    #[test]
+    fn update_proof_checks_foreground_background_and_rejects_forgery() {
+        let rect = prepared(&[[-0.5, -0.5, 0.5, 0.5]]);
+        let previous = [0, 0, 0, 255].repeat(64);
+        let mut pixels = previous.clone();
+        for y in 2..6 {
+            for x in 2..6 {
+                let at = (y * 8 + x) * 4;
+                pixels[at..at + 4].copy_from_slice(&[200, 40, 20, 255]);
+            }
+        }
+        let proof = verify_guest_rectangle_list_update_readback(
+            &rect, raster(), 0xf, 8, 8, &previous, &pixels,
+        ).unwrap();
+        assert_eq!(proof[0].rgba, [200, 40, 20, 255]);
+        assert_eq!(proof[1].rgba, [0, 0, 0, 255]);
+        assert_eq!(
+            verify_guest_rectangle_list_update_readback(
+                &rect, raster(), 0x7, 8, 8, &previous, &pixels,
+            ),
+            Err(RectangleListRasterProofError::InvalidReadback)
+        );
+        let mut forged = pixels.clone();
+        forged[0] = 99;
+        assert_eq!(
+            verify_guest_rectangle_list_update_readback(
+                &rect, raster(), 0xf, 8, 8, &previous, &forged,
+            ),
+            Err(RectangleListRasterProofError::PixelMismatch)
+        );
+    }
+}
