@@ -7,6 +7,8 @@ on:
       - "tools/m3/prepare_rect_fixture.py"
       - "rust/xenia-core/src/kernel.rs"
       - "rust/xenia-core/src/gpu.rs"
+      - "rust/xenia-vulkan/src/lib.rs"
+      - "rust/xenia-vulkan/src/gpu_draw_bridge.rs"
       - "rust/xenia-cli/src/main.rs"
   workflow_dispatch:
 permissions:

@@ -2241,6 +2241,52 @@ mod tests {
     }
 
     #[test]
+    fn coher_status_wait_runs_backend_make_coherent_before_clearing_status() {
+        struct CoherentBackend(AtomicBool);
+        impl GpuDrawBackend for CoherentBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+
+            fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let register = XENON_GPU_MMIO_BASE + 0x0A31 * 4;
+        gpu.write_mmio_bytes(register, &0x8100_0000_u32.to_be_bytes())
+            .unwrap();
+        let backend = Arc::new(CoherentBackend(AtomicBool::new(false)));
+        gpu.set_draw_backend(Some(backend.clone()));
+        let ring = [0xC004_3C00, 3, 0x0A31, 0, 0x8000_0000, 8];
+
+        let completed = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |physical| ring.get((physical / 4) as usize).copied(),
+            |_, _| true,
+        );
+
+        assert!(backend.0.load(Ordering::SeqCst));
+        assert_eq!(completed.read_index, 6);
+        assert_eq!(completed.packets_executed, 1);
+        assert_eq!(completed.stalled, None);
+        assert_eq!(
+            gpu.read_mmio_bytes(register, 4).unwrap(),
+            0x0100_0000_u32.to_be_bytes()
+        );
+    }
+
+    #[test]
     fn pm4_wait_reg_mem_stalls_until_register_condition_is_met() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
