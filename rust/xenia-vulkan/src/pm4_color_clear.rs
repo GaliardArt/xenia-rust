@@ -161,30 +161,41 @@ pub fn prove_guest_copy_clear_full_coverage(
         return Err(GuestColorClearGeometryError::PartialCoverage);
     }
     let vertices = read_guest_copy_triangle_positions(registers, read_physical)?;
-    let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| {
-        (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)
-    };
-    let area = edge(vertices[0], vertices[1], vertices[2]);
-    if !area.is_finite() || area.abs() < 1.0 {
+    let p0 = vertices[0];
+    let p1 = vertices[1];
+    let p2 = vertices[2];
+    let p3 = (p1.0 - p0.0 + p2.0, p1.1 - p0.1 + p2.1);
+    let quad = [p0, p1, p3, p2];
+    let mut twice_area = 0.0_f32;
+    for index in 0..4 {
+        let a = quad[index];
+        let b = quad[(index + 1) % 4];
+        twice_area += a.0 * b.1 - a.1 * b.0;
+    }
+    if !twice_area.is_finite() || twice_area.abs() < 0.0001 {
         return Err(GuestColorClearGeometryError::PartialCoverage);
     }
-    let corners = [
-        (0.5_f32, 0.5_f32),
-        (width as f32 - 0.5, 0.5),
-        (0.5, height as f32 - 0.5),
-        (width as f32 - 0.5, height as f32 - 0.5),
-    ];
-    for index in 0..3 {
-        let a = vertices[index];
-        let b = vertices[(index + 1) % 3];
-        let edge_length = (b.0 - a.0).hypot(b.1 - a.1);
-        if !edge_length.is_finite() || edge_length <= 0.0 {
-            return Err(GuestColorClearGeometryError::PartialCoverage);
-        }
-        for corner in corners {
-            let signed_distance = edge(a, b, corner) * area.signum() / edge_length;
-            if !signed_distance.is_finite() || signed_distance < 1.0 {
-                return Err(GuestColorClearGeometryError::PartialCoverage);
+    let orientation = twice_area.signum();
+    // XSDK's resolve packet is RECTANGLE_LIST, not TRIANGLE_LIST. Its
+    // fourth corner is the parallelogram completion of the three fetched
+    // float2 vertices. Prove every pixel center against all four edges.
+    for y in 0..height {
+        for x in 0..width {
+            let point = (x as f32 + 0.5, y as f32 + 0.5);
+            for index in 0..4 {
+                let a = quad[index];
+                let b = quad[(index + 1) % 4];
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let length = dx.hypot(dy);
+                if !length.is_finite() || length <= 0.0 {
+                    return Err(GuestColorClearGeometryError::PartialCoverage);
+                }
+                let cross = dx * (point.1 - a.1) - dy * (point.0 - a.0);
+                let distance = orientation * cross / length;
+                if !distance.is_finite() || distance <= 0.0001 {
+                    return Err(GuestColorClearGeometryError::PartialCoverage);
+                }
             }
         }
     }
@@ -200,13 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn triangle_bounding_box_does_not_prove_full_surface_clear() {
+    fn copy_clear_rectangle_list_proves_parallelogram_coverage() {
         let mut regs = registers();
         regs.resize(0x4802, 0);
         regs[0x4800] = 0x1003;
         regs[0x4801] = (6 << 2) | 2;
-        // Its bounding box covers the entire 32x16 RT, but the triangle
-        // only covers approximately half the image. Never certify a clear.
+        // Three vertices complete a full 32x16 parallelogram; the source
+        // packet is RECTANGLE_LIST, so the fourth corner is part of the draw.
         let half_triangle = [0.0_f32, 0.0, 32.0, 0.0, 0.0, 16.0];
         let mut half_read = |address: u32| {
             let index = (address.checked_sub(0x1000)? / 4) as usize;
@@ -221,10 +232,17 @@ mod tests {
         );
         assert_eq!(
             prove_guest_copy_clear_full_coverage(&regs, 32, 16, &mut half_read),
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 16,
+            })
+        );
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 32, &mut half_read),
             Err(GuestColorClearGeometryError::PartialCoverage)
         );
-        // Oversized triangle safely encloses *all* pixel centers, including
-        // the upper-right. This is geometry evidence, not a PM4 commit.
+        // Oversized parallelogram safely encloses all pixel centers. This is
+        // geometry evidence, not a PM4 commit.
         let full_triangle = [-64.0_f32, -64.0, 128.0, -64.0, -64.0, 128.0];
         let mut full_read = |address: u32| {
             let index = (address.checked_sub(0x1000)? / 4) as usize;
@@ -237,12 +255,12 @@ mod tests {
                 height: 16,
             })
         );
-        // The same triangle does NOT have a full one-pixel margin at the
-        // far corner of a square 32x32 RT. Bounding coverage cannot be
-        // promoted to a copy-clear certificate on that larger surface.
         assert_eq!(
             prove_guest_copy_clear_full_coverage(&regs, 32, 32, &mut full_read),
-            Err(GuestColorClearGeometryError::PartialCoverage)
+            Ok(GuestColorClearRectangle {
+                width: 32,
+                height: 32,
+            })
         );
         let square_cover = [-128.0_f32, -128.0, 256.0, -128.0, -128.0, 256.0];
         let mut square_read = |address: u32| {
