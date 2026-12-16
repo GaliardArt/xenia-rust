@@ -88,7 +88,7 @@ pub fn rectangle_list_fragment_spirv() -> Vec<u32> {
     const FIRST_INPUT: u32 = 20;
     const COLOR_OUTPUT: u32 = 60;
     const VALUE: u32 = 61;
-    const bound = 62;
+    const bound: u32 = 62;
     let mut w = vec![0x0723_0203, 0x0001_0000, 0, bound, 0];
     emit(&mut w, 17, &[1]);
     emit(&mut w, 14, &[0, 1]);
