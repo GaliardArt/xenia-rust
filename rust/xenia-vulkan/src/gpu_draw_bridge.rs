@@ -1088,6 +1088,36 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         if registers.get(RB_MODECONTROL).copied() != Some(4) {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
+        // RECTANGLE_LIST is now recognized by the PM4 bridge and staged from
+        // its real guest VS/fetch inputs using the validated guest viewport.
+        // It remains fail-closed here: no Vulkan guest RT/EDRAM proof exists
+        // yet, so this preflight must not authorize draw completion or RPTR.
+        if draw.primitive_type == 8 {
+            let pitch = *registers
+                .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+                .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            let width = pitch & 0xffff;
+            let height = pitch >> 16;
+            if width < 3 || height < 3 || width > 1024 || height > 1024 {
+                return Err(GpuDrawBackendError::UnsupportedState);
+            }
+            let raster = decode_supported_raster_subset(registers, width, height)
+                .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            let prepared = prepare_guest_rectangle_list_staged(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                &raster,
+                &mut |address| memory.read_u32_be(address).ok(),
+            )
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            if prepared.reference_pixel_rgba8.is_none() {
+                return Err(GpuDrawBackendError::UnsupportedState);
+            }
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
         // A guest draw may authenticate the first RT only if the entire
         // surface is independently verified as overwritten by that draw.
         if self
@@ -1262,6 +1292,38 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // diagnostic host-only render target. A guest EDRAM target, correct
         // pipeline state and resource visibility are not yet implemented.
         // Returning success here would allow false RPTR/fence advancement.
+        if draw.primitive_type == 8 {
+            let pitch = registers
+                .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
+                .copied()
+                .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            let width = pitch & 0xffff;
+            let height = pitch >> 16;
+            if registers.get(RB_MODECONTROL).copied() != Some(4)
+                || width < 3
+                || height < 3
+                || width > 1024
+                || height > 1024
+            {
+                return Err(GpuDrawBackendError::UnsupportedState);
+            }
+            let raster = decode_supported_raster_subset(registers, width, height)
+                .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            let prepared = prepare_guest_rectangle_list_staged(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                &raster,
+                read_physical,
+            )
+            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            if prepared.reference_pixel_rgba8.is_none() {
+                return Err(GpuDrawBackendError::UnsupportedState);
+            }
+            return Err(GpuDrawBackendError::UnsupportedState);
+        }
         prepare_guest_gpu_fetch_triangle(
             draw,
             vertex_microcode,
