@@ -373,7 +373,6 @@ mod tests {
     }
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RectangleListRasterProofError {
     UnsupportedRaster,
@@ -405,11 +404,20 @@ fn rectangle_triangles(
         || raster.width == 0
         || raster.height == 0
         || raster.x.checked_add(raster.width).is_none_or(|v| v > width)
-        || raster.y.checked_add(raster.height).is_none_or(|v| v > height)
+        || raster
+            .y
+            .checked_add(raster.height)
+            .is_none_or(|v| v > height)
         || raster.viewport_width == 0
         || raster.viewport_height == 0
-        || raster.viewport_x.checked_add(raster.viewport_width).is_none_or(|v| v > width)
-        || raster.viewport_y.checked_add(raster.viewport_height).is_none_or(|v| v > height)
+        || raster
+            .viewport_x
+            .checked_add(raster.viewport_width)
+            .is_none_or(|v| v > width)
+        || raster
+            .viewport_y
+            .checked_add(raster.viewport_height)
+            .is_none_or(|v| v > height)
         || raster.cull_front
         || raster.cull_back
         || prepared.strips.is_empty()
@@ -420,8 +428,8 @@ fn rectangle_triangles(
     for strip in &prepared.strips {
         let mut positions = [(0.0_f32, 0.0_f32); 4];
         for (index, vertex) in strip.vertices.iter().enumerate() {
-            let [x, y, z, w] = vertex.slots[62]
-                .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+            let [x, y, z, w] =
+                vertex.slots[62].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
             if ![x, y, z, w].iter().all(|v| v.is_finite())
                 || z != 0.0
                 || w != 1.0
@@ -519,10 +527,8 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
     let triangles = rectangle_triangles(prepared, raster, width, height)?;
     for y in 0..height {
         for x in 0..width {
-            if classify_rectangle_pixel(
-                &triangles,
-                (x as f32 + 0.5, y as f32 + 0.5),
-            ) != RectanglePixelCoverage::Inside
+            if classify_rectangle_pixel(&triangles, (x as f32 + 0.5, y as f32 + 0.5))
+                != RectanglePixelCoverage::Inside
             {
                 return Err(RectangleListRasterProofError::InsufficientCoverage);
             }
@@ -551,10 +557,7 @@ pub fn verify_guest_rectangle_list_update_readback(
         .reference_pixel_rgba8
         .ok_or(RectangleListRasterProofError::UnsupportedRaster)?;
     let byte_count = u64::from(width) * u64::from(height) * 4;
-    if mask != 0xf
-        || byte_count != previous.len() as u64
-        || byte_count != pixels.len() as u64
-    {
+    if mask != 0xf || byte_count != previous.len() as u64 || byte_count != pixels.len() as u64 {
         return Err(RectangleListRasterProofError::InvalidReadback);
     }
     let triangles = rectangle_triangles(prepared, raster, width, height)?;
@@ -567,10 +570,7 @@ pub fn verify_guest_rectangle_list_update_readback(
                 && y >= raster.y
                 && y < raster.y + raster.height;
             let coverage = if in_scissor {
-                classify_rectangle_pixel(
-                    &triangles,
-                    (x as f32 + 0.5, y as f32 + 0.5),
-                )
+                classify_rectangle_pixel(&triangles, (x as f32 + 0.5, y as f32 + 0.5))
             } else {
                 RectanglePixelCoverage::Outside
             };
@@ -586,7 +586,11 @@ pub fn verify_guest_rectangle_list_update_readback(
             if pixels[at..at + 4] != expected {
                 return Err(RectangleListRasterProofError::PixelMismatch);
             }
-            let sample = PixelSample { x, y, rgba: expected };
+            let sample = PixelSample {
+                x,
+                y,
+                rgba: expected,
+            };
             if coverage == RectanglePixelCoverage::Inside && expected != old {
                 foreground.get_or_insert(sample);
             } else if coverage == RectanglePixelCoverage::Outside {
@@ -610,36 +614,59 @@ mod rectangle_list_tests {
     use crate::shader_exports::VertexExportFile;
 
     fn prepared(rectangles: &[[f32; 4]]) -> StagedGuestRectangleList {
-        let strips = rectangles.iter().map(|bounds| {
-            let [left, top, right, bottom] = *bounds;
-            let positions = [
-                [left, top, 0.0, 1.0],
-                [right, top, 0.0, 1.0],
-                [left, bottom, 0.0, 1.0],
-                [right, bottom, 0.0, 1.0],
-            ];
-            let vertices = std::array::from_fn(|i| {
-                let mut exports = VertexExportFile::default();
-                exports.slots[62] = Some(positions[i]);
-                exports
-            });
-            RectangleListStrip { guest_vertex_order: [0, 1, 2], vertices }
-        }).collect::<Vec<_>>();
-        let expanded_exports = strips.iter().flat_map(|s| s.vertices.iter().cloned()).collect();
-        let position_bytes = strips.iter().flat_map(|s| s.vertices.iter())
+        let strips = rectangles
+            .iter()
+            .map(|bounds| {
+                let [left, top, right, bottom] = *bounds;
+                let positions = [
+                    [left, top, 0.0, 1.0],
+                    [right, top, 0.0, 1.0],
+                    [left, bottom, 0.0, 1.0],
+                    [right, bottom, 0.0, 1.0],
+                ];
+                let vertices = std::array::from_fn(|i| {
+                    let mut exports = VertexExportFile::default();
+                    exports.slots[62] = Some(positions[i]);
+                    exports
+                });
+                RectangleListStrip {
+                    guest_vertex_order: [0, 1, 2],
+                    vertices,
+                }
+            })
+            .collect::<Vec<_>>();
+        let expanded_exports = strips
+            .iter()
+            .flat_map(|s| s.vertices.iter().cloned())
+            .collect();
+        let position_bytes = strips
+            .iter()
+            .flat_map(|s| s.vertices.iter())
             .flat_map(|v| v.slots[62].unwrap())
-            .flat_map(f32::to_le_bytes).collect();
+            .flat_map(f32::to_le_bytes)
+            .collect();
         StagedGuestRectangleList {
-            strips, expanded_exports, position_bytes, pixel_spirv: Vec::new(),
+            strips,
+            expanded_exports,
+            position_bytes,
+            pixel_spirv: Vec::new(),
             reference_pixel_rgba8: Some([200, 40, 20, 255]),
         }
     }
 
     fn raster() -> SupportedRasterSubset {
         SupportedRasterSubset {
-            x: 0, y: 0, width: 8, height: 8,
-            viewport_x: 0, viewport_y: 0, viewport_width: 8, viewport_height: 8,
-            cull_front: false, cull_back: false, front_clockwise: false,
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 8,
+            viewport_height: 8,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
         }
     }
 
@@ -648,7 +675,14 @@ mod rectangle_list_tests {
         let full = prepared(&[[-1.0, -1.0, 0.0, 1.0], [0.0, -1.0, 1.0, 1.0]]);
         let pixels = [200, 40, 20, 255].repeat(64);
         assert_eq!(
-            verify_guest_rectangle_list_full_overwrite_readback(&full, raster(), 0xf, 8, 8, &pixels),
+            verify_guest_rectangle_list_full_overwrite_readback(
+                &full,
+                raster(),
+                0xf,
+                8,
+                8,
+                &pixels
+            ),
             Ok([200, 40, 20, 255])
         );
         let gap = prepared(&[[-1.0, -1.0, -0.1, 1.0], [0.1, -1.0, 1.0, 1.0]]);
@@ -670,13 +704,26 @@ mod rectangle_list_tests {
             }
         }
         let proof = verify_guest_rectangle_list_update_readback(
-            &rect, raster(), 0xf, 8, 8, &previous, &pixels,
-        ).unwrap();
+            &rect,
+            raster(),
+            0xf,
+            8,
+            8,
+            &previous,
+            &pixels,
+        )
+        .unwrap();
         assert_eq!(proof[0].rgba, [200, 40, 20, 255]);
         assert_eq!(proof[1].rgba, [0, 0, 0, 255]);
         assert_eq!(
             verify_guest_rectangle_list_update_readback(
-                &rect, raster(), 0x7, 8, 8, &previous, &pixels,
+                &rect,
+                raster(),
+                0x7,
+                8,
+                8,
+                &previous,
+                &pixels,
             ),
             Err(RectangleListRasterProofError::InvalidReadback)
         );
@@ -684,7 +731,13 @@ mod rectangle_list_tests {
         forged[0] = 99;
         assert_eq!(
             verify_guest_rectangle_list_update_readback(
-                &rect, raster(), 0xf, 8, 8, &previous, &forged,
+                &rect,
+                raster(),
+                0xf,
+                8,
+                8,
+                &previous,
+                &forged,
             ),
             Err(RectangleListRasterProofError::PixelMismatch)
         );
