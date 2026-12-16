@@ -1193,6 +1193,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .and_then(read_phys_word);
                             println!("probe-title: gpu ring tail word={index} value={word:08X?}");
                         }
+                        if let (Some(indirect_base), Some(indirect_dwords)) =
+                            (progress.indirect_base, progress.indirect_dwords)
+                        {
+                            for offset in 0..indirect_dwords.min(128) {
+                                let physical = indirect_base.checked_add(offset * 4);
+                                let word = physical.and_then(read_phys_word);
+                                println!(
+                                    "probe-title: gpu indirect raw word={offset} physical={physical:08X?} value={word:08X?}"
+                                );
+                            }
+                        }
                     }
                 }
             }
