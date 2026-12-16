@@ -1,7 +1,7 @@
 name: M3 authentic triangle explicit display HLE profile trace
 on:
   push:
-    branches: [rust-rewrite, test/clean-rebuild]
+    branches: [rust-rewrite]
     paths:
       - ".github/workflows/m3-xsdk-display-probe.yml"
       - "rust/xenia-core/src/kernel.rs"
