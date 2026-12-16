@@ -473,41 +473,53 @@ fn rectangle_quads(
     Ok(quads)
 }
 
+fn classify_rectangle_quad(
+    quad: &[(f32, f32); 4],
+    point: (f32, f32),
+) -> RectanglePixelCoverage {
+    let mut area = 0.0;
+    for index in 0..4 {
+        let a = quad[index];
+        let b = quad[(index + 1) % 4];
+        area += a.0 * b.1 - a.1 * b.0;
+    }
+    let sign = area.signum();
+    let mut inside = true;
+    let mut outside = false;
+    for index in 0..4 {
+        let a = quad[index];
+        let b = quad[(index + 1) % 4];
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        if !length.is_finite() || length <= 0.0 {
+            return RectanglePixelCoverage::Ambiguous;
+        }
+        let distance = sign * rectangle_edge(a, b, point) / length;
+        if distance < 0.25 {
+            inside = false;
+        }
+        if distance <= -0.25 {
+            outside = true;
+        }
+    }
+    if inside {
+        RectanglePixelCoverage::Inside
+    } else if outside {
+        RectanglePixelCoverage::Outside
+    } else {
+        RectanglePixelCoverage::Ambiguous
+    }
+}
+
 fn classify_rectangle_pixel(
     quads: &[[(f32, f32); 4]],
     point: (f32, f32),
 ) -> RectanglePixelCoverage {
     let mut uncertain = false;
     for quad in quads {
-        let mut area = 0.0;
-        for index in 0..4 {
-            let a = quad[index];
-            let b = quad[(index + 1) % 4];
-            area += a.0 * b.1 - a.1 * b.0;
-        }
-        let sign = area.signum();
-        let mut inside = true;
-        let mut outside = false;
-        for index in 0..4 {
-            let a = quad[index];
-            let b = quad[(index + 1) % 4];
-            let length = (b.0 - a.0).hypot(b.1 - a.1);
-            if !length.is_finite() || length <= 0.0 {
-                return RectanglePixelCoverage::Ambiguous;
-            }
-            let distance = sign * rectangle_edge(a, b, point) / length;
-            if distance < 0.25 {
-                inside = false;
-            }
-            if distance <= -0.25 {
-                outside = true;
-            }
-        }
-        if inside {
-            return RectanglePixelCoverage::Inside;
-        }
-        if !outside {
-            uncertain = true;
+        match classify_rectangle_quad(quad, point) {
+            RectanglePixelCoverage::Inside => return RectanglePixelCoverage::Inside,
+            RectanglePixelCoverage::Ambiguous => uncertain = true,
+            RectanglePixelCoverage::Outside => {}
         }
     }
     if uncertain {
@@ -515,6 +527,118 @@ fn classify_rectangle_pixel(
     } else {
         RectanglePixelCoverage::Outside
     }
+}
+
+fn interpolated_pixel_color(
+    strip: &crate::rectangle_list::RectangleListStrip,
+    quad: &[(f32, f32); 4],
+    point: (f32, f32),
+) -> Result<[u8; 4], RectangleListRasterProofError> {
+    let first = strip.vertices[0].slots[0]
+        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let second = strip.vertices[1].slots[0]
+        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let third = strip.vertices[2].slots[0]
+        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    let fourth = strip.vertices[3].slots[0]
+        .ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
+    if !first
+        .iter()
+        .chain(second.iter())
+        .chain(third.iter())
+        .chain(fourth.iter())
+        .all(|value| value.is_finite())
+    {
+        return Err(RectangleListRasterProofError::InvalidVertexReference);
+    }
+    for component in 0..4 {
+        let expected = second[component] - first[component] + third[component];
+        if (fourth[component] - expected).abs() > 0.0001 {
+            return Err(RectangleListRasterProofError::InvalidVertexReference);
+        }
+    }
+
+    // Affine interpolation is perspective-correct here because the accepted
+    // Xenos subset requires z=0,w=1 for every expanded position.
+    let origin = quad[0];
+    let axis_u = (quad[1].0 - origin.0, quad[1].1 - origin.1);
+    let axis_v = (quad[3].0 - origin.0, quad[3].1 - origin.1);
+    let relative = (point.0 - origin.0, point.1 - origin.1);
+    let determinant = axis_u.0 * axis_v.1 - axis_u.1 * axis_v.0;
+    if !determinant.is_finite() || determinant.abs() < 0.0001 {
+        return Err(RectangleListRasterProofError::InvalidVertexReference);
+    }
+    let u = (relative.0 * axis_v.1 - relative.1 * axis_v.0) / determinant;
+    let v = (axis_u.0 * relative.1 - axis_u.1 * relative.0) / determinant;
+    if !u.is_finite() || !v.is_finite() {
+        return Err(RectangleListRasterProofError::InvalidVertexReference);
+    }
+    let mut output = [0_u8; 4];
+    for component in 0..3 {
+        let interpolated = first[component]
+            + u * (second[component] - first[component])
+            + v * (third[component] - first[component]);
+        let guest_output = (interpolated * 2.0).clamp(0.0, 1.0);
+        if !guest_output.is_finite() {
+            return Err(RectangleListRasterProofError::InvalidVertexReference);
+        }
+        output[component] = (guest_output * 255.0).round() as u8;
+    }
+    output[3] = 255;
+    Ok(output)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RectanglePixelReference {
+    Inside([u8; 4]),
+    Outside,
+    Ambiguous,
+}
+
+fn reference_rectangle_pixel(
+    prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    quads: &[[(f32, f32); 4]],
+    point: (f32, f32),
+) -> Result<RectanglePixelReference, RectangleListRasterProofError> {
+    if let Some(color) = prepared.reference_pixel_rgba8 {
+        return Ok(match classify_rectangle_pixel(quads, point) {
+            RectanglePixelCoverage::Inside => RectanglePixelReference::Inside(color),
+            RectanglePixelCoverage::Outside => RectanglePixelReference::Outside,
+            RectanglePixelCoverage::Ambiguous => RectanglePixelReference::Ambiguous,
+        });
+    }
+    if !prepared.reference_interpolator0_double || prepared.strips.len() != quads.len() {
+        return Err(RectangleListRasterProofError::UnsupportedRaster);
+    }
+    let mut result = None;
+    let mut uncertain = false;
+    for (strip, quad) in prepared.strips.iter().zip(quads) {
+        match classify_rectangle_quad(quad, point) {
+            RectanglePixelCoverage::Inside => {
+                result = Some(interpolated_pixel_color(strip, quad, point)?);
+                // Later strips overwrite earlier ones, including any
+                // uncertain edge pixels from an earlier strip.
+                uncertain = false;
+            }
+            RectanglePixelCoverage::Ambiguous => uncertain = true,
+            RectanglePixelCoverage::Outside => {}
+        }
+    }
+    if let Some(color) = result {
+        Ok(RectanglePixelReference::Inside(color))
+    } else if uncertain {
+        Ok(RectanglePixelReference::Ambiguous)
+    } else {
+        Ok(RectanglePixelReference::Outside)
+    }
+}
+
+fn readback_matches_reference(actual: &[u8], expected: [u8; 4]) -> bool {
+    actual.len() == 4
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 1)
 }
 
 /// Prove that a first RECTANGLE_LIST draw covers every pixel center and that
