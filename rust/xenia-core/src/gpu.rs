@@ -326,6 +326,7 @@ enum IndirectDecodeFailure {
 fn prepare_indirect_list<R>(
     base: u32,
     count: u32,
+    cursor: u32,
     read_physical: &mut R,
     register_snapshot: &[u32],
     active_vertex_shader: &[u32],
@@ -336,7 +337,7 @@ where
 {
     // Canary's length field has 20 bits. Bound our supported subset to
     // prevent enormous allocations on malformed guest PM4.
-    if base & 3 != 0 || count == 0 || count > 4096 {
+    if base & 3 != 0 || count == 0 || count > 4096 || cursor > count {
         return Err(IndirectDecodeFailure::Unsupported {
             offset_dwords: None,
             header: None,
@@ -360,16 +361,18 @@ where
             words: Vec::new(),
         });
     }
-    let mut words = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let address = base + i * 4;
+    let remaining = count - cursor;
+    let segment_base = base + cursor * 4;
+    let mut words = Vec::with_capacity(remaining as usize);
+    for i in 0..remaining {
+        let address = segment_base + i * 4;
         words.push(read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?);
     }
     let packets = match decode_pm4_packets(&words) {
         Ok(packets) => packets,
         Err(GpuPm4DecodeError::TruncatedPacket { offset_dwords, .. }) => {
             return Err(IndirectDecodeFailure::Unsupported {
-                offset_dwords: Some(offset_dwords as u32),
+                offset_dwords: Some(cursor + offset_dwords as u32),
                 header: words.get(offset_dwords).copied(),
                 words,
             });
@@ -381,7 +384,7 @@ where
         shaders: Vec::new(),
         pending_draw: None,
         packets: 0,
-        next_offset: 0,
+        next_offset: cursor,
         last_event: None,
         requires_coherence: false,
     };
@@ -392,7 +395,7 @@ where
     for packet in packets {
         let packet_end = packet.offset_dwords + packet.payload_dwords + 1;
         prepared.packets += 1;
-        prepared.next_offset = packet_end as u32;
+        prepared.next_offset = cursor + packet_end as u32;
         let start = packet.offset_dwords + 1;
         let args = &words[start..start + packet.payload_dwords];
         match packet.kind {
@@ -405,7 +408,7 @@ where
                     || (!repeated && args.len() > XENON_GPU_REGISTER_COUNT - index)
                 {
                     return Err(IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(packet.offset_dwords as u32),
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
                         header: Some(packet.header),
                         words,
                     });
@@ -536,7 +539,7 @@ where
                 };
                 if !gpu_wait_condition(value & mask, reference, wait_info) {
                     return Err(IndirectDecodeFailure::WaitCondition {
-                        offset_dwords: packet.offset_dwords as u32,
+                        offset_dwords: cursor + packet.offset_dwords as u32,
                         header: packet.header,
                         words,
                     });
@@ -1781,6 +1784,7 @@ impl GuestGpuState {
                     let prepared = match prepare_indirect_list(
                         arguments[0],
                         arguments[1],
+                        0,
                         &mut read_physical,
                         &register_snapshot,
                         &engine.active_vertex_shader,
