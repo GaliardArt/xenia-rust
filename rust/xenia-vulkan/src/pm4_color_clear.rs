@@ -268,6 +268,15 @@ mod tests {
                 height: 32,
             })
         );
+        let diamond = [16.0_f32, 0.0, 32.0, 16.0, 0.0, 16.0];
+        let mut diamond_read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            diamond.get(index).map(|value| value.to_bits())
+        };
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 32, 32, &mut diamond_read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
         let square_cover = [-128.0_f32, -128.0, 256.0, -128.0, -128.0, 256.0];
         let mut square_read = |address: u32| {
             let index = (address.checked_sub(0x1000)? / 4) as usize;
