@@ -585,7 +585,7 @@ impl VulkanBackend {
         self.draw_uploaded_with_vertex_layout(
             &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
             &prepared.pixel_spirv,
-            false,
+            true,
             vk::ColorComponentFlags::RGBA,
             None,
             vk::PrimitiveTopology::TRIANGLE_STRIP,
