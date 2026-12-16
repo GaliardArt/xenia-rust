@@ -404,11 +404,20 @@ fn rectangle_quads(
         || raster.width == 0
         || raster.height == 0
         || raster.x.checked_add(raster.width).is_none_or(|v| v > width)
-        || raster.y.checked_add(raster.height).is_none_or(|v| v > height)
+        || raster
+            .y
+            .checked_add(raster.height)
+            .is_none_or(|v| v > height)
         || raster.viewport_width == 0
         || raster.viewport_height == 0
-        || raster.viewport_x.checked_add(raster.viewport_width).is_none_or(|v| v > width)
-        || raster.viewport_y.checked_add(raster.viewport_height).is_none_or(|v| v > height)
+        || raster
+            .viewport_x
+            .checked_add(raster.viewport_width)
+            .is_none_or(|v| v > width)
+        || raster
+            .viewport_y
+            .checked_add(raster.viewport_height)
+            .is_none_or(|v| v > height)
         || raster.cull_front
         || raster.cull_back
         || prepared.strips.is_empty()
