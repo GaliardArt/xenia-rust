@@ -45,7 +45,25 @@ impl VulkanBackend {
         &mut self,
         bytes: &[u8],
     ) -> Result<usize, VertexBufferUploadError> {
-        let count = validate_position_stream(bytes)?;
+        self.upload_vertex_stream_bytes(bytes, POSITION_STRIDE_BYTES)
+    }
+
+    /// Upload a validated interleaved guest vertex stream. Attribute layout is
+    /// supplied by the pipeline; this boundary validates only complete strides.
+    pub(crate) fn upload_interleaved_vertex_bytes(
+        &mut self,
+        bytes: &[u8],
+        stride: usize,
+    ) -> Result<usize, VertexBufferUploadError> {
+        self.upload_vertex_stream_bytes(bytes, stride)
+    }
+
+    fn upload_vertex_stream_bytes(
+        &mut self,
+        bytes: &[u8],
+        stride: usize,
+    ) -> Result<usize, VertexBufferUploadError> {
+        let count = validate_vertex_stream(bytes, stride)?;
         let device = self.device.as_ref().expect("Vulkan device initialized");
         let create = vk::BufferCreateInfo::default()
             .size(bytes.len() as vk::DeviceSize)
@@ -136,11 +154,11 @@ impl VulkanBackend {
     }
 }
 
-fn validate_position_stream(bytes: &[u8]) -> Result<usize, VertexBufferUploadError> {
-    if bytes.is_empty() || bytes.len() % POSITION_STRIDE_BYTES != 0 {
+fn validate_vertex_stream(bytes: &[u8], stride: usize) -> Result<usize, VertexBufferUploadError> {
+    if stride == 0 || bytes.is_empty() || bytes.len() % stride != 0 {
         Err(VertexBufferUploadError::EmptyStream)
     } else {
-        Ok(bytes.len() / POSITION_STRIDE_BYTES)
+        Ok(bytes.len() / stride)
     }
 }
 
@@ -168,14 +186,17 @@ mod tests {
     fn rejects_empty_and_incomplete_stream_without_gpu_access() {
         // Validation must happen before Vulkan handle access.
         assert_eq!(
-            validate_position_stream(&[]),
+            validate_vertex_stream(&[], POSITION_STRIDE_BYTES),
             Err(VertexBufferUploadError::EmptyStream)
         );
         assert_eq!(
-            validate_position_stream(&[0; 15]),
+            validate_vertex_stream(&[0; 15], POSITION_STRIDE_BYTES),
             Err(VertexBufferUploadError::EmptyStream)
         );
-        assert_eq!(validate_position_stream(&[0; 32]), Ok(2));
+        assert_eq!(
+            validate_vertex_stream(&[0; 32], POSITION_STRIDE_BYTES),
+            Ok(2)
+        );
     }
 
     #[test]

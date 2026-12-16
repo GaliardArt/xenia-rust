@@ -517,3 +517,12 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 
 - **Validação Linux final:** [Rust Linux CI run 49927160317](https://github.com/GaliardArt/xenia-rust/actions/runs/49927160317), success. Rustfmt, Clippy, workspace tests (548 xenia-core; 196 xenia-vulkan; suites adicionais 7) e SPIR-V validation com `spirv-val` aprovados. O teste `rectangle_list_spirv::tests::emits_complete_sixteen_slot_vertex_fragment_interface` passou; ambos os módulos gerados também passaram pela validação Vulkan 1.0 executada no job.
 - O módulo cria uma interface VS/FS de diagnóstico para 16 varyings, mas **ainda não está ligado ao pipeline Vulkan**. Não é evidência de execução de draw RECTANGLE_LIST ou de interpolação real na GPU.
+
+## M3 Task 12 — binding RECTANGLE_LIST stream ao pipeline Vulkan — IMPLEMENTADA (prova física pendente)
+
+- `diagnostic_pipeline.rs` agora consome o staging `StagedGuestRectangleList` e cria o vertex input Vulkan com stride de 272 bytes e 17 atributos `R32G32B32A32_SFLOAT`: posição em location 0 e interpoladores guest 0..15 em locations 1..16.
+- `vertex_buffer.rs` aceita upload do stream intercalado completo, validando o stride; o caminho de posição anterior continua usando 16 bytes por vértice.
+- Cada `strip_range` é submetido individualmente com `TRIANGLE_STRIP`. O backend confere a consistência entre strips, exports achatados e bytes de posição antes do upload. Isso impede conectores entre retângulos e staging divergente.
+- Novo teste opt-in `XENIA_REQUIRE_PHYSICAL_RECTANGLE_LIST=1` constrói dois retângulos separados, exige GPU física discreta/integrada e verifica interpolação vermelha nos dois retângulos e preservação do espaço entre eles.
+- **CI Linux:** [run 49928553358](https://github.com/GaliardArt/xenia-rust/actions/runs/49928553358), success — branch purity, rustfmt, Clippy, testes do workspace e validação SPIR-V.
+- **Limite:** o teste de GPU física é opt-in e não foi executado pelo runner genérico do CI. Ainda é necessária execução no Linux com GPU física para comprovar rasterização real. Este caminho permanece diagnóstico: não conecta EDRAM guest, retirement PM4, RPTR, fence ou IRQ.
