@@ -327,7 +327,8 @@ pub fn decode_copy_destination(
     if ((info >> 7) & 63) != 6 || ((info >> 13) & 7) != 0 {
         return Err(PersistentEdramError::UnsupportedCopyFormat);
     }
-    if info & !(63 << 7) != 0 {
+    const COPY_DEST_SWAP: u32 = 1 << 24;
+    if info & !((63 << 7) | COPY_DEST_SWAP) != 0 {
         return Err(PersistentEdramError::UnsupportedCopyLayout);
     }
     let pitch_pixels = pitch & 0x3fff;
@@ -346,7 +347,11 @@ pub fn decode_copy_destination(
         width,
         height,
         pitch_bytes,
-        layout: GuestColorLayout::LinearRgba8,
+        layout: if info & COPY_DEST_SWAP != 0 {
+            GuestColorLayout::LinearArgb8
+        } else {
+            GuestColorLayout::LinearRgba8
+        },
     };
     crate::guest_color_target::validate_guest_color_surface(result)
         .map_err(|_| PersistentEdramError::InvalidDestination)?;
