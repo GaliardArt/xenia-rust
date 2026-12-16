@@ -486,7 +486,7 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Implementada em `rust/xenia-vulkan/src/rectangle_list.rs` a expansão de um grupo de três exports guest para quatro vértices em triangle strip.
 - A ordem inicial seleciona o vértice oposto à maior aresta, com desempate determinístico compatível com a implementação de referência. O quarto valor de posição/interpolador é calculado por `v1 - v0 + v2`.
 - A transformação recebe posições XY já convertidas para o espaço de clip do host; não inventa NDC/viewport. A primeira versão aceita apenas posição com `z=0`, `w=1`, interpoladores completos e sem exports especiais não suportados.
-- Testes cobrem geometria, ordenação, interpoladores, valores não finitos e rejeições fail-closed.
+- Testes cobrem geometria, ordenação, interpoladores, overflow aritmético, valores não finitos e rejeições fail-closed.
 - Referência diferencial: [Xenia primitive processor](https://github.com/xenia-project/xenia/blob/master/src/xenia/gpu/primitive_processor.cc) e [fallback SPIR-V RECTANGLE_LIST](https://github.com/Fabxx/xenia-edge/blob/edge/src/xenia/gpu/spirv_shader_translator.cc).
 - **Não integrado:** ainda falta executar o VS guest três vezes por retângulo, conectar os quatro outputs ao pipeline Vulkan, suportar os interpoladores no PS e provar pixels/EDRAM antes de liberar RPTR.
 - Plataforma: Linux exclusivamente. O workflow Windows foi removido; CI e probes ativos permanecem Linux-only.
