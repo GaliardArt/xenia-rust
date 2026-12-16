@@ -213,7 +213,7 @@ mod tests {
     use super::*;
 
     fn registers() -> Vec<u32> {
-        vec![0_u32; RB_COLOR_CLEAR + 1]
+        vec![0_u32; RB_COLOR_CLEAR_LO + 1]
     }
 
     #[test]
