@@ -434,6 +434,9 @@ impl SynchronizedVulkanDrawBackend {
         if width < 3 || height < 3 || width > 1024 || height > 1024 {
             return Err(GuestDiagnosticError::MismatchedTargetExtent);
         }
+        if registers.get(RB_MODECONTROL).copied() != Some(4) {
+            return Err(GuestDiagnosticError::UnsupportedRasterState);
+        }
         let raster = decode_supported_raster_subset(registers, width, height)
             .map_err(|_| GuestDiagnosticError::UnsupportedRasterState)?;
         let prepared = prepare_guest_rectangle_list_staged(
