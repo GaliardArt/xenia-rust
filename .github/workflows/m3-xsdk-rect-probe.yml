@@ -6,6 +6,8 @@ on:
       - ".github/workflows/m3-xsdk-rect-probe.yml"
       - "tools/m3/prepare_rect_fixture.py"
       - "rust/xenia-core/src/kernel.rs"
+      - "rust/xenia-core/src/gpu.rs"
+      - "rust/xenia-cli/src/main.rs"
   workflow_dispatch:
 permissions:
   contents: read
