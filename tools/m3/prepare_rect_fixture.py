@@ -54,6 +54,56 @@ for old, new in replacements:
     if old not in text:
         raise SystemExit(f"expected source fragment missing: {old!r}")
     text = text.replace(old, new)
+# Bootstrap the first guest RT with a full-surface RECTANGLE_LIST. The
+# following resolve explicitly clears EDRAM to opaque black; the second draw
+# is the original interpolated RGB parallelogram and is checked by the title.
+bootstrap = r"""
+static void write_bootstrap_vertices(volatile uint32_t *vertices)
+{
+    const float corners[CORNERS][VERTEX_FLOATS] = {
+        { -1.0f, -1.0f, 1.0f, 0.0f, 0.0f },
+        {  1.0f, -1.0f, 1.0f, 0.0f, 0.0f },
+        { -1.0f,  1.0f, 1.0f, 0.0f, 0.0f },
+    };
+    uint32_t words[VERTICES_BYTES / 4];
+    memcpy(words, corners, sizeof corners);
+    for (uint32_t i = 0; i < VERTICES_BYTES / 4; i++)
+        vertices[i] = words[i];
+    xsdk_gpu_invalidate(xsdk_gpu_address(vertices), VERTICES_BYTES);
+}
+
+"""
+if "static void write_bootstrap_vertices(" not in text:
+    text = text.replace("static void draw(", bootstrap + "static void draw(")
+run_start = text.index("static void run(")
+run_end = text.index("\nint main(void)", run_start)
+run = r"""static void run(
+    const XsdkShader *vertex, const XsdkShader *pixel, volatile uint32_t *vertices, uint32_t width, uint32_t height)
+{
+    // First prove a guest-authored full overwrite so the Vulkan backend can
+    // authenticate the RT. The resolve then clears EDRAM before the RGB test.
+    write_bootstrap_vertices(vertices);
+    uint32_t address = xsdk_present_buffer_address(0);
+    draw(vertex, pixel, xsdk_gpu_address(vertices), address, width, height);
+    NTSTATUS status = xsdk_gpu_wait(xsdk_gpu_fence(), FENCE_TIMEOUT_MS);
+    if (!NT_SUCCESS(status)) {
+        xsdk_log_write("M3_RECT_PROBE: bootstrap fence failed: 0x%08X", (unsigned)status);
+        return;
+    }
+
+    // Exercise the real guest interpolator path after EDRAM has a known clear.
+    write_vertices(vertices, 0);
+    address = xsdk_present_buffer_address(1);
+    draw(vertex, pixel, xsdk_gpu_address(vertices), address, width, height);
+    check_frame(address, width, height, 0, "M3_RECT_PROBE: the frame shows red, green and blue corners on black");
+    xsdk_present_end();
+}
+"""
+text = text[:run_start] + run + text[run_end:]
+if "CLEAR_ARGB = 0xFF000000" not in text:
+    raise SystemExit("expected opaque-black resolve clear not set")
+if "write_bootstrap_vertices(vertices);" not in text:
+    raise SystemExit("bootstrap draw not installed")
 source.write_text(text)
 
 cmake = root / "CMakeLists.txt"
