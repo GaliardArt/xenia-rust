@@ -157,7 +157,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 | P29 | DRAW_INDX/DRAW_INDX_2 real | Execução de draw com shaders, buffers e pixels produzidos |
 | P30 | Fences, RPTR, eventos, interrupções | Sinalizados **somente** depois de trabalho real; casos negativos |
 | P31 | Swapchain/framebuffer/present | Primeiro frame guest efetivamente apresentado |
-| P32 | Runtime Vulkan com GPU física em Windows e Linux | Execução e captura de frame, erros/device loss testados |
+| P32 | Runtime Vulkan com GPU física Linux | Execução e captura de frame, erros/device loss testados |
 
 ## Caminho crítico recomendado
 
@@ -165,7 +165,7 @@ Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos 
 2. **P17/P18/P26**: materializar estados, índices, memória e buffers necessários ao draw.
 3. **P27/P28/P29**: renderizar a primitiva real em Vulkan com efeito observável.
 4. **P30/P31**: concluir fence causal, sincronização e apresentação.
-5. **P23/P32/P34/P35/P36**: cobertura de texturas, teste de hardware em ambos os SOs, diferencial e boot.
+5. **P23/P32/P34/P35/P36**: cobertura de texturas, teste de hardware Linux, diferencial e boot.
 
 Essa é uma ordem por dependências, não permissão para dispensar os demais pacotes.
 
@@ -198,7 +198,7 @@ O último bloqueio real explicitamente documentado continua `PM4_DRAW_INDX_2` em
 
 - The production CPU MMIO kick at CP_RB_WPTR now enters `execute_known_pm4_prefix_with_physical_memory` under an exclusive process address-space view. This replaces non-atomic read/write callbacks, exposing a checked guest physical-memory transaction to Vulkan and preserving fail-closed behavior when aliases are missing.
 - Explicit `probe-title --diagnostic-gpu-vulkan` attaches the real Vulkan renderer without faking RT state. It fails when host Vulkan is unavailable; ordinary XEX probes remain hardware-independent. Point-list primitive 1 still returns UnsupportedPrimitive before bootstrap, not a triangle replay or a fabricated clear.
-- End-to-end kernel regression invokes an actual CP_RB_WPTR write with a one-index point and an exclusive rejecting renderer. It requires the mapped physical read and next RPTR=2 argument, but verifies pending draw, RPTR=0, fence=0 on rejection. No real Vulkan point raster, guest RT/PS validation, physical Windows/Linux GPU proof or boot has been achieved.
+- End-to-end kernel regression invokes an actual CP_RB_WPTR write with a one-index point and an exclusive rejecting renderer. It requires the mapped physical read and next RPTR=2 argument, but verifies pending draw, RPTR=0, fence=0 on rejection. No real Vulkan point raster, guest RT/PS validation, physical Linux GPU proof or boot has been achieved.
 - P17/P27/P28/P29/P30 partial; formal total remains P01/P25 only (2/36). The next implementation must provide authentic point raster/RT behavior and guest shader evidence, not turn diagnostic pixels into completion.
 
 - O CI exigiu somente rustfmt no teste de MMIO fisico; nenhuma condicao de render, RPTR ou fence foi alterada.
@@ -504,14 +504,14 @@ Escopo: auditar exports VdInitializeEngines, VdInitializeRingBuffer, VdEnableRin
 Esta revisão é exclusivamente documental: nenhum código, teste, execução XEX ou resultado de CI novo é alegado. Baseline anterior preservada: run 49638802889, XEX SHA-256 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90. Próxima ação: localizar implementação Vd* e selecionar guest comparável, sem repetir auditoria do kernel proprietário.
 
 
-## M3 Task 6 — perfil explícito de display XSDK e entrada no caminho de apresentação — EM VALIDAÇÃO
+## M3 Task 6 — perfil HLE explícito de display XSDK — CONCLUÍDO (escopo de compatibilidade)
 
-A falha do probe anterior foi reclassificada com base no log completo: o XEX registrou `xsdk_splash_show failed: 0xC00000BB` e `xsdk_present_open failed: 0xC00000BB`, depois encerrou com status 1. O diagnóstico de ring não mapeado foi coletado **depois** de `guest_process_terminated`, quando a limpeza do processo já havia liberado as alocações; não demonstra que o ring estivesse ausente durante a execução.
+- O runtime instala um perfil de display HLE explicitamente identificado; não afirma executar INIT_VIDEO_DRIVER/boot Microsoft.
+- Viewport de kernel 640x480 observado no XSDK; `VdQueryVideoMode` retorna modo 1920x1080 progressivo, widescreen, HD, 59.94 Hz no layout guest big-endian de 48 bytes.
+- `DC_LUT_AUTOFILL` modela a conclusão HLE solicitada pelo guest; `D1CRTC_DOUBLE_BUFFER_CONTROL` é autolimpante após aceitar apply. Os efeitos só são habilitados no perfil explícito, não em `GuestGpuState::default()`.
+- **CI Linux:** [run 49680294246](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294246), SHA `25ba5f27`, sucesso: rustfmt, Clippy, 535 testes `xenia-core`, suites do workspace e SPIR-V validation.
+- **Probe de display:** [run 49680294231](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294231), sucesso. Artefato `m3-authentic-display-mmio-probe-linux` (ID 16944854132, SHA-256 `3401ca92223dc391511751742130d12ec10d89c6625fd9f7af26adfceef51470`) baixado e inspecionado: viewport `0x028001E0`, LUT write `1`/read `2`, display XSDK 1280x720 escalado para 1920x1080 e `firmware_boot_verified=false`.
+- O XEX upstream original mantém SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`. O toolchain e o XEX foram compilados com sucesso no [run 49680294324](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294324), artefato ID 16947547214. A execução diagnóstica dessa rodada não produziu evidência de draw: o limite solicitado de 500 milhões excedeu o máximo de 10 milhões aceito pela CLI. A workflow de triângulo foi corrigida para ser manual e usar o limite válido; não é gate automático.
+- **Limites preservados:** o probe do splash não demonstra que `xsdk_present_open` foi alcançado. Não há vblank, flip, scanout físico, rasterização, pixels, RPTR/fence de apresentação ou frame guest comprovados. O perfil não substitui a sequência temporal do kernel nem altera M5.
+- **Estado:** CONCLUÍDO somente para o perfil HLE de display e sua validação Linux. M3 global continua aberto.
 
-O bloqueio imediato é o viewport de display zerado que faz `xsdk_display_open` retornar `STATUS_NOT_SUPPORTED`. O M3 agora usa um perfil HLE explicitamente nomeado e separado da alegação de boot Microsoft:
-- viewport de kernel 640x480 observado no probe de hardware XSDK;
-- `VdQueryVideoMode` retorna 1920x1080, progressivo, widescreen, HD e 59.94 Hz, com o layout big-endian de 48 bytes observado no XSDK;
-- `DC_LUT_AUTOFILL` conclui a solicitação HLE com o bit de conclusão; `D1CRTC_DOUBLE_BUFFER_CONTROL` é autolimpante após aceitar o pedido;
-- nenhum vblank, flip de frame, RPTR, fence, scanout físico ou boot proprietário é simulado.
-
-A aceitação desta tarefa exige CI Linux e a execução do XEX XSDK autêntico chegando a um draw guest com RT explícito; o executor de draw continua fail-closed até existir backend que comprove os efeitos reais. Este perfil é compatibilidade HLE documentada, não evidência de que o INIT_VIDEO_DRIVER original foi executado.

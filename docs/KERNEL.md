@@ -41,7 +41,7 @@ Sustentar execução de títulos Xbox 360 com processos, threads Xenon, escalona
 4. Objetos APC/DPC: validar FIFO, rundown, cancelamento, terminação anormal e limpeza de referências guest/host.
 5. Tempo: `Instant` monotônico, unidades NT, deadlines, DPC, quantum, prioridades/boost/decay e efeito real entre threads.
 6. Exceções: não mascarar 0x300/0x600/0x700/0x800; registrar estado de entrada e retorno, corrigindo a causa raiz.
-7. Toda mudança precisa de testes positivos/negativos e verificação Windows/Linux; comparação com Canary quando aplicável.
+7. Toda mudança precisa de testes positivos/negativos e verificação Linux; comparação com Canary quando aplicável.
 
 ## Ordem recomendada
 

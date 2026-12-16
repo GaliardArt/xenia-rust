@@ -244,7 +244,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // Direct bank sampling does not create synthetic guest MMIO reads.
             let initial_scanout = runtime.guest_gpu_state().scanout_register_baseline();
             println!(
-                "probe-title: M3 pre-title scanout viewport=0x{:08X} surface=0x{:08X} pitch={} lut=0x{:08X} flip=0x{:08X} paired_surface=0x{:08X} firmware_boot_verified=false",
+                "probe-title: M3 runtime display profile viewport=0x{:08X} surface=0x{:08X} pitch={} lut=0x{:08X} flip=0x{:08X} paired_surface=0x{:08X} firmware_boot_verified=false",
                 initial_scanout[0],
                 initial_scanout[1],
                 initial_scanout[2],

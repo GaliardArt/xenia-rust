@@ -5,6 +5,7 @@
 //! Host Vulkan/D3D backends, packet decoding, shader translation and
 //! synchronization are deliberately separate compatibility stages.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const XENON_GPU_MMIO_BASE: u32 = 0x7FC8_0000;
@@ -718,6 +719,8 @@ pub struct GuestGpuState {
     // big-endian byte ordering. This is the register-bank foundation:
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
+    // Enabled only by KernelRuntime's explicit XSDK display compatibility profile.
+    display_hle_profile_enabled: Arc<AtomicBool>,
     display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
     // Direct export dispatch observations, not proof of physical ownership.
     video_engine_requests: Arc<Mutex<Vec<&'static str>>>,
@@ -750,6 +753,8 @@ impl GuestGpuState {
             registers.resize(XENON_GPU_REGISTER_COUNT, 0);
         }
         registers[XSDK_KERNEL_VIEWPORT_REGISTER] = XSDK_KERNEL_VIEWPORT;
+        self.display_hle_profile_enabled
+            .store(true, Ordering::Release);
     }
 
     /// Read-only state at a precise boundary, without generating guest MMIO
@@ -944,19 +949,21 @@ impl GuestGpuState {
         }
         if bytes.len() == 4 && offset % 4 == 0 {
             let written = u32::from_be_bytes(bytes.try_into().expect("four-byte MMIO write"));
-            match offset / 4 {
-                XSDK_LUT_AUTOFILL_REGISTER if written == 1 => {
-                    // XSDK's display probe waits for AUTOFILL_DONE (bit 1).
-                    // This is the bounded completion behavior of the explicit
-                    // HLE profile, not evidence of a physical LUT operation.
-                    registers[XSDK_LUT_AUTOFILL_REGISTER] = 2;
+            if self.display_hle_profile_enabled.load(Ordering::Acquire) {
+                match offset / 4 {
+                    XSDK_LUT_AUTOFILL_REGISTER if written == 1 => {
+                        // XSDK's display probe waits for AUTOFILL_DONE (bit 1).
+                        // This is the bounded completion behavior of the explicit
+                        // HLE profile, not evidence of a physical LUT operation.
+                        registers[XSDK_LUT_AUTOFILL_REGISTER] = 2;
+                    }
+                    XSDK_CRTC_FLIP_CONTROL_REGISTER if written & 1 != 0 => {
+                        // The display apply request is self-clearing once accepted.
+                        // This does not advance the vblank counter or flip a frame.
+                        registers[XSDK_CRTC_FLIP_CONTROL_REGISTER] = 0;
+                    }
+                    _ => {}
                 }
-                XSDK_CRTC_FLIP_CONTROL_REGISTER if written & 1 != 0 => {
-                    // The display apply request is self-clearing once accepted.
-                    // This does not advance the vblank counter or flip a frame.
-                    registers[XSDK_CRTC_FLIP_CONTROL_REGISTER] = 0;
-                }
-                _ => {}
             }
             self.record_display_mmio(address, written, true);
         }
@@ -1765,8 +1772,6 @@ mod tests {
                 && entry.last_read == Some(0)
         }));
     }
-
-
 
     #[test]
     fn dma_indices_respect_xenos_16_and_32_bit_endianness() {
