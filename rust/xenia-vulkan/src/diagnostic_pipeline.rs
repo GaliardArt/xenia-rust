@@ -550,7 +550,7 @@ impl VulkanBackend {
         if self.offscreen_target.is_none() {
             return Err(DiagnosticDrawError::MissingTarget);
         }
-        let stream =
+        let mut stream =
             crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(&prepared.strips)
                 .map_err(|_| DiagnosticDrawError::InvalidPreparation)?;
         let staged_exports: Vec<_> = prepared
@@ -571,6 +571,15 @@ impl VulkanBackend {
             || staged_positions != prepared.position_bytes
         {
             return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        if guest_raster.flip_y {
+            for vertex in stream
+                .bytes
+                .chunks_exact_mut(crate::rectangle_list_vertex_stream::RECTANGLE_LIST_VERTEX_STRIDE_BYTES)
+            {
+                let y = f32::from_le_bytes(vertex[4..8].try_into().expect("clip-space Y"));
+                vertex[4..8].copy_from_slice(&(-y).to_le_bytes());
+            }
         }
         crate::spirv_validation::validate_spirv_structure(
             &crate::rectangle_list_spirv::rectangle_list_vertex_spirv(),
