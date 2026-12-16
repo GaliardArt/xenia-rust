@@ -437,7 +437,7 @@ where
                     _ => None,
                 }) else {
                     return Err(IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(packet.offset_dwords as u32),
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
                         header: Some(packet.header),
                         words,
                     });
@@ -445,7 +445,7 @@ where
                 let byte_count =
                     size.checked_mul(4)
                         .ok_or_else(|| IndirectDecodeFailure::Unsupported {
-                            offset_dwords: Some(packet.offset_dwords as u32),
+                            offset_dwords: Some(cursor + packet.offset_dwords as u32),
                             header: Some(packet.header),
                             words: words.clone(),
                         })?;
@@ -457,7 +457,7 @@ where
                         .is_none_or(|end| end > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE)
                 {
                     return Err(IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(packet.offset_dwords as u32),
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
                         header: Some(packet.header),
                         words,
                     });
@@ -481,7 +481,7 @@ where
             } => {
                 let draw = decode_gpu_draw_packet(((packet.header >> 8) & 0x7F) as u8, args)
                     .map_err(|_| IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(packet.offset_dwords as u32),
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
                         header: Some(packet.header),
                         words: words.clone(),
                     })?;
@@ -518,7 +518,7 @@ where
                     let register = location as usize;
                     if register >= XENON_GPU_REGISTER_COUNT {
                         return Err(IndirectDecodeFailure::Unsupported {
-                            offset_dwords: Some(packet.offset_dwords as u32),
+                            offset_dwords: Some(cursor + packet.offset_dwords as u32),
                             header: Some(packet.header),
                             words,
                         });
@@ -561,7 +561,7 @@ where
             GpuPm4PacketKind::Nop => {}
             _ => {
                 return Err(IndirectDecodeFailure::Unsupported {
-                    offset_dwords: Some(packet.offset_dwords as u32),
+                    offset_dwords: Some(cursor + packet.offset_dwords as u32),
                     header: Some(packet.header),
                     words,
                 });
