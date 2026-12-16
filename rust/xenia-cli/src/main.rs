@@ -1182,7 +1182,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .and_then(read_phys_word);
                             println!("probe-title: gpu ring word={index} value={word:08X?}");
                         }
-                        let start = write_index.saturating_sub(32);
+                        let start = write_index.saturating_sub(128);
                         for index in start..write_index {
                             if index < 32 {
                                 continue;
