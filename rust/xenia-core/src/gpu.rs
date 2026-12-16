@@ -2485,6 +2485,8 @@ mod tests {
                     }
                 },
                 &registers,
+                &[],
+                &[],
             ),
             Err(IndirectDecodeFailure::Physical(0x0003_0000))
         ));
@@ -2504,6 +2506,8 @@ mod tests {
                 list.get((address - 0x0002_0000) as usize / 4).copied()
             },
             &registers,
+            &[],
+            &[],
         )
         .unwrap();
 
