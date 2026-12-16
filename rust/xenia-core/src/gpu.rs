@@ -1912,6 +1912,7 @@ impl GuestGpuState {
                                         GpuDrawSubmissionOutcome::Completed => {
                                             resume.pending_draw = None;
                                             resume.draw_state = IndirectDrawState::NotSubmitted;
+                                            engine.progress.packets_executed += 1;
                                             engine.progress.pending_draw = None;
                                             engine.pending_draw_diagnostic = None;
                                             continue;
