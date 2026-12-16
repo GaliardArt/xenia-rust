@@ -516,6 +516,13 @@ pub enum GpuDrawBackendError {
 }
 
 pub trait GpuDrawBackend: Send + Sync {
+    /// Complete a Xenos MakeCoherent operation before the command processor
+    /// observes COHER_STATUS_HOST. Implementations must establish a real
+    /// device-memory dependency; the default deliberately fails closed.
+    fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
+        Err(GpuDrawBackendError::UnsupportedState)
+    }
+
     fn execute_draw(
         &self,
         draw: &GpuDrawCommand,
@@ -1409,13 +1416,34 @@ impl GuestGpuState {
                             .copied()
                             .unwrap_or(0);
                         if register_index == 0x0A31 && observed & 0x8000_0000 != 0 {
-                            engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
-                                read_index: index,
-                                header,
-                            });
-                            break;
+                            // Reading COHER_STATUS_HOST invokes the Xenos
+                            // MakeCoherent side effect. Only retire this wait
+                            // after the active renderer has established a
+                            // device-memory dependency and completed prior
+                            // queue work. Never clear the guest bit on failure.
+                            let coherent = backend
+                                .as_ref()
+                                .is_some_and(|backend| backend.make_coherent().is_ok());
+                            if !coherent {
+                                engine.progress.stalled =
+                                    Some(GpuCommandBlocker::UnsupportedPacket {
+                                        read_index: index,
+                                        header,
+                                    });
+                                break;
+                            }
+                            let mut registers = self
+                                .registers
+                                .lock()
+                                .expect("GPU registers poisoned");
+                            let status = registers.get_mut(register_index).expect(
+                                "validated COHER_STATUS_HOST register index",
+                            );
+                            *status &= !0x8000_0000;
+                            *status
+                        } else {
+                            observed
                         }
-                        observed
                     };
                     if !gpu_wait_condition(value & mask, reference, wait_info) {
                         engine.progress.stalled = Some(GpuCommandBlocker::WaitConditionNotMet {

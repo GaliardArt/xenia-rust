@@ -919,6 +919,55 @@ impl VulkanBackend {
             .map(|target| (target.width, target.height))
     }
 
+    /// Execute a device-wide memory dependency for Xenos MakeCoherent.
+    /// All guest-facing Vulkan work currently uses this backend's graphics
+    /// queue and is synchronously completed before a PM4 operation retires;
+    /// guest resources are fetched from guest physical memory rather than
+    /// retained in an implicit host-side texture/shader cache.
+    pub fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
+        let device = self.device.as_ref().ok_or(GpuDrawBackendError::DeviceLost)?;
+        let pool = self.command_pool.ok_or(GpuDrawBackendError::DeviceLost)?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let commands = unsafe { device.allocate_command_buffers(&allocate) }
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let command = commands[0];
+        let result = (|| {
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe { device.begin_command_buffer(command, &begin) }
+                .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+            let memory = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            // SAFETY: The barrier is global to this device queue and orders
+            // all prior memory writes before subsequent reads/writes.
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[memory],
+                    &[],
+                    &[],
+                );
+                device.end_command_buffer(command)
+            }
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            unsafe { device.queue_submit(self.graphics_queue, &[submit], vk::Fence::null()) }
+                .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+            unsafe { device.queue_wait_idle(self.graphics_queue) }
+                .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+            Ok(())
+        })();
+        unsafe { device.free_command_buffers(pool, &commands) };
+        result
+    }
+
     pub fn device_info(&self) -> &VulkanDeviceInfo {
         self.info.as_ref().expect("Vulkan device initialized")
     }

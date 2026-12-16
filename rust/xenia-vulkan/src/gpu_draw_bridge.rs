@@ -846,6 +846,17 @@ fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
 }
 
 impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
+    fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        self.renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .make_coherent()
+    }
+
     fn execute_draw(
         &self,
         _draw: &GpuDrawCommand,
