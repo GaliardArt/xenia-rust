@@ -505,3 +505,12 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 
 - **Validação Linux:** [Rust Linux CI run 49925971176](https://github.com/GaliardArt/xenia-rust/actions/runs/49925971176) success — rustfmt, Clippy, workspace tests (548 xenia-core; 195 xenia-vulkan; suites adicionais 7) e SPIR-V validation. Os quatro testes do novo stream passaram.
 - **Probe M3 independente:** [RECTANGLE_LIST guest fixture run 49925715528](https://github.com/GaliardArt/xenia-rust/actions/runs/49925715528) success; valida o fixture e o trace guest já existentes, não a submissão/rasterização Vulkan do novo stream.
+
+## M3 Task 11 — SPIR-V interface para interpoladores RECTANGLE_LIST — IMPLEMENTADA (diagnóstico)
+
+- Novo módulo `rust/xenia-vulkan/src/rectangle_list_spirv.rs`.
+- Vertex stage declara posição na location 0 e os 16 atributos de entrada nas locations 1–16; encaminha os 16 interpoladores para varyings smooth nas locations 0–15 e escreve a posição em `BuiltIn Position`.
+- Fragment stage declara a interface completa de 16 varyings e escreve interpolador 0 em RT0. Isto é um shader de diagnóstico de interpolação, não uma tradução do pixel shader Xenos guest.
+- Testes verificam bound SPIR-V, locations de todos os extremos e estrutura dos dois módulos. CI com `spirv-val` deve confirmar validade Vulkan 1.0.
+- **Limite:** os módulos ainda não estão ligados ao pipeline Vulkan/vertex stream. Não prova draw guest, pixel interpolado, EDRAM persistente, nem conclusão PM4. A etapa seguinte é o binding real dos 17 atributos e a submissão de cada range TRIANGLE_STRIP.
+- Plataforma: Linux exclusivamente.
