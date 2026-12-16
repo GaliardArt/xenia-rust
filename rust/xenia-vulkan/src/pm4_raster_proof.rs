@@ -624,10 +624,10 @@ fn reference_rectangle_pixel(
             RectanglePixelCoverage::Outside => {}
         }
     }
-    if let Some(color) = result {
-        Ok(RectanglePixelReference::Inside(color))
-    } else if uncertain {
+    if uncertain {
         Ok(RectanglePixelReference::Ambiguous)
+    } else if let Some(color) = result {
+        Ok(RectanglePixelReference::Inside(color))
     } else {
         Ok(RectanglePixelReference::Outside)
     }
