@@ -1432,13 +1432,11 @@ impl GuestGpuState {
                                     });
                                 break;
                             }
-                            let mut registers = self
-                                .registers
-                                .lock()
-                                .expect("GPU registers poisoned");
-                            let status = registers.get_mut(register_index).expect(
-                                "validated COHER_STATUS_HOST register index",
-                            );
+                            let mut registers =
+                                self.registers.lock().expect("GPU registers poisoned");
+                            let status = registers
+                                .get_mut(register_index)
+                                .expect("validated COHER_STATUS_HOST register index");
                             *status &= !0x8000_0000;
                             *status
                         } else {

@@ -925,7 +925,10 @@ impl VulkanBackend {
     /// guest resources are fetched from guest physical memory rather than
     /// retained in an implicit host-side texture/shader cache.
     pub fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
-        let device = self.device.as_ref().ok_or(GpuDrawBackendError::DeviceLost)?;
+        let device = self
+            .device
+            .as_ref()
+            .ok_or(GpuDrawBackendError::DeviceLost)?;
         let pool = self.command_pool.ok_or(GpuDrawBackendError::DeviceLost)?;
         let allocate = vk::CommandBufferAllocateInfo::default()
             .command_pool(pool)
