@@ -2173,7 +2173,8 @@ impl PpcInterpreter {
                     rotated & mask
                 };
                 self.state.gpr[ra] = value as u64;
-                if instruction & (1 << 10) != 0 {
+                // Rc is the lowest bit; bit 10 belongs to the MB operand.
+                if instruction & 1 != 0 {
                     self.set_cr_field(0, (value as i32).cmp(&0));
                 }
                 self.state.pc = next_pc;
@@ -9901,6 +9902,31 @@ mod tests {
         cpu.step(&mut memory).unwrap();
 
         assert_eq!(cpu.state.gpr[4], 0x0056_7800);
+    }
+
+    #[test]
+    fn rotate_word_updates_cr0_only_when_rc_is_set() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        // rlwinm r9,r9,0,30,27 as emitted by XSDK: MB >= 16, Rc = 0.
+        put_instruction(&mut memory, 0x1000, 0x5529_07B6);
+        // rlwinm. r4,r3,0,0,31: MB < 16, Rc = 1.
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (21 << 26) | (3 << 21) | (4 << 16) | (31 << 1) | 1,
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[9] = 8;
+        cpu.set_cr_field(0, std::cmp::Ordering::Greater);
+        let before = cpu.state.cr;
+
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[9], 0);
+        assert_eq!(cpu.state.cr, before);
+
+        cpu.step(&mut memory).unwrap();
+        assert_ne!(cpu.state.cr, before);
     }
 
     #[test]
