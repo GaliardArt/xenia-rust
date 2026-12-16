@@ -240,9 +240,11 @@ mod tests {
             Ok(())
         );
         assert!(spirv.windows(5).any(|w| w == [0x0005_0081, 4, 13, 12, 12]));
-        assert!(spirv
-            .windows(6)
-            .any(|w| w == [0x0006_0052, 4, 14, 9, 13, 3]));
+        assert!(
+            spirv
+                .windows(6)
+                .any(|w| w == [0x0006_0052, 4, 14, 9, 13, 3])
+        );
         assert_eq!(
             translate_pixel_interpolator0_double_export(&shader[..8]),
             Err(PixelSpirvError::UnsupportedInstruction)
