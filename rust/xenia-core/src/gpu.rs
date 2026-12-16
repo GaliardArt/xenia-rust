@@ -401,8 +401,8 @@ where
                     if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                         return Err(IndirectDecodeFailure::Physical(physical));
                     }
-                    let guest_word = read_physical(physical)
-                        .ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    let guest_word =
+                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
                     xenos_gpu_swap32(guest_word.swap_bytes(), location & 3)
                 } else {
                     let register = location as usize;
@@ -1538,49 +1538,49 @@ impl GuestGpuState {
                         &mut read_physical,
                         &register_snapshot,
                     ) {
-                            Ok(prepared) => prepared,
-                            Err(IndirectDecodeFailure::Physical(address)) => {
-                                if address >= arguments[0] {
-                                    engine.progress.indirect_position =
-                                        Some((arguments[0], (address - arguments[0]) / 4));
-                                }
-                                let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
-                                engine.progress.stalled = Some(blocker);
-                                break;
-                            }
-                            Err(IndirectDecodeFailure::WaitCondition {
-                                offset_dwords,
-                                header: nested_header,
-                                words,
-                            }) => {
-                                engine.progress.indirect_words = words;
+                        Ok(prepared) => prepared,
+                        Err(IndirectDecodeFailure::Physical(address)) => {
+                            if address >= arguments[0] {
                                 engine.progress.indirect_position =
-                                    Some((arguments[0], offset_dwords));
-                                engine.progress.indirect_header = Some(nested_header);
-                                engine.progress.stalled =
-                                    Some(GpuCommandBlocker::WaitConditionNotMet {
-                                        read_index: index,
-                                        header,
-                                    });
-                                break;
+                                    Some((arguments[0], (address - arguments[0]) / 4));
                             }
-                            Err(IndirectDecodeFailure::Unsupported {
-                                offset_dwords,
-                                header: nested_header,
-                                words,
-                            }) => {
-                                engine.progress.indirect_words = words;
-                                engine.progress.indirect_position =
-                                    Some((arguments[0], offset_dwords.unwrap_or(0)));
-                                engine.progress.indirect_header = nested_header;
-                                let blocker = GpuCommandBlocker::UnsupportedPacket {
+                            let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
+                            engine.progress.stalled = Some(blocker);
+                            break;
+                        }
+                        Err(IndirectDecodeFailure::WaitCondition {
+                            offset_dwords,
+                            header: nested_header,
+                            words,
+                        }) => {
+                            engine.progress.indirect_words = words;
+                            engine.progress.indirect_position =
+                                Some((arguments[0], offset_dwords));
+                            engine.progress.indirect_header = Some(nested_header);
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::WaitConditionNotMet {
                                     read_index: index,
                                     header,
-                                };
-                                engine.progress.stalled = Some(blocker);
-                                break;
-                            }
-                        };
+                                });
+                            break;
+                        }
+                        Err(IndirectDecodeFailure::Unsupported {
+                            offset_dwords,
+                            header: nested_header,
+                            words,
+                        }) => {
+                            engine.progress.indirect_words = words;
+                            engine.progress.indirect_position =
+                                Some((arguments[0], offset_dwords.unwrap_or(0)));
+                            engine.progress.indirect_header = nested_header;
+                            let blocker = GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            };
+                            engine.progress.stalled = Some(blocker);
+                            break;
+                        }
+                    };
                     if prepared.requires_coherence
                         && !backend
                             .as_ref()
