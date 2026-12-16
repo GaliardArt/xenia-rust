@@ -502,3 +502,6 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Plataforma: Linux exclusivamente.
 
 - **Validação final Linux:** [run 49924777552](https://github.com/GaliardArt/xenia-rust/actions/runs/49924777552), success — branch purity, rustfmt, Clippy, workspace tests (548 xenia-core; 191 xenia-vulkan; suites adicionais 6, 0 e 1) e SPIR-V validation. Os dois testes específicos de RECTANGLE_LIST preflight passaram. Correções de formatação, MSRV 1.85 e fixture PS foram incorporadas antes deste run.
+
+- **Validação Linux:** [Rust Linux CI run 49925971176](https://github.com/GaliardArt/xenia-rust/actions/runs/49925971176) success — rustfmt, Clippy, workspace tests (548 xenia-core; 195 xenia-vulkan; suites adicionais 7) e SPIR-V validation. Os quatro testes do novo stream passaram.
+- **Probe M3 independente:** [RECTANGLE_LIST guest fixture run 49925715528](https://github.com/GaliardArt/xenia-rust/actions/runs/49925715528) success; valida o fixture e o trace guest já existentes, não a submissão/rasterização Vulkan do novo stream.
