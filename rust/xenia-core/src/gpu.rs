@@ -842,7 +842,6 @@ pub struct GpuPendingDrawDiagnostic {
 enum IndirectDrawState {
     NotSubmitted,
     Submitted { submission_id: u64 },
-    Confirmed,
     Rejected(GpuDrawBackendError),
     Indeterminate,
 }
@@ -860,7 +859,6 @@ struct IndirectResume {
     draw_state: IndirectDrawState,
     event_words: Vec<(u32, u32)>,
     last_event: Option<u8>,
-    committed_packets: u64,
 }
 
 #[derive(Default)]
@@ -1793,19 +1791,20 @@ impl GuestGpuState {
                         break;
                     };
 
-                    let mut resume = engine.indirect_resume.take().unwrap_or_else(|| {
-                        IndirectResume {
-                            base: arguments[0],
-                            dwords: arguments[1],
-                            cursor: 0,
-                            parent_next_rptr: (index + total_packet_dwords) % total_dwords,
-                            pending_draw: None,
-                            draw_state: IndirectDrawState::NotSubmitted,
-                            event_words: Vec::new(),
-                            last_event: None,
-                            committed_packets: 0,
-                        }
-                    });
+                    let mut resume =
+                        engine
+                            .indirect_resume
+                            .take()
+                            .unwrap_or_else(|| IndirectResume {
+                                base: arguments[0],
+                                dwords: arguments[1],
+                                cursor: 0,
+                                parent_next_rptr: (index + total_packet_dwords) % total_dwords,
+                                pending_draw: None,
+                                draw_state: IndirectDrawState::NotSubmitted,
+                                event_words: Vec::new(),
+                                last_event: None,
+                            });
                     if resume.base != arguments[0] || resume.dwords != arguments[1] {
                         engine.indirect_resume = Some(resume);
                         engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
@@ -1822,10 +1821,11 @@ impl GuestGpuState {
                             let Some(renderer) = renderer else {
                                 engine.progress.pending_draw = Some(diagnostic.draw);
                                 engine.pending_draw_diagnostic = Some(diagnostic);
-                                indirect_blocker = Some(GpuCommandBlocker::DrawBackendUnavailable {
-                                    read_index: index,
-                                    header,
-                                });
+                                indirect_blocker =
+                                    Some(GpuCommandBlocker::DrawBackendUnavailable {
+                                        read_index: index,
+                                        header,
+                                    });
                                 break;
                             };
 
@@ -1846,6 +1846,7 @@ impl GuestGpuState {
                                         GpuDrawCompletionStatus::Completed => {
                                             resume.pending_draw = None;
                                             resume.draw_state = IndirectDrawState::NotSubmitted;
+                                            engine.progress.packets_executed += 1;
                                             engine.progress.pending_draw = None;
                                             engine.pending_draw_diagnostic = None;
                                             continue;
@@ -1874,11 +1875,10 @@ impl GuestGpuState {
                                 IndirectDrawState::Indeterminate => {
                                     engine.progress.pending_draw = Some(diagnostic.draw);
                                     engine.pending_draw_diagnostic = Some(diagnostic);
-                                    indirect_blocker =
-                                        Some(GpuCommandBlocker::DrawIndeterminate {
-                                            read_index: index,
-                                            header,
-                                        });
+                                    indirect_blocker = Some(GpuCommandBlocker::DrawIndeterminate {
+                                        read_index: index,
+                                        header,
+                                    });
                                     break;
                                 }
                                 IndirectDrawState::NotSubmitted
@@ -1957,6 +1957,7 @@ impl GuestGpuState {
                                 IndirectDrawState::Confirmed => {
                                     resume.pending_draw = None;
                                     resume.draw_state = IndirectDrawState::NotSubmitted;
+                                    engine.progress.packets_executed += 1;
                                     engine.progress.pending_draw = None;
                                     engine.pending_draw_diagnostic = None;
                                     continue;
@@ -1967,10 +1968,8 @@ impl GuestGpuState {
                         if resume.cursor == resume.dwords {
                             let mut final_writes = Vec::new();
                             if let Some(writeback) = snapshot.writeback {
-                                final_writes.push((
-                                    writeback.physical_address,
-                                    resume.parent_next_rptr,
-                                ));
+                                final_writes
+                                    .push((writeback.physical_address, resume.parent_next_rptr));
                             }
                             if !final_writes.is_empty()
                                 && context
@@ -1978,10 +1977,12 @@ impl GuestGpuState {
                                     .write_u32_be_batch_atomic(&final_writes)
                                     .is_err()
                             {
-                                indirect_blocker =
-                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(
-                                        snapshot.writeback.expect("writeback present").physical_address,
-                                    ));
+                                indirect_blocker = Some(GpuCommandBlocker::InvalidPhysicalAddress(
+                                    snapshot
+                                        .writeback
+                                        .expect("writeback present")
+                                        .physical_address,
+                                ));
                                 break;
                             }
 
@@ -1991,8 +1992,7 @@ impl GuestGpuState {
                                 parent_rptr: resume.parent_next_rptr,
                                 event_words: std::mem::take(&mut resume.event_words),
                             };
-                            engine.progress.last_indirect_commit =
-                                Some(completed_indirect.clone());
+                            engine.progress.last_indirect_commit = Some(completed_indirect.clone());
                             if engine.progress.indirect_commit_history.len() < 32 {
                                 engine
                                     .progress
@@ -2125,8 +2125,8 @@ impl GuestGpuState {
 
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
-                        resume.committed_packets += prepared.packets;
-                        engine.progress.packets_executed += prepared.packets;
+                        engine.progress.packets_executed +=
+                            prepared.packets - u64::from(prepared.pending_draw.is_some());
                         engine.progress.event_writes += prepared.physical.len() as u64;
                         resume.cursor = prepared.next_offset;
                         if let Some(diagnostic) = prepared.pending_draw.take() {
