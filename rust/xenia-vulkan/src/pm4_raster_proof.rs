@@ -705,8 +705,7 @@ pub fn verify_guest_rectangle_list_update_readback(
     if mask != 0xf
         || byte_count != previous.len() as u64
         || byte_count != pixels.len() as u64
-        || (prepared.reference_pixel_rgba8.is_none()
-            && !prepared.reference_interpolator0_double)
+        || (prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double)
     {
         return Err(RectangleListRasterProofError::InvalidReadback);
     }
