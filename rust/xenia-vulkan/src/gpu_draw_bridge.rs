@@ -660,9 +660,7 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
         let prepared = prepared.map_err(|_| GpuDrawBackendError::UnsupportedState)?;
-        if prepared.reference_pixel_rgba8.is_none()
-            && !prepared.reference_interpolator0_double
-        {
+        if prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
         let mut renderer = self
