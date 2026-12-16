@@ -2,7 +2,7 @@ name: Rust Linux CI
 
 on:
   push:
-    branches: [rust-rewrite]
+    branches: [rust-rewrite, test/clean-rebuild]
     paths:
       - "rust/**"
       - "Cargo.toml"
@@ -14,7 +14,7 @@ on:
       - ".github/workflows/m3-xsdk-display-probe.yml"
       - ".github/workflows/rust-ci.yml"
   pull_request:
-    branches: [rust-rewrite]
+    branches: [rust-rewrite, test/clean-rebuild]
     paths:
       - "rust/**"
       - "Cargo.toml"
