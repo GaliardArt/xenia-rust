@@ -96,6 +96,11 @@ pub enum GpuCommandBlocker {
         read_index: u32,
         header: u32,
     },
+    DrawSubmissionPending {
+        read_index: u32,
+        header: u32,
+        submission_id: u64,
+    },
     WaitConditionNotMet {
         read_index: u32,
         header: u32,
@@ -853,7 +858,8 @@ struct IndirectResume {
     parent_next_rptr: u32,
     pending_draw: Option<GpuPendingDrawDiagnostic>,
     draw_state: IndirectDrawState,
-    pending_event: Option<(u32, u32)>,
+    event_words: Vec<(u32, u32)>,
+    last_event: Option<u8>,
     committed_packets: u64,
 }
 
@@ -1776,11 +1782,6 @@ impl GuestGpuState {
                     opcode: 0x3F,
                     predicated: false,
                 } if arguments.len() == 2 && arguments[1] & !0x000F_FFFF == 0 => {
-                    // Canary synchronously enters the supplied guest physical
-                    // PM4 stream then returns to the parent ring. The actual
-                    // XSDK list has 54 Type-0 writes plus EVENT_WRITE_SHD.
-                    // Validate the *entire* list before changing any register
-                    // or memory location; unknown nested commands stall.
                     engine.progress.indirect_context_available = Some(physical_context.is_some());
                     engine.progress.indirect_base = Some(arguments[0]);
                     engine.progress.indirect_dwords = Some(arguments[1]);
@@ -1791,159 +1792,365 @@ impl GuestGpuState {
                         });
                         break;
                     };
-                    let register_snapshot = self
-                        .registers
-                        .lock()
-                        .expect("GPU registers poisoned")
-                        .clone();
-                    let prepared = match prepare_indirect_list(
-                        arguments[0],
-                        arguments[1],
-                        0,
-                        &mut read_physical,
-                        &register_snapshot,
-                        &engine.active_vertex_shader,
-                        &engine.active_pixel_shader,
-                    ) {
-                        Ok(prepared) => prepared,
-                        Err(IndirectDecodeFailure::Physical(address)) => {
-                            if address >= arguments[0] {
-                                engine.progress.indirect_position =
-                                    Some((arguments[0], (address - arguments[0]) / 4));
-                            }
-                            let blocker = GpuCommandBlocker::InvalidPhysicalAddress(address);
-                            engine.progress.stalled = Some(blocker);
-                            break;
+
+                    let mut resume = engine.indirect_resume.take().unwrap_or_else(|| {
+                        IndirectResume {
+                            base: arguments[0],
+                            dwords: arguments[1],
+                            cursor: 0,
+                            parent_next_rptr: (index + total_packet_dwords) % total_dwords,
+                            pending_draw: None,
+                            draw_state: IndirectDrawState::NotSubmitted,
+                            event_words: Vec::new(),
+                            last_event: None,
+                            committed_packets: 0,
                         }
-                        Err(IndirectDecodeFailure::WaitCondition {
-                            offset_dwords,
-                            header: nested_header,
-                            words,
-                        }) => {
-                            engine.progress.indirect_words = words;
-                            engine.progress.indirect_position = Some((arguments[0], offset_dwords));
-                            engine.progress.indirect_header = Some(nested_header);
-                            engine.progress.stalled =
-                                Some(GpuCommandBlocker::WaitConditionNotMet {
-                                    read_index: index,
-                                    header,
-                                });
-                            break;
-                        }
-                        Err(IndirectDecodeFailure::Unsupported {
-                            offset_dwords,
-                            header: nested_header,
-                            words,
-                        }) => {
-                            engine.progress.indirect_words = words;
-                            engine.progress.indirect_position =
-                                Some((arguments[0], offset_dwords.unwrap_or(0)));
-                            engine.progress.indirect_header = nested_header;
-                            let blocker = GpuCommandBlocker::UnsupportedPacket {
-                                read_index: index,
-                                header,
-                            };
-                            engine.progress.stalled = Some(blocker);
-                            break;
-                        }
-                    };
-                    if prepared.requires_coherence
-                        && !backend
-                            .as_ref()
-                            .is_some_and(|backend| backend.make_coherent().is_ok())
-                    {
+                    });
+                    if resume.base != arguments[0] || resume.dwords != arguments[1] {
+                        engine.indirect_resume = Some(resume);
                         engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
                             read_index: index,
                             header,
                         });
                         break;
                     }
-                    if let Some(diagnostic) = prepared.pending_draw {
-                        engine.progress.pending_draw = Some(diagnostic.draw);
-                        engine.pending_draw_diagnostic = Some(diagnostic);
-                        engine.progress.stalled = Some(GpuCommandBlocker::IndirectDrawPending {
-                            read_index: index,
-                            header,
-                        });
-                        break;
-                    }
-                    let mut writes = prepared.physical;
-                    let committed_events = writes.clone();
-                    let next_rptr = (index + total_packet_dwords) % total_dwords;
-                    if let Some(writeback) = snapshot.writeback {
-                        writes.push((writeback.physical_address, next_rptr));
-                    }
-                    // Event writes and the parent RPTR must be one transaction.
-                    // A missing event destination leaves the parent packet and
-                    // all GPU registers untouched. Do not publish event or
-                    // advance RPTR just because the list decoded successfully.
-                    if !writes.is_empty()
-                        && context
-                            .borrow_mut()
-                            .write_u32_be_batch_atomic(&writes)
-                            .is_err()
-                    {
-                        let blocker = GpuCommandBlocker::UnsupportedPacket {
-                            read_index: index,
-                            header,
+
+                    let mut indirect_blocker = None;
+                    loop {
+                        if let Some(diagnostic) = resume.pending_draw.clone() {
+                            let renderer = backend.as_ref();
+                            let Some(renderer) = renderer else {
+                                engine.progress.pending_draw = Some(diagnostic.draw);
+                                engine.pending_draw_diagnostic = Some(diagnostic);
+                                indirect_blocker = Some(GpuCommandBlocker::DrawBackendUnavailable {
+                                    read_index: index,
+                                    header,
+                                });
+                                break;
+                            };
+
+                            match resume.draw_state {
+                                IndirectDrawState::Submitted { submission_id } => {
+                                    match renderer.poll_draw_submission(submission_id) {
+                                        GpuDrawCompletionStatus::Pending => {
+                                            engine.progress.pending_draw = Some(diagnostic.draw);
+                                            engine.pending_draw_diagnostic = Some(diagnostic);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawSubmissionPending {
+                                                    read_index: index,
+                                                    header,
+                                                    submission_id,
+                                                });
+                                            break;
+                                        }
+                                        GpuDrawCompletionStatus::Completed => {
+                                            resume.pending_draw = None;
+                                            resume.draw_state = IndirectDrawState::NotSubmitted;
+                                            engine.progress.pending_draw = None;
+                                            engine.pending_draw_diagnostic = None;
+                                            continue;
+                                        }
+                                        GpuDrawCompletionStatus::Rejected(error) => {
+                                            resume.draw_state = IndirectDrawState::Rejected(error);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawBackendRejected {
+                                                    read_index: index,
+                                                    header,
+                                                    error,
+                                                });
+                                            break;
+                                        }
+                                        GpuDrawCompletionStatus::Indeterminate => {
+                                            resume.draw_state = IndirectDrawState::Indeterminate;
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawIndeterminate {
+                                                    read_index: index,
+                                                    header,
+                                                });
+                                            break;
+                                        }
+                                    }
+                                }
+                                IndirectDrawState::Indeterminate => {
+                                    engine.progress.pending_draw = Some(diagnostic.draw);
+                                    engine.pending_draw_diagnostic = Some(diagnostic);
+                                    indirect_blocker =
+                                        Some(GpuCommandBlocker::DrawIndeterminate {
+                                            read_index: index,
+                                            header,
+                                        });
+                                    break;
+                                }
+                                IndirectDrawState::NotSubmitted
+                                | IndirectDrawState::Rejected(_) => {
+                                    let indices = match resolve_gpu_draw_indices(
+                                        &diagnostic.draw,
+                                        |physical| context.borrow().read_u32_be(physical).ok(),
+                                    ) {
+                                        Ok(indices) => indices,
+                                        Err(error) => {
+                                            engine.progress.pending_draw = Some(diagnostic.draw);
+                                            engine.pending_draw_diagnostic = Some(diagnostic);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::InvalidDrawIndices {
+                                                    read_index: index,
+                                                    header,
+                                                    error,
+                                                });
+                                            break;
+                                        }
+                                    };
+                                    match renderer.execute_draw_with_physical_memory_only(
+                                        &diagnostic.draw,
+                                        &diagnostic.vertex_microcode,
+                                        &diagnostic.pixel_microcode,
+                                        &indices,
+                                        &diagnostic.registers,
+                                        &mut context.borrow_mut(),
+                                        &snapshot,
+                                    ) {
+                                        GpuDrawSubmissionOutcome::Completed => {
+                                            resume.pending_draw = None;
+                                            resume.draw_state = IndirectDrawState::NotSubmitted;
+                                            engine.progress.pending_draw = None;
+                                            engine.pending_draw_diagnostic = None;
+                                            continue;
+                                        }
+                                        GpuDrawSubmissionOutcome::Submitted { submission_id } => {
+                                            resume.draw_state =
+                                                IndirectDrawState::Submitted { submission_id };
+                                            engine.progress.pending_draw = Some(diagnostic.draw);
+                                            engine.pending_draw_diagnostic = Some(diagnostic);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawSubmissionPending {
+                                                    read_index: index,
+                                                    header,
+                                                    submission_id,
+                                                });
+                                            break;
+                                        }
+                                        GpuDrawSubmissionOutcome::Rejected(error) => {
+                                            resume.draw_state = IndirectDrawState::Rejected(error);
+                                            engine.progress.pending_draw = Some(diagnostic.draw);
+                                            engine.pending_draw_diagnostic = Some(diagnostic);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawBackendRejected {
+                                                    read_index: index,
+                                                    header,
+                                                    error,
+                                                });
+                                            break;
+                                        }
+                                        GpuDrawSubmissionOutcome::Indeterminate => {
+                                            resume.draw_state = IndirectDrawState::Indeterminate;
+                                            engine.progress.pending_draw = Some(diagnostic.draw);
+                                            engine.pending_draw_diagnostic = Some(diagnostic);
+                                            indirect_blocker =
+                                                Some(GpuCommandBlocker::DrawIndeterminate {
+                                                    read_index: index,
+                                                    header,
+                                                });
+                                            break;
+                                        }
+                                    }
+                                }
+                                IndirectDrawState::Confirmed => {
+                                    resume.pending_draw = None;
+                                    resume.draw_state = IndirectDrawState::NotSubmitted;
+                                    engine.progress.pending_draw = None;
+                                    engine.pending_draw_diagnostic = None;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if resume.cursor == resume.dwords {
+                            let mut final_writes = Vec::new();
+                            if let Some(writeback) = snapshot.writeback {
+                                final_writes.push((
+                                    writeback.physical_address,
+                                    resume.parent_next_rptr,
+                                ));
+                            }
+                            if !final_writes.is_empty()
+                                && context
+                                    .borrow_mut()
+                                    .write_u32_be_batch_atomic(&final_writes)
+                                    .is_err()
+                            {
+                                indirect_blocker =
+                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(
+                                        snapshot.writeback.expect("writeback present").physical_address,
+                                    ));
+                                break;
+                            }
+
+                            let completed_indirect = GpuIndirectCommit {
+                                base: resume.base,
+                                dwords: resume.dwords,
+                                parent_rptr: resume.parent_next_rptr,
+                                event_words: std::mem::take(&mut resume.event_words),
+                            };
+                            engine.progress.last_indirect_commit =
+                                Some(completed_indirect.clone());
+                            if engine.progress.indirect_commit_history.len() < 32 {
+                                engine
+                                    .progress
+                                    .indirect_commit_history
+                                    .push(completed_indirect);
+                            }
+                            if let Some(event) = resume.last_event {
+                                engine.progress.last_event_initiator = Some(event);
+                            }
+                            draw_committed_rptr = snapshot.writeback.is_some();
+                            break;
+                        }
+
+                        let register_snapshot = self
+                            .registers
+                            .lock()
+                            .expect("GPU registers poisoned")
+                            .clone();
+                        let mut prepared = match prepare_indirect_list(
+                            resume.base,
+                            resume.dwords,
+                            resume.cursor,
+                            &mut read_physical,
+                            &register_snapshot,
+                            &engine.active_vertex_shader,
+                            &engine.active_pixel_shader,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err(IndirectDecodeFailure::Physical(address)) => {
+                                if address >= resume.base {
+                                    engine.progress.indirect_position =
+                                        Some((resume.base, (address - resume.base) / 4));
+                                }
+                                indirect_blocker =
+                                    Some(GpuCommandBlocker::InvalidPhysicalAddress(address));
+                                break;
+                            }
+                            Err(IndirectDecodeFailure::WaitCondition {
+                                offset_dwords,
+                                header: nested_header,
+                                words,
+                            }) => {
+                                engine.progress.indirect_words = words;
+                                engine.progress.indirect_position =
+                                    Some((resume.base, offset_dwords));
+                                engine.progress.indirect_header = Some(nested_header);
+                                indirect_blocker = Some(GpuCommandBlocker::WaitConditionNotMet {
+                                    read_index: index,
+                                    header,
+                                });
+                                break;
+                            }
+                            Err(IndirectDecodeFailure::Unsupported {
+                                offset_dwords,
+                                header: nested_header,
+                                words,
+                            }) => {
+                                engine.progress.indirect_words = words;
+                                engine.progress.indirect_position =
+                                    Some((resume.base, offset_dwords.unwrap_or(resume.cursor)));
+                                engine.progress.indirect_header = nested_header;
+                                indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
+                                    read_index: index,
+                                    header,
+                                });
+                                break;
+                            }
                         };
+
+                        if prepared.requires_coherence
+                            && !backend
+                                .as_ref()
+                                .is_some_and(|renderer| renderer.make_coherent().is_ok())
+                        {
+                            indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            });
+                            break;
+                        }
+
+                        if !prepared.physical.is_empty()
+                            && context
+                                .borrow_mut()
+                                .write_u32_be_batch_atomic(&prepared.physical)
+                                .is_err()
+                        {
+                            indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            });
+                            break;
+                        }
+
+                        {
+                            let mut registers =
+                                self.registers.lock().expect("GPU registers poisoned");
+                            if registers.is_empty() {
+                                registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+                            }
+                            for (register, value) in prepared.registers.drain(..) {
+                                registers[register] = value;
+                            }
+                        }
+
+                        for (stage, microcode) in prepared.shaders.drain(..) {
+                            match stage {
+                                GpuShaderStage::Vertex => {
+                                    engine.active_vertex_shader = microcode.clone();
+                                    engine.progress.vertex_shader_dwords = microcode.len();
+                                }
+                                GpuShaderStage::Pixel => {
+                                    engine.active_pixel_shader = microcode.clone();
+                                    engine.progress.pixel_shader_dwords = microcode.len();
+                                }
+                            }
+                            let upload = GpuShaderUpload {
+                                stage,
+                                ring_physical_base: ring.physical_base,
+                                read_index: index,
+                                microcode,
+                            };
+                            engine.progress.shader_uploads_total += 1;
+                            if engine.progress.shader_upload_history.len() < 64 {
+                                engine.progress.shader_upload_history.push(upload);
+                            } else {
+                                engine.progress.shader_uploads_truncated = true;
+                            }
+                        }
+
+                        resume.event_words.extend(prepared.physical.iter().copied());
+                        resume.last_event = prepared.last_event.or(resume.last_event);
+                        resume.committed_packets += prepared.packets;
+                        engine.progress.packets_executed += prepared.packets;
+                        engine.progress.event_writes += prepared.physical.len() as u64;
+                        resume.cursor = prepared.next_offset;
+                        if let Some(diagnostic) = prepared.pending_draw.take() {
+                            resume.pending_draw = Some(diagnostic);
+                            resume.draw_state = IndirectDrawState::NotSubmitted;
+                        }
+                        if resume.cursor == 0 && resume.dwords != 0 {
+                            indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
+                                read_index: index,
+                                header,
+                            });
+                            break;
+                        }
+                    }
+
+                    if let Some(blocker) = indirect_blocker {
+                        if let Some(diagnostic) = resume.pending_draw.clone() {
+                            engine.progress.pending_draw = Some(diagnostic.draw);
+                            engine.pending_draw_diagnostic = Some(diagnostic);
+                        }
+                        engine.indirect_resume = Some(resume);
                         engine.progress.stalled = Some(blocker);
                         break;
                     }
-                    {
-                        let mut registers = self.registers.lock().expect("GPU registers poisoned");
-                        if registers.is_empty() {
-                            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
-                        }
-                        for (register, value) in prepared.registers {
-                            registers[register] = value;
-                        }
-                    }
-                    for (stage, microcode) in prepared.shaders {
-                        match stage {
-                            GpuShaderStage::Vertex => {
-                                engine.active_vertex_shader = microcode.clone();
-                                engine.progress.vertex_shader_dwords = microcode.len();
-                            }
-                            GpuShaderStage::Pixel => {
-                                engine.active_pixel_shader = microcode.clone();
-                                engine.progress.pixel_shader_dwords = microcode.len();
-                            }
-                        }
-                        let upload = GpuShaderUpload {
-                            stage,
-                            ring_physical_base: ring.physical_base,
-                            read_index: index,
-                            microcode,
-                        };
-                        engine.progress.shader_uploads_total += 1;
-                        if engine.progress.shader_upload_history.len() < 64 {
-                            engine.progress.shader_upload_history.push(upload);
-                        } else {
-                            engine.progress.shader_uploads_truncated = true;
-                        }
-                    }
-                    let completed_indirect = GpuIndirectCommit {
-                        base: arguments[0],
-                        dwords: arguments[1],
-                        parent_rptr: next_rptr,
-                        event_words: committed_events,
-                    };
-                    engine.progress.last_indirect_commit = Some(completed_indirect.clone());
-                    if engine.progress.indirect_commit_history.len() < 32 {
-                        engine
-                            .progress
-                            .indirect_commit_history
-                            .push(completed_indirect);
-                    }
-                    engine.progress.packets_executed += prepared.packets;
-                    engine.progress.event_writes +=
-                        writes.len() as u64 - u64::from(snapshot.writeback.is_some());
-                    if let Some(event) = prepared.last_event {
-                        engine.progress.last_event_initiator = Some(event);
-                    }
-                    // Batch above has already committed parent writeback.
-                    draw_committed_rptr = snapshot.writeback.is_some();
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x58,
