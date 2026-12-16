@@ -14,6 +14,7 @@ replacements = [
     ('#include "xsdk/splash.h"\n', ''),
     ('\tSPLASH_MS = 2000,\n', ''),
     ('\tMAX_WIDTH = 1280,', '\tMAX_WIDTH = 1280,\n\tM3_RECTANGLE_LIST = 0x08,'),
+    ('\tCLEAR_ARGB = 0xFF202020,', '\tCLEAR_ARGB = 0xFF000000,'),
     ('\txsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, CORNERS);',
      '\txsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);'),
     ('\t\tINPUT_STATE input = { 0 };\n'
@@ -124,8 +125,10 @@ cmake.write_text(text)
 
 assert 'xsdk_splash_show' not in source.read_text()
 assert 'xsdk_present_begin' not in source.read_text()
-assert 'xsdk_present_buffer_address(frame % BUFFERS)' in source.read_text()
-assert 'xsdk_present_end();\n\t\treturn;' in source.read_text()
+assert 'xsdk_present_buffer_address(0)' in source.read_text()
+assert 'xsdk_present_buffer_address(1)' in source.read_text()
+assert 'write_bootstrap_vertices(vertices);' in source.read_text()
+assert 'xsdk_present_end();' in source.read_text()
 assert 'xsdk_gpu_set_target(width, height);' in source.read_text()
 assert 'xsdk_gpu_draw(M3_RECTANGLE_LIST, CORNERS);' in source.read_text()
 assert 'XamInputGetState' not in source.read_text()
