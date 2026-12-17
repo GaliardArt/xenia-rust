@@ -664,3 +664,11 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - O workflow agora sela manifesto com SHA do código, branch, SHA esperado/real do XEX, ambiente Linux, Rust, ICD Vulkan e comandos exatos; gera SHA-256 dos logs brutos, PPM e XEX disponíveis; e publica manifesto/checksum junto ao artefato.
 - **Limite explícito:** surface-less PM4 e CRTC scanout provam execução no percurso GPU/command processor, mas não draw elegível, RT válido ou rasterização. Portanto `3.5.2` continua desmarcado até a nova execução terminar com sucesso e o artefato/log ser inspecionado.
 
+
+
+### Eficiência do workflow M3 autêntico — ajuste pendente de validação (2026-12-17)
+
+- Cache confirmado positivo: `Swatinem/rust-cache@v2` teve `full match: true`, ~19 MiB restaurados; build Release ~10 s. Os cancelamentos `50145512262` e `50145584432` ocorreram no passo de execução guest ao atingir o timeout de 30 min.
+- Artefato parcial `50146500850`: progresso até ~226,6 M instruções; a partir de ~141,9 M o PC permaneceu em `0x82048640` e SP em `0x10FD20`; nenhum novo draw PM4 capturado. Scanout CRTC mostrou frames não pretos e hashes variáveis, sem comprovar rasterização.
+- Ajuste commitado: 100 k instruções single-step iniciais, depois quanta de 8.192 com despacho de traps por instrução; limite Vulkan 143 M; timeout 12 min. A validação HLE preliminar de 5 M permanece intacta.
+- **Status:** aguardar CI e artefato da nova política. Não marcar M3.5 concluída nem M3.6 liberada com base em scanout ou no simples término do probe.
