@@ -1326,6 +1326,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
+            let final_gpu_progress = runtime.guest_gpu_state().command_progress();
+            println!(
+                "probe-title: gpu presentation accepted={} failures={} observed={} last_error={:?}",
+                final_gpu_progress.presented_swap_requests_total,
+                final_gpu_progress.swap_presentation_failures_total,
+                final_gpu_progress.observed_swap_requests_total,
+                final_gpu_progress.last_swap_presentation_error,
+            );
+            if let Some(request) = final_gpu_progress.last_presented_swap_request {
+                println!(
+                    "probe-title: gpu last presented guest frame ring=0x{:08X} rptr={} frontbuffer=0x{:08X} extent={}x{}",
+                    request.ring_physical_base,
+                    request.read_index,
+                    request.frontbuffer_physical_address,
+                    request.width,
+                    request.height,
+                );
+            }
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,
@@ -1334,6 +1352,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 lowest_stack_pointer,
                 stop_reason
             );
+            if diagnostic_gpu_present {
+                println!("probe-title: keeping Linux presentation window open for 5 seconds");
+                std::thread::sleep(Duration::from_secs(5));
+            }
             println!("probe-title: diagnostic only; title boot was not demonstrated");
             Ok(())
         }
