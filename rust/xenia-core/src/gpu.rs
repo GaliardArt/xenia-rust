@@ -2737,14 +2737,7 @@ mod tests {
     #[test]
     fn indirect_im_load_immediate_updates_shader_stage_for_following_draw() {
         let base = 0x0002_0000;
-        let words = [
-            0xC004_2B00,
-            0,
-            3,
-            0xDEAD_BEEF,
-            0xABCD_0123,
-            0x1020_3040,
-        ];
+        let words = [0xC004_2B00, 0, 3, 0xDEAD_BEEF, 0xABCD_0123, 0x1020_3040];
         let prepared = prepare_indirect_list(
             base,
             words.len() as u32,
