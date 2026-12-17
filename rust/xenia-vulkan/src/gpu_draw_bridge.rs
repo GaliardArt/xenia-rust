@@ -167,7 +167,9 @@ impl SynchronizedVulkanDrawBackend {
         }
         let rptr = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedState)?
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-writeback",
+            ))?
             .physical_address;
         let _transaction = self
             .transaction
@@ -179,7 +181,9 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let binding = binding_guard
             .as_ref()
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-no-binding",
+            ))?;
         let width = binding.width;
         let height = binding.height;
         let mut copy_regs = registers.to_vec();
@@ -242,7 +246,9 @@ impl SynchronizedVulkanDrawBackend {
                     GuestColorLayout::LinearRgba8 => rgba,
                     GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
                     GuestColorLayout::EdRamTiled => {
-                        return Err(GpuDrawBackendError::UnsupportedState);
+                        return Err(GpuDrawBackendError::UnsupportedStateAt(
+                            "copy-clear-edram-layout",
+                        ));
                     }
                 };
                 let value = u32::from_be_bytes(memory_bytes);
