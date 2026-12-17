@@ -158,7 +158,7 @@ impl SynchronizedVulkanDrawBackend {
             || draw.index_count != 3
             || indices != [0, 1, 2]
         {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-shader-or-mode"));
         }
         let rptr = snapshot
             .writeback
@@ -186,7 +186,7 @@ impl SynchronizedVulkanDrawBackend {
         copy_regs[RB_COLOR_CLEAR] = 0;
         copy_regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0;
         let raster = decode_supported_raster_subset(&copy_regs, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster"))?;
         if raster.x != 0
             || raster.y != 0
             || raster.width != width
@@ -199,18 +199,18 @@ impl SynchronizedVulkanDrawBackend {
             || raster.cull_back
             || raster.front_clockwise
         {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-extent"));
         }
         prove_guest_copy_clear_full_coverage(registers, width, height, &mut |at| {
             memory.read_u32_be(at).ok()
         })
-        .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+        .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-coverage"))?;
         let target = validate_edram_target_extent(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-edram-target"))?;
         let surface = validate_guest_pm4_copy_target(&copy_regs, width, height, snapshot)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-surface"))?;
         if target != binding.target || surface.width != width || surface.height != height {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-target-mismatch"));
         }
         let mut edram = self
             .edram
@@ -220,10 +220,10 @@ impl SynchronizedVulkanDrawBackend {
         // substitute missing authenticated samples.
         let previous = edram
             .read_visible_rgba8(target, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-edram-read"))?;
         let cleared = edram
             .staged_full_black_clear(target, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-edram-stage"))?;
         let mut writes = Vec::with_capacity(width as usize * height as usize + 1);
         for y in 0..height {
             for x in 0..width {
@@ -1379,7 +1379,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     next_read_index,
                 );
             }
-            Err(_) => return Err(GpuDrawBackendError::UnsupportedState),
+            Err(_) => return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-decode")),
             Ok(None) => {}
         }
         // Color/depth rasterization is mode 4 on Xenos. Mode 0 is no-op,
