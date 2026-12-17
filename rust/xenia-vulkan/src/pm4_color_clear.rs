@@ -12,6 +12,7 @@ pub const RB_COLOR_CLEAR: usize = 0x231e;
 
 pub const EDRAM_MODE_COPY: u32 = 6;
 pub const COLOR_CLEAR_ENABLE: u32 = 1 << 8;
+pub const COPY_CONTROL_CONVERT: u32 = 1 << 20;
 
 /// A register-derived candidate, not proof of executed geometry or clear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn decode_guest_color_clear_candidate(
     // The first supported candidate is RT0, raw copy, sample 0, color
     // clear only. A candidate still needs independently verified geometry,
     // the old EDRAM resolve and an atomic physical/EDRAM retirement.
-    if control != COLOR_CLEAR_ENABLE {
+    if control != (COLOR_CLEAR_ENABLE | COPY_CONTROL_CONVERT) {
         return Err(GuestColorClearDecodeError::UnsupportedCopyControl);
     }
     let raw_clear_color = *registers
@@ -355,7 +356,7 @@ mod tests {
     fn copy_mode_color_clear_is_only_an_intent() {
         let mut regs = registers();
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
-        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE;
+        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | COPY_CONTROL_CONVERT;
         regs[RB_COLOR_CLEAR] = 0x0000_00ff;
         regs[RB_COLOR_CLEAR_LO] = 0x0000_00ff;
         assert_eq!(
@@ -396,8 +397,8 @@ mod tests {
     fn rejects_depth_msaa_other_targets_or_reserved_bits() {
         let mut regs = registers();
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
-        for extra in [1, 1 << 4, 1 << 9, 1 << 10, 1 << 20, 1 << 31] {
-            regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | extra;
+        for extra in [1, 1 << 4, 1 << 9, 1 << 10, 1 << 31] {
+            regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | COPY_CONTROL_CONVERT | extra;
             assert_eq!(
                 decode_guest_color_clear_candidate(&regs),
                 Err(GuestColorClearDecodeError::UnsupportedCopyControl)
