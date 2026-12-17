@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git glslang-tools libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git glslang-tools libvulkan1 mesa-vulkan-drivers xvfb
       - name: Checkout pinned upstream XSDK source
         uses: actions/checkout@v4
         with:
@@ -120,20 +120,29 @@ jobs:
           set -uo pipefail
           XEX=upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex
           target/release/xenia-rust inspect-xex "$XEX" > m3-rect-inspect.log 2>&1
-          target/release/xenia-rust probe-title "$XEX" --diagnostic-gpu-vulkan --diagnostic-instruction-limit 10000000 > m3-rect-probe.log 2>&1
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
+          test -n "$lvp_icd"
+          VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
+            target/release/xenia-rust probe-title "$XEX" \
+              --diagnostic-gpu-vulkan --diagnostic-gpu-present \
+              --diagnostic-instruction-limit 10000000 \
+              > m3-rect-probe.log 2>&1
           status=$?
           echo "probe-title exit=$status"
           grep -E 'M3_RECT_PROBE|UnsupportedStateAt|gpu Vulkan backend attached|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu first-draw ring-config|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -260 || true
           test "$status" -eq 0 || exit "$status"
           grep -Fq 'gpu Vulkan backend attached' m3-rect-probe.log || { echo "BLOCKED: Vulkan draw backend was not attached"; exit 1; }
+          grep -Fq 'Linux Vulkan guest presentation enabled at 640x480' m3-rect-probe.log || { echo "BLOCKED: Xlib/Vulkan window was not initialized"; exit 1; }
           grep -Fq 'PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black' m3-rect-probe.log || { echo "BLOCKED: guest readback did not prove RECTANGLE_LIST colors and preserved black background"; exit 1; }
           grep -Fq 'checks: 1 passed, 0 failed' m3-rect-probe.log || { echo "BLOCKED: guest-side frame checks did not all pass"; exit 1; }
+          grep -Fq 'gpu presentation accepted=1 failures=0 observed=1 last_error=None' m3-rect-probe.log || { echo "BLOCKED: guest XE_SWAP was not accepted by the Vulkan presenter"; exit 1; }
+          grep -Fq 'gpu last presented guest frame' m3-rect-probe.log || { echo "BLOCKED: presenter did not record the guest frame"; exit 1; }
           # The guest process releases its ring allocation when its one-frame
           # diagnostic exits. Reading ring bytes after teardown therefore
           # returns None even when the PM4 parser already consumed VdSwap.
           # Prove consumption from the parser's progress snapshot: one XE_SWAP
           # request, a decoded payload, no stall, and RPTR drained to WPTR.
-          # This proves command consumption, not physical display presentation.
+          # The presenter acceptance record proves the guest image reached Xlib/Vulkan WSI.
           python3 - <<'PY'
           import re
           from pathlib import Path
@@ -156,7 +165,7 @@ jobs:
                   raise SystemExit("BLOCKED: XE_SWAP payload has an invalid frontbuffer or extent")
           print(f"PASS: PM4 parser consumed XE_SWAP at RPTR={swap.group(1)} and drained ring to WPTR={write_index} without stalling")
           PY
-          echo "M3_RECTANGLE_LIST_VULKAN_GUEST_DRAW_OK: Vulkan backend + full-overwrite bootstrap + interpolated RECTANGLE_LIST + EDRAM resolve + guest pixel checks + ordered XE_SWAP consumption + drained PM4 ring"
+          echo "M3_RECTANGLE_LIST_VULKAN_WINDOW_OK: Xlib/Vulkan WSI + guest RECTANGLE_LIST draw + EDRAM resolve + guest pixel checks + ordered XE_SWAP consumption + drained PM4 ring + accepted guest frame"
       - name: Upload diagnostic fixture, original provenance and traces
         if: always()
         uses: actions/upload-artifact@v4
