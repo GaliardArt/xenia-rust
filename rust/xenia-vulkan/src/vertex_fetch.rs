@@ -251,12 +251,7 @@ pub fn fetch_float_vertex_into_registers(
             let is_signed = (instruction[1] & (1 << 12)) != 0;
             let is_integer = (instruction[1] & (1 << 13)) != 0;
             let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
-            values[i] = decode_32bit_component(
-                bits,
-                is_signed,
-                is_integer,
-                signed_rf_mode_no_zero,
-            );
+            values[i] = decode_32bit_component(bits, is_signed, is_integer, signed_rf_mode_no_zero);
         } else if half_float {
             for lane in 0..2 {
                 let component = i * 2 + lane;
