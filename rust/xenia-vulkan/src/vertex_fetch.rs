@@ -2,7 +2,7 @@
 //!
 //! This is not guest memory mapping, PM4 execution, or Vulkan rasterization.
 //! The caller must resolve the fetch constant, source index and byte order.
-//! Non-float formats and advanced Xenos fetch modes are deliberately rejected.
+//! Unsupported packed, compressed, and advanced Xenos fetch modes are rejected.
 
 use crate::shader::{ShaderRegisterFile, VertexFetchHeader};
 
@@ -619,6 +619,22 @@ mod tests {
         .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
 
+        h.destination_swizzle = 0b100_100_001_000;
+        h.stride_dwords = 2;
+        let pair = [10_u32.to_be_bytes(), 20_u32.to_be_bytes()].concat();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (34 << 16) | (1 << 13), 0],
+            0,
+            &pair,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [10.0, 20.0, 0.0, 0.0]);
+
+        h.destination_swizzle = 0b111_111_111_000;
+        h.stride_dwords = 1;
         // Signed repeating-fraction mode without zero maps the midpoint to 0.5.
         fetch_float_vertex_into_registers(
             &mut registers,
