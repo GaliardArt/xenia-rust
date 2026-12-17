@@ -37,7 +37,7 @@ pub use gpu::{
     GpuCommandBlocker, GpuCommandProgress, GpuConfigError, GpuDrawBackend, GpuDrawBackendError,
     GpuDrawCommand, GpuDrawDecodeError, GpuDrawIndexError, GpuDrawIndexSource,
     GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind, GpuRingConfig,
-    GpuWritebackConfig, GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError,
+    GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError, GpuWritebackConfig,
     GuestGpuSnapshot, GuestGpuState, decode_gpu_draw_packet, decode_gpu_swap_texture_fetch,
     decode_pm4_packets, resolve_gpu_draw_indices,
 };
