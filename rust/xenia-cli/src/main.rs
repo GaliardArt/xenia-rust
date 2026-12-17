@@ -90,8 +90,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "Xenia Rust — Vulkan WSI diagnostic",
             )
             .map_err(io::Error::other)?;
-            let width = 1280;
-            let height = 720;
+            let width = 1280_u32;
+            let height = 720_u32;
             let physical_base = 0x0010_0000;
             let pitch_pixels = width.div_ceil(32) * 32;
             let request = xenia_core::GpuSwapRequest {
