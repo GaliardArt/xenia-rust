@@ -344,6 +344,72 @@ mod tests {
     }
 
     #[test]
+    fn gpu_fetch_preflight_stages_rgba32_signed_integer_as_float_input() {
+        // The guest fetch remains integer-typed; CPU vertex fetch performs
+        // Xenos conversion and Vulkan executes the original shader ALU.
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
+        let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
+        vs.extend_from_slice(&[
+            (2 << 12) | (1 << 20) | (1 << 25),
+            (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000,
+            4,
+        ]);
+        vs.extend_from_slice(&[
+            3 | (15 << 16),
+            0,
+            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        vs.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let fetch_constant = 0x4800 + 4 * 2;
+        regs[fetch_constant] = 0x1003;
+        regs[fetch_constant + 1] = (16 << 2) | 2;
+        let guest_words = [
+            (-2_i32) as u32, 1, 2, 3,
+            10, 20, 30, 40,
+            -5_i32 as u32, 6, 7, 8,
+        ];
+        let mut reads = 0;
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            &draw(),
+            &vs,
+            &shader(0),
+            &[0, 1, 2],
+            &regs,
+            &mut |address| {
+                reads += 1;
+                let offset = address.checked_sub(0x1000)? as usize / 4;
+                guest_words.get(offset).copied()
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 12);
+        assert_eq!(prepared.input_bytes.len(), 48);
+        let first_vertex: [f32; 4] = std::array::from_fn(|lane| {
+            let offset = lane * 4;
+            f32::from_le_bytes(
+                prepared.input_bytes[offset..offset + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        assert_eq!(first_vertex, [-2.0, 1.0, 2.0, 3.0]);
+        assert_eq!(
+            &prepared.expected_position_bytes[0..16],
+            &[-8.0_f32, 4.0, 8.0, 12.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(validate_spirv_structure(&prepared.vertex_spirv), Ok(()));
+        assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
+    }
+
+    #[test]
     fn staged_preflight_rejects_unsupported_pixel_before_guest_reads() {
         let regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let mut reads = 0;
