@@ -627,3 +627,10 @@ O sample imprime o banner do triângulo antes de chamar `xsdk_splash_show(2000)`
 O probe estendido chegou ao ordinal XAM `0x0191` (`XamInputGetState`) antes do primeiro draw. Como não há provider de controle conectado, o HLE retorna `ERROR_DEVICE_NOT_CONNECTED` (`0x48F`) sem fabricar estado de controle. O teste cobre resolução por ordinal e ausência de escrita no buffer.
 
 **Critério ainda pendente:** capturar o draw triangular real após o input poll e comprovar que os registradores de superfície/cor/pitch e demais estados PM4 formam um RT guest válido. Draws point-list de um índice, scanout do splash e framebuffer preto permanecem evidências separadas e não podem ser promovidos a rasterização.
+
+
+### Eficiência e limite do probe M3 autêntico (2026-12-17)
+
+O cancelamento repetido do workflow M3 foi causado pelo limite de 30 minutos durante a execução guest, não por compilação ou cache: `Swatinem/rust-cache@v2` registrou cache hit completo (~19 MiB) e o build Release levou ~10 s. O artefato parcial mostrou checkpoints presos em `PC=0x82048640`, `SP=0x10FD20`, desde aproximadamente 141,9 M instruções até pelo menos 226,6 M, sem novos draws PM4 capturados. Houve frames CRTC não pretos e com hashes variáveis; isso prova atividade de scanout, não rasterização PM4.
+
+O probe foi reduzido para 143 M instruções e timeout de 12 min; o CLI usa single-step inicial de 100 k instruções e quanta subsequentes de até 8.192, preservando o despacho de traps por instrução. A validação preliminar de 5 M continua inalterada. A nova política ainda depende de CI/artefato para confirmar duração e resultados. O loop estável não pode ser confundido com draw triangular.
