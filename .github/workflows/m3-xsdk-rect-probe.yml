@@ -128,8 +128,35 @@ jobs:
           grep -Fq 'gpu Vulkan backend attached' m3-rect-probe.log || { echo "BLOCKED: Vulkan draw backend was not attached"; exit 1; }
           grep -Fq 'PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black' m3-rect-probe.log || { echo "BLOCKED: guest readback did not prove RECTANGLE_LIST colors and preserved black background"; exit 1; }
           grep -Fq 'checks: 1 passed, 0 failed' m3-rect-probe.log || { echo "BLOCKED: guest-side frame checks did not all pass"; exit 1; }
-          grep -Eq 'gpu ring (word|tail word)=.*value=Some\((0x)?(C0036400|53574150)\)' m3-rect-probe.log || { echo "BLOCKED: VdSwap PM4 marker not present in guest ring; VdSwap has not completed after the pending draw"; exit 1; }
-          echo "M3_RECTANGLE_LIST_VULKAN_GUEST_DRAW_OK: Vulkan backend + full-overwrite bootstrap + interpolated RECTANGLE_LIST + EDRAM resolve + guest pixel checks + VdSwap ring marker"
+          # The guest process releases its ring allocation when its one-frame
+          # diagnostic exits. Reading ring bytes after teardown therefore
+          # returns None even when the PM4 parser already consumed VdSwap.
+          # Prove consumption from the parser's progress snapshot: one XE_SWAP
+          # request, a decoded payload, no stall, and RPTR drained to WPTR.
+          # This proves command consumption, not physical display presentation.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          log = Path("m3-rect-probe.log").read_text(errors="replace")
+          ring = re.search(r"gpu ring physical=0x[0-9A-Fa-f]+ bytes=\d+ write_index=Some\((\d+)\)", log)
+          progress = re.search(r"gpu command read_index=(\d+) executed_packets=(\d+).* stalled=None", log)
+          requests = re.search(r"gpu XE_SWAP requests_observed=(\d+)", log)
+          swap = re.search(r"gpu XE_SWAP consumed ring=0x[0-9A-Fa-f]+ rptr=(\d+) frontbuffer=0x([0-9A-Fa-f]+) extent=(\d+)x(\d+)", log)
+          if not all((ring, progress, requests, swap)):
+              raise SystemExit("BLOCKED: PM4 parser did not provide complete VdSwap consumption evidence")
+          write_index = int(ring.group(1))
+          read_index = int(progress.group(1))
+          if int(requests.group(1)) != 1:
+              raise SystemExit(f"BLOCKED: expected exactly one parsed XE_SWAP request, got {requests.group(1)}")
+          if read_index != write_index:
+              raise SystemExit(f"BLOCKED: PM4 ring not drained after VdSwap: RPTR={read_index}, WPTR={write_index}")
+          if int(swap.group(1)) >= read_index:
+              raise SystemExit("BLOCKED: XE_SWAP marker is not before the final drained RPTR")
+          if int(swap.group(2), 16) == 0 or (int(swap.group(3)), int(swap.group(4))) != (1280, 720):
+              raise SystemExit("BLOCKED: XE_SWAP payload has an invalid frontbuffer or extent")
+          print(f"PASS: PM4 parser consumed XE_SWAP at RPTR={swap.group(1)} and drained ring to WPTR={write_index} without stalling")
+          PY
+          echo "M3_RECTANGLE_LIST_VULKAN_GUEST_DRAW_OK: Vulkan backend + full-overwrite bootstrap + interpolated RECTANGLE_LIST + EDRAM resolve + guest pixel checks + ordered XE_SWAP consumption + drained PM4 ring"
       - name: Upload diagnostic fixture, original provenance and traces
         if: always()
         uses: actions/upload-artifact@v4
