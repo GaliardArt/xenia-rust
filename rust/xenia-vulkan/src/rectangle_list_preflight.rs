@@ -302,6 +302,72 @@ mod tests {
     }
 
     #[test]
+    fn stages_multiple_guest_rectangles_as_independent_four_vertex_strips() {
+        let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let fetch = 0x4800 + 4 * 2;
+        registers[fetch] = 0x1003;
+        registers[fetch + 1] = (16 << 2) | 2;
+        let input = [
+            [-0.20_f32, -0.20, 0.0, 0.25],
+            [0.20, -0.20, 0.0, 0.25],
+            [0.0, 0.20, 0.0, 0.25],
+            [-0.10, -0.10, 0.0, 0.25],
+            [0.10, -0.10, 0.0, 0.25],
+            [0.0, 0.10, 0.0, 0.25],
+        ];
+        let raster = crate::pm4_raster_state::SupportedRasterSubset {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            viewport_x: 0,
+            viewport_y: 0,
+            viewport_width: 64,
+            viewport_height: 64,
+            flip_y: false,
+            cull_front: false,
+            cull_back: false,
+            front_clockwise: false,
+        };
+        let mut reads = 0;
+        let staged = prepare_guest_rectangle_list_staged(
+            &draw(8, 6),
+            &vertex_shader(),
+            &pixel_shader(),
+            &[0, 1, 2, 3, 4, 5],
+            &registers,
+            &raster,
+            &mut |address| {
+                reads += 1;
+                let index = address.checked_sub(0x1000)? as usize / 4;
+                input.get(index / 4).map(|value| value[index % 4].to_bits())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads, 24);
+        assert_eq!(staged.strips.len(), 2);
+        assert_eq!(staged.expanded_exports.len(), 8);
+        assert_eq!(staged.position_bytes.len(), 128);
+        assert_eq!(
+            staged.strips[0].vertices[3].slots[62],
+            Some([-1.6, 0.8, 0.0, 1.0])
+        );
+        assert_eq!(
+            staged.strips[1].vertices[3].slots[62],
+            Some([-0.8, 0.4, 0.0, 1.0])
+        );
+        let stream =
+            crate::rectangle_list_vertex_stream::encode_rectangle_list_strips(&staged.strips)
+                .unwrap();
+        assert_eq!(stream.strip_ranges, [0..4, 4..8]);
+        assert_eq!(
+            stream.bytes.len(),
+            8 * crate::rectangle_list_vertex_stream::RECTANGLE_LIST_VERTEX_STRIDE_BYTES
+        );
+    }
+
+    #[test]
     fn rejects_wrong_primitive_partial_group_and_host_position_mismatch() {
         let registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         assert_eq!(
