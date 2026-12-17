@@ -176,7 +176,7 @@ mod tests {
                 2 | (pitch_field << 22),
                 6 | (u32::from(endianness) << 6) | physical_base,
                 (width - 1) | ((height - 1) << 13),
-                0,
+                0x0000_0d10,
                 0,
                 1 << 9,
             ]),
