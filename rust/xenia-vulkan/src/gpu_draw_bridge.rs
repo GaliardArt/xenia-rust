@@ -1562,10 +1562,13 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     GpuDrawBackendError::UnsupportedStateAt("scanout-readback-failed")
                 },
             )?;
-        presenter.present_frame(frame).map(|_| true).map_err(|error| {
-            eprintln!("Vulkan CRTC scanout rejected by Xlib presenter: {error:?}");
-            GpuDrawBackendError::UnsupportedStateAt("scanout-presenter-failed")
-        })
+        presenter
+            .present_frame(frame)
+            .map(|_| true)
+            .map_err(|error| {
+                eprintln!("Vulkan CRTC scanout rejected by Xlib presenter: {error:?}");
+                GpuDrawBackendError::UnsupportedStateAt("scanout-presenter-failed")
+            })
     }
 
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
