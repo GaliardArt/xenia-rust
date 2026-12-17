@@ -53,6 +53,20 @@ jobs:
             echo 'M3_BOOT_CLAIM_INVALID: this is an explicit HLE profile, not firmware execution'
             exit 1
           fi
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          log = Path("m3-display-probe.log").read_text()
+          match = re.search(
+              r"^probe-title: M3 surface-less summary count=(\\d+) captured=(\\d+) truncated=false stalled=None$",
+              log,
+              re.MULTILINE,
+          )
+          if match is None or int(match.group(1)) == 0 or int(match.group(2)) == 0:
+              raise SystemExit("BLOCKED: authentic execution did not capture a completed surface-less PM4 draw")
+          print(f"PASS: authentic PM4 path reached; surface-less draws={match.group(1)} captured={match.group(2)}")
+          PY
           echo 'M3_DISPLAY_HLE_PROFILE_OK: viewport and LUT compatibility path observed; no frame or boot claim'
       - name: Run authentic XSDK triangle with Linux Vulkan window enabled
         env:
@@ -98,6 +112,33 @@ jobs:
               f"{len(unique_hashes)} distinct pixel hashes"
           )
           PY
+      - name: Seal reproducible raw evidence and hashes
+        if: always()
+        env:
+          CODE_SHA: ${{ github.sha }}
+          XEX_SHA256: 5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90
+        run: |
+          set -euo pipefail
+          {
+            printf 'code_sha=%s\\n' "$CODE_SHA"
+            printf 'branch=%s\\n' "${GITHUB_REF_NAME}"
+            printf 'xex_path=%s\\n' 'm3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex'
+            printf 'xex_sha256_expected=%s\\n' "$XEX_SHA256"
+            printf 'xex_sha256_actual=%s\\n' "$(sha256sum m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex | cut -d' ' -f1)"
+            printf 'runner_os=%s\\n' "$(uname -a)"
+            printf 'rustc=%s\\n' "$(rustc --version)"
+            printf 'vulkan_icd=%s\\n' "${VK_ICD_FILENAMES:-not-set}"
+            printf 'inspect_command=%s\\n' 'target/release/xenia-rust inspect-xex XEX'
+            printf 'display_command=%s\\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
+            printf 'gpu_command=%s\\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 50000000 --diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present'
+            printf 'interpretation=%s\\n' 'PM4 surface-less draw path and CRTC scanout; not eligible RT draw or rasterization proof'
+          } > m3-evidence-manifest.txt
+          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
+          existing=()
+          for file in "${files[@]}"; do
+            if test -s "$file"; then existing+=("$file"); fi
+          done
+          if (("${#existing[@]}" > 0)); then sha256sum "${existing[@]}" > m3-evidence.sha256; fi
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -108,4 +149,6 @@ jobs:
             m3-display-probe.log
             m3-window-probe.log
             m3-guest-scanout.ppm
+            m3-evidence-manifest.txt
+            m3-evidence.sha256
             m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex

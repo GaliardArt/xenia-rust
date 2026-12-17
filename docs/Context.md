@@ -309,3 +309,13 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 - [CHANGELOG](CHANGELOG.md) — decisões e entregas por marco.
 - [README](../README.md) — estrutura e build.
 - Histórico completo e detalhes de cada tarefa/commit devem ser consultados no Git e Tracker, não inferidos deste resumo.
+
+
+## 2026-12-17 — retomada M3.5.2 e selagem de evidência
+
+- A Actions do commit `49304d9ef88d6ce93c924b69afd2c8f7def5d2a8` foi consultada novamente e terminou **success**: run `50126476238`, incluindo o job Linux, workspace tests, SPIR-V validation e Xlib Vulkan WSI smoke sob Xvfb/lavapipe. Isso valida aquele SHA, não qualquer commit posterior.
+- Inspeção do workflow atual revelou que ele já executava o XEX upstream com logs brutos, mas só exigia sinais de display/scanout e permitia que o resumo de draws surface-less fosse zero. Isso não era um gate suficiente para demonstrar percurso PM4.
+- A alteração coesa em `.github/workflows/m3-xsdk-display-probe.yml` adiciona um gate positivo que exige `count>0` e `captured>0` no resumo de draws PM4 surface-less concluídos, sem chamar isso de draw com RT. Também cria manifesto com SHA de código/XEX, branch, ambiente, Rust, ICD e comandos, mais `sha256sum` dos logs brutos, PPM e XEX que existirem. O manifesto e checksums são anexados ao artifact.
+- O probe continua usando XEX upstream imutável: SDK `xenosworks/xsdk` commit `9e6de98f6b5d737bce0fecd2864edae94bdd2637`; XEX2 de 413696 bytes; SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
+- **Classificação:** PM4 surface-less concluído + scanout CRTC é evidência de execução autêntica chegando ao percurso de command processor/GPU; não é draw elegível, RT válido, rasterização, EDRAM ou writeback. A checklist fixa M3.5 não foi alterada e 3.5.2 permanece aberto até a execução instrumentada passar e seus artefatos serem inspecionados.
+- **Retomada:** verificar o novo commit e Actions do mesmo SHA; após sucesso, inspecionar manifesto, checksum e logs do artifact. Se o gate falhar, usar a evidência bruta para localizar por que o PM4 surface-less não foi capturado, sem relaxar o gate. Só então decidir o próximo passo dentro de 3.5.2.

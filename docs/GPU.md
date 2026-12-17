@@ -594,3 +594,10 @@ bash tools/m3/run_rect_probe_rx580.sh \
 O script compila `xenia-rust` em release, abre a janela Xlib/Vulkan no desktop, executa `probe-title` e grava `target/m3-rect-rx580.log`. O resultado local só será considerado fechado quando o log identificar `AMD Radeon RX 580` (vendor `0x1002`) e repetir as verificações guest, XE_SWAP, apresentação e ring drenado.
 
 **Escopo preservado:** esta prova cobre somente a fixture e o subset de `RECTANGLE_LIST` validado. Não significa rasterizador Xenos geral, boot completo de firmware/XAM, nem compatibilidade geral com jogos comerciais. M3 global permanece aberto.
+
+
+## M3.5.2 — captura reprodutível do percurso GPU autêntico (instrumentação)
+
+A execução de referência é o XEX upstream `triangle.xex` (SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`). O workflow `.github/workflows/m3-xsdk-display-probe.yml` agora exige pelo menos um draw PM4 surface-less concluído na execução autêntica e produz `m3-evidence-manifest.txt` + `m3-evidence.sha256`, contendo identidade do código/XEX, ambiente, comandos e hashes dos logs brutos e do scanout.
+
+Isso serve como evidência reproduzível de que o XEX alcança o command processor/PM4 e o caminho CRTC no probe Linux. **Não é** draw elegível com RT, nem rasterização PM4: esses permanecem os próximos critérios 3.5.3/3.5.4 e não podem ser inferidos do scanout. O aceite 3.5.2 depende da nova execução do workflow e inspeção do artefato gerado.
