@@ -332,6 +332,7 @@ struct PreparedIndirectSegment {
     /// First dword after the consumed segment, relative to the list base.
     next_offset: u32,
     last_event: Option<u8>,
+    last_invalidation_mask: Option<u32>,
     /// XE_SWAP requests are held until the complete indirect list retires.
     swap_requests: Vec<(u32, u32, u32)>,
     requires_coherence: bool,
@@ -404,6 +405,7 @@ where
         packets: 0,
         next_offset: cursor,
         last_event: None,
+        last_invalidation_mask: None,
         swap_requests: Vec::new(),
         requires_coherence: false,
     };
@@ -595,6 +597,15 @@ where
                     .physical
                     .push((physical, event_word_for_guest_memory(args[2], args[1] & 3)));
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x3B,
+                predicated: false,
+            } if args.len() == 1 => {
+                // Match the direct-ring path: retain the selective
+                // invalidation mask for the renderer without inventing
+                // cache effects that are not implemented yet.
+                prepared.last_invalidation_mask = Some(args[0]);
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x64,
@@ -908,6 +919,7 @@ struct IndirectResume {
     draw_state: IndirectDrawState,
     event_words: Vec<(u32, u32)>,
     last_event: Option<u8>,
+    last_invalidation_mask: Option<u32>,
     /// (frontbuffer physical address, width, height), committed only with parent RPTR.
     swap_requests: Vec<(u32, u32, u32)>,
 }
@@ -1856,6 +1868,7 @@ impl GuestGpuState {
                                 draw_state: IndirectDrawState::NotSubmitted,
                                 event_words: Vec::new(),
                                 last_event: None,
+                                last_invalidation_mask: None,
                                 swap_requests: Vec::new(),
                             });
                     if resume.base != arguments[0] || resume.dwords != arguments[1] {
@@ -2048,6 +2061,9 @@ impl GuestGpuState {
                             if let Some(event) = resume.last_event {
                                 engine.progress.last_event_initiator = Some(event);
                             }
+                            if let Some(mask) = resume.last_invalidation_mask {
+                                engine.progress.last_invalidation_mask = Some(mask);
+                            }
                             for (frontbuffer, width, height) in
                                 std::mem::take(&mut resume.swap_requests)
                             {
@@ -2191,6 +2207,9 @@ impl GuestGpuState {
 
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
+                        resume.last_invalidation_mask = prepared
+                            .last_invalidation_mask
+                            .or(resume.last_invalidation_mask);
                         resume.swap_requests.extend(prepared.swap_requests);
                         engine.progress.packets_executed +=
                             prepared.packets - u64::from(prepared.pending_draw.is_some());
@@ -2686,6 +2705,28 @@ mod tests {
             })
         );
         assert!(blocked.pending_draw.is_some());
+    }
+
+    #[test]
+    fn indirect_invalidate_state_preserves_mask_for_renderer() {
+        let base = 0x0002_0000;
+        let words = [0xC000_3B00, 0x0000_00D4];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(prepared.last_invalidation_mask, Some(0xD4));
+        assert_eq!(prepared.next_offset, words.len() as u32);
     }
 
     #[test]
