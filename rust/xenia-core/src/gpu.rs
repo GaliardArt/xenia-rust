@@ -2875,6 +2875,21 @@ mod tests {
     fn pm4_xe_swap_validates_signature_and_records_guest_presentation_request() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
+        let fetch = [
+            0x0000_0002,
+            0x0002_0000 | (6 << 0),
+            639 | (479 << 13),
+            0,
+            0,
+            1 << 9,
+        ];
+        {
+            let mut registers = gpu.registers.lock().unwrap();
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+            registers[XENOS_TEXTURE_FETCH_REGISTER_BASE
+                ..XENOS_TEXTURE_FETCH_REGISTER_BASE + fetch.len()]
+                .copy_from_slice(&fetch);
+        }
         let ring = [0xC003_6400, 0x5357_4150, 0x0002_0000, 640, 480];
         let progress = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
@@ -2891,7 +2906,7 @@ mod tests {
             frontbuffer_physical_address: 0x0002_0000,
             width: 640,
             height: 480,
-            texture_fetch: None,
+            texture_fetch: Some(fetch),
         };
         assert_eq!(progress.last_swap_request, Some(request));
         assert_eq!(progress.swap_request_history, vec![request]);
