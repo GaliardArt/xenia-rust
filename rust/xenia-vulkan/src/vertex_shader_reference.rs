@@ -279,7 +279,7 @@ mod tests {
         let mut code = vertex_code();
         // Replace RGBA32F with RGBA32 integer, retaining the shader's fetch
         // destination swizzle and enabling signed integer conversion.
-        code[2] = (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000;
+        code[4] = (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000;
         let words = [10_u32, 20, 30, 40, 0x8000_0000, 1, 2, 3];
         let mut callback = |address: u32| {
             let offset = address.checked_sub(0x1000)?;
