@@ -33,7 +33,7 @@ pub const XSDK_RESOLVE_VERTEX_SHADER: [u32; 12] = [
 ];
 
 pub fn is_xsdk_resolve_vertex_shader(microcode: &[u32]) -> bool {
-    microcode == XSDK_RESOLVE_VERTEX_SHADER
+    microcode == XSDK_RESOLVE_VERTEX_SHADER.as_slice()
 }
 
 /// A register-derived candidate, not proof of executed geometry or clear.
@@ -372,6 +372,14 @@ mod tests {
             inspect_guest_color_clear_rectangle(&regs, 32, 16, &mut invalid_read),
             Err(GuestColorClearGeometryError::InvalidVertex)
         );
+    }
+
+    #[test]
+    fn pins_the_xsdk_resolve_vertex_shader_exactly() {
+        assert!(is_xsdk_resolve_vertex_shader(&XSDK_RESOLVE_VERTEX_SHADER));
+        let mut altered = XSDK_RESOLVE_VERTEX_SHADER;
+        altered[7] ^= 1;
+        assert!(!is_xsdk_resolve_vertex_shader(&altered));
     }
 
     #[test]
