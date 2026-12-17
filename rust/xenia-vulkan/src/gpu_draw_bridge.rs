@@ -2222,7 +2222,7 @@ mod tests {
         );
         assert_eq!(
             map_preflight_error(GuestDrawPreflightError::UnsupportedCount),
-            GpuDrawBackendError::UnsupportedState
+            GpuDrawBackendError::UnsupportedStateAt("preflight-unsupported-count")
         );
     }
 
