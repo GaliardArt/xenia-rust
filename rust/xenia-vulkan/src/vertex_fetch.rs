@@ -254,6 +254,9 @@ mod tests {
 
     #[test]
     fn decodes_float16_vertex_formats_with_dword_endian_order() {
+        assert_eq!(f16_to_f32(0x0001), 2.0_f32.powi(-24));
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
         let mut h = header();
         h.stride_dwords = 1;
         h.destination_swizzle = 0b111_111_111_000;
