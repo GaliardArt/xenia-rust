@@ -247,7 +247,7 @@ pub fn fetch_float_vertex_into_registers(
                     signed_rf_mode_no_zero,
                 );
             }
-        } else if matches!(format, 33 | 34 | 35) {
+        } else if matches!(format, 33..=35) {
             let is_signed = (instruction[1] & (1 << 12)) != 0;
             let is_integer = (instruction[1] & (1 << 13)) != 0;
             let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
