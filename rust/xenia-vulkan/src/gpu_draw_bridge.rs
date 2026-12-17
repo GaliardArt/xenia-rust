@@ -431,12 +431,11 @@ impl SynchronizedVulkanDrawBackend {
         indices: &[u32],
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
-        rptr_commit: Option<(u32, u32)>,
+        writeback_address: Option<u32>,
+        next_read_index: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
         // The caller owns the transaction lock: the direct-ring wrapper
         // acquires it here, while the IB entrypoint already holds it.
-        let writeback_address = rptr_commit.map(|(address, _)| address);
-        let next_read_index = rptr_commit.map(|(_, next)| next);
         let uninitialized = self
             .guest_render_target
             .lock()
@@ -478,7 +477,8 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         self.execute_guest_rectangle_list_transaction(
             draw, vertex_microcode, pixel_microcode, indices, registers, memory,
-            Some((writeback.physical_address, next_read_index)),
+            Some(writeback.physical_address),
+            Some(next_read_index),
         )
     }
 
@@ -491,9 +491,11 @@ impl SynchronizedVulkanDrawBackend {
         indices: &[u32],
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
+        writeback_address: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
         self.execute_guest_rectangle_list_transaction(
-            draw, vertex_microcode, pixel_microcode, indices, registers, memory, None,
+            draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+            writeback_address, None,
         )
     }
 
@@ -598,8 +600,9 @@ impl SynchronizedVulkanDrawBackend {
         let next = edram
             .staged_first_verified_overwrite(target, width, height, &readback, expected)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage"))?;
-        // EDRAM persistence and RPTR publication share the transaction lock.
-        // Guest physical memory is touched only by a later COPY/resolve packet.
+        // EDRAM persistence and optional direct-ring RPTR publication are
+        // serialized. IB execution omits this write; its parent owns RPTR.
+        // Guest physical memory is otherwise touched by later COPY/resolve.
         if let (Some(address), Some(next_index)) = (writeback_address, next_read_index) {
             memory
                 .write_u32_be_batch_atomic(&[(address, next_index)])
@@ -1336,7 +1339,13 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 ));
             }
             return self.execute_guest_rectangle_list_without_rptr(
-                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+                snapshot.writeback.map(|writeback| writeback.physical_address),
             );
         }
 
