@@ -141,10 +141,7 @@ pub fn inspect_guest_color_clear_rectangle(
         .fold(f32::NEG_INFINITY, f32::max);
     // Xenos pixel centers are at integer coordinates. XSDK places the
     // resolve quad's outer edges half a pixel up and left of the surface.
-    if min_x != -0.5
-        || min_y != -0.5
-        || max_x != width as f32 - 0.5
-        || max_y != height as f32 - 0.5
+    if min_x != -0.5 || min_y != -0.5 || max_x != width as f32 - 0.5 || max_y != height as f32 - 0.5
     {
         return Err(GuestColorClearGeometryError::PartialCoverage);
     }
