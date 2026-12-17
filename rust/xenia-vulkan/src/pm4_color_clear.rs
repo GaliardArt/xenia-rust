@@ -358,8 +358,8 @@ mod tests {
         let mut regs = registers();
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
         regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | COPY_CONTROL_CONVERT;
-        regs[RB_COLOR_CLEAR] = 0x0000_00ff;
-        regs[RB_COLOR_CLEAR_LO] = 0x0000_00ff;
+        regs[RB_COLOR_CLEAR] = 0xff00_0000;
+        regs[RB_COLOR_CLEAR_LO] = 0xff00_0000;
         assert_eq!(
             decode_guest_color_clear_candidate(&regs),
             Ok(Some(GuestColorClearCandidate {
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn register_writes_and_non_copy_mode_cannot_initialize_edram() {
         let mut regs = registers();
-        regs[RB_COLOR_CLEAR] = 0x0000_00ff;
+        regs[RB_COLOR_CLEAR] = 0xff00_0000;
         assert_eq!(decode_guest_color_clear_candidate(&regs), Ok(None));
         regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE;
         for mode in [0, 4, 5] {
