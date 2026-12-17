@@ -151,10 +151,7 @@ mod tests {
         let mut code = shader();
         // The CPU resolves the guest RGBA32_SINT fetch to float32 input values;
         // the Vulkan shader still executes the guest ALU and position export.
-        code[4] = (35 << 16)
-            | (1 << 12)
-            | (1 << 13)
-            | 0b011_010_001_000;
+        code[4] = (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000;
         let words = translate_fetch_temp_add_export(&code).unwrap();
         assert_eq!(
             crate::spirv_validation::validate_spirv_structure(&words),
