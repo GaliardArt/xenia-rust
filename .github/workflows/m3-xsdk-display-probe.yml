@@ -17,7 +17,7 @@ permissions:
 jobs:
   authentic-display-probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -80,8 +80,7 @@ jobs:
           XEX=m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
           VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
             target/release/xenia-rust probe-title "$XEX" \
-              --diagnostic-instruction-limit 50000000 \
-              --diagnostic-trace-hot-loop \
+              --diagnostic-instruction-limit 300000000 \
               --diagnostic-gpu-vulkan --diagnostic-gpu-present \
               > m3-window-probe.log 2>&1 || {
                 cat m3-window-probe.log
@@ -130,8 +129,9 @@ jobs:
             printf 'vulkan_icd=%s\n' "${VK_ICD_FILENAMES:-not-set}"
             printf 'inspect_command=%s\n' 'target/release/xenia-rust inspect-xex XEX'
             printf 'display_command=%s\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
-            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 50000000 --diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present'
-            printf 'interpretation=%s\n' 'PM4 surface-less draw path and CRTC scanout; not eligible RT draw or rasterization proof'
+            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 300000000 --diagnostic-gpu-vulkan --diagnostic-gpu-present'
+            printf 'quantum_policy=%s\n' 'single-step first 5,000,000 instructions; then batches of at most 1,024 instructions, preserving trap dispatch'
+            printf 'interpretation=%s\n' 'authentic XEX continuation with bounded guest CPU physical-write provenance; RT/rasterization require independent evidence'
           } > m3-evidence-manifest.txt
           files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
           existing=()

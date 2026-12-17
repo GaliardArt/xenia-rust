@@ -245,10 +245,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         let limit = value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction limit")
                         })?;
-                        if !(1..=60_000_000).contains(&limit) {
+                        if !(1..=600_000_000).contains(&limit) {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
-                                "instruction limit must be between 1 and 60000000",
+                                "instruction limit must be between 1 and 600000000",
                             )
                             .into());
                         }
@@ -301,6 +301,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            runtime
+                .guest_gpu_state()
+                .enable_guest_physical_cpu_write_trace();
             if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -453,7 +456,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             // This intentionally remains a bounded diagnostic, not an app
             // event loop or a claim that the title reached its main menu.
             let mut quanta_completed = 1_usize;
+            let mut next_progress = 100_000_usize;
             println!("probe-title: diagnostic instruction budget={instruction_limit}");
+            println!(
+                "probe-title: quantum policy single_step_startup=5000000 batch_budget=1024"
+            );
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
@@ -476,9 +483,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 0x8238_D600,
             ];
             let mut reentry_hits = [0_usize; 5];
-            for _ in 1..instruction_limit {
+            while quanta_completed < instruction_limit {
+                let quantum_budget = if quanta_completed < 5_000_000 {
+                    1
+                } else {
+                    1024.min(instruction_limit - quanta_completed)
+                };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
-                if quanta_completed % 100_000 == 0 {
+                if quanta_completed >= next_progress {
                     println!(
                         "probe-title: progress instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}",
                         quanta_completed,
@@ -486,8 +498,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         interpreter.state.gpr[1],
                         lowest_stack_pointer,
                     );
+                    next_progress = (quanta_completed / 100_000 + 1) * 100_000;
                 }
-                if trace_hot_loop {
+                if trace_hot_loop && quantum_budget == 1 {
                     if quanta_completed >= 250_000 && quanta_completed % 32 == 0 {
                         *hot_pc_pages
                             .entry(interpreter.state.pc & !0xFF)
@@ -602,7 +615,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         );
                     }
                 }
-                if trace_xsdk_reentry {
+                if trace_xsdk_reentry && quantum_budget == 1 {
                     let pc = interpreter.state.pc;
                     if matches!(pc, 0x8234_3CF0 | 0x8234_52D0 | 0x8234_52D8) {
                         let key_pointer = interpreter.state.gpr[10] as u32;
@@ -658,7 +671,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                if trace_after_reserve > 0 {
+                if trace_after_reserve > 0 && quantum_budget == 1 {
                     let pc = interpreter.state.pc;
                     let instruction = runtime
                         .processes
@@ -677,7 +690,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let mut completed_syscall = None;
                 let call_registers = interpreter.state.gpr;
                 let call_lr = interpreter.state.lr;
-                match runtime.run_guest_quantum(0, &mut interpreter, 1, |pc, level| {
+                match runtime.run_guest_quantum(0, &mut interpreter, quantum_budget, |pc, level| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
                             import.record_address == pc && import.variable_address.is_none()
@@ -689,10 +702,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
                                     import.library_name, import.ordinal, import.implemented
                                 );
-                                println!(
-                                    "probe-title: first call guest r3-r10={:X?}",
-                                    &call_registers[3..11]
-                                );
+                                if quantum_budget == 1 {
+                                    println!(
+                                        "probe-title: first call guest r3-r10={:X?}",
+                                        &call_registers[3..11]
+                                    );
+                                }
                             }
                             if trace_xsdk_reentry
                                 && import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
@@ -722,7 +737,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 && import.ordinal == 0x00CC
                             {
                                 allocation_calls += 1;
-                                if allocation_calls <= 10 || allocation_calls % 1000 == 0 {
+                                if quantum_budget == 1
+                                    && (allocation_calls <= 10 || allocation_calls % 1000 == 0)
+                                {
                                     let base = runtime
                                         .processes
                                         .read_memory(
@@ -748,7 +765,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                             if import.ordinal == 0x00CC && allocation_calls <= 2 {
                                 trace_after_reserve = 110;
                             }
-                            if import.library_name.eq_ignore_ascii_case("xam.xex")
+                            if quantum_budget == 1
+                                && import.library_name.eq_ignore_ascii_case("xam.xex")
                                 && import.ordinal == 0x01A9
                             {
                                 println!(
@@ -784,17 +802,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Err(STATUS_NOT_SUPPORTED)
                 }) {
                     Ok(Some((thread_id, executed)))
-                        if thread_id == boot.main_thread_id && executed == 1 =>
+                        if thread_id == boot.main_thread_id && executed > 0 =>
                     {
-                        quanta_completed += 1;
-                        if let Some((library, ordinal)) = completed_syscall {
-                            let value = interpreter.state.gpr[3] as u32;
-                            if seen_syscall_results.len() < 128
-                                && seen_syscall_results.insert((library.clone(), ordinal, value))
-                            {
-                                println!(
-                                    "probe-title: distinct syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
-                                );
+                        quanta_completed += executed;
+                        if quantum_budget == 1 {
+                            if let Some((library, ordinal)) = completed_syscall {
+                                let value = interpreter.state.gpr[3] as u32;
+                                if seen_syscall_results.len() < 128
+                                    && seen_syscall_results.insert((library.clone(), ordinal, value))
+                                {
+                                    println!(
+                                        "probe-title: distinct syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
+                                    );
+                                }
                             }
                         }
                     }

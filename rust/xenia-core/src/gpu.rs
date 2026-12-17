@@ -1307,6 +1307,7 @@ pub struct GuestPhysicalCpuWriteTrace {
 
 #[derive(Default)]
 struct GuestPhysicalCpuWriteRecorder {
+    enabled: AtomicBool,
     writes: AtomicU64,
     bytes: AtomicU64,
     samples: Mutex<Vec<GuestPhysicalCpuWriteSample>>,
@@ -1332,6 +1333,19 @@ pub struct GuestGpuState {
 }
 
 impl GuestGpuState {
+    /// Enable bounded guest CPU write provenance for an explicit diagnostic run.
+    pub fn enable_guest_physical_cpu_write_trace(&self) {
+        self.guest_physical_cpu_writes
+            .enabled
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub fn guest_physical_cpu_write_trace_enabled(&self) -> bool {
+        self.guest_physical_cpu_writes
+            .enabled
+            .load(Ordering::Relaxed)
+    }
+
     /// Record an architectural guest CPU store to its GPU physical-memory alias.
     /// Sampling is sparse and bounded so diagnostic tracing does not retain every pixel store.
     pub fn record_guest_physical_cpu_write(
@@ -1340,6 +1354,9 @@ impl GuestGpuState {
         guest_address: u32,
         bytes: &[u8],
     ) {
+        if !self.guest_physical_cpu_write_trace_enabled() {
+            return;
+        }
         const ALIAS_BASE: u32 = 0xA000_0000;
         const ALIAS_END: u64 = 0xB000_0000;
         if bytes.is_empty()
@@ -6012,6 +6029,9 @@ mod tests {
     #[test]
     fn guest_physical_cpu_write_trace_keeps_guest_pc_and_physical_address() {
         let gpu = GuestGpuState::default();
+        gpu.record_guest_physical_cpu_write(0x8200_0000, 0xA000_4100, &[0xFF]);
+        assert_eq!(gpu.guest_physical_cpu_write_trace().writes, 0);
+        gpu.enable_guest_physical_cpu_write_trace();
         gpu.record_guest_physical_cpu_write(0x8200_1234, 0xA000_4200, &[0x12, 0x34, 0x56, 0x78]);
         gpu.record_guest_physical_cpu_write(0x8200_5678, 0x8200_1000, &[0xAA, 0xBB]);
 

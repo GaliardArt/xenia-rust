@@ -2235,15 +2235,18 @@ struct ProcessGuestMemory<'a> {
     processes: &'a ProcessTable,
     process_id: u32,
     instruction_pc: u32,
+    trace_physical_cpu_writes: bool,
 }
 
 impl ProcessGuestMemory<'_> {
     fn record_physical_cpu_write(&self, address: GuestAddress, bytes: &[u8]) {
-        self.processes.gpu_mmio.record_guest_physical_cpu_write(
-            self.instruction_pc,
-            address.0,
-            bytes,
-        );
+        if self.trace_physical_cpu_writes {
+            self.processes.gpu_mmio.record_guest_physical_cpu_write(
+                self.instruction_pc,
+                address.0,
+                bytes,
+            );
+        }
     }
 }
 
@@ -10797,6 +10800,10 @@ impl KernelRuntime {
                     processes: &self.processes,
                     process_id,
                     instruction_pc: 0,
+                    trace_physical_cpu_writes: self
+                        .processes
+                        .gpu_mmio
+                        .guest_physical_cpu_write_trace_enabled(),
                 })
             },
             resolve_syscall,
