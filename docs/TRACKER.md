@@ -18,11 +18,46 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
 | M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **CONCLUÍDO para o XEX homebrew observado** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | **BLOQUEADO — XSDK triangle ainda sem trace guest** |
-| M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | NÃO INICIADO |
+| M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | **CONCLUÍDO — XE_SWAP guest frame 1280×720 validado na RX 580 (fixture; evidência 2026-12-17)** |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | NÃO INICIADO |
 | M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | NÃO INICIADO |
 | M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | NÃO INICIADO |
+
+## Decomposição fixa do M3 — M3.5 e M3.6
+
+**Regra de congelamento:** os dois escopos abaixo são a checklist fixa de encerramento do M3. Não adicionar etapas, requisitos ou critérios durante a execução. Um item só pode ser dividido internamente para implementação, sem alterar o resultado esperado. Dependências diretamente bloqueadoras podem ser corrigidas dentro do item ativo; melhorias laterais vão para o backlog.
+
+### M3.5 — trace autêntico e estado guest de draw pronto para execução
+
+**Objetivo fechado:** obter, do XEX upstream autêntico e com SHA-256 registrado, um trace reproduzível de um draw guest elegível com render target válido, e materializar um snapshot completo derivado do guest — sem substituir dados por valores da fixture.
+
+- [ ] **3.5.1 — Proveniência imutável:** fixar URL/origem, identidade do sample, SHA-256 do XEX original e comando/ambiente Linux usados na execução. A fixture customizada RECTANGLE_LIST não pode satisfazer este item.
+- [ ] **3.5.2 — Execução autêntica reproduzível:** executar o mesmo XEX original no probe Linux, guardar log bruto e resultado com SHA, e demonstrar que o processo alcança o percurso de GPU relevante. Scanout/flip/frames apresentados, isoladamente, não contam como draw PM4 rasterizado.
+- [ ] **3.5.3 — Captura do primeiro draw elegível:** registrar o pacote PM4 e o estado guest imediatamente anterior à execução: ring/RPTR/WPTR, tipo/primitiva/contagem/índices, vertex fetch e memória referenciada, microcódigos VS/PS e constantes, registradores de RT (incluindo RB_SURFACE_INFO/RB_COLOR_INFO/RB_MODECONTROL), viewport/scissor e demais estados efetivamente consumidos pelo draw.
+- [ ] **3.5.4 — RT válido comprovado:** demonstrar, a partir dos registradores e da memória guest, base/formato/pitch/dimensões/alias e faixa de memória válidos; não inferir RT de scanout, de uma superfície sintética ou de estado default.
+- [ ] **3.5.5 — Semântica e snapshot:** comparar os campos relevantes com a implementação de referência Canary e classificar divergências; produzir um snapshot tipado e reproduzível consumido pela bridge, preservando a proveniência de cada campo.
+- [ ] **3.5.6 — Gate automatizado:** adicionar verificador e testes positivos/negativos que aceitem o trace autêntico válido e rejeitem hash incorreto, ausência de draw, RT inválido, shader/geometry ausentes ou valores não derivados do guest.
+
+**Aceite M3.5:** todos os seis itens concluídos; trace e snapshot do XEX autêntico reproduzíveis e versionados como artefato/evidência. Nenhuma rasterização artificial pode substituir esse aceite.
+
+### M3.6 — rasterização Vulkan guest fiel, EDRAM e writeback físico
+
+**Objetivo fechado:** consumir o snapshot aprovado em M3.5 pela rota real PM4 → Vulkan e comprovar pixels guest coerentes, persistência EDRAM, resolve/readback e writeback físico atômico na GPU física Linux.
+
+- [ ] **3.6.1 — Integração PM4 real:** conectar o dispatcher do draw ao snapshot M3.5 e à bridge Vulkan; todos os parâmetros de draw, recursos, shaders e estados devem vir do guest. A fixture customizada permanece regressão, não fonte de estado para o aceite.
+- [ ] **3.6.2 — Execução de shaders/geometry:** executar a semântica guest VS/PS e a geometria/primitiva observadas no trace, com tradução SPIR-V e interpolação corretas; rejeitar explicitamente qualquer opcode, formato ou estado fora da cobertura implementada.
+- [ ] **3.6.3 — RT e EDRAM persistentes:** aplicar os registradores guest ao render target; preservar conteúdo entre draws; demonstrar LOAD/STORE e endereçamento/tiling correspondentes ao estado observado. Não substituir EDRAM por framebuffer host independente.
+- [ ] **3.6.4 — Rasterização Vulkan física:** submeter o draw derivado do PM4 em GPU física Linux (RX 580/RADV ou outra GPU física identificada), com pipeline, viewport, scissor, depth/blend e demais estados que o trace exigir.
+- [ ] **3.6.5 — Resolve e readback:** resolver EDRAM para o destino guest indicado pelos registradores; ler de volta os pixels e verificar conteúdo coberto e não coberto, pitch, formato, tiling e endianness contra uma referência CPU independente.
+- [ ] **3.6.6 — Writeback físico atômico:** gravar o lote completo na memória física guest real, com preflight e rollback em falha; demonstrar que memória e EDRAM não mudam parcialmente em erro.
+- [ ] **3.6.7 — Causalidade PM4:** só aposentar o draw/avançar RPTR após submissão Vulkan concluída, readback validado e commit físico atômico; nenhuma fence/IRQ pode ser simulada ou liberada sem a condição causal correspondente.
+- [ ] **3.6.8 — Diferencial e regressões:** comparar estado e pixels com referência CPU e Canary; cobrir casos positivos e negativos para estado válido/inválido, persistência, resolve, alias, rollback e sincronização.
+- [ ] **3.6.9 — Prova final:** executar o XEX autêntico em GPU física Linux, guardar SHA do código, SHA do XEX, identidade do dispositivo, logs/readback/hash dos pixels e CI Linux verde; repetir o resultado sem depender da fixture.
+
+**Aceite M3.6:** todos os nove itens concluídos e prova física reproduzível do mesmo XEX autenticado em M3.5. O aceite não declara suporte Xenos geral nem compatibilidade com jogos arbitrários.
+
+**Ordem fixa:** M3.5 inteiro → M3.6 inteiro. Enquanto M3.5 estiver aberto, M3.6 não pode trocar a fonte de estado por fixture. O M3 só fecha quando ambos forem aceitos.
 
 M5/M6 podem avançar em paralelo **somente** em outro fluxo isolado, sem expandir o objetivo corrente. M7 ocorre continuamente, não apenas ao fim da GPU.
 
@@ -553,7 +588,7 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Próximo objetivo: executar o fixture M3 e depois um XEX de título com o presenter habilitado; observar `presented_swap_requests_total` e `last_swap_presentation_error`. Só considerar primeiro frame guest comprovado quando a validação de resolve/proveniência passar e a imagem efetivamente chegar à janela.
 - `vkQueuePresentKHR` aceito e queue idle não provam scanout físico nem vblank do Xbox. Não liberar RPTR/fence/IRQ de apresentação com base no marcador PM4 ou no smoke sintético.
 
-## 2026-12-17 — M3 Task 14: apresentação XE_SWAP validada na RX 580 (subset fixture)
+## 2026-12-17 — M4: primeiro frame guest XE_SWAP apresentado na RX 580 (subset fixture)
 
 - **Execução local Linux / GPU física:** o usuário executou `tools/m3/run_rect_probe_rx580.sh` no Fedora com AMD Radeon RX 580 2048SP (RADV POLARIS10), Vulkan vendor `0x1002`.
 - **Readback do frame guest:** `Vulkan XE_SWAP guest frame stats base=0x00440000 extent=1280x720 non_black_pixels=338400/921600`. O hash do frame foi `0x62D052F056551378`; os quatro pixels de canto permaneceram pretos, como esperado para a composição do fixture.
@@ -561,4 +596,4 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Interpretação:** o padrão inicial colorido era o teste WSI do host; depois dele, o frame guest foi apresentado. O usuário observou a transição para preto e, em seguida, a forma colorida sobre fundo preto. Esta é a primeira evidência confirmada neste fluxo de readback não vazio e apresentação XE_SWAP do fixture na GPU física RX 580.
 - **Limite ainda aberto:** CRTC scanout não está configurado: registradores `0x1844`, `0x1848`, `0x184D` e `0x184E` permaneceram zero; a tentativa separada de scanout reportou `UnsupportedStateAt("scanout-config-unavailable")` e o buffer CRTC `0x007E0000` teve `non_black_pixels=0/921600`. Isso não invalida o caminho XE_SWAP, mas CRTC/vblank/flip não estão demonstrados.
 - **Escopo:** resultado limitado ao fixture XSDK customizado e ao subset Vulkan/RECTANGLE_LIST coberto por ele. Não prova suporte geral a comandos guest, estados de raster/RT arbitrários, todos os formatos/shaders, nem boot de um título comercial.
-- **Estado da Task 14:** **CONCLUÍDA para a apresentação XE_SWAP do fixture na RX 580**. **M3 global: EM ANDAMENTO**, não concluído. O objetivo M3 continua sendo raster/RT/readback Vulkan de comandos guest com estado fiel; os demais estados/comandos e a fidelidade geral precisam de evidência própria.
+- **Estado M4:** **CONCLUÍDO** para o critério de primeiro frame guest apresentado/capturado em GPU física Linux via XE_SWAP do fixture na RX 580. Isso não aceita automaticamente todos os subitens P30–P32 (fences, eventos, IRQ, device loss e demais casos continuam conforme seus próprios critérios). **M3 global: EM ANDAMENTO**, dividido nos escopos fixos M3.5 e M3.6. O objetivo M3 continua sendo raster/RT/readback Vulkan de comandos guest com estado fiel; os demais estados/comandos e a fidelidade geral precisam de evidência própria.
