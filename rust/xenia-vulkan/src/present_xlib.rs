@@ -664,7 +664,14 @@ impl XlibVulkanPresenter {
                 frame.width, frame.height, self.extent.width, self.extent.height
             ));
         }
-        self.present_rgba8(&frame.pixels_rgba8)
+        let pixels = scale_rgba8_to_extent(
+            &frame.pixels_rgba8,
+            frame.width,
+            frame.height,
+            self.extent.width,
+            self.extent.height,
+        )?;
+        self.present_rgba8(&pixels)
     }
 
     /// Upload an RGBA8 host buffer into the acquired swapchain image and present it.
@@ -1051,6 +1058,85 @@ impl XlibVulkanPresenter {
     }
 }
 
+/// Aspect-fit nearest-neighbor scaling into the negotiated WSI extent.
+/// Guest memory remains untouched; letterbox pixels are opaque black.
+fn scale_rgba8_to_extent(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    destination_width: u32,
+    destination_height: u32,
+) -> Result<Vec<u8>, String> {
+    if source_width == 0
+        || source_height == 0
+        || destination_width == 0
+        || destination_height == 0
+    {
+        return Err("guest or Vulkan frame extent is zero".to_owned());
+    }
+    let source_len = u64::from(source_width)
+        .checked_mul(u64::from(source_height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "guest frame size overflows".to_owned())?;
+    if usize::try_from(source_len).ok() != Some(source.len()) {
+        return Err(format!(
+            "guest RGBA8 buffer length mismatch: expected {source_len}, received {}",
+            source.len()
+        ));
+    }
+    let destination_len = u64::from(destination_width)
+        .checked_mul(u64::from(destination_height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "Vulkan surface size overflows".to_owned())?;
+    let destination_len = usize::try_from(destination_len)
+        .map_err(|_| "Vulkan surface exceeds host address space".to_owned())?;
+    if (source_width, source_height) == (destination_width, destination_height) {
+        return Ok(source.to_vec());
+    }
+
+    let width_limited = u64::from(destination_width) * u64::from(source_height)
+        <= u64::from(destination_height) * u64::from(source_width);
+    let (scaled_width, scaled_height) = if width_limited {
+        (
+            destination_width,
+            (u64::from(source_height) * u64::from(destination_width)
+                / u64::from(source_width))
+                .max(1) as u32,
+        )
+    } else {
+        (
+            (u64::from(source_width) * u64::from(destination_height)
+                / u64::from(source_height))
+                .max(1) as u32,
+            destination_height,
+        )
+    };
+    let offset_x = (destination_width - scaled_width) / 2;
+    let offset_y = (destination_height - scaled_height) / 2;
+    let mut destination = vec![0_u8; destination_len];
+    for pixel in destination.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+
+    for y in 0..scaled_height {
+        let source_y = u64::from(y) * u64::from(source_height) / u64::from(scaled_height);
+        for x in 0..scaled_width {
+            let source_x =
+                u64::from(x) * u64::from(source_width) / u64::from(scaled_width);
+            let source_offset = ((source_y * u64::from(source_width) + source_x) * 4) as usize;
+            let destination_x = x + offset_x;
+            let destination_y = y + offset_y;
+            let destination_offset =
+                ((u64::from(destination_y) * u64::from(destination_width)
+                    + u64::from(destination_x))
+                    * 4) as usize;
+            destination[destination_offset..destination_offset + 4]
+                .copy_from_slice(&source[source_offset..source_offset + 4]);
+        }
+    }
+    Ok(destination)
+}
+
 struct PresenterCommand {
     width: u32,
     height: u32,
@@ -1084,17 +1170,14 @@ impl XlibVulkanPresenterService {
                     return;
                 }
                 while let Ok(command) = receiver.recv() {
-                    let result = if (command.width, command.height) != presenter.extent() {
-                        Err(format!(
-                            "guest frame extent {}x{} does not match Vulkan surface {}x{}",
-                            command.width,
-                            command.height,
-                            presenter.extent().0,
-                            presenter.extent().1
-                        ))
-                    } else {
-                        presenter.present_rgba8(&command.pixels_rgba8)
-                    };
+                    let result = scale_rgba8_to_extent(
+                        &command.pixels_rgba8,
+                        command.width,
+                        command.height,
+                        presenter.extent().0,
+                        presenter.extent().1,
+                    )
+                    .and_then(|pixels| presenter.present_rgba8(&pixels));
                     let _ = command.reply.send(result);
                 }
             })
