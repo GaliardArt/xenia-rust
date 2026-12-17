@@ -196,7 +196,13 @@ impl SynchronizedVulkanDrawBackend {
         copy_regs[RB_COPY_CONTROL] = 0;
         copy_regs[RB_COLOR_CLEAR] = 0;
         copy_regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0;
-        let raster = decode_supported_raster_subset(&copy_regs, width, height)
+        let mut raster_regs = copy_regs.clone();
+        // 0x231C-0x231D are COPY-mode payload fields, not raster state.
+        // Keep them intact in copy_regs for the independent copy-target
+        // validator below; exclude them only from raster-state validation.
+        raster_regs[0x231c] = 0;
+        raster_regs[0x231d] = 0;
+        let raster = decode_supported_raster_subset(&raster_regs, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster"))?;
         if raster.x != 0
             || raster.y != 0
