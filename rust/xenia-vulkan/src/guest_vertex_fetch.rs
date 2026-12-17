@@ -619,10 +619,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(
-            registers.temporary[2],
-            [-2_147_483_648.0, 1.0, 2.0, 3.0]
-        );
+        assert_eq!(registers.temporary[2], [-2_147_483_648.0, 1.0, 2.0, 3.0]);
 
         assert_eq!(
             fetch_float_vertex_from_guest(
