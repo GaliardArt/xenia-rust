@@ -538,14 +538,37 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limites preservados:** o probe do splash não demonstra que `xsdk_present_open` foi alcançado. Não há vblank, flip, scanout físico, rasterização, pixels, RPTR/fence de apresentação ou frame guest comprovados. O perfil não substitui a sequência temporal do kernel nem altera M5.
 - **Estado:** CONCLUÍDO somente para o perfil HLE de display e sua validação Linux. M3 global continua aberto.
 
-## M3 — guest RECTANGLE_LIST integrado até readback/resolve (2026-12-17)
+## M3 — guest RECTANGLE_LIST com readback, resolve e WSI — CI concluída; RX 580 local pendente (2026-12-17)
 
-A bridge PM4 agora executa o subset de `RECTANGLE_LIST=8` no fluxo guest: VS CPU-reference por índice, expansão para strips, upload Vulkan de posição + 16 interpoladores, raster subset validado, readback e prova independente por pixel. O primeiro draw exige full overwrite contra sentinel; atualizações restauram EDRAM persistente e verificam pixels cobertos e preservados. O resolve COPY grava a superfície tiled em memória física guest.
+A bridge PM4 executa o subset guest de `RECTANGLE_LIST=8`: VS CPU-reference por índice, expansão para strips, upload Vulkan de posição + 16 interpoladores, raster subset validado, EDRAM persistente, resolve/readback e writeback da superfície tiled em memória física guest.
 
-**Evidência:** [probe M3 #165](https://github.com/GaliardArt/xenia-rust/actions/runs/49967037693) passou: fixture guest observou vermelho/verde/azul nos cantos sobre fundo preto, uma verificação guest aprovada, exatamente um XE_SWAP consumido em RPTR 897 e ring drenado em 982 sem stall. A validação do marcador usa o snapshot do parser, pois a alocação do ring é liberada no teardown do guest.
+**Validação automatizada fechada:** [workflow M3 XSDK RECTANGLE_LIST guest fixture probe #50109345259](https://github.com/GaliardArt/xenia-rust/actions/runs/50109345259), commit `6b1e659bbc56f7f964ae05bbc516ee6c8d494f41`, conclusão `success`. O workflow compilou a fixture customizada e validou:
 
-**CI multiplataforma:** [Rust Cross-Platform CI #1923](https://github.com/GaliardArt/xenia-rust/actions/runs/49967899127) passou em Windows e Linux. Ambos executaram branch purity, rustfmt, Clippy e testes do workspace (553 core + 214 Vulkan e suites auxiliares); Linux também executou `spirv-val` para os módulos gerados.
+- Guest readback: `PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black`; `checks: 1 passed, 0 failed`.
+- Um `XE_SWAP` consumido em RPTR 897; WPTR e RPTR finais em 982, `stalled=None`.
+- Frontbuffer `0x00440000`, extensão guest 1280×720.
+- Presenter Vulkan: `accepted=1 failures=0 observed=1 last_error=None`.
 
-**Escopo exato:** a prova M3 usa fixture customizada XSDK e subset de shaders/estado raster, não o XEX upstream original nem um jogo comercial. A execução no CI não é prova de GPU física dedicada. Ainda não existe apresentação em janela/swapchain host, WSI, scanout físico, vblank temporal, fence de apresentação ou IRQ de frame. O consumo de XE_SWAP não será rotulado como apresentação.
+O XEX do artefato `m3-xsdk-rectangle-list-guest-probe-linux` (artifact ID `17141773230`) tem 413696 bytes e SHA-256 `f0acbdf54f511c3d30af1947eaf02bfed2bc2820e763b2ca0b06a085bd86bd4a`. O XEX é uma fixture diagnóstica própria, derivada do sample XSDK; não é o XEX upstream original.
 
-**Próxima dependência:** implementar apresentação Vulkan WSI em Windows/Linux, validar o frontbuffer guest resolvido antes do swap e ligar fences/IRQs somente a conclusão real do backend. M3 global permanece aberto.
+**Limite da CI:** o backend selecionou `llvmpipe (LLVM 22.1.2, 256 bits)`, vendor `0x10005`. Portanto, a execução prova o caminho Vulkan/WSI e os pixels no ambiente automatizado, mas não prova execução na GPU AMD dedicada.
+
+**Próxima validação obrigatória — Fedora + RX 580:** o script `tools/m3/run_rect_probe_rx580.sh` valida branch `rust-rewrite`, hash do XEX, presença da RX 580 no Vulkan loader e identidade do dispositivo realmente selecionado pelo Xenia. Ele falha se selecionar llvmpipe ou outro dispositivo. Execute na sessão KDE/XWayland:
+
+```bash
+sudo dnf install vulkan-tools mesa-vulkan-drivers
+bash tools/m3/run_rect_probe_rx580.sh
+```
+
+O caminho padrão do XEX é `/home/galiard/m3-fixture/upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex`. Para usar o artefato exato da CI:
+
+```bash
+gh run download 50109345259 --repo GaliardArt/xenia-rust \
+  --name m3-xsdk-rectangle-list-guest-probe-linux --dir /tmp/m3-rect-artifact
+bash tools/m3/run_rect_probe_rx580.sh \
+  /tmp/m3-rect-artifact/upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex
+```
+
+O script compila `xenia-rust` em release, abre a janela Xlib/Vulkan no desktop, executa `probe-title` e grava `target/m3-rect-rx580.log`. O resultado local só será considerado fechado quando o log identificar `AMD Radeon RX 580` (vendor `0x1002`) e repetir as verificações guest, XE_SWAP, apresentação e ring drenado.
+
+**Escopo preservado:** esta prova cobre somente a fixture e o subset de `RECTANGLE_LIST` validado. Não significa rasterizador Xenos geral, boot completo de firmware/XAM, nem compatibilidade geral com jogos comerciais. M3 global permanece aberto.
