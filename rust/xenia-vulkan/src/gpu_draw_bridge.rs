@@ -15,7 +15,7 @@ use crate::edram_tiled::{
     validate_edram_target_extent,
 };
 use crate::guest_color_target::{
-    GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
+    GuestColorLayout, GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
     stage_guest_color_resolve, validate_guest_color_surface,
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
