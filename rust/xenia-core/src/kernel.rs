@@ -2269,10 +2269,11 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error> {
-        self.record_physical_cpu_write(address, &[value]);
         self.processes
             .write_guest_bytes(self.process_id, address, &[value])
-            .map_err(process_memory_ppc_error)
+            .map_err(process_memory_ppc_error)?;
+        self.record_physical_cpu_write(address, &[value]);
+        Ok(())
     }
 
     fn read_bytes(&self, address: GuestAddress, data: &mut [u8]) -> Result<(), Self::Error> {
@@ -2285,10 +2286,11 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_bytes(&mut self, address: GuestAddress, data: &[u8]) -> Result<(), Self::Error> {
-        self.record_physical_cpu_write(address, data);
         self.processes
             .write_guest_bytes(self.process_id, address, data)
-            .map_err(process_memory_ppc_error)
+            .map_err(process_memory_ppc_error)?;
+        self.record_physical_cpu_write(address, data);
+        Ok(())
     }
 
     fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
@@ -2316,10 +2318,12 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Self::Error> {
-        self.record_physical_cpu_write(address, &value.to_be_bytes());
+        let bytes = value.to_be_bytes();
         self.processes
-            .write_guest_bytes(self.process_id, address, &value.to_be_bytes())
-            .map_err(process_memory_ppc_error)
+            .write_guest_bytes(self.process_id, address, &bytes)
+            .map_err(process_memory_ppc_error)?;
+        self.record_physical_cpu_write(address, &bytes);
+        Ok(())
     }
 
     fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Self::Error> {
