@@ -226,9 +226,7 @@ impl SynchronizedVulkanDrawBackend {
         for y in 0..height {
             for x in 0..width {
                 let offset = (y as usize * width as usize + x as usize) * 4;
-                let rgba: [u8; 4] = previous[offset..offset + 4]
-                    .try_into()
-                    .expect("RGBA8");
+                let rgba: [u8; 4] = previous[offset..offset + 4].try_into().expect("RGBA8");
                 let memory_bytes = match surface.layout {
                     GuestColorLayout::LinearRgba8 => rgba,
                     GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
@@ -472,9 +470,8 @@ impl SynchronizedVulkanDrawBackend {
         if binding.is_some() {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
-        let (width, height) =
-            decode_guest_render_target_extent(registers)
-                .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-extent"))?;
+        let (width, height) = decode_guest_render_target_extent(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-extent"))?;
         if width < 3 || height < 3 {
             return Err(GpuDrawBackendError::UnsupportedState);
         }
@@ -512,8 +509,8 @@ impl SynchronizedVulkanDrawBackend {
         if writeback_alias {
             return Err(GpuDrawBackendError::ResourceUnavailable);
         }
-        let prepared = prepared
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-preflight"))?;
+        let prepared =
+            prepared.map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-preflight"))?;
         let mut edram = self
             .edram
             .lock()
@@ -645,7 +642,9 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_staged_guest_rectangle_list_diagnostic(&prepared, raster)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-vulkan-submit"))?;
+            .map_err(|_| {
+                GpuDrawBackendError::UnsupportedStateAt("rect-list-update-vulkan-submit")
+            })?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
@@ -907,11 +906,12 @@ impl SynchronizedVulkanDrawBackend {
                 .map_err(|_| GuestDiagnosticError::Poisoned)?
                 .read_visible_rgba8(target, checked.width, checked.height)
                 .map_err(GuestDiagnosticError::PersistentEdram)?;
-            if let Some(physical_address) =
-                first_stale_physical_resolve(&addresses, &previous, request.surface.layout, |address| {
-                    memory.read_u32_be(address).ok()
-                })
-            {
+            if let Some(physical_address) = first_stale_physical_resolve(
+                &addresses,
+                &previous,
+                request.surface.layout,
+                |address| memory.read_u32_be(address).ok(),
+            ) {
                 return Err(GuestDiagnosticError::StalePhysicalResolve { physical_address });
             }
         }
@@ -1468,9 +1468,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .last_resolved_physical
             .as_deref()
             .unwrap_or(&initial);
-        if first_stale_physical_resolve(&destinations, expected_physical, surface.layout, |address| {
-            memory.read_u32_be(address).ok()
-        })
+        if first_stale_physical_resolve(
+            &destinations,
+            expected_physical,
+            surface.layout,
+            |address| memory.read_u32_be(address).ok(),
+        )
         .is_some()
         {
             return Err(GpuDrawBackendError::ResourceUnavailable);
@@ -1659,21 +1662,31 @@ mod tests {
         let words = [0x1234_5678, 0xaabb_ccdd, 0x0000_00ff];
         let mut reads = 0;
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels, GuestColorLayout::LinearRgba8, |address| {
-                reads += 1;
-                Some(words[((address - 0x30000) / 4) as usize])
-            }),
+            first_stale_physical_resolve(
+                &addresses,
+                &pixels,
+                GuestColorLayout::LinearRgba8,
+                |address| {
+                    reads += 1;
+                    Some(words[((address - 0x30000) / 4) as usize])
+                }
+            ),
             None
         );
         assert_eq!(reads, 3);
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels, GuestColorLayout::LinearRgba8, |address| {
-                if address == 0x30004 {
-                    None
-                } else {
-                    Some(words[((address - 0x30000) / 4) as usize])
+            first_stale_physical_resolve(
+                &addresses,
+                &pixels,
+                GuestColorLayout::LinearRgba8,
+                |address| {
+                    if address == 0x30004 {
+                        None
+                    } else {
+                        Some(words[((address - 0x30000) / 4) as usize])
+                    }
                 }
-            }),
+            ),
             Some(0x30004)
         );
         assert_eq!(
@@ -1687,9 +1700,12 @@ mod tests {
             Some(0x30008)
         );
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels[..4], GuestColorLayout::LinearRgba8, |address| {
-                Some(words[((address - 0x30000) / 4) as usize])
-            }),
+            first_stale_physical_resolve(
+                &addresses,
+                &pixels[..4],
+                GuestColorLayout::LinearRgba8,
+                |address| Some(words[((address - 0x30000) / 4) as usize]),
+            ),
             Some(0x30004)
         );
     }
@@ -2297,7 +2313,9 @@ mod tests {
         // ordinary color/depth triangle. It has different side effects:
         // resolve old EDRAM, then clear the covered samples.
         regs[crate::pm4_color_clear::RB_MODECONTROL] = crate::pm4_color_clear::EDRAM_MODE_COPY;
-        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] =
+            crate::pm4_color_clear::COLOR_CLEAR_ENABLE
+                | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
         regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
