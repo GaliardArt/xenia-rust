@@ -116,48 +116,48 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) =
-        match format {
-            6 => (
-                4_usize,
-                4_usize,
-                false,
-                [8_u32; 4],
-                [0_u32, 8, 16, 24],
-                [0_usize; 4],
-            ),
-            7 => (
-                4,
-                4,
-                false,
-                [10_u32, 10, 10, 2],
-                [0_u32, 10, 20, 30],
-                [0_usize; 4],
-            ),
-            25 => (
-                2,
-                4,
-                false,
-                [16_u32, 16, 0, 0],
-                [0_u32, 16, 0, 0],
-                [0_usize; 4],
-            ),
-            26 => (
-                4,
-                8,
-                false,
-                [16_u32; 4],
-                [0_u32, 16, 0, 16],
-                [0_usize, 0, 1, 1],
-            ),
-            31 => (2, 4, true, [0; 4], [0; 4], [0; 4]),
-            32 => (4, 8, true, [0; 4], [0; 4], [0; 4]),
-            36 => (1, 4, false, [0; 4], [0; 4], [0; 4]),
-            37 => (2, 8, false, [0; 4], [0; 4], [0; 4]),
-            57 => (3, 12, false, [0; 4], [0; 4], [0; 4]),
-            38 => (4, 16, false, [0; 4], [0; 4], [0; 4]),
-            other => return Err(VertexFetchError::UnsupportedFormat(other)),
-        };
+    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) = match format
+    {
+        6 => (
+            4_usize,
+            4_usize,
+            false,
+            [8_u32; 4],
+            [0_u32, 8, 16, 24],
+            [0_usize; 4],
+        ),
+        7 => (
+            4,
+            4,
+            false,
+            [10_u32, 10, 10, 2],
+            [0_u32, 10, 20, 30],
+            [0_usize; 4],
+        ),
+        25 => (
+            2,
+            4,
+            false,
+            [16_u32, 16, 0, 0],
+            [0_u32, 16, 0, 0],
+            [0_usize; 4],
+        ),
+        26 => (
+            4,
+            8,
+            false,
+            [16_u32; 4],
+            [0_u32, 16, 0, 16],
+            [0_usize, 0, 1, 1],
+        ),
+        31 => (2, 4, true, [0; 4], [0; 4], [0; 4]),
+        32 => (4, 8, true, [0; 4], [0; 4], [0; 4]),
+        36 => (1, 4, false, [0; 4], [0; 4], [0; 4]),
+        37 => (2, 8, false, [0; 4], [0; 4], [0; 4]),
+        57 => (3, 12, false, [0; 4], [0; 4], [0; 4]),
+        38 => (4, 16, false, [0; 4], [0; 4], [0; 4]),
+        other => return Err(VertexFetchError::UnsupportedFormat(other)),
+    };
     let dword_offset = u64::from(vertex_index)
         .checked_mul(u64::from(header.stride_dwords))
         .and_then(|value| i64::try_from(value).ok())
