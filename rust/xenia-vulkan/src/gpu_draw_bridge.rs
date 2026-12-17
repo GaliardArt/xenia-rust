@@ -348,7 +348,9 @@ impl SynchronizedVulkanDrawBackend {
     ) -> Result<(), GpuDrawBackendError> {
         let writeback = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt("first-overwrite-writeback"))?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "first-overwrite-writeback",
+            ))?;
         let _transaction = self
             .transaction
             .lock()
@@ -364,7 +366,9 @@ impl SynchronizedVulkanDrawBackend {
         }
         let pitch = *registers
             .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt("first-overwrite-copy-pitch"))?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "first-overwrite-copy-pitch",
+            ))?;
         let width = pitch & 0xffff;
         let height = pitch >> 16;
         if width < 3 || height < 3 || width > 1024 || height > 1024 {
@@ -373,7 +377,9 @@ impl SynchronizedVulkanDrawBackend {
             ));
         }
         let target = validate_edram_target_extent(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-edram-target"))?;
+            .map_err(|_| {
+                GpuDrawBackendError::UnsupportedStateAt("first-overwrite-edram-target")
+            })?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-surface"))?;
         let raster = decode_supported_raster_subset(registers, width, height)
@@ -422,7 +428,9 @@ impl SynchronizedVulkanDrawBackend {
         let prepared = prepared.map_err(map_preflight_error)?;
         let color = prepared
             .reference_pixel_rgba8
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt("first-overwrite-reference-color"))?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "first-overwrite-reference-color",
+            ))?;
         let mut edram = self
             .edram
             .lock()
@@ -448,16 +456,22 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         renderer
             .draw_guest_fetch_triangle_with_raster_diagnostic(&prepared, true, mask, raster)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-raster-draw"))?;
+            .map_err(|_| {
+                GpuDrawBackendError::UnsupportedStateAt("first-overwrite-raster-draw")
+            })?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let expected =
             verify_guest_full_overwrite_readback(&prepared, raster, mask, width, height, &readback)
-                .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-readback-proof"))?;
+                .map_err(|_| {
+                    GpuDrawBackendError::UnsupportedStateAt("first-overwrite-readback-proof")
+                })?;
         let next = edram
             .staged_first_verified_overwrite(target, width, height, &readback, expected)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-edram-stage"))?;
+            .map_err(|_| {
+                GpuDrawBackendError::UnsupportedStateAt("first-overwrite-edram-stage")
+            })?;
         let mut words = Vec::with_capacity(destinations.len() + 1);
         for (i, address) in destinations.iter().enumerate() {
             let start = i * 4;
