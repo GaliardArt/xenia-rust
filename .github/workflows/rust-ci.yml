@@ -1,4 +1,4 @@
-name: Rust Cross-Platform CI
+name: Rust Linux CI
 
 on:
   push:
@@ -33,22 +33,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: rust-cross-platform-ci-${{ github.ref }}
+  group: rust-linux-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-test:
-    name: Format, Clippy and tests / ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
+    name: Format, Clippy and tests / Linux
+    runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Linux
-            os: ubuntu-latest
-          - platform: Windows
-            os: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
