@@ -454,8 +454,14 @@ impl SynchronizedVulkanDrawBackend {
             )
         } else {
             self.execute_guest_rectangle_list_update(
-                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
-                writeback_address, next_read_index,
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+                writeback_address,
+                next_read_index,
             )
         }
     }
