@@ -2,7 +2,7 @@
 //! Tiled textures and non-8:8:8:8 formats remain explicitly unsupported.
 
 use crate::gpu::{
-    GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError, decode_gpu_swap_texture_fetch,
+    GpuSwapRequest, GpuSwapTextureFetchError, decode_gpu_swap_texture_fetch,
 };
 use crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE;
 
