@@ -1402,8 +1402,8 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             ));
         }
         if fetch.physical_base != surface.physical_base
-            || fetch.width != surface.width
-            || fetch.height != surface.height
+            || request.width != surface.width
+            || request.height != surface.height
             || fetch.pitch_pixels.checked_mul(4) != Some(surface.pitch_bytes)
             || fetch.tiled != expected_tiled
         {
