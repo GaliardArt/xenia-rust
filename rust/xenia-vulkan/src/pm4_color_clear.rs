@@ -9,6 +9,7 @@
 pub const RB_MODECONTROL: usize = 0x2208;
 pub const RB_COPY_CONTROL: usize = 0x2318;
 pub const RB_COLOR_CLEAR: usize = 0x231e;
+pub const RB_COLOR_CLEAR_LO: usize = 0x231f;
 
 pub const EDRAM_MODE_COPY: u32 = 6;
 pub const COLOR_CLEAR_ENABLE: u32 = 1 << 8;
