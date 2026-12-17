@@ -15,8 +15,8 @@ use crate::edram_tiled::{
     validate_edram_target_extent,
 };
 use crate::guest_color_target::{
-    GuestColorLayout, GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
-    stage_guest_color_resolve, validate_guest_color_surface,
+    GuestColorLayout, GuestColorResolveError, GuestColorSurface, PixelSample,
+    StagedGuestColorResolve, stage_guest_color_resolve, validate_guest_color_surface,
 };
 use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_pm4_target::{GuestPm4TargetError, validate_guest_pm4_copy_target};
@@ -2313,9 +2313,8 @@ mod tests {
         // ordinary color/depth triangle. It has different side effects:
         // resolve old EDRAM, then clear the covered samples.
         regs[crate::pm4_color_clear::RB_MODECONTROL] = crate::pm4_color_clear::EDRAM_MODE_COPY;
-        regs[crate::pm4_color_clear::RB_COPY_CONTROL] =
-            crate::pm4_color_clear::COLOR_CLEAR_ENABLE
-                | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE
+            | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
         regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
