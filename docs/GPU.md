@@ -651,3 +651,10 @@ O backend Vulkan agora identifica separadamente cada preflight de `execute_guest
 ### Correção de extent no bootstrap do primeiro TRIANGLE_LIST (2026-12-17)
 
 O caminho `execute_guest_first_full_overwrite` usava indevidamente `RB_COPY_DEST_PITCH` como largura/altura do RT. No XEX original, `RB_SURFACE_INFO=0x14000500` fornece largura 1280; VTE `0x43F`, Y scale -360 e Y offset 360 fornecem altura 720. `RB_COPY_DEST_PITCH=0x00100300` descreve um destino de cópia/resolução distinto (768x16), não o RT do draw. O bootstrap triangular agora usa `decode_guest_render_target_extent` (surface + viewport/scissor), igual ao caminho `RECTANGLE_LIST`, sem limite local arbitrário de 1024. Nenhuma validação de raster/cobertura/readback foi removida e RPTR/fence não são forçados. Resultado ainda pendente de CI/artefato.
+
+
+### Retificação do trace guest e diagnóstico de preflight (2026-12-17)
+
+A primeira ocorrência de PC `0x82048640` aos 30,7 M passos era o caminho de espera do splash, não o loop de desenho. A sequência PPC é um epílogo/retorno e o caller em `0x82043A08` pertence ao caminho `xsdk_splash_show`/`xsdk_thread_sleep` antes do GPU open. O trace foi alterado para capturar esse PC somente depois de 100 M instruções, com uma única janela de 128 passos, para observar a ocorrência pós-startup. Não rearmar o trace em cada volta.
+
+O artefato `c927779b` confirma um `TRIANGLE_LIST` de três índices e shaders VS/PS carregados, mas o command processor continua parado em parent `INDIRECT_BUFFER` RPTR 873. CRTC scanout com pixels não pretos e hashes variáveis não é evidência de rasterização: o PPM final é preto e `gpu presentation accepted=0`. O trace de preflight agora preserva as categorias exatas em vez de colapsá-las em `UnsupportedState`, permitindo identificar shader decode, translation, SPIR-V validation, fetch ou outra etapa.
