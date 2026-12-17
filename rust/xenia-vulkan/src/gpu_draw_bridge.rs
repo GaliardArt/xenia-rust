@@ -502,7 +502,9 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-color-mask"))?
             != 0xf
         {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-color-mask-value",
+            ));
         }
         memory
             .validate_u32_be_batch_writable(&[writeback.physical_address])
@@ -535,7 +537,9 @@ impl SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if edram.generation() != 0 {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-edram-not-empty",
+            ));
         }
         let mut renderer = self
             .renderer
@@ -591,19 +595,25 @@ impl SynchronizedVulkanDrawBackend {
     ) -> Result<(), GpuDrawBackendError> {
         let writeback = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-writeback",
+            ))?;
         let binding = self
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone()
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-no-binding",
+            ))?;
         let width = binding.width;
         let height = binding.height;
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-target"))?;
         if binding.target != target {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-target-mismatch",
+            ));
         }
         let raster = decode_supported_raster_subset(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-raster"))?;
