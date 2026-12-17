@@ -109,7 +109,7 @@ jobs:
           target/release/xenia-rust probe-title "$XEX" --diagnostic-gpu-vulkan --diagnostic-instruction-limit 10000000 > m3-rect-probe.log 2>&1
           status=$?
           echo "probe-title exit=$status"
-          grep -E 'M3_RECT_PROBE|gpu Vulkan backend attached|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -260 || true
+          grep -E 'M3_RECT_PROBE|UnsupportedStateAt|gpu Vulkan backend attached|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu first-draw ring-config|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -260 || true
           test "$status" -eq 0 || exit "$status"
           grep -Fq 'gpu Vulkan backend attached' m3-rect-probe.log || { echo "BLOCKED: Vulkan draw backend was not attached"; exit 1; }
           grep -Fq 'PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black' m3-rect-probe.log || { echo "BLOCKED: guest readback did not prove RECTANGLE_LIST colors and preserved black background"; exit 1; }
