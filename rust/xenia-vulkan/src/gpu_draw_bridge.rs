@@ -1507,6 +1507,39 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 "swap-frame-pixels-mismatch",
             ));
         }
+        let non_black_pixels = frame
+            .pixels_rgba8
+            .chunks_exact(4)
+            .filter(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+            .count();
+        let sample_pixel = |x: u32, y: u32| {
+            let offset = ((y * frame.width + x) * 4) as usize;
+            let pixel = &frame.pixels_rgba8[offset..offset + 4];
+            [pixel[0], pixel[1], pixel[2], pixel[3]]
+        };
+        let top_left = sample_pixel(0, 0);
+        let top_right = sample_pixel(frame.width - 1, 0);
+        let bottom_left = sample_pixel(0, frame.height - 1);
+        let bottom_right = sample_pixel(frame.width - 1, frame.height - 1);
+        let pixel_hash = frame
+            .pixels_rgba8
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        eprintln!(
+            "Vulkan XE_SWAP guest frame stats base=0x{:08X} extent={}x{} non_black_pixels={}/{} hash=0x{:016X} top_left={:02X}{:02X}{:02X}{:02X} top_right={:02X}{:02X}{:02X}{:02X} bottom_left={:02X}{:02X}{:02X}{:02X} bottom_right={:02X}{:02X}{:02X}{:02X}",
+            frame.physical_base,
+            frame.width,
+            frame.height,
+            non_black_pixels,
+            frame.width as usize * frame.height as usize,
+            pixel_hash,
+            top_left[0], top_left[1], top_left[2], top_left[3],
+            top_right[0], top_right[1], top_right[2], top_right[3],
+            bottom_left[0], bottom_left[1], bottom_left[2], bottom_left[3],
+            bottom_right[0], bottom_right[1], bottom_right[2], bottom_right[3],
+        );
         drop(binding_guard);
         drop(transaction);
         presenter
