@@ -1429,7 +1429,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // and COPY mode 6 without a clear is a resolve, not an ordinary
         // color draw. Never retire either as DRAW_INDX_2 color output.
         if registers.get(RB_MODECONTROL).copied() != Some(4) {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("draw-rb-modecontrol"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "draw-rb-modecontrol",
+            ));
         }
         if draw.primitive_type == 8 {
             return self.execute_guest_rectangle_list_with_rptr(
