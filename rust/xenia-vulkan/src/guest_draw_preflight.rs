@@ -417,7 +417,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn gpu_fetch_preflight_stages_rgba32_float16_as_float_input() {
         // Two packed binary16 pairs per vertex are expanded by the guest
         // reference fetch; Vulkan receives the resulting float32 vec4.
@@ -426,7 +425,7 @@ mod tests {
         vs.extend_from_slice(&[
             (2 << 12) | (1 << 20) | (1 << 25),
             (32 << 16) | 0b011_010_001_000,
-            4,
+            2,
         ]);
         vs.extend_from_slice(&[
             3 | (15 << 16),
@@ -470,6 +469,7 @@ mod tests {
         assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
     }
 
+    #[test]
     fn staged_preflight_rejects_unsupported_pixel_before_guest_reads() {
         let regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let mut reads = 0;
