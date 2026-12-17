@@ -92,8 +92,9 @@ fn f16_to_f32(value: u16) -> f32 {
 
 /// Read float32 vertex components from a real, bounded buffer snapshot.
 ///
-/// Supported Xenos VertexFormat values: 36, 37, 57, and 38 (one to four
-/// float32 components). Endianness and vertex index are explicit arguments.
+/// Supports packed integer formats 6, 7, 16, 17, 25, and 26; standard
+/// binary16 formats 31 and 32; and float32 formats 36, 37, 57, and 38.
+/// Endianness and vertex index are explicit arguments.
 /// All register writes are transactional, including swizzle failures.
 pub fn fetch_float_vertex_into_registers(
     registers: &mut ShaderRegisterFile,
@@ -326,7 +327,7 @@ mod tests {
     fn decodes_all_xenos_dword_endian_modes_without_touching_other_lanes() {
         let mut h = header();
         h.stride_dwords = 1;
-        h.destination_swizzle = 0b111_111_111_000;
+        h.destination_swizzle = 0b100_100_001_000;
         let bytes = [0x01_u8, 0x02, 0x03, 0x04];
         for (mode, expected_bits) in [
             (VertexByteOrder::LittleEndian, 0x0403_0201_u32),
@@ -373,6 +374,7 @@ mod tests {
         .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 0.0, 0.0]);
 
+        h.destination_swizzle = 0b011_010_001_000;
         let bytes = [0x3c_u8, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44, 0x00];
         fetch_float_vertex_into_registers(
             &mut registers,
@@ -503,7 +505,7 @@ mod tests {
     fn decodes_packed_10_11_11_and_11_11_10_vertex_formats() {
         let mut h = header();
         h.stride_dwords = 1;
-        h.destination_swizzle = 0b011_010_001_000;
+        h.destination_swizzle = 0b100_010_001_000;
         let mut registers = ShaderRegisterFile::default();
 
         // 10:11:11 stores X and Y in 11 bits and Z in 10 bits.
@@ -606,7 +608,7 @@ mod tests {
                 &[0_u8; 16],
                 VertexByteOrder::BigEndian,
             ),
-            Err(VertexFetchError::UnsupportedFormat(6))
+            Err(VertexFetchError::UnsupportedFormat(18))
         );
     }
 }
