@@ -1348,8 +1348,13 @@ impl GuestGpuState {
         {
             return;
         }
-        let sequence = self.guest_physical_cpu_writes.writes.fetch_add(1, Ordering::Relaxed);
-        self.guest_physical_cpu_writes.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let sequence = self
+            .guest_physical_cpu_writes
+            .writes
+            .fetch_add(1, Ordering::Relaxed);
+        self.guest_physical_cpu_writes
+            .bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if sequence >= 64 && sequence % 4096 != 0 {
             return;
         }
@@ -1358,7 +1363,11 @@ impl GuestGpuState {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
         }
-        let mut samples = self.guest_physical_cpu_writes.samples.lock().expect("GPU CPU write trace poisoned");
+        let mut samples = self
+            .guest_physical_cpu_writes
+            .samples
+            .lock()
+            .expect("GPU CPU write trace poisoned");
         if samples.len() < 128 {
             samples.push(GuestPhysicalCpuWriteSample {
                 sequence,
@@ -1374,7 +1383,12 @@ impl GuestGpuState {
         GuestPhysicalCpuWriteTrace {
             writes: self.guest_physical_cpu_writes.writes.load(Ordering::Relaxed),
             bytes: self.guest_physical_cpu_writes.bytes.load(Ordering::Relaxed),
-            samples: self.guest_physical_cpu_writes.samples.lock().expect("GPU CPU write trace poisoned").clone(),
+            samples: self
+                .guest_physical_cpu_writes
+                .samples
+                .lock()
+                .expect("GPU CPU write trace poisoned")
+                .clone(),
         }
     }
 
@@ -5990,5 +6004,20 @@ mod tests {
         assert_eq!(segment.packets, 1);
         assert_eq!(segment.next_offset, 2);
         assert!(segment.pending_draw.is_none());
+    }
+
+    #[test]
+    fn guest_physical_cpu_write_trace_keeps_guest_pc_and_physical_address() {
+        let gpu = GuestGpuState::default();
+        gpu.record_guest_physical_cpu_write(0x8200_1234, 0xA000_4200, &[0x12, 0x34, 0x56, 0x78]);
+        gpu.record_guest_physical_cpu_write(0x8200_5678, 0x8200_1000, &[0xAA, 0xBB]);
+
+        let trace = gpu.guest_physical_cpu_write_trace();
+        assert_eq!(trace.writes, 1);
+        assert_eq!(trace.bytes, 4);
+        assert_eq!(trace.samples.len(), 1);
+        assert_eq!(trace.samples[0].instruction_pc, 0x8200_1234);
+        assert_eq!(trace.samples[0].physical_address, 0x4200);
+        assert_eq!(trace.samples[0].byte_length, 4);
     }
 }
