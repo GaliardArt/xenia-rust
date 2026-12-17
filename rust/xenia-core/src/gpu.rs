@@ -599,6 +599,33 @@ where
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x2B,
+                predicated: false,
+            } if args.len() >= 2 => {
+                // IM_LOAD_IMMEDIATE carries the shader words inline in the
+                // packet. Keep the same stage/length validation as the ring
+                // path and update the local shader view for later IB draws.
+                let shader_type = args[0];
+                let start = args[1] >> 16;
+                let size = (args[1] & 0xFFFF) as usize;
+                if start != 0 || size == 0 || size != args.len() - 2 || shader_type > 1 {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                }
+                let microcode = args[2..].to_vec();
+                let stage = if shader_type == 0 {
+                    vertex_shader = microcode.clone();
+                    GpuShaderStage::Vertex
+                } else {
+                    pixel_shader = microcode.clone();
+                    GpuShaderStage::Pixel
+                };
+                prepared.shaders.push((stage, microcode));
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x3B,
                 predicated: false,
             } if args.len() == 1 => {
@@ -2705,6 +2732,40 @@ mod tests {
             })
         );
         assert!(blocked.pending_draw.is_some());
+    }
+
+    #[test]
+    fn indirect_im_load_immediate_updates_shader_stage_for_following_draw() {
+        let base = 0x0002_0000;
+        let words = [
+            0xC004_2B00,
+            0,
+            3,
+            0xDEAD_BEEF,
+            0xABCD_0123,
+            0x1020_3040,
+        ];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(prepared.shaders.len(), 1);
+        assert!(matches!(prepared.shaders[0].0, GpuShaderStage::Vertex));
+        assert_eq!(
+            prepared.shaders[0].1,
+            [0xDEAD_BEEF, 0xABCD_0123, 0x1020_3040]
+        );
+        assert!(prepared.pending_draw.is_none());
     }
 
     #[test]
