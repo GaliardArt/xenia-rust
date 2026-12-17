@@ -2252,16 +2252,20 @@ impl GuestGpuState {
                                 // now, using the same fail-closed presentation
                                 // contract as a swap found directly in the ring.
                                 if let Some(renderer) = backend.as_ref() {
-                                    match renderer.present_swap_request(&request, &mut read_physical) {
+                                    match renderer
+                                        .present_swap_request(&request, &mut read_physical)
+                                    {
                                         Ok(true) => {
                                             engine.progress.presented_swap_requests_total += 1;
-                                            engine.progress.last_presented_swap_request = Some(request);
+                                            engine.progress.last_presented_swap_request =
+                                                Some(request);
                                             engine.progress.last_swap_presentation_error = None;
                                         }
                                         Ok(false) => {}
                                         Err(error) => {
                                             engine.progress.swap_presentation_failures_total += 1;
-                                            engine.progress.last_swap_presentation_error = Some(error);
+                                            engine.progress.last_swap_presentation_error =
+                                                Some(error);
                                         }
                                     }
                                 }
@@ -3020,10 +3024,8 @@ mod tests {
                 let committed_rptr = read_physical(0x100) == Some(3);
                 let frontbuffer_ready =
                     read_physical(request.frontbuffer_physical_address) == Some(0x1122_3344);
-                self.saw_committed_rptr_and_frontbuffer.store(
-                    committed_rptr && frontbuffer_ready,
-                    Ordering::SeqCst,
-                );
+                self.saw_committed_rptr_and_frontbuffer
+                    .store(committed_rptr && frontbuffer_ready, Ordering::SeqCst);
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Ok(committed_rptr && frontbuffer_ready)
             }
