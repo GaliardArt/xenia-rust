@@ -6,6 +6,8 @@ BRANCH="$(git -C "$ROOT" branch --show-current)"
 EXPECTED_BRANCH="rust-rewrite"
 EXPECTED_XEX_SHA256="f0acbdf54f511c3d30af1947eaf02bfed2bc2820e763b2ca0b06a085bd86bd4a"
 DEFAULT_XEX="/home/galiard/m3-fixture/upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex"
+ARTIFACT_RUN_ID="50109345259"
+ARTIFACT_NAME="m3-xsdk-rectangle-list-guest-probe-linux"
 XEX="${1:-$DEFAULT_XEX}"
 LOG="$ROOT/target/m3-rect-rx580.log"
 VULKAN_INFO="$ROOT/target/m3-rect-rx580-vulkaninfo.log"
@@ -16,15 +18,32 @@ fail() {
 }
 
 [[ "$BRANCH" == "$EXPECTED_BRANCH" ]] || fail "execute from branch $EXPECTED_BRANCH (current: $BRANCH)"
-[[ -s "$XEX" ]] || fail "XEX not found: $XEX. Download artifact 17141773230 from run 50109345259 or pass its path as argument."
 command -v cargo >/dev/null || fail "cargo is unavailable"
 command -v vulkaninfo >/dev/null || fail "vulkaninfo missing; install Fedora packages: sudo dnf install vulkan-tools mesa-vulkan-drivers"
 [[ -n "${DISPLAY:-}" ]] || fail "DISPLAY is unset; run from the KDE desktop session with XWayland available"
 
-ACTUAL_XEX_SHA256="$(sha256sum "$XEX" | awk '{print $1}')"
-[[ "$ACTUAL_XEX_SHA256" == "$EXPECTED_XEX_SHA256" ]] || fail "XEX SHA-256 mismatch: expected $EXPECTED_XEX_SHA256, got $ACTUAL_XEX_SHA256. Use the XEX from workflow run 50109345259."
-
 mkdir -p "$ROOT/target"
+
+# With no explicit argument, prefer the known-good CI artifact automatically
+# when the historical local fixture path is absent or contains another build.
+if [[ -z "${1:-}" ]]; then
+    LOCAL_SHA=""
+    if [[ -s "$XEX" ]]; then
+        LOCAL_SHA="$(sha256sum "$XEX" | awk '{print $1}')"
+    fi
+    if [[ "$LOCAL_SHA" != "$EXPECTED_XEX_SHA256" ]]; then
+        command -v gh >/dev/null || fail "the default XEX is missing or has SHA-256 $LOCAL_SHA; install/authenticate GitHub CLI (gh), or download artifact $ARTIFACT_NAME from run $ARTIFACT_RUN_ID and pass its XEX path"
+        ARTIFACT_DIR="$(mktemp -d "$ROOT/target/m3-rect-artifact.XXXXXX")"
+        printf 'Default XEX does not match the approved fixture; downloading CI artifact %s...\n' "$ARTIFACT_NAME"
+        gh run download "$ARTIFACT_RUN_ID" --repo GaliardArt/xenia-rust --name "$ARTIFACT_NAME" --dir "$ARTIFACT_DIR" || fail "could not download CI artifact; authenticate with: gh auth login"
+        XEX="$ARTIFACT_DIR/upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex"
+    fi
+fi
+
+[[ -s "$XEX" ]] || fail "XEX not found: $XEX. Download artifact $ARTIFACT_NAME from run $ARTIFACT_RUN_ID or pass its path as argument."
+ACTUAL_XEX_SHA256="$(sha256sum "$XEX" | awk '{print $1}')"
+[[ "$ACTUAL_XEX_SHA256" == "$EXPECTED_XEX_SHA256" ]] || fail "XEX SHA-256 mismatch: expected $EXPECTED_XEX_SHA256, got $ACTUAL_XEX_SHA256. Refusing to run an unverified fixture."
+
 printf '== Vulkan devices visible to the local session ==\n'
 if ! vulkaninfo --summary >"$VULKAN_INFO" 2>&1; then
     cat "$VULKAN_INFO" >&2
@@ -41,7 +60,6 @@ cargo build --locked --release -p xenia-rust
 
 printf '\n== Running M3 RECTANGLE_LIST probe on the desktop Vulkan device ==\n'
 printf 'XEX: %s\nSHA-256: %s\nLog: %s\n' "$XEX" "$ACTUAL_XEX_SHA256" "$LOG"
-# Remove only loader overrides that could pin this run to lavapipe.
 if ! env -u VK_ICD_FILENAMES -u VK_DRIVER_FILES \
     "$ROOT/target/release/xenia-rust" probe-title "$XEX" \
       --diagnostic-gpu-vulkan \
@@ -78,23 +96,14 @@ if vendor_id != 0x1002 or "rx 580" not in device_name.lower():
 if "llvmpipe" in device_name.lower():
     raise SystemExit("BLOCKED: llvmpipe selected instead of the RX 580")
 
-require(
-    r"Linux Vulkan guest presentation enabled at 640x480",
-    "Xlib/Vulkan WSI window initialization",
-)
+require(r"Linux Vulkan guest presentation enabled at 640x480", "Xlib/Vulkan WSI window initialization")
 require(
     r'guest log line "PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black"',
     "guest-side RGB corner and black-background readback",
 )
 require(r'guest log line "checks: 1 passed, 0 failed"', "guest check summary")
-require(
-    r"gpu presentation accepted=1 failures=0 observed=1 last_error=None",
-    "guest XE_SWAP accepted by Vulkan presenter",
-)
-require(
-    r"gpu last presented guest frame .*frontbuffer=0x00440000 extent=1280x720",
-    "presented guest frame identity and extent",
-)
+require(r"gpu presentation accepted=1 failures=0 observed=1 last_error=None", "guest XE_SWAP accepted by Vulkan presenter")
+require(r"gpu last presented guest frame .*frontbuffer=0x00440000 extent=1280x720", "presented guest frame identity and extent")
 
 ring = require(
     r"gpu ring physical=0x[0-9a-f]+ bytes=32768 write_index=Some\((\d+)\)",
