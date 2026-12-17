@@ -681,3 +681,10 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Loop guest:** após ~142 M instruções, PC `0x82048640`, SP `0x10FD20` repetem nos checkpoints. Scanout CRTC desse run foi totalmente preto; PM4 presentation aceita zero.
 - **Instrumentação:** `--diagnostic-trace-hot-loop` agora força single-step adaptativo no PC observado e coleta 128 instruções; o workflow autêntico ativa essa flag. Aguardando artefato dos runs `50165595357`/`50165596878` e CI `50165596885`.
 - **Critério:** não alterar RPTR/fence artificialmente, não tratar scanout como draw e não aceitar M3.5 até identificar a condição do loop e demonstrar RT/rasterização válidos.
+
+
+### Instrumentação diagnóstica do loop — correção de custo
+
+- Corrigido o trace adaptativo para capturar uma única janela de 128 instruções em `0x82048640`, mantendo single-step somente durante essa janela e retornando a quanta de 8.192 depois. Antes, o loop rearmava o trace em cada volta, o que invalidava o objetivo de reduzir runtime.
+- O primeiro RT bootstrap agora retorna rótulos `UnsupportedStateAt` distintos por gate, sem alterar as condições de aceitação. O próximo artefato precisa mostrar o gate exato que rejeita o TRIANGLE_LIST.
+- Commit de instrumentação `fbab05485893d58698d920875ec8ce72dee1f79d`; CI e probe M3 pendentes.
