@@ -84,7 +84,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            let mut presenter = xenia_vulkan::present_xlib::XlibVulkanPresenter::new(
+            let presenter = xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
                 640,
                 480,
                 "Xenia Rust — Vulkan WSI diagnostic",
@@ -108,25 +108,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                     1 << 9,
                 ]),
             };
+            let mut read_guest = |address| {
+                let offset = address - physical_base;
+                let y = offset / (pitch_pixels * 4);
+                let x = (offset % (pitch_pixels * 4)) / 4;
+                let color = match (x < width / 2, y < height / 2) {
+                    (true, true) => [255, 0, 0, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [0, 0, 255, 255],
+                    (false, false) => [0, 0, 0, 255],
+                };
+                Some(u32::from_be_bytes(color))
+            };
             let report = presenter
-                .present_guest_swap_request(&request, |address| {
-                    let offset = address - physical_base;
-                    let y = offset / (pitch_pixels * 4);
-                    let x = (offset % (pitch_pixels * 4)) / 4;
-                    let color = match (x < width / 2, y < height / 2) {
-                        (true, true) => [255, 0, 0, 255],
-                        (false, true) => [0, 255, 0, 255],
-                        (true, false) => [0, 0, 255, 255],
-                        (false, false) => [0, 0, 0, 255],
-                    };
-                    Some(u32::from_be_bytes(color))
-                })
+                .present_guest_swap_request(&request, &mut read_guest)
                 .map_err(io::Error::other)?;
             println!(
                 "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_memory_fixture=true guest_frame=false",
                 report.device_name, report.width, report.height, report.suboptimal
             );
-            presenter.hold_window(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(3));
             Ok(())
         }
         Some("inspect-xex") => {
