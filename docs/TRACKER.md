@@ -672,3 +672,12 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Artefato parcial `50146500850`: progresso até ~226,6 M instruções; a partir de ~141,9 M o PC permaneceu em `0x82048640` e SP em `0x10FD20`; nenhum novo draw PM4 capturado. Scanout CRTC mostrou frames não pretos e hashes variáveis, sem comprovar rasterização.
 - Ajuste commitado: 100 k instruções single-step iniciais, depois quanta de 8.192 com despacho de traps por instrução; limite Vulkan 143 M; timeout 12 min. A validação HLE preliminar de 5 M permanece intacta.
 - **Status:** aguardar CI e artefato da nova política. Não marcar M3.5 concluída nem M3.6 liberada com base em scanout ou no simples término do probe.
+
+
+### M3 — TRIANGLE_LIST alcançado; loop guest e backend ainda bloqueados (2026-12-17)
+
+- **Evidência nova:** XEX original, SHA verificado. Draw `primitive_type=4`, `index_count=3`, `AutoIndex`, VS 24 dwords, PS 9 dwords. Estado observado: surface `0x14000500`, color `0x2D0`, mode 4, mask `0xF`, copy pitch `0x00100300`.
+- **Bloqueio GPU:** `INDIRECT_BUFFER` pai em RPTR 873, header `0xC0013F00`, base `0x20000`, tamanho `0xEA` dwords; `DrawBackendRejected(UnsupportedState)`. O erro ainda não está detalhado o suficiente para apontar o preflight exato.
+- **Loop guest:** após ~142 M instruções, PC `0x82048640`, SP `0x10FD20` repetem nos checkpoints. Scanout CRTC desse run foi totalmente preto; PM4 presentation aceita zero.
+- **Instrumentação:** `--diagnostic-trace-hot-loop` agora força single-step adaptativo no PC observado e coleta 128 instruções; o workflow autêntico ativa essa flag. Aguardando artefato dos runs `50165595357`/`50165596878` e CI `50165596885`.
+- **Critério:** não alterar RPTR/fence artificialmente, não tratar scanout como draw e não aceitar M3.5 até identificar a condição do loop e demonstrar RT/rasterização válidos.
