@@ -1130,6 +1130,30 @@ fn scale_rgba8_to_extent(
     Ok(destination)
 }
 
+/// Distinct opaque SMPTE-like bars used only to verify the host WSI upload path.
+/// The first authentic guest scanout replaces this pattern.
+fn host_wsi_test_pattern(width: u32, height: u32) -> Vec<u8> {
+    const BARS: [[u8; 4]; 8] = [
+        [255, 255, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [0, 255, 0, 255],
+        [255, 0, 255, 255],
+        [255, 0, 0, 255],
+        [0, 0, 255, 255],
+        [0, 0, 0, 255],
+    ];
+    let mut pixels = vec![0; width as usize * height as usize * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let bar = ((u64::from(x) * BARS.len() as u64) / u64::from(width)) as usize;
+            let offset = ((y as usize * width as usize) + x as usize) * 4;
+            pixels[offset..offset + 4].copy_from_slice(&BARS[bar.min(BARS.len() - 1)]);
+        }
+    }
+    pixels
+}
+
 struct PresenterCommand {
     width: u32,
     height: u32,
@@ -1159,6 +1183,16 @@ impl XlibVulkanPresenterService {
                         return;
                     }
                 };
+                let (width, height) = presenter.extent();
+                let test_pattern = host_wsi_test_pattern(width, height);
+                if let Err(error) = presenter.present_rgba8(&test_pattern) {
+                    let _ = ready_sender.send(Err(format!("Vulkan host WSI test pattern: {error}")));
+                    return;
+                }
+                eprintln!(
+                    "Vulkan host WSI test pattern presented extent={}x{}; waiting for guest scanout",
+                    width, height
+                );
                 if ready_sender.send(Ok(presenter.extent())).is_err() {
                     return;
                 }
@@ -1226,6 +1260,24 @@ impl XlibVulkanPresenterService {
 #[cfg(test)]
 mod tests {
     use super::scale_rgba8_to_extent;
+
+    #[test]
+    fn host_wsi_test_pattern_contains_all_eight_opaque_bars() {
+        let pixels = super::host_wsi_test_pattern(8, 1);
+        assert_eq!(pixels.len(), 8 * 4);
+        for (index, expected) in [
+            [255, 255, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [0, 255, 0, 255],
+            [255, 0, 255, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [0, 0, 0, 255],
+        ].iter().enumerate() {
+            assert_eq!(&pixels[index * 4..index * 4 + 4], expected);
+        }
+    }
 
     #[test]
     fn aspect_fit_preserves_guest_aspect_and_letterboxes_in_black() {
