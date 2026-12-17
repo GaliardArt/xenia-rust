@@ -64,7 +64,7 @@ pub fn decode_guest_render_target_extent(
         .ok_or(RasterStateError::MissingStateBank)?;
     let viewport_bottom = if vte == 0 {
         0
-    } else if vte == 0xf {
+    } else if vte == 0xf || vte == 0x43f {
         let scale = f32::from_bits(
             *registers
                 .get(PA_CL_VPORT_YSCALE)
@@ -140,7 +140,9 @@ pub fn decode_supported_raster_subset(
     }
     let mode = registers[PA_SU_SC_MODE_CNTL];
     let vte = registers[PA_CL_VTE_CNTL];
-    if (vte == 0x300 && mode != (1 << 16)) || (vte != 0x300 && mode & !0x7 != 0) {
+    if ((vte == 0x300 || vte == 0x43f) && mode != (1 << 16))
+        || (vte != 0x300 && vte != 0x43f && mode & !0x7 != 0)
+    {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_SU_SC_MODE_CNTL,
             value: mode,
@@ -149,7 +151,7 @@ pub fn decode_supported_raster_subset(
     // Only untransformed NDC and the four explicitly enabled XY scale/
     // offset fields are accepted. Z transforms and format conversion require
     // separate depth and shader translation and remain fail-closed.
-    if vte != 0 && vte != 0xf && vte != 0x300 {
+    if vte != 0 && vte != 0xf && vte != 0x43f && vte != 0x300 {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_CL_VTE_CNTL,
             value: vte,
@@ -286,7 +288,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
     let vte = registers[PA_CL_VTE_CNTL];
     let clip = registers[PA_CL_CLIP_CNTL];
     let sc_mode = registers[PA_SU_SC_MODE_CNTL];
-    if vte != 0 && vte != 0xf && vte != 0x300 {
+    if vte != 0 && vte != 0xf && vte != 0x43f && vte != 0x300 {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_CL_VTE_CNTL,
             value: vte,
@@ -316,6 +318,19 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         // XSDK's resolve rectangle emits screen-space XY with clipping
         // disabled and window offset enabled. The window offset must be zero.
         if clip != (1 << 16) || sc_mode != (1 << 16) || registers[PA_SC_WINDOW_OFFSET] != 0 {
+            return Err(RasterStateError::UnsupportedRegister {
+                index: PA_CL_VTE_CNTL,
+                value: vte,
+            });
+        }
+    } else if vte == 0x43f {
+        // XSDK normal draws enable XY/Z viewport plus W0, D3D clip space,
+        // and window offset with a zero offset. The supported shader subset
+        // fixes z=0,w=1, so only the decoded XY transform affects pixels.
+        if clip != 0x0008_0000
+            || sc_mode != (1 << 16)
+            || registers[PA_SC_WINDOW_OFFSET] != 0
+        {
             return Err(RasterStateError::UnsupportedRegister {
                 index: PA_CL_VTE_CNTL,
                 value: vte,
