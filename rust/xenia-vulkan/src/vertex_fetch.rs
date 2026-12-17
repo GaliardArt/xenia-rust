@@ -72,6 +72,28 @@ fn decode_packed_component(
     }
 }
 
+fn decode_32bit_component(
+    bits: u32,
+    is_signed: bool,
+    is_integer: bool,
+    signed_rf_mode_no_zero: bool,
+) -> f32 {
+    if is_signed {
+        let value = bits as i32;
+        if is_integer {
+            value as f32
+        } else if signed_rf_mode_no_zero {
+            (value as f32 + 0.5) / 2_147_483_647.5
+        } else {
+            (value as f32 / 2_147_483_647.0).max(-1.0)
+        }
+    } else if is_integer {
+        bits as f32
+    } else {
+        bits as f32 / 4_294_967_295.0
+    }
+}
+
 fn f16_to_f32(value: u16) -> f32 {
     let sign = u32::from(value & 0x8000) << 16;
     let exponent = u32::from((value >> 10) & 0x1f);
@@ -169,6 +191,9 @@ pub fn fetch_float_vertex_into_registers(
         ),
         31 => (2, 4, true, [0; 4], [0; 4], [0; 4]),
         32 => (4, 8, true, [0; 4], [0; 4], [0; 4]),
+        33 => (1, 4, false, [0; 4], [0; 4], [0; 4]),
+        34 => (2, 8, false, [0; 4], [0; 4], [0; 4]),
+        35 => (4, 16, false, [0; 4], [0; 4], [0; 4]),
         36 => (1, 4, false, [0; 4], [0; 4], [0; 4]),
         37 => (2, 8, false, [0; 4], [0; 4], [0; 4]),
         57 => (3, 12, false, [0; 4], [0; 4], [0; 4]),
@@ -222,6 +247,16 @@ pub fn fetch_float_vertex_into_registers(
                     signed_rf_mode_no_zero,
                 );
             }
+        } else if matches!(format, 33 | 34 | 35) {
+            let is_signed = (instruction[1] & (1 << 12)) != 0;
+            let is_integer = (instruction[1] & (1 << 13)) != 0;
+            let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
+            values[i] = decode_32bit_component(
+                bits,
+                is_signed,
+                is_integer,
+                signed_rf_mode_no_zero,
+            );
         } else if half_float {
             for lane in 0..2 {
                 let component = i * 2 + lane;
@@ -534,6 +569,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [512.0, 1024.0, 1023.0, 0.0]);
+    }
+
+    #[test]
+    fn decodes_32bit_integer_vertex_formats_and_repeating_fraction_modes() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_111_111_000;
+        let mut registers = ShaderRegisterFile::default();
+
+        let signed_integer = (-2_i32).to_be_bytes();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (33 << 16) | (1 << 12) | (1 << 13), 0],
+            0,
+            &signed_integer,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2][0], -2.0);
+
+        let unsigned_normalized = 0x8000_0000_u32.to_be_bytes();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, 33 << 16, 0],
+            0,
+            &unsigned_normalized,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2][0], 0.5);
+
+        h.destination_swizzle = 0b011_010_001_000;
+        h.stride_dwords = 4;
+        let signed_values = [1_i32, 2, 3, 4]
+            .into_iter()
+            .flat_map(i32::to_be_bytes)
+            .collect::<Vec<_>>();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (35 << 16) | (1 << 12) | (1 << 13), 0],
+            0,
+            &signed_values,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
+
+        // Signed repeating-fraction mode without zero maps the midpoint to 0.5.
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (33 << 16) | (1 << 12) | (1 << 14), 0],
+            0,
+            &0x4000_0000_u32.to_be_bytes(),
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2][0], 0.5);
     }
 
     #[test]
