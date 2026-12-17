@@ -77,9 +77,6 @@ pub fn expand_rectangle_list(
         squared_distance(host_clip_xy[2], host_clip_xy[0]),
         squared_distance(host_clip_xy[0], host_clip_xy[1]),
     ];
-    if edge_length_squared.iter().any(|length| !length.is_finite()) {
-        return Err(RectangleListExpansionError::InvalidHostPosition);
-    }
     let first = if edge_length_squared[0] > edge_length_squared[1]
         && edge_length_squared[0] > edge_length_squared[2]
     {
@@ -135,9 +132,12 @@ pub fn expand_rectangle_list(
     })
 }
 
-fn squared_distance(a: [f32; 2], b: [f32; 2]) -> f32 {
-    let x = b[0] - a[0];
-    let y = b[1] - a[1];
+fn squared_distance(a: [f32; 2], b: [f32; 2]) -> f64 {
+    // Convert before subtracting: finite f32 coordinates can have a
+    // difference or squared distance outside the f32 range. f64 safely
+    // represents the full squared-distance range of finite f32 inputs.
+    let x = f64::from(b[0]) - f64::from(a[0]);
+    let y = f64::from(b[1]) - f64::from(a[1]);
     x * x + y * y
 }
 
@@ -193,6 +193,28 @@ mod tests {
             expanded.vertices[3].slots[POSITION_EXPORT],
             Some([2.5, -0.1, 0.0, 1.0])
         );
+    }
+
+    #[test]
+    fn longest_edge_comparison_does_not_overflow_for_finite_f32_coordinates() {
+        let guest = [
+            exports([0.0, 0.0, 0.0, 1.0], None),
+            exports([1.0, 0.0, 0.0, 1.0], None),
+            exports([0.0, 1.0, 0.0, 1.0], None),
+        ];
+        let expanded = expand_rectangle_list(
+            &guest,
+            [
+                [-f32::MAX, 0.0],
+                [f32::MAX, 0.0],
+                [0.0, 1.0],
+            ],
+        )
+        .expect("finite coordinates must remain comparable without f32 overflow");
+
+        // The edge between vertices 0 and 1 is longest, so its opposite
+        // vertex (2) is the first strip vertex.
+        assert_eq!(expanded.guest_vertex_order, [2, 0, 1]);
     }
 
     #[test]
