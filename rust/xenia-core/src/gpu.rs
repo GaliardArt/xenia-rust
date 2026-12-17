@@ -2689,6 +2689,56 @@ mod tests {
     }
 
     #[test]
+    fn indirect_xe_swap_is_validated_and_kept_pending_for_parent_retirement() {
+        let base = 0x0002_0000;
+        let words = [0xC003_6400, 0x5357_4150, 0x0003_0000, 1280, 720];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(prepared.next_offset, words.len() as u32);
+        assert_eq!(prepared.swap_requests, [(0x0003_0000, 1280, 720)]);
+        assert_eq!(prepared.pending_draw, None);
+    }
+
+    #[test]
+    fn indirect_xe_swap_rejects_invalid_signature_without_staging_request() {
+        let base = 0x0002_0000;
+        let words = [0xC003_6400, 0x4E4F_5045, 0x0003_0000, 1280, 720];
+        let result = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &[],
+            &[],
+            &[],
+        );
+
+        assert!(matches!(
+            result,
+            Err(IndirectDecodeFailure::Unsupported {
+                offset_dwords: Some(0),
+                header: Some(0xC003_6400),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn pm4_xe_swap_validates_signature_and_records_guest_presentation_request() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
