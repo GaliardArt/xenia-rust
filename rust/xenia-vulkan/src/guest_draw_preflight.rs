@@ -371,7 +371,7 @@ mod tests {
         let guest_words = [
             (-2_i32) as u32, 1, 2, 3,
             10, 20, 30, 40,
-            -5_i32 as u32, 6, 7, 8,
+            (-5_i32) as u32, 6, 7, 8,
         ];
         let mut reads = 0;
         let prepared = prepare_guest_gpu_fetch_triangle(
@@ -398,13 +398,15 @@ mod tests {
             )
         });
         assert_eq!(first_vertex, [-2.0, 1.0, 2.0, 3.0]);
-        assert_eq!(
-            &prepared.expected_position_bytes[0..16],
-            &[-8.0_f32, 4.0, 8.0, 12.0]
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
+        let first_position: [f32; 4] = std::array::from_fn(|lane| {
+            let offset = lane * 4;
+            f32::from_le_bytes(
+                prepared.expected_position_bytes[offset..offset + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        assert_eq!(first_position, [-8.0, 4.0, 8.0, 12.0]);
         assert_eq!(validate_spirv_structure(&prepared.vertex_spirv), Ok(()));
         assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
     }
