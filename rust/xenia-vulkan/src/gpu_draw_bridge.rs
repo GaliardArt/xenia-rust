@@ -2297,7 +2297,7 @@ mod tests {
         // ordinary color/depth triangle. It has different side effects:
         // resolve old EDRAM, then clear the covered samples.
         regs[crate::pm4_color_clear::RB_MODECONTROL] = crate::pm4_color_clear::EDRAM_MODE_COPY;
-        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE;
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
         regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
@@ -2494,7 +2494,7 @@ mod tests {
         };
         let mut regs = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
-        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE;
+        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
         regs[RB_COLOR_CLEAR] = 0x0000_00ff;
         assert!(decode_guest_color_clear_candidate(&regs).unwrap().is_some());
         // No caller-visible constructor exists for a production clear
