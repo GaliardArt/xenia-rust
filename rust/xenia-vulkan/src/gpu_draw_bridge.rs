@@ -1360,8 +1360,57 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let Some(presenter) = self.presenter.as_ref() else {
             return Ok(false);
         };
+        let frame = xenia_core::read_guest_swap_frame_rgba8(request, read_physical)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding_guard = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = binding_guard
+            .as_ref()
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "swap-no-guest-render-target",
+            ))?;
+        let surface = binding
+            .surface
+            .as_ref()
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "swap-no-resolved-frontbuffer",
+            ))?;
+        let expected = binding
+            .last_resolved_physical
+            .as_deref()
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "swap-no-resolve-provenance",
+            ))?;
+        let expected_tiled = matches!(surface.layout, GuestColorLayout::TiledRgba8);
+        if !matches!(
+            surface.layout,
+            GuestColorLayout::LinearRgba8 | GuestColorLayout::TiledRgba8
+        ) || frame.physical_base != surface.physical_base
+            || frame.width != surface.width
+            || frame.height != surface.height
+            || frame.width != binding.width
+            || frame.height != binding.height
+            || frame.pitch_bytes != surface.pitch_bytes
+            || request.frontbuffer_physical_address != surface.physical_base
+            || request.width != surface.width
+            || request.height != surface.height
+            || xenia_core::decode_gpu_swap_texture_fetch(request)
+                .map(|fetch| fetch.tiled != expected_tiled)
+                .unwrap_or(true)
+            || frame.pixels_rgba8 != expected
+        {
+            return Err(GpuDrawBackendError::ResourceUnavailable);
+        }
+        drop(binding_guard);
+        drop(transaction);
         presenter
-            .present_guest_swap_request(request, read_physical)
+            .present_frame(frame)
             .map(|_| true)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)
     }
