@@ -132,8 +132,7 @@ fn xenos_tiled_2d_offset(x: u32, y: u32, pitch_aligned: u32) -> Option<u32> {
     if pitch_aligned == 0 || pitch_aligned & 31 != 0 || x >= pitch_aligned {
         return None;
     }
-    let outer_blocks =
-        (u64::from(y >> 5) * u64::from(pitch_aligned >> 5) + u64::from(x >> 5)) << 6;
+    let outer_blocks = (u64::from(y >> 5) * u64::from(pitch_aligned >> 5) + u64::from(x >> 5)) << 6;
     let inner_blocks = (u64::from((y >> 1) & 7) << 3) | u64::from(x & 7);
     let outer_inner_bytes = (outer_blocks | inner_blocks) << 2;
     let bank = u64::from((y >> 4) & 1);
