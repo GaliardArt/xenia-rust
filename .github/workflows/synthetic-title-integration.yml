@@ -25,6 +25,8 @@ jobs:
           toolchain: "1.100.1"
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - name: Install Python
         uses: actions/setup-python@v5
         with:
