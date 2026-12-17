@@ -33,11 +33,11 @@ use crate::pm4_raster_state::{
 use crate::rectangle_list_preflight::{
     RectangleListPreflightError, prepare_guest_rectangle_list_staged,
 };
-use std::sync::Mutex;
-#[cfg(target_os = "linux")]
-use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use crate::present_xlib::XlibVulkanPresenterService;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+use std::sync::Mutex;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
@@ -1381,12 +1381,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .ok_or(GpuDrawBackendError::UnsupportedStateAt(
                 "swap-no-resolved-frontbuffer",
             ))?;
-        let expected = binding
-            .last_resolved_physical
-            .as_deref()
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
-                "swap-no-resolve-provenance",
-            ))?;
+        let expected = binding.last_resolved_physical.as_deref().ok_or(
+            GpuDrawBackendError::UnsupportedStateAt("swap-no-resolve-provenance"),
+        )?;
         let expected_tiled = matches!(surface.layout, GuestColorLayout::TiledRgba8);
         if !matches!(
             surface.layout,
