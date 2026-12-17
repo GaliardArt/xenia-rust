@@ -433,10 +433,8 @@ impl SynchronizedVulkanDrawBackend {
         memory: &mut GuestPhysicalMemory<'_>,
         rptr_commit: Option<(u32, u32)>,
     ) -> Result<(), GpuDrawBackendError> {
-        let _transaction = self
-            .transaction
-            .lock()
-            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        // The caller owns the transaction lock: the direct-ring wrapper
+        // acquires it here, while the IB entrypoint already holds it.
         let writeback_address = rptr_commit.map(|(address, _)| address);
         let next_read_index = rptr_commit.map(|(_, next)| next);
         let uninitialized = self
@@ -474,6 +472,10 @@ impl SynchronizedVulkanDrawBackend {
             .ok_or(GpuDrawBackendError::UnsupportedStateAt(
                 "rect-list-writeback",
             ))?;
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         self.execute_guest_rectangle_list_transaction(
             draw, vertex_microcode, pixel_microcode, indices, registers, memory,
             Some((writeback.physical_address, next_read_index)),
