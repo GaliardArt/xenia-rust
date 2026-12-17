@@ -202,8 +202,25 @@ impl SynchronizedVulkanDrawBackend {
         // validator below; exclude them only from raster-state validation.
         raster_regs[0x231c] = 0;
         raster_regs[0x231d] = 0;
-        let raster = decode_supported_raster_subset(&raster_regs, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster"))?;
+        let raster = decode_supported_raster_subset(&raster_regs, width, height).map_err(
+            |error| match error {
+                crate::pm4_raster_state::RasterStateError::UnsupportedRegister { index, value } => {
+                    GpuDrawBackendError::UnsupportedRegisterState { index, value }
+                }
+                crate::pm4_raster_state::RasterStateError::UnsupportedColorTargets(_) => {
+                    GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-color-targets")
+                }
+                crate::pm4_raster_state::RasterStateError::InvalidScissor => {
+                    GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-scissor")
+                }
+                crate::pm4_raster_state::RasterStateError::InvalidViewport => {
+                    GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-viewport")
+                }
+                crate::pm4_raster_state::RasterStateError::MissingStateBank => {
+                    GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-bank")
+                }
+            },
+        )?;
         if raster.x != 0
             || raster.y != 0
             || raster.width != width
