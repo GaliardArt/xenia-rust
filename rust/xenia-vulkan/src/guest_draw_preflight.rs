@@ -369,9 +369,18 @@ mod tests {
         regs[fetch_constant] = 0x1003;
         regs[fetch_constant + 1] = (16 << 2) | 2;
         let guest_words = [
-            (-2_i32) as u32, 1, 2, 3,
-            10, 20, 30, 40,
-            (-5_i32) as u32, 6, 7, 8,
+            (-2_i32) as u32,
+            1,
+            2,
+            3,
+            10,
+            20,
+            30,
+            40,
+            (-5_i32) as u32,
+            6,
+            7,
+            8,
         ];
         let mut reads = 0;
         let prepared = prepare_guest_gpu_fetch_triangle(
@@ -391,11 +400,7 @@ mod tests {
         assert_eq!(prepared.input_bytes.len(), 48);
         let first_vertex: [f32; 4] = std::array::from_fn(|lane| {
             let offset = lane * 4;
-            f32::from_le_bytes(
-                prepared.input_bytes[offset..offset + 4]
-                    .try_into()
-                    .unwrap(),
-            )
+            f32::from_le_bytes(prepared.input_bytes[offset..offset + 4].try_into().unwrap())
         });
         assert_eq!(first_vertex, [-2.0, 1.0, 2.0, 3.0]);
         let first_position: [f32; 4] = std::array::from_fn(|lane| {
