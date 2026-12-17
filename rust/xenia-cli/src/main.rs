@@ -90,7 +90,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "Xenia Rust — Vulkan WSI diagnostic",
             )
             .map_err(io::Error::other)?;
-            let (surface_width, surface_height) = presenter.extent();
             let width = 1280;
             let height = 720;
             let physical_base = 0x0010_0000;
