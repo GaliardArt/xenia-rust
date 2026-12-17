@@ -208,6 +208,9 @@ impl SynchronizedVulkanDrawBackend {
         // conventional 0x00FFFFFF. Normalize only this non-raster guard in
         // the temporary raster view; the original register bank stays intact.
         raster_regs[crate::pm4_raster_state::VGT_MAX_VTX_INDX] = 0x00FF_FFFF;
+        // EDRAM COPY mode bypasses depth/stencil testing; the guest's
+        // depth-control word is not part of the color-clear raster proof.
+        raster_regs[crate::pm4_raster_state::RB_DEPTHCONTROL] = 0;
         let raster = decode_supported_raster_subset(&raster_regs, width, height).map_err(
             |error| match error {
                 crate::pm4_raster_state::RasterStateError::UnsupportedRegister { index, value } => {
