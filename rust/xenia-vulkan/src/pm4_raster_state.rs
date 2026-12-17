@@ -16,6 +16,27 @@ pub const RB_COLOR_MASK: usize = 0x2104;
 pub const PA_SC_WINDOW_SCISSOR_TL: usize = 0x2081;
 pub const PA_SC_WINDOW_SCISSOR_BR: usize = 0x2082;
 pub const PA_SC_WINDOW_OFFSET: usize = 0x2080;
+pub const PA_SC_SCREEN_SCISSOR_TL: usize = 0x200e;
+pub const PA_SC_SCREEN_SCISSOR_BR: usize = 0x200f;
+pub const VGT_MAX_VTX_INDX: usize = 0x2100;
+pub const VGT_MIN_VTX_INDX: usize = 0x2101;
+pub const VGT_INDX_OFFSET: usize = 0x2102;
+pub const RB_STENCILREFMASK_BF: usize = 0x210c;
+pub const RB_STENCILREFMASK: usize = 0x210d;
+pub const PA_CL_VPORT_ZSCALE: usize = 0x2113;
+pub const PA_CL_VPORT_ZOFFSET: usize = 0x2114;
+pub const SQ_PROGRAM_CNTL: usize = 0x2180;
+pub const SQ_CONTEXT_MISC: usize = 0x2181;
+pub const RB_DEPTHCONTROL: usize = 0x2200;
+pub const RB_BLENDCONTROL0: usize = 0x2201;
+pub const RB_COLORCONTROL: usize = 0x2202;
+pub const RB_HIZCONTROL: usize = 0x2203;
+pub const PA_SU_POINT_SIZE: usize = 0x2280;
+pub const PA_SU_POINT_MINMAX: usize = 0x2281;
+pub const PA_SU_VTX_CNTL: usize = 0x2302;
+pub const SQ_VS_CONST: usize = 0x2307;
+pub const SQ_PS_CONST: usize = 0x2308;
+pub const PA_SC_AA_MASK: usize = 0x2312;
 pub const PA_CL_CLIP_CNTL: usize = 0x2204;
 pub const PA_SU_SC_MODE_CNTL: usize = 0x2205;
 pub const PA_CL_VTE_CNTL: usize = 0x2206;
@@ -220,27 +241,75 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 20] = [
-    0x2208, // RB_MODECONTROL: 0 (no-op) or 4 (color/depth), never COPY 6 here.
+const VERIFIED_COLOR_REGISTERS: [usize; 41] = [
     0x2000,
     0x2001,
+    PA_SC_SCREEN_SCISSOR_TL,
+    PA_SC_SCREEN_SCISSOR_BR,
+    PA_SC_WINDOW_OFFSET,
+    PA_SC_WINDOW_SCISSOR_TL,
+    PA_SC_WINDOW_SCISSOR_BR,
+    VGT_MAX_VTX_INDX,
+    VGT_MIN_VTX_INDX,
+    VGT_INDX_OFFSET,
     RB_COLOR_MASK,
+    RB_STENCILREFMASK_BF,
+    RB_STENCILREFMASK,
     PA_CL_VPORT_XSCALE,
     PA_CL_VPORT_XOFFSET,
     PA_CL_VPORT_YSCALE,
     PA_CL_VPORT_YOFFSET,
-    PA_CL_VTE_CNTL,
-    PA_SC_WINDOW_SCISSOR_TL,
-    PA_SC_WINDOW_SCISSOR_BR,
-    PA_SC_WINDOW_OFFSET,
+    PA_CL_VPORT_ZSCALE,
+    PA_CL_VPORT_ZOFFSET,
+    SQ_PROGRAM_CNTL,
+    SQ_CONTEXT_MISC,
+    RB_DEPTHCONTROL,
+    RB_BLENDCONTROL0,
+    RB_COLORCONTROL,
+    RB_HIZCONTROL,
     PA_CL_CLIP_CNTL,
     PA_SU_SC_MODE_CNTL,
+    PA_CL_VTE_CNTL,
+    0x2208,
+    PA_SU_POINT_SIZE,
+    PA_SU_POINT_MINMAX,
+    PA_SU_VTX_CNTL,
+    SQ_VS_CONST,
+    SQ_PS_CONST,
+    PA_SC_AA_MASK,
     0x2318,
     0x2319,
     0x231a,
     0x231b,
     crate::pm4_color_clear::RB_COLOR_CLEAR,
     crate::pm4_color_clear::RB_COLOR_CLEAR_LO,
+];
+
+const XSDK_COLOR_DRAW_STATE: [(usize, u32); 17] = [
+    (PA_SC_SCREEN_SCISSOR_TL, 0),
+    (PA_SC_SCREEN_SCISSOR_BR, 0x2000_2000),
+    (VGT_MAX_VTX_INDX, 0x00ff_ffff),
+    (VGT_MIN_VTX_INDX, 0),
+    (VGT_INDX_OFFSET, 0),
+    (RB_STENCILREFMASK_BF, 0x00ff_ff00),
+    (RB_STENCILREFMASK, 0x00ff_ff00),
+    (PA_CL_VPORT_ZSCALE, 0x3f80_0000),
+    (PA_CL_VPORT_ZOFFSET, 0),
+    (RB_DEPTHCONTROL, 0),
+    (RB_BLENDCONTROL0, 0x0001_0001),
+    (RB_COLORCONTROL, 0x8700_0007),
+    (RB_HIZCONTROL, 0),
+    (PA_SU_POINT_SIZE, 0x0008_0008),
+    (PA_SU_POINT_MINMAX, 0xffff_0000),
+    (PA_SU_VTX_CNTL, 4),
+    (PA_SC_AA_MASK, 0x0000_ffff),
+];
+
+const XSDK_SHADER_DRAW_STATE: [(usize, u32); 4] = [
+    (SQ_PROGRAM_CNTL, 0x1001_0001),
+    (SQ_CONTEXT_MISC, 4),
+    (SQ_VS_CONST, 0x000f_f000),
+    (SQ_PS_CONST, 0x000f_f100),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +342,29 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         .get(RASTER_STATE_START..RASTER_STATE_END)
         .ok_or(RasterStateError::MissingStateBank)?;
     decode_rt0_color_write_mask(registers)?;
+    let vte = registers[PA_CL_VTE_CNTL];
+    let xsdk_profile =
+        registers[RB_BLENDCONTROL0] != 0 || registers[PA_SC_SCREEN_SCISSOR_BR] != 0;
+    if xsdk_profile {
+        for &(index, expected) in &XSDK_COLOR_DRAW_STATE {
+            if registers[index] != expected {
+                return Err(RasterStateError::UnsupportedRegister {
+                    index,
+                    value: registers[index],
+                });
+            }
+        }
+        if vte == 0x43f {
+            for &(index, expected) in &XSDK_SHADER_DRAW_STATE {
+                if registers[index] != expected {
+                    return Err(RasterStateError::UnsupportedRegister {
+                        index,
+                        value: registers[index],
+                    });
+                }
+            }
+        }
+    }
     let mode = registers[0x2208];
     if mode != 0 && mode != 4 {
         return Err(RasterStateError::UnsupportedRegister {
