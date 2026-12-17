@@ -1232,6 +1232,37 @@ impl XlibVulkanPresenterService {
 
 #[cfg(test)]
 mod tests {
+    use super::scale_rgba8_to_extent;
+
+    #[test]
+    fn aspect_fit_preserves_guest_aspect_and_letterboxes_in_black() {
+        let source = [255, 0, 0, 255, 0, 255, 0, 255];
+        let scaled = scale_rgba8_to_extent(&source, 2, 1, 4, 4).unwrap();
+        assert_eq!(scaled.len(), 4 * 4 * 4);
+        assert_eq!(&scaled[0..16], &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(
+            &scaled[16..32],
+            &[255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]
+        );
+        assert_eq!(&scaled[32..48], &scaled[16..32]);
+        assert_eq!(&scaled[48..64], &scaled[0..16]);
+    }
+
+    #[test]
+    fn aspect_fit_returns_exact_pixels_for_matching_extent() {
+        let source = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            scale_rgba8_to_extent(&source, 2, 1, 2, 1).unwrap(),
+            source
+        );
+    }
+
+    #[test]
+    fn aspect_fit_rejects_invalid_buffer_length_and_zero_extent() {
+        assert!(scale_rgba8_to_extent(&[0; 4], 2, 1, 2, 1).is_err());
+        assert!(scale_rgba8_to_extent(&[], 0, 1, 2, 1).is_err());
+    }
+
     #[test]
     fn presenter_rejects_non_finite_or_out_of_range_clear_colors() {
         for color in [
