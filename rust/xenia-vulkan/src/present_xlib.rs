@@ -1,12 +1,15 @@
 //! Linux Xlib Vulkan WSI bring-up.
 //!
-//! This proves host surface/swapchain acquisition and presentation. Its
-//! clear-color frame is diagnostic host output, never guest rendering,
+//! This proves host surface/swapchain acquisition and presentation. Guest
+//! frontbuffers are accepted only through the bounded Xenos decoder below;
 //! XE_SWAP completion, scanout, vblank, or guest fence evidence.
 
 use ash::{Entry, Instance, vk};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::Mutex;
+use std::thread;
 use std::time::Duration;
 
 const RTLD_NOW: c_int = 2;
@@ -318,9 +321,9 @@ pub struct PresentReport {
 
 /// Minimal Xlib-backed Vulkan WSI presenter for Linux.
 ///
-/// It clears an acquired swapchain image and presents it. It intentionally
-/// does not consume guest framebuffer memory; guest XE_SWAP integration must
-/// validate frontbuffer provenance before it can use this backend.
+/// It supports diagnostic clears and validated guest RGBA8 frontbuffers.
+/// The caller remains responsible for proving that the XE_SWAP frontbuffer
+/// belongs to the latest completed guest resolve.
 pub struct XlibVulkanPresenter {
     // Declaration order is intentional: device -> instance/surface -> Xlib window.
     device_owner: DeviceOwner,
@@ -1045,6 +1048,87 @@ impl XlibVulkanPresenter {
         std::thread::sleep(duration);
         let _keep_window_alive = &self.window.window;
         let _keep_instance_alive = &self.instance_owner.instance;
+    }
+}
+
+struct PresenterCommand {
+    width: u32,
+    height: u32,
+    pixels_rgba8: Vec<u8>,
+    reply: mpsc::Sender<Result<PresentReport, String>>,
+}
+
+/// Thread-owned Xlib/Vulkan presenter. The Xlib handles never cross threads;
+/// the command channel carries only owned pixel buffers and result channels.
+pub struct XlibVulkanPresenterService {
+    sender: Mutex<SyncSender<PresenterCommand>>,
+}
+
+impl XlibVulkanPresenterService {
+    pub fn new(width: u32, height: u32, title: &str) -> Result<Self, String> {
+        let title = title.to_owned();
+        let (sender, receiver) = mpsc::sync_channel::<PresenterCommand>(1);
+        let (ready_sender, ready_receiver) = mpsc::channel::<Result<(), String>>();
+        thread::Builder::new()
+            .name("xenia-vulkan-presenter".to_owned())
+            .spawn(move || {
+                let mut presenter = match XlibVulkanPresenter::new(width, height, &title) {
+                    Ok(presenter) => presenter,
+                    Err(error) => {
+                        let _ = ready_sender.send(Err(error));
+                        return;
+                    }
+                };
+                if ready_sender.send(Ok(())).is_err() {
+                    return;
+                }
+                while let Ok(command) = receiver.recv() {
+                    let result = if (command.width, command.height) != presenter.extent() {
+                        Err(format!(
+                            "guest frame extent {}x{} does not match Vulkan surface {}x{}",
+                            command.width,
+                            command.height,
+                            presenter.extent().0,
+                            presenter.extent().1
+                        ))
+                    } else {
+                        presenter.present_rgba8(&command.pixels_rgba8)
+                    };
+                    let _ = command.reply.send(result);
+                }
+            })
+            .map_err(|error| format!("Vulkan presenter thread: {error}"))?;
+        ready_receiver
+            .recv()
+            .map_err(|error| format!("Vulkan presenter startup channel: {error}"))??;
+        Ok(Self {
+            sender: Mutex::new(sender),
+        })
+    }
+
+    /// Snapshot guest pixels synchronously, then hand the owned frame to the
+    /// thread that owns Xlib/Vulkan. No guest-memory callback crosses threads.
+    pub fn present_guest_swap_request(
+        &self,
+        request: &xenia_core::gpu::GpuSwapRequest,
+        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<PresentReport, String> {
+        let frame = xenia_core::read_guest_swap_frame_rgba8(request, read_physical)
+            .map_err(|error| format!("guest frontbuffer decode: {error:?}"))?;
+        let (reply, result) = mpsc::channel();
+        self.sender
+            .lock()
+            .map_err(|_| "Vulkan presenter sender poisoned".to_owned())?
+            .send(PresenterCommand {
+                width: frame.width,
+                height: frame.height,
+                pixels_rgba8: frame.pixels_rgba8,
+                reply,
+            })
+            .map_err(|error| format!("Vulkan presenter thread stopped: {error}"))?;
+        result
+            .recv()
+            .map_err(|error| format!("Vulkan presenter result channel: {error}"))?
     }
 }
 
