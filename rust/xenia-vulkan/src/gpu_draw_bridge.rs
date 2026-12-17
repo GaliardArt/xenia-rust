@@ -1388,10 +1388,15 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             );
             GpuDrawBackendError::UnsupportedStateAt("swap-texture-fetch-decode-failed")
         })?;
-        let expected_tiled = matches!(surface.layout, GuestColorLayout::TiledRgba8);
+        let expected_tiled = matches!(
+            surface.layout,
+            GuestColorLayout::TiledRgba8 | GuestColorLayout::TiledBgra8
+        );
         if !matches!(
             surface.layout,
-            GuestColorLayout::LinearRgba8 | GuestColorLayout::TiledRgba8
+            GuestColorLayout::LinearRgba8
+                | GuestColorLayout::TiledRgba8
+                | GuestColorLayout::TiledBgra8
         ) {
             eprintln!(
                 "Vulkan guest swap rejected: unsupported guest color layout {:?}",
