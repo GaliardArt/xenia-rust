@@ -4,6 +4,7 @@
 | --- | --- |
 | [CONTRATO_EXECUCAO.md](CONTRATO_EXECUCAO.md) | Linux-only, objetivo fechado, estado de encerramento e fail-closed |
 | [Rules.md](Rules.md) | Regras operacionais obrigatórias: escopo, commits, validação, Actions e relatório/continuidade |
+| [Context.md](Context.md) | Memória geral do projeto: objetivos, decisões, ambiente, histórico, estado e retomada |
 | [TRACKER.md](TRACKER.md) | Marcos M0–M8 e rastreabilidade congelada P01–P36 |
 | [CHANGELOG.md](CHANGELOG.md) | Entregas e decisões **por marco** |
 | [CPU.md](CPU.md) | Referência técnica CPU |
