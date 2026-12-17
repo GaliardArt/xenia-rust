@@ -478,7 +478,7 @@ mod tests {
             .write_u32_be(GuestAddress(0x1004), 0x8000_7FFF)
             .unwrap();
         memory
-            .write_u32_be(GuestAddress(0x1008), 0x7FFF_8000)
+            .write_u32_be(GuestAddress(0x1008), 0x8000_7FFF)
             .unwrap();
         let mut h = header();
         h.stride_dwords = 1;
