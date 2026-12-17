@@ -2,8 +2,7 @@
 //! Tiled textures and non-8:8:8:8 formats remain explicitly unsupported.
 
 use crate::gpu::{
-    GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError,
-    decode_gpu_swap_texture_fetch,
+    GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError, decode_gpu_swap_texture_fetch,
 };
 use crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE;
 
@@ -40,8 +39,7 @@ pub fn read_linear_guest_swap_frame(
     request: &GpuSwapRequest,
     mut read_physical: impl FnMut(u32) -> Option<u32>,
 ) -> Result<GuestSwapFrame, GuestSwapFrameError> {
-    let fetch = decode_gpu_swap_texture_fetch(request)
-        .map_err(GuestSwapFrameError::Descriptor)?;
+    let fetch = decode_gpu_swap_texture_fetch(request).map_err(GuestSwapFrameError::Descriptor)?;
     if fetch.tiled {
         return Err(GuestSwapFrameError::UnsupportedTiledTexture);
     }
@@ -82,21 +80,25 @@ pub fn read_linear_guest_swap_frame(
         return Err(GuestSwapFrameError::PhysicalAddressOutOfRange);
     }
 
-    let output_len = usize::try_from(frame_bytes)
-        .map_err(|_| GuestSwapFrameError::FrameTooLarge)?;
+    let output_len =
+        usize::try_from(frame_bytes).map_err(|_| GuestSwapFrameError::FrameTooLarge)?;
     let mut pixels_rgba8 = Vec::with_capacity(output_len);
     for y in 0..fetch.height {
         let row = fetch
             .physical_base
-            .checked_add(y.checked_mul(pitch_bytes).ok_or(GuestSwapFrameError::InvalidExtent)?)
+            .checked_add(
+                y.checked_mul(pitch_bytes)
+                    .ok_or(GuestSwapFrameError::InvalidExtent)?,
+            )
             .ok_or(GuestSwapFrameError::InvalidExtent)?;
         for x in 0..fetch.width {
             let address = row
                 .checked_add(x.checked_mul(4).ok_or(GuestSwapFrameError::InvalidExtent)?)
                 .ok_or(GuestSwapFrameError::InvalidExtent)?;
-            let word = read_physical(address)
-                .ok_or(GuestSwapFrameError::MissingPhysicalWord(address))?;
-            pixels_rgba8.extend_from_slice(&apply_xenos_endian(word, fetch.endianness).to_be_bytes());
+            let word =
+                read_physical(address).ok_or(GuestSwapFrameError::MissingPhysicalWord(address))?;
+            pixels_rgba8
+                .extend_from_slice(&apply_xenos_endian(word, fetch.endianness).to_be_bytes());
         }
     }
     debug_assert_eq!(pixels_rgba8.len(), output_len);
@@ -154,17 +156,15 @@ mod tests {
             (0x1080, 0x99aa_bbcc),
             (0x1084, 0xddee_ff00),
         ]);
-        let frame = read_linear_guest_swap_frame(&request, |address| {
-            memory.get(&address).copied()
-        })
-        .unwrap();
+        let frame = read_linear_guest_swap_frame(&request, |address| memory.get(&address).copied())
+            .unwrap();
         assert_eq!(frame.physical_base, 0x1000);
         assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 2, 128));
         assert_eq!(
             frame.pixels_rgba8,
             [
-                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
-                0xdd, 0xee, 0xff, 0x00,
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+                0xff, 0x00,
             ]
         );
     }
