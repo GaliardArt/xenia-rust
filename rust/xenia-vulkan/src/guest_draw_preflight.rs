@@ -441,7 +441,11 @@ mod tests {
         let fetch_constant = 0x4800 + 4 * 2;
         regs[fetch_constant] = 0x1003;
         regs[fetch_constant + 1] = (12 << 2) | 2;
-        let guest_words = [\n            0x3c00_3c00_u32, 0, 0, 0,\n            0x3c00_3c00, 0, 0, 0,\n            0x3c00_3c00, 0, 0, 0,\n        ];
+        let guest_words = [
+            0x3c00_3c00_u32, 0, 0, 0,
+            0x3c00_3c00, 0, 0, 0,
+            0x3c00_3c00, 0, 0, 0,
+        ];
         let mut reads = 0;
         let prepared = prepare_guest_gpu_fetch_triangle(
             &draw(),
