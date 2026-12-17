@@ -1387,11 +1387,9 @@ impl GuestGpuState {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone();
         let mut read_physical = |address| memory.read_u32_be(address).ok();
-        let result = backend
-            .as_ref()
-            .map_or(Ok(false), |backend| {
-                backend.present_scanout_request(&request, &mut read_physical)
-            });
+        let result = backend.as_ref().map_or(Ok(false), |backend| {
+            backend.present_scanout_request(&request, &mut read_physical)
+        });
 
         let mut engine = self
             .command_engine
