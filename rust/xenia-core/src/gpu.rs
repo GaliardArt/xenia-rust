@@ -332,6 +332,8 @@ struct PreparedIndirectSegment {
     /// First dword after the consumed segment, relative to the list base.
     next_offset: u32,
     last_event: Option<u8>,
+    /// XE_SWAP requests are held until the complete indirect list retires.
+    swap_requests: Vec<(u32, u32, u32)>,
     requires_coherence: bool,
 }
 
@@ -402,6 +404,7 @@ where
         packets: 0,
         next_offset: cursor,
         last_event: None,
+        swap_requests: Vec::new(),
         requires_coherence: false,
     };
     let mut register_values = register_snapshot.to_vec();
@@ -592,6 +595,29 @@ where
                     .physical
                     .push((physical, event_word_for_guest_memory(args[2], args[1] & 3)));
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x64,
+                predicated: false,
+            } if args.len() >= 4 => {
+                // XE_SWAP inside an INDIRECT_BUFFER is validated here but
+                // cannot be published until every preceding draw and the
+                // complete parent list have retired.
+                let frontbuffer = args[1];
+                let width = args[2];
+                let height = args[3];
+                if args[0] != 0x5357_4150
+                    || frontbuffer >= crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE
+                    || width == 0
+                    || height == 0
+                {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                }
+                prepared.swap_requests.push((frontbuffer, width, height));
             }
             GpuPm4PacketKind::Nop => {}
             _ => {
@@ -882,6 +908,8 @@ struct IndirectResume {
     draw_state: IndirectDrawState,
     event_words: Vec<(u32, u32)>,
     last_event: Option<u8>,
+    /// (frontbuffer physical address, width, height), committed only with parent RPTR.
+    swap_requests: Vec<(u32, u32, u32)>,
 }
 
 #[derive(Default)]
@@ -1828,6 +1856,7 @@ impl GuestGpuState {
                                 draw_state: IndirectDrawState::NotSubmitted,
                                 event_words: Vec::new(),
                                 last_event: None,
+                                swap_requests: Vec::new(),
                             });
                     if resume.base != arguments[0] || resume.dwords != arguments[1] {
                         engine.indirect_resume = Some(resume);
@@ -2019,6 +2048,26 @@ impl GuestGpuState {
                             if let Some(event) = resume.last_event {
                                 engine.progress.last_event_initiator = Some(event);
                             }
+                            for (frontbuffer, width, height) in
+                                std::mem::take(&mut resume.swap_requests)
+                            {
+                                let request = GpuSwapRequest {
+                                    ring_physical_base: ring.physical_base,
+                                    // The parent INDIRECT_BUFFER packet is the
+                                    // ring command whose retirement contains this swap.
+                                    read_index: index,
+                                    frontbuffer_physical_address: frontbuffer,
+                                    width,
+                                    height,
+                                };
+                                engine.progress.observed_swap_requests_total += 1;
+                                engine.progress.last_swap_request = Some(request);
+                                if engine.progress.swap_request_history.len() < 64 {
+                                    engine.progress.swap_request_history.push(request);
+                                } else {
+                                    engine.progress.swap_request_history_truncated = true;
+                                }
+                            }
                             draw_committed_rptr = snapshot.writeback.is_some();
                             break;
                         }
@@ -2142,6 +2191,7 @@ impl GuestGpuState {
 
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
+                        resume.swap_requests.extend(prepared.swap_requests);
                         engine.progress.packets_executed +=
                             prepared.packets - u64::from(prepared.pending_draw.is_some());
                         engine.progress.event_writes += prepared.physical.len() as u64;
