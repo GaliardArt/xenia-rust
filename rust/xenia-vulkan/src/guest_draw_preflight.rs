@@ -444,7 +444,7 @@ mod tests {
         // Big-endian guest DWORDs: signed 11/11/10-bit XYZ, then stride padding.
         let guest_words = [
             0x0080_0ffe_u32, 0, 0, 0,
-            0x0147_fc03, 0, 0, 0,
+            0x017f_e003, 0, 0, 0,
             0xffc0_3800, 0, 0, 0,
         ];
         let mut reads = 0;
