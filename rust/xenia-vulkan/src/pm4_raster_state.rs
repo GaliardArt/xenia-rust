@@ -344,7 +344,18 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         .ok_or(RasterStateError::MissingStateBank)?;
     decode_rt0_color_write_mask(registers)?;
     let vte = registers[PA_CL_VTE_CNTL];
-    let xsdk_profile = registers[RB_BLENDCONTROL0] != 0 || registers[PA_SC_SCREEN_SCISSOR_BR] != 0;
+    let xsdk_profile = [
+        PA_SC_SCREEN_SCISSOR_BR,
+        RB_BLENDCONTROL0,
+        RB_COLORCONTROL,
+        SQ_PROGRAM_CNTL,
+        PA_SU_POINT_SIZE,
+        PA_SU_VTX_CNTL,
+        PA_SC_AA_MASK,
+        SQ_INTERPOLATOR,
+    ]
+    .iter()
+    .any(|&index| registers[index] != 0);
     if xsdk_profile {
         for &(index, expected) in &XSDK_COLOR_DRAW_STATE {
             if registers[index] != expected {
