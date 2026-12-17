@@ -196,7 +196,7 @@ mod tests {
         let frame =
             read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
         assert_eq!(frame.physical_base, 0x1000);
-        assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 2, 128));
+        assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 2, 256));
         assert_eq!(
             frame.pixels_rgba8,
             [
