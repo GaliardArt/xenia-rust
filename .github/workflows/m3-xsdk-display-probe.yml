@@ -91,7 +91,9 @@ jobs:
           grep -Fq 'M3 display mmio register=0x194C name=vblank_line_counter reads=' m3-window-probe.log
           grep -Eq 'probe-title: gpu scanout presentation requests=[1-9][0-9]* accepted=[1-9][0-9]* failures=[0-9]+' m3-window-probe.log
           grep -Fq 'probe-title: gpu last presented scanout frame' m3-window-probe.log
-          grep -Eq '^probe-title: guest physical CPU writes total=[1-9][0-9]* bytes=[1-9][0-9]* samples=128
+          grep -Eq "^probe-title: guest physical CPU writes total=[1-9][0-9]* bytes=[1-9][0-9]* samples=128$" m3-window-probe.log
+          python3 - <<'PY'
+          import re
           from pathlib import Path
 
           log = Path("m3-window-probe.log").read_text()
