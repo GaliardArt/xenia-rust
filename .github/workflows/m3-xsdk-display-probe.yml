@@ -76,6 +76,26 @@ jobs:
           grep -Fq 'M3 display mmio register=0x194C name=vblank_line_counter reads=' m3-window-probe.log
           grep -Eq 'probe-title: gpu scanout presentation requests=[1-9][0-9]* accepted=[1-9][0-9]* failures=[0-9]+' m3-window-probe.log
           grep -Fq 'probe-title: gpu last presented scanout frame' m3-window-probe.log
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          log = Path("m3-window-probe.log").read_text()
+          stats = re.findall(
+              r"Vulkan CRTC scanout frame stats .*?non_black_pixels=(\\d+)/\\d+ hash=(0x[0-9A-Fa-f]+)",
+              log,
+          )
+          visible = [(int(count), pixel_hash) for count, pixel_hash in stats if int(count) > 0]
+          unique_hashes = {pixel_hash for _, pixel_hash in visible}
+          if len(visible) < 2:
+              raise SystemExit("BLOCKED: fewer than two non-black guest scanout frames were presented")
+          if len(unique_hashes) < 2:
+              raise SystemExit("BLOCKED: guest scanout pixels did not change across frames")
+          print(
+              f"PASS: {len(visible)} non-black guest scanout frames; "
+              f"{len(unique_hashes)} distinct pixel hashes"
+          )
+          PY
       - if: always()
         uses: actions/upload-artifact@v4
         with:
