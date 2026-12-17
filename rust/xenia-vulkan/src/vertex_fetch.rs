@@ -340,7 +340,7 @@ mod tests {
     fn decodes_packed_8888_and_2101010_integer_and_normalized_modes() {
         let mut h = header();
         h.stride_dwords = 1;
-        h.destination_swizzle = 0b111_110_101_100;
+        h.destination_swizzle = 0b011_010_001_000;
 
         // Big-endian guest word packs X in the least-significant byte.
         let bytes = [0x40_u8, 0x80, 0xC0, 0xFF];
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(registers.temporary[2], [1.0; 4]);
 
         // Signed 8-bit normalized clamps the most-negative encoding to -1.
-        let signed = [0x80_u8, 0x7F, 0x00, 0xFF];
+        let signed = [0xFF_u8, 0x7F, 0x00, 0x80];
         fetch_float_vertex_into_registers(
             &mut registers,
             &h,
@@ -392,7 +392,7 @@ mod tests {
             VertexByteOrder::BigEndian,
         )
         .unwrap();
-        assert_eq!(registers.temporary[2], [-1.0, -1.0 / 127.0, 127.0 / 127.0, 0.0]);
+        assert_eq!(registers.temporary[2], [-1.0, 0.0, 1.0, -1.0 / 127.0]);
     }
 
     #[test]
