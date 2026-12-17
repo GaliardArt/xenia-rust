@@ -41,7 +41,6 @@ pub fn fetch_format(words: [u32; 3]) -> (u8, i8, bool) {
     (format, exponent, rounded_index)
 }
 
-
 /// Convert an IEEE-754 binary16 value to binary32. Xenos extended-range
 /// half-float encodings are not yet modeled; this implements the standard
 /// finite/zero/subnormal/infinity/NaN encoding used by common float16 data.
@@ -131,7 +130,11 @@ pub fn fetch_float_vertex_into_registers(
             for lane in 0..2 {
                 let component = i * 2 + lane;
                 if component < count {
-                    let half = if lane == 0 { (bits >> 16) as u16 } else { bits as u16 };
+                    let half = if lane == 0 {
+                        (bits >> 16) as u16
+                    } else {
+                        bits as u16
+                    };
                     values[component] = f16_to_f32(half);
                 }
             }
@@ -265,14 +268,26 @@ mod tests {
         let bytes = [0x3c_u8, 0x00, 0x40, 0x00];
         let mut registers = ShaderRegisterFile::default();
         fetch_float_vertex_into_registers(
-            &mut registers, &h, [0, 31 << 16, 0], 0, &bytes, VertexByteOrder::BigEndian,
-        ).unwrap();
+            &mut registers,
+            &h,
+            [0, 31 << 16, 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 0.0, 0.0]);
 
         let bytes = [0x3c_u8, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44, 0x00];
         fetch_float_vertex_into_registers(
-            &mut registers, &h, [0, 32 << 16, 0], 0, &bytes, VertexByteOrder::BigEndian,
-        ).unwrap();
+            &mut registers,
+            &h,
+            [0, 32 << 16, 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
     }
 
