@@ -631,11 +631,16 @@ impl SynchronizedVulkanDrawBackend {
         writeback_address: Option<u32>,
         next_read_index: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
-        let binding = self
+        // Keep the binding lock for the complete update transaction. In
+        // particular, acquire it before touching RPTR so no fallible mutex
+        // acquisition remains after guest-visible completion is published.
+        let mut binding_guard = self
             .guest_render_target
             .lock()
-            .map_err(|_| GpuDrawBackendError::DeviceLost)?
-            .clone()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = binding_guard
+            .as_ref()
+            .cloned()
             .ok_or(GpuDrawBackendError::UnsupportedStateAt(
                 "rect-list-update-no-binding",
             ))?;
@@ -729,15 +734,9 @@ impl SynchronizedVulkanDrawBackend {
                 .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
         }
         *edram = next;
-        let mut binding = self
-            .guest_render_target
-            .lock()
-            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let binding = binding
+        let binding = binding_guard
             .as_mut()
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
-                "rect-list-update-binding-disappeared",
-            ))?;
+            .expect("the guest render-target binding remains locked");
         binding.surface = None;
         binding.last_resolved_physical = None;
         Ok(())
