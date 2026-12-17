@@ -55,6 +55,8 @@ jobs:
           fi
           echo 'M3_DISPLAY_HLE_PROFILE_OK: viewport and LUT compatibility path observed; no frame or boot claim'
       - name: Run authentic XSDK triangle with Linux Vulkan window enabled
+        env:
+          XENIA_SCANOUT_DUMP_PATH: m3-guest-scanout.ppm
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
@@ -105,4 +107,5 @@ jobs:
             m3-inspect.log
             m3-display-probe.log
             m3-window-probe.log
+            m3-guest-scanout.ppm
             m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
