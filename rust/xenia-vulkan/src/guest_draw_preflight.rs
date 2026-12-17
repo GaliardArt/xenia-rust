@@ -417,6 +417,59 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn gpu_fetch_preflight_stages_rgba32_float16_as_float_input() {
+        // Two packed binary16 pairs per vertex are expanded by the guest
+        // reference fetch; Vulkan receives the resulting float32 vec4.
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
+        let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
+        vs.extend_from_slice(&[
+            (2 << 12) | (1 << 20) | (1 << 25),
+            (32 << 16) | 0b011_010_001_000,
+            4,
+        ]);
+        vs.extend_from_slice(&[
+            3 | (15 << 16),
+            0,
+            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        vs.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let fetch_constant = 0x4800 + 4 * 2;
+        regs[fetch_constant] = 0x1003;
+        regs[fetch_constant + 1] = (6 << 2) | 2;
+        let guest_words = [0x3c00_3c00_u32; 6];
+        let mut reads = 0;
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            &draw(),
+            &vs,
+            &shader(0),
+            &[0, 1, 2],
+            &regs,
+            &mut |address| {
+                reads += 1;
+                let offset = address.checked_sub(0x1000)? as usize / 4;
+                guest_words.get(offset).copied()
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 6);
+        assert_eq!(prepared.input_bytes.len(), 48);
+        for chunk in prepared.input_bytes.chunks_exact(4) {
+            assert_eq!(f32::from_le_bytes(chunk.try_into().unwrap()), 1.0);
+        }
+        assert_eq!(prepared.expected_position_bytes.len(), 48);
+        for chunk in prepared.expected_position_bytes.chunks_exact(4) {
+            assert_eq!(f32::from_le_bytes(chunk.try_into().unwrap()), 4.0);
+        }
+        assert_eq!(validate_spirv_structure(&prepared.vertex_spirv), Ok(()));
+        assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
+    }
+
     fn staged_preflight_rejects_unsupported_pixel_before_guest_reads() {
         let regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let mut reads = 0;
