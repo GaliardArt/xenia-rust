@@ -65,6 +65,7 @@ jobs:
           VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
             target/release/xenia-rust probe-title "$XEX" \
               --diagnostic-instruction-limit 5000000 \
+              --diagnostic-trace-hot-loop \
               --diagnostic-gpu-vulkan --diagnostic-gpu-present \
               > m3-window-probe.log 2>&1 || {
                 cat m3-window-probe.log
