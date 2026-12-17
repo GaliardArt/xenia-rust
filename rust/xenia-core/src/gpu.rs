@@ -138,6 +138,20 @@ pub struct GpuSwapRequest {
     pub frontbuffer_physical_address: u32,
     pub width: u32,
     pub height: u32,
+    /// The six-dword Xenos texture fetch constant written by VdSwap before
+    /// XE_SWAP. None means the guest did not provide a valid texture fetch.
+    pub texture_fetch: Option<[u32; 6]>,
+}
+
+const XENOS_TEXTURE_FETCH_REGISTER_BASE: usize = 0x4800;
+
+fn capture_swap_texture_fetch(registers: &[u32]) -> Option<[u32; 6]> {
+    let words: [u32; 6] = registers
+        .get(XENOS_TEXTURE_FETCH_REGISTER_BASE..XENOS_TEXTURE_FETCH_REGISTER_BASE + 6)?
+        .try_into()
+        .ok()?;
+    // Canary's FetchConstantType::kTexture is 2. Reject invalid/vertex fetches.
+    (words[0] & 3 == 2).then_some(words)
 }
 
 /// Provenance of a PM4 IM_LOAD_IMMEDIATE packet whose RPTR was committed.
@@ -334,7 +348,7 @@ struct PreparedIndirectSegment {
     last_event: Option<u8>,
     last_invalidation_mask: Option<u32>,
     /// XE_SWAP requests are held until the complete indirect list retires.
-    swap_requests: Vec<(u32, u32, u32)>,
+    swap_requests: Vec<(u32, u32, u32, Option<[u32; 6]>)>,
     requires_coherence: bool,
 }
 
@@ -662,7 +676,12 @@ where
                         words,
                     });
                 }
-                prepared.swap_requests.push((frontbuffer, width, height));
+                prepared.swap_requests.push((
+                    frontbuffer,
+                    width,
+                    height,
+                    capture_swap_texture_fetch(&register_values),
+                ));
             }
             GpuPm4PacketKind::Nop => {}
             _ => {
@@ -955,8 +974,8 @@ struct IndirectResume {
     event_words: Vec<(u32, u32)>,
     last_event: Option<u8>,
     last_invalidation_mask: Option<u32>,
-    /// (frontbuffer physical address, width, height), committed only with parent RPTR.
-    swap_requests: Vec<(u32, u32, u32)>,
+    /// Frontbuffer, extent and texture fetch, committed only with parent RPTR.
+    swap_requests: Vec<(u32, u32, u32, Option<[u32; 6]>)>,
 }
 
 #[derive(Default)]
@@ -2099,7 +2118,7 @@ impl GuestGpuState {
                             if let Some(mask) = resume.last_invalidation_mask {
                                 engine.progress.last_invalidation_mask = Some(mask);
                             }
-                            for (frontbuffer, width, height) in
+                            for (frontbuffer, width, height, texture_fetch) in
                                 std::mem::take(&mut resume.swap_requests)
                             {
                                 let request = GpuSwapRequest {
@@ -2110,6 +2129,7 @@ impl GuestGpuState {
                                     frontbuffer_physical_address: frontbuffer,
                                     width,
                                     height,
+                                    texture_fetch,
                                 };
                                 engine.progress.observed_swap_requests_total += 1;
                                 engine.progress.last_swap_request = Some(request);
@@ -2300,12 +2320,16 @@ impl GuestGpuState {
                         });
                         break;
                     }
+                    let texture_fetch = capture_swap_texture_fetch(
+                        &self.registers.lock().expect("GPU registers poisoned"),
+                    );
                     observed_swap_request = Some(GpuSwapRequest {
                         ring_physical_base: ring.physical_base,
                         read_index: index,
                         frontbuffer_physical_address: frontbuffer,
                         width,
                         height,
+                        texture_fetch,
                     });
                 }
                 GpuPm4PacketKind::Command {
@@ -2867,6 +2891,7 @@ mod tests {
             frontbuffer_physical_address: 0x0002_0000,
             width: 640,
             height: 480,
+            texture_fetch: None,
         };
         assert_eq!(progress.last_swap_request, Some(request));
         assert_eq!(progress.swap_request_history, vec![request]);
