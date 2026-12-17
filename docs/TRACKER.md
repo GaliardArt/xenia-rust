@@ -695,3 +695,11 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Encontrada causa objetiva no bootstrap: dimensões eram extraídas de `RB_COPY_DEST_PITCH=0x00100300` (destino de cópia 768x16), embora o RT do guest seja definido por `RB_SURFACE_INFO=0x14000500` (1280 px) e viewport (720 px). O código ainda aplicava limite arbitrário 1024.
 - `execute_guest_first_full_overwrite` agora usa `decode_guest_render_target_extent` e mantém os limites gerais/validações do helper; removido limite local 1024. Nenhum guard de cobertura ou commit foi relaxado.
 - Commits `efbd8382` e `ca42ccd0`; aguardar CI + artefato M3 para confirmar se o primeiro gate foi ultrapassado.
+
+
+### M3 — correção da hipótese do loop e diagnóstico de preflight
+
+- A primeira captura de `0x82048640` (30,7 M) era o retorno do caminho `xsdk_thread_sleep` no splash, não o loop principal do triângulo. A captura pós-startup agora só dispara após 100 M instruções e uma única janela de 128 passos.
+- `map_preflight_error` não deve colapsar erros distintos em `UnsupportedState`; o mapeamento agora conserva rótulos específicos por classe de falha.
+- O probe `c927779b` alcança `TRIANGLE_LIST` com 3 índices, mas o CP permanece em RPTR 873 no parent `INDIRECT_BUFFER`. Frames CRTC variáveis não provam draw; PM4 presentation continua 0 e o PPM final é preto.
+- Última correção de sintaxe do mapeamento: `76cfb63f`; CI e probe M3 desse commit pendentes.
