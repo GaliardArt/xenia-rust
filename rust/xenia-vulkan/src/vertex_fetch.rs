@@ -116,8 +116,8 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) = match format
-    {
+    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) =
+        match format {
             6 => (
                 4_usize,
                 4_usize,
