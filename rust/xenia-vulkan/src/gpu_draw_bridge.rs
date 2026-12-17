@@ -1576,10 +1576,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let center = sample_pixel(frame.width / 2, frame.height / 2);
         let bottom_left = sample_pixel(0, frame.height - 1);
         let bottom_right = sample_pixel(frame.width - 1, frame.height - 1);
-        let pixel_hash = frame.pixels_rgba8.iter().fold(
-            0xcbf2_9ce4_8422_2325_u64,
-            |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3),
-        );
+        let pixel_hash = frame
+            .pixels_rgba8
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
         eprintln!(
             "Vulkan CRTC scanout frame stats base=0x{:08X} extent={}x{} non_black_pixels={}/{} hash=0x{:016X} top_left={:02X}{:02X}{:02X}{:02X} center={:02X}{:02X}{:02X}{:02X} bottom_left={:02X}{:02X}{:02X}{:02X} bottom_right={:02X}{:02X}{:02X}{:02X}",
             request.physical_base,
@@ -1588,10 +1590,22 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             non_black_pixels,
             frame.width as usize * frame.height as usize,
             pixel_hash,
-            top_left[0], top_left[1], top_left[2], top_left[3],
-            center[0], center[1], center[2], center[3],
-            bottom_left[0], bottom_left[1], bottom_left[2], bottom_left[3],
-            bottom_right[0], bottom_right[1], bottom_right[2], bottom_right[3],
+            top_left[0],
+            top_left[1],
+            top_left[2],
+            top_left[3],
+            center[0],
+            center[1],
+            center[2],
+            center[3],
+            bottom_left[0],
+            bottom_left[1],
+            bottom_left[2],
+            bottom_left[3],
+            bottom_right[0],
+            bottom_right[1],
+            bottom_right[2],
+            bottom_right[3],
         );
         presenter
             .present_frame(frame)
