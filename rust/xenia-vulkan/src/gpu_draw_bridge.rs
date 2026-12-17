@@ -364,13 +364,12 @@ impl SynchronizedVulkanDrawBackend {
                 "first-overwrite-existing-binding",
             ));
         }
-        let pitch = *registers
-            .get(crate::edram_persistence::RB_COPY_DEST_PITCH)
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
-                "first-overwrite-copy-pitch",
-            ))?;
-        let width = pitch & 0xffff;
-        let height = pitch >> 16;
+        // The RT extent comes from RB_SURFACE_INFO plus viewport/scissor.
+        // RB_COPY_DEST_PITCH describes a separate resolve destination and must
+        // not be reused as the raster target dimensions.
+        let (width, height) = decode_guest_render_target_extent(registers).map_err(|_| {
+            GpuDrawBackendError::UnsupportedStateAt("first-overwrite-extent")
+        })?;
         if width < 3 || height < 3 || width > 1024 || height > 1024 {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "first-overwrite-extent",
