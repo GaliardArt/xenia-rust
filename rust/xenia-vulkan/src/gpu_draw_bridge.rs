@@ -1409,9 +1409,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         {
             eprintln!(
                 "Vulkan guest swap rejected: fetch/surface mismatch; fetch={fetch:?}, surface_base=0x{:08X}, surface_extent={}x{}, surface_pitch_bytes={}, surface_layout={:?}",
-                surface.physical_base,
-                surface.width,
-                surface.height,
+                surface.physical_base, surface.width, surface.height,
                 surface.pitch_bytes,
                 surface.layout
             );
@@ -1422,10 +1420,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         if surface.width != binding.width || surface.height != binding.height {
             eprintln!(
                 "Vulkan guest swap rejected: binding/surface extent mismatch; binding={}x{}, surface={}x{}",
-                binding.width,
-                binding.height,
-                surface.width,
-                surface.height
+                binding.width, binding.height, surface.width, surface.height
             );
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "swap-binding-surface-mismatch",
@@ -1490,10 +1485,13 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         }
         drop(binding_guard);
         drop(transaction);
-        presenter.present_frame(frame).map(|_| true).map_err(|error| {
-            eprintln!("Vulkan guest swap rejected by Xlib presenter: {error:?}");
-            GpuDrawBackendError::UnsupportedStateAt("swap-presenter-failed")
-        })
+        presenter
+            .present_frame(frame)
+            .map(|_| true)
+            .map_err(|error| {
+                eprintln!("Vulkan guest swap rejected by Xlib presenter: {error:?}");
+                GpuDrawBackendError::UnsupportedStateAt("swap-presenter-failed")
+            })
     }
 
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
