@@ -1372,7 +1372,7 @@ impl GuestGpuState {
         self.guest_physical_cpu_writes
             .bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        if sequence >= 64 && sequence % 4096 != 0 {
+        if sequence >= 32 && sequence % 4096 != 0 {
             return;
         }
         let mut hash = 0xCBF2_9CE4_8422_2325_u64;
@@ -1385,14 +1385,20 @@ impl GuestGpuState {
             .samples
             .lock()
             .expect("GPU CPU write trace poisoned");
+        let sample = GuestPhysicalCpuWriteSample {
+            sequence,
+            instruction_pc,
+            physical_address: guest_address - ALIAS_BASE,
+            byte_length: bytes.len().min(u32::MAX as usize) as u32,
+            fnv1a64: hash,
+        };
         if samples.len() < 128 {
-            samples.push(GuestPhysicalCpuWriteSample {
-                sequence,
-                instruction_pc,
-                physical_address: guest_address - ALIAS_BASE,
-                byte_length: bytes.len().min(u32::MAX as usize) as u32,
-                fnv1a64: hash,
-            });
+            samples.push(sample);
+        } else {
+            // Keep the first 32 writes and a rolling window of the latest 96
+            // periodic samples, so long probes retain both setup and late-frame provenance.
+            samples.remove(32);
+            samples.push(sample);
         }
     }
 

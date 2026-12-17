@@ -458,9 +458,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut quanta_completed = 1_usize;
             let mut next_progress = 100_000_usize;
             println!("probe-title: diagnostic instruction budget={instruction_limit}");
-            println!(
-                "probe-title: quantum policy single_step_startup=5000000 batch_budget=1024"
-            );
+            println!("probe-title: quantum policy single_step_startup=5000000 batch_budget=1024");
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
