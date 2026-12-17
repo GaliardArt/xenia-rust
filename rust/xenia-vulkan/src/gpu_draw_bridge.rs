@@ -165,7 +165,9 @@ impl SynchronizedVulkanDrawBackend {
                 "copy-clear-primitive",
             ));
         }
-        let rptr = snapshot.writeback.map(|writeback| writeback.physical_address);
+        let rptr = snapshot
+            .writeback
+            .map(|writeback| writeback.physical_address);
         if next_read_index.is_some() && rptr.is_none() {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "copy-clear-writeback",
