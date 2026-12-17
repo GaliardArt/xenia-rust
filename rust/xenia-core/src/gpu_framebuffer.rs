@@ -26,12 +26,12 @@ pub struct GuestSwapFrame {
     pub pixels_rgba8: Vec<u8>,
 }
 
-/// Convert a completed XE_SWAP request's linear 8:8:8:8 fetch into tightly
-/// packed RGBA8. The callback returns guest physical dwords in CPU big-endian
-/// interpretation, matching GuestPhysicalMemory::read_u32_be.
+/// Convert a completed XE_SWAP request's 8:8:8:8 fetch into tightly packed
+/// RGBA8. Linear and Xenos 2D-tiled addressing are supported. The callback
+/// returns guest physical dwords in CPU big-endian interpretation, matching
+/// GuestPhysicalMemory::read_u32_be.
 ///
-/// This deliberately rejects tiled frontbuffers and the 64bpp VdSwap format:
-/// no guessed untile or component conversion is allowed.
+/// The 64bpp VdSwap format and stacked textures remain explicitly unsupported.
 pub fn read_guest_swap_frame_rgba8(
     request: &GpuSwapRequest,
     mut read_physical: impl FnMut(u32) -> Option<u32>,
@@ -200,6 +200,43 @@ mod tests {
                 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
                 0xff, 0x00,
             ]
+        );
+    }
+
+    #[test]
+    fn tiled_2d_offsets_match_canary_address_decomposition() {
+        assert_eq!(xenos_tiled_2d_offset(0, 0, 32), Some(0));
+        assert_eq!(xenos_tiled_2d_offset(1, 0, 32), Some(4));
+        assert_eq!(xenos_tiled_2d_offset(0, 1, 32), Some(16));
+        assert_eq!(xenos_tiled_2d_offset(1, 1, 32), Some(20));
+        assert_eq!(xenos_tiled_2d_offset(8, 0, 32), Some(0x140));
+        assert_eq!(xenos_tiled_2d_offset(0, 16, 32), Some(0x800));
+        assert_eq!(xenos_tiled_2d_offset(32, 0, 64), Some(0x1000));
+        assert_eq!(xenos_tiled_2d_offset(0, 32, 64), Some(0x1000));
+        assert_eq!(xenos_tiled_2d_offset(0, 0, 0), None);
+        assert_eq!(xenos_tiled_2d_offset(0, 0, 31), None);
+    }
+
+    #[test]
+    fn rejects_frontbuffer_extent_outside_gpu_physical_aperture() {
+        let base = GPU_PHYSICAL_APERTURE_SIZE - 0x1000;
+        let request = GpuSwapRequest {
+            frontbuffer_physical_address: base,
+            texture_fetch: Some([
+                2 | (1 << 22),
+                6 | base,
+                1 | (1 << 13),
+                0,
+                0,
+                1 << 9,
+            ]),
+            width: 2,
+            height: 2,
+            ..request(2, 2, 32, 0)
+        };
+        assert_eq!(
+            read_guest_swap_frame_rgba8(&request, |_| Some(0)),
+            Err(GuestSwapFrameError::PhysicalAddressOutOfRange)
         );
     }
 
