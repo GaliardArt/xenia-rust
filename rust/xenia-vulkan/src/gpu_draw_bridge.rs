@@ -152,13 +152,14 @@ impl SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         next_read_index: u32,
     ) -> Result<(), GpuDrawBackendError> {
-        if candidate.raw_clear_color != 0xff00_0000
-            || !crate::pm4_color_clear::is_xsdk_resolve_vertex_shader(vertex_microcode)
-            || draw.primitive_type != 8
-            || draw.index_count != 3
-            || indices != [0, 1, 2]
-        {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-shader-or-mode"));
+        if candidate.raw_clear_color != 0xff00_0000 {
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-color"));
+        }
+        if !crate::pm4_color_clear::is_xsdk_resolve_vertex_shader(vertex_microcode) {
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-resolve-vs"));
+        }
+        if draw.primitive_type != 8 || draw.index_count != 3 || indices != [0, 1, 2] {
+            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-primitive"));
         }
         let rptr = snapshot
             .writeback
