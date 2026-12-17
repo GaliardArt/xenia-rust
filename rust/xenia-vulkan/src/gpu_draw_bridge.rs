@@ -30,11 +30,11 @@ use crate::pm4_raster_proof::{
 use crate::pm4_raster_state::{
     decode_guest_render_target_extent, decode_rt0_color_write_mask, decode_supported_raster_subset,
 };
+#[cfg(target_os = "linux")]
+use crate::present_xlib::XlibVulkanPresenterService;
 use crate::rectangle_list_preflight::{
     RectangleListPreflightError, prepare_guest_rectangle_list_staged,
 };
-#[cfg(target_os = "linux")]
-use crate::present_xlib::XlibVulkanPresenterService;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::sync::Mutex;
