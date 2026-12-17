@@ -167,6 +167,10 @@ impl GuestMemory {
 pub trait GuestMemoryAccess {
     type Error;
 
+    /// Records the guest instruction currently issuing an access. Memory
+    /// backends that do not need instruction provenance may ignore it.
+    fn set_instruction_pc(&mut self, _pc: u32) {}
+
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error>;
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error>;
