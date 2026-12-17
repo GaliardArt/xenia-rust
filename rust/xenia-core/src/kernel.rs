@@ -1847,8 +1847,7 @@ impl ProcessTable {
             // Only fully modeled PM4 operations may advance the read pointer;
             // unknown shader, DMA or rendering commands remain blocked.
             const CP_RB_WPTR_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4;
-            const CRTC_FLIP_CONTROL_ADDRESS: u32 =
-                crate::gpu::XENON_GPU_MMIO_BASE + 0x183B * 4;
+            const CRTC_FLIP_CONTROL_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x183B * 4;
             let write_start = u64::from(address.0);
             let write_end = write_start + bytes.len() as u64;
             let scanout_flip_requested = write_start <= u64::from(CRTC_FLIP_CONTROL_ADDRESS)
