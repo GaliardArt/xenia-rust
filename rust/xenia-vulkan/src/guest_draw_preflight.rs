@@ -425,7 +425,7 @@ mod tests {
         vs.extend_from_slice(&[
             (2 << 12) | (1 << 20) | (1 << 25),
             (32 << 16) | 0b011_010_001_000,
-            2,
+            4,
         ]);
         vs.extend_from_slice(&[
             3 | (15 << 16),
@@ -440,8 +440,8 @@ mod tests {
         let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let fetch_constant = 0x4800 + 4 * 2;
         regs[fetch_constant] = 0x1003;
-        regs[fetch_constant + 1] = (6 << 2) | 2;
-        let guest_words = [0x3c00_3c00_u32; 6];
+        regs[fetch_constant + 1] = (12 << 2) | 2;
+        let guest_words = [\n            0x3c00_3c00_u32, 0, 0, 0,\n            0x3c00_3c00, 0, 0, 0,\n            0x3c00_3c00, 0, 0, 0,\n        ];
         let mut reads = 0;
         let prepared = prepare_guest_gpu_fetch_triangle(
             &draw(),
