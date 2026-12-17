@@ -634,3 +634,10 @@ O probe estendido chegou ao ordinal XAM `0x0191` (`XamInputGetState`) antes do p
 O cancelamento repetido do workflow M3 foi causado pelo limite de 30 minutos durante a execução guest, não por compilação ou cache: `Swatinem/rust-cache@v2` registrou cache hit completo (~19 MiB) e o build Release levou ~10 s. O artefato parcial mostrou checkpoints presos em `PC=0x82048640`, `SP=0x10FD20`, desde aproximadamente 141,9 M instruções até pelo menos 226,6 M, sem novos draws PM4 capturados. Houve frames CRTC não pretos e com hashes variáveis; isso prova atividade de scanout, não rasterização PM4.
 
 O probe foi reduzido para 143 M instruções e timeout de 12 min; o CLI usa single-step inicial de 100 k instruções e quanta subsequentes de até 8.192, preservando o despacho de traps por instrução. A validação preliminar de 5 M continua inalterada. A nova política ainda depende de CI/artefato para confirmar duração e resultados. O loop estável não pode ser confundido com draw triangular.
+
+
+### Primeiro TRIANGLE_LIST autêntico e loop guest (2026-12-17)
+
+O XEX original alcança um `TRIANGLE_LIST` decodificado (`primitive_type=4`, três índices `AutoIndex`) com VS/PS carregados. Estado observado: `RB_SURFACE_INFO=0x14000500`, `RB_COLOR_INFO=0x2D0`, `RB_MODECONTROL=4`, máscara RT0 `0xF`, `RB_COPY_DEST_PITCH=0x00100300`. O draw permanece pendente dentro de `INDIRECT_BUFFER` no parent RPTR 873 (`0xC0013F00`, base `0x20000`, `0xEA` dwords) porque o backend retorna `UnsupportedState`. Não interpretar esses valores isolados como RT validado.
+
+Após o stall, o guest repete PC `0x82048640` com SP `0x10FD20` em checkpoints sucessivos, até o limite de 143 M instruções. A apresentação CRTC registrada nesse artefato é totalmente preta; PM4 presentation aceita permanece zero. O workflow agora ativa trace adaptativo que, ao atingir esse PC, muda para single-step e registra 128 instruções com registradores. Isso deverá distinguir polling de fence/evento, spin loop ou outro caminho; ainda não há diagnóstico conclusivo da condição do loop.
