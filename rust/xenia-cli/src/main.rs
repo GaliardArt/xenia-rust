@@ -485,8 +485,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             while quanta_completed < instruction_limit {
                 let quantum_budget = if quanta_completed < 100_000
                     || (trace_hot_loop
-                        && ((interpreter.state.pc == 0x8204_8640
-                            && !guest_loop_trace_captured)
+                        && ((interpreter.state.pc == 0x8204_8640 && !guest_loop_trace_captured)
                             || hot_trace_remaining > 0))
                 {
                     1
