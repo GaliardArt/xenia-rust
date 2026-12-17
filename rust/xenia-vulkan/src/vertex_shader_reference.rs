@@ -275,6 +275,36 @@ mod tests {
     }
 
     #[test]
+    fn vertex_shader_executes_packed_32bit_integer_fetch_through_guest_memory() {
+        let mut code = vertex_code();
+        // Replace RGBA32F with RGBA32 integer, retaining the shader's fetch
+        // destination swizzle and enabling signed integer conversion.
+        code[3] = (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000;
+        let words = [
+            10_u32, 20, 30, 40,
+            0x8000_0000, 1, 2, 3,
+        ];
+        let mut callback = |address: u32| {
+            let offset = address.checked_sub(0x1000)?;
+            words.get((offset / 4) as usize).copied()
+        };
+        let result =
+            evaluate_vertex_shader_reference(&code, &plan_for_microcode(&code), &mut callback)
+                .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result[0].registers.temporary[2],
+            [-2_147_483_648.0, 1.0, 2.0, 3.0]
+        );
+        assert_eq!(
+            result[0].registers.temporary[3],
+            [-4_294_967_296.0, 2.0, 4.0, 6.0]
+        );
+        assert_eq!(result[1].registers.temporary[2], [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(result[1].registers.temporary[3], [20.0, 40.0, 60.0, 80.0]);
+    }
+
+    #[test]
     fn vertex_reference_coissues_vector_and_scalar_from_same_vertex_snapshot() {
         // EXEC_END dispatches one ALU instruction for each independent vertex.
         // ADDv writes r3.x/z; ADDs writes r4.y/w. Both read pre-write r0.
