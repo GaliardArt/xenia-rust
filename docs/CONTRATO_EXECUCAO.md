@@ -2,7 +2,7 @@
 
 ## Plataforma
 
-**Windows e Linux são obrigatórios em todas as etapas.** Cada alteração de código deve preservar compilação e validação de testes nas duas plataformas; Linux não é opcional nem secundário. Probes que dependem de GPU Vulkan física ou de infraestrutura específica podem ser Linux-only, desde que isso seja explicitamente limitado ao probe e não substitua a matriz multiplataforma do workspace.
+**Linux é obrigatório em todas as etapas. Windows deve ser OMITIdo** Cada alteração de código deve preservar compilação e validação de testes nas duas plataformas; Linux não é opcional nem secundário. Probes que dependem de GPU Vulkan física ou de infraestrutura específica podem ser Linux-only, desde que isso seja explicitamente limitado ao probe e não substitua a matriz multiplataforma do workspace.
 
 ## Objetivo único e escopo fechado
 
@@ -23,4 +23,4 @@
 
 ## Forma de entrega
 
-**SHA · objetivo · resultado observado · prova · CI Linux + Windows · estado final.** Não avançar para outro objetivo com o anterior aberto. `CHANGELOG.md` somente por marco; `git log` registra os commits.
+**SHA · objetivo · resultado observado · prova · CI Linux · estado final.** Não avançar para outro objetivo com o anterior aberto. `CHANGELOG.md` somente por marco; `git log` registra os commits.
