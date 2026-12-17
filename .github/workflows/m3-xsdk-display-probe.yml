@@ -59,7 +59,7 @@ jobs:
 
           log = Path("m3-display-probe.log").read_text()
           match = re.search(
-              r"^probe-title: M3 surface-less summary count=(\\d+) captured=(\\d+) truncated=false stalled=None$",
+              r"^probe-title: M3 surface-less summary count=(\d+) captured=(\d+) truncated=false stalled=None$",
               log,
               re.MULTILINE,
           )
@@ -120,18 +120,18 @@ jobs:
         run: |
           set -euo pipefail
           {
-            printf 'code_sha=%s\\n' "$CODE_SHA"
-            printf 'branch=%s\\n' "${GITHUB_REF_NAME}"
-            printf 'xex_path=%s\\n' 'm3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex'
-            printf 'xex_sha256_expected=%s\\n' "$XEX_SHA256"
-            printf 'xex_sha256_actual=%s\\n' "$(sha256sum m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex | cut -d' ' -f1)"
-            printf 'runner_os=%s\\n' "$(uname -a)"
-            printf 'rustc=%s\\n' "$(rustc --version)"
-            printf 'vulkan_icd=%s\\n' "${VK_ICD_FILENAMES:-not-set}"
-            printf 'inspect_command=%s\\n' 'target/release/xenia-rust inspect-xex XEX'
-            printf 'display_command=%s\\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
-            printf 'gpu_command=%s\\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 50000000 --diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present'
-            printf 'interpretation=%s\\n' 'PM4 surface-less draw path and CRTC scanout; not eligible RT draw or rasterization proof'
+            printf 'code_sha=%s\n' "$CODE_SHA"
+            printf 'branch=%s\n' "${GITHUB_REF_NAME}"
+            printf 'xex_path=%s\n' 'm3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex'
+            printf 'xex_sha256_expected=%s\n' "$XEX_SHA256"
+            printf 'xex_sha256_actual=%s\n' "$(sha256sum m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex | cut -d' ' -f1)"
+            printf 'runner_os=%s\n' "$(uname -a)"
+            printf 'rustc=%s\n' "$(rustc --version)"
+            printf 'vulkan_icd=%s\n' "${VK_ICD_FILENAMES:-not-set}"
+            printf 'inspect_command=%s\n' 'target/release/xenia-rust inspect-xex XEX'
+            printf 'display_command=%s\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
+            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 50000000 --diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present'
+            printf 'interpretation=%s\n' 'PM4 surface-less draw path and CRTC scanout; not eligible RT draw or rasterization proof'
           } > m3-evidence-manifest.txt
           files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
           existing=()
