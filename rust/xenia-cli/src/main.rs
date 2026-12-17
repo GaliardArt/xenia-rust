@@ -482,7 +482,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             ];
             let mut reentry_hits = [0_usize; 5];
             while quanta_completed < instruction_limit {
-                let quantum_budget = if quanta_completed < 100_000 {
+                let quantum_budget = if quanta_completed < 100_000
+                    || (trace_hot_loop && interpreter.state.pc == 0x8204_8640)
+                {
                     1
                 } else {
                     8192.min(instruction_limit - quanta_completed)
@@ -503,6 +505,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                         *hot_pc_pages
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
+                    }
+                    if interpreter.state.pc == 0x8204_8640 && hot_trace_remaining == 0 {
+                        hot_trace_remaining = 128;
+                        println!(
+                            "probe-title: hottrace guest-loop entry pc=0x82048640 instructions={quanta_completed}; next 128 guest instructions",
+                        );
+                        for (pc, sp, lr) in &recent_steps {
+                            println!(
+                                "probe-title: hottrace lead-in pc=0x{pc:08X} sp=0x{sp:016X} lr=0x{lr:016X}",
+                            );
+                        }
                     }
                     if matches!(
                         quanta_completed,
