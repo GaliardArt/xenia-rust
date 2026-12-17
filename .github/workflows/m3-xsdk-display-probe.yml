@@ -105,3 +105,4 @@ jobs:
             m3-inspect.log
             m3-display-probe.log
             m3-window-probe.log
+            m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
