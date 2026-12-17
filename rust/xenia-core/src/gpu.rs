@@ -220,11 +220,7 @@ pub fn decode_gpu_swap_texture_fetch(
     }
     let width = (words[2] & 0x1fff) + 1;
     let height = ((words[2] >> 13) & 0x1fff) + 1;
-    if request.width == 0
-        || request.height == 0
-        || width < request.width
-        || height < request.height
-    {
+    if request.width == 0 || request.height == 0 || width < request.width || height < request.height {
         return Err(GpuSwapTextureFetchError::MismatchedExtent);
     }
     let dimension = (words[5] >> 9) & 3;
