@@ -139,7 +139,8 @@ pub fn decode_supported_raster_subset(
         return Err(RasterStateError::InvalidScissor);
     }
     let mode = registers[PA_SU_SC_MODE_CNTL];
-    if mode & !0x7 != 0 {
+    let vte = registers[PA_CL_VTE_CNTL];
+    if (vte == 0x300 && mode != (1 << 16)) || (vte != 0x300 && mode & !0x7 != 0) {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_SU_SC_MODE_CNTL,
             value: mode,
@@ -148,8 +149,7 @@ pub fn decode_supported_raster_subset(
     // Only untransformed NDC and the four explicitly enabled XY scale/
     // offset fields are accepted. Z transforms and format conversion require
     // separate depth and shader translation and remain fail-closed.
-    let vte = registers[PA_CL_VTE_CNTL];
-    if vte != 0 && vte != 0xf {
+    if vte != 0 && vte != 0xf && vte != 0x300 {
         return Err(RasterStateError::UnsupportedRegister {
             index: PA_CL_VTE_CNTL,
             value: vte,
