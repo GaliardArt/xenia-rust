@@ -2945,8 +2945,8 @@ mod tests {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
         let fetch = [
-            0x0000_0002,
-            0x0002_0000 | (6 << 0),
+            0x0000_0002 | (20 << 22),
+            0x0002_0000 | 6,
             639 | (479 << 13),
             0,
             0,
@@ -2979,6 +2979,18 @@ mod tests {
         };
         assert_eq!(progress.last_swap_request, Some(request));
         assert_eq!(progress.swap_request_history, vec![request]);
+        assert_eq!(
+            decode_gpu_swap_texture_fetch(&request),
+            Ok(GpuSwapTextureFetch {
+                physical_base: 0x0002_0000,
+                width: 640,
+                height: 480,
+                format: 6,
+                endianness: 0,
+                tiled: false,
+                pitch_pixels: 640,
+            })
+        );
     }
 
     #[test]
