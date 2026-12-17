@@ -129,7 +129,7 @@ jobs:
               > m3-rect-probe.log 2>&1
           status=$?
           echo "probe-title exit=$status"
-          grep -E 'M3_RECT_PROBE|UnsupportedStateAt|gpu Vulkan backend attached|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu first-draw ring-config|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -260 || true
+          grep -E 'M3_RECT_PROBE|UnsupportedStateAt|gpu Vulkan backend attached|gpu first-draw state|gpu pending draw|gpu first-draw shader stage|gpu first-draw ring-config|gpu ring (word|tail word)=|gpu indirect raw word=|gpu indirect context_available|gpu command read_index|gpu XE_SWAP|Vulkan guest swap rejected|gpu presentation accepted|gpu last presented|gpu surface-less|M3 surface-less summary|guest log line|blocked by unimplemented guest export|continuation error|error context|bounded continuation' m3-rect-probe.log | tail -260 || true
           test "$status" -eq 0 || exit "$status"
           grep -Fq 'gpu Vulkan backend attached' m3-rect-probe.log || { echo "BLOCKED: Vulkan draw backend was not attached"; exit 1; }
           grep -Fq 'Linux Vulkan guest presentation enabled at 640x480' m3-rect-probe.log || { echo "BLOCKED: Xlib/Vulkan window was not initialized"; exit 1; }
