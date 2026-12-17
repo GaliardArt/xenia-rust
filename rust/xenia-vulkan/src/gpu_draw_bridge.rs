@@ -34,6 +34,10 @@ use crate::rectangle_list_preflight::{
     RectangleListPreflightError, prepare_guest_rectangle_list_staged,
 };
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use crate::present_xlib::XlibVulkanPresenterService;
 use xenia_core::gpu::GuestGpuSnapshot;
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
@@ -132,6 +136,8 @@ pub struct SynchronizedVulkanDrawBackend {
     // populate this field. No guest clear/init command is implemented yet;
     // therefore the first DRAW_INDX_2 must continue failing closed.
     guest_render_target: Mutex<Option<GuestRenderTargetBinding>>,
+    #[cfg(target_os = "linux")]
+    presenter: Option<Arc<XlibVulkanPresenterService>>,
 }
 
 impl SynchronizedVulkanDrawBackend {
@@ -807,6 +813,22 @@ impl SynchronizedVulkanDrawBackend {
             renderer: Mutex::new(backend),
             edram: Mutex::new(PersistentEdramRgba8::default()),
             guest_render_target: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            presenter: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn new_with_presenter(
+        backend: VulkanBackend,
+        presenter: XlibVulkanPresenterService,
+    ) -> Self {
+        Self {
+            transaction: Mutex::new(()),
+            renderer: Mutex::new(backend),
+            edram: Mutex::new(PersistentEdramRgba8::default()),
+            guest_render_target: Mutex::new(None),
+            presenter: Some(Arc::new(presenter)),
         }
     }
 
@@ -1329,6 +1351,21 @@ fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
 }
 
 impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
+    #[cfg(target_os = "linux")]
+    fn present_swap_request(
+        &self,
+        request: &xenia_core::gpu::GpuSwapRequest,
+        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<bool, GpuDrawBackendError> {
+        let Some(presenter) = self.presenter.as_ref() else {
+            return Ok(false);
+        };
+        presenter
+            .present_guest_swap_request(request, read_physical)
+            .map(|_| true)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)
+    }
+
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
         let _transaction = self
             .transaction
