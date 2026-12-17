@@ -23,6 +23,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - name: Install Linux XSDK build dependencies
         run: |
           set -euxo pipefail
@@ -58,6 +60,12 @@ jobs:
         with:
           path: xsdk-gcc
           key: xsdk-toolchain-linux-9e6de98f6b5d737bce0fecd2864edae94bdd2637-${{ hashFiles('upstream-xsdk/tools/toolchain/build.sh', 'upstream-xsdk/tools/toolchain/*.patch') }}
+      - name: Restore XSDK runtime and fixture build tree
+        id: xsdk-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: upstream-xsdk/build
+          key: xsdk-build-linux-9e6de98f6b5d737bce0fecd2864edae94bdd2637-${{ hashFiles('tools/m3/prepare_rect_fixture.py') }}-relwithdebinfo-ninja-v1
       - name: Verify the XSDK PowerPC compiler
         run: xsdk-gcc/bin/powerpc-xsdk-elf-gcc --version
       - name: Build XSDK runtime and host shader compiler
@@ -87,6 +95,12 @@ jobs:
           assert data[:4] == b"XEX2", f"not an XEX2 image: {data[:4]!r}"
           print(f"M3_DIAGNOSTIC_FIXTURE sha256={hashlib.sha256(data).hexdigest()} bytes={len(data)}")
           PY
+      - name: Save XSDK runtime and fixture build tree
+        if: steps.xsdk-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream-xsdk/build
+          key: xsdk-build-linux-9e6de98f6b5d737bce0fecd2864edae94bdd2637-${{ hashFiles('tools/m3/prepare_rect_fixture.py') }}-relwithdebinfo-ninja-v1
       - name: Retrieve original upstream XEX as separate provenance evidence
         env:
           GH_TOKEN: ${{ github.token }}
