@@ -1342,6 +1342,7 @@ pub struct ProcessTable {
     inner: Arc<Mutex<ProcessTableInner>>,
     shared_kernel_space: Arc<Mutex<GuestAddressSpace>>,
     gpu_mmio: GuestGpuState,
+    clock: Option<Arc<KernelClock>>,
 }
 
 impl ProcessTable {
@@ -1353,7 +1354,14 @@ impl ProcessTable {
             })),
             shared_kernel_space: Arc::new(Mutex::new(GuestAddressSpace::new())),
             gpu_mmio: GuestGpuState::default(),
+            clock: None,
         }
+    }
+
+    fn with_clock(clock: Arc<KernelClock>) -> Self {
+        let mut processes = Self::new();
+        processes.clock = Some(clock);
+        processes
     }
 
     pub fn gpu_state(&self) -> GuestGpuState {
@@ -1788,9 +1796,17 @@ impl ProcessTable {
             .ok_or(KernelError::InvalidParameter)?;
         if GuestGpuState::intersects_mmio(address.0, size) {
             drop(inner);
-            return self
-                .gpu_mmio
-                .read_mmio_bytes(address.0, size)
+            let result = if let Some(clock) = self.clock.as_ref() {
+                self.gpu_mmio.read_mmio_bytes_with_clock(
+                    address.0,
+                    size,
+                    clock.interrupt_time_ticks(),
+                    clock.tick_frequency,
+                )
+            } else {
+                self.gpu_mmio.read_mmio_bytes(address.0, size)
+            };
+            return result
                 .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
         }
         if process.address_space.query_region(address).is_ok() {
@@ -4361,7 +4377,7 @@ impl KernelRuntime {
             time_scale_numerator,
             time_scale_denominator,
         )?);
-        let processes = ProcessTable::new();
+        let processes = ProcessTable::with_clock(clock.clone());
         let processes_gpu = processes.gpu_state();
         processes_gpu.initialize_xsdk_display_profile();
         processes.map_shared_kernel_memory_at(
