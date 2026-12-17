@@ -367,9 +367,8 @@ impl SynchronizedVulkanDrawBackend {
         // The RT extent comes from RB_SURFACE_INFO plus viewport/scissor.
         // RB_COPY_DEST_PITCH describes a separate resolve destination and must
         // not be reused as the raster target dimensions.
-        let (width, height) = decode_guest_render_target_extent(registers).map_err(|_| {
-            GpuDrawBackendError::UnsupportedStateAt("first-overwrite-extent")
-        })?;
+        let (width, height) = decode_guest_render_target_extent(registers)
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("first-overwrite-extent"))?;
         if width < 3 || height < 3 {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "first-overwrite-extent",
