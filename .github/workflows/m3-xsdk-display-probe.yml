@@ -145,8 +145,8 @@ jobs:
             printf 'vulkan_icd=%s\n' "${VK_ICD_FILENAMES:-not-set}"
             printf 'inspect_command=%s\n' 'target/release/xenia-rust inspect-xex XEX'
             printf 'display_command=%s\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
-            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 143000000 --diagnostic-gpu-vulkan --diagnostic-gpu-present'
-            printf 'quantum_policy=%s\n' 'single-step first 100,000 instructions; then batches of at most 8,192 instructions, preserving per-instruction trap dispatch'
+            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 143000000 --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop'
+            printf 'quantum_policy=%s\n' 'single-step first 100,000 instructions; then batches of at most 8,192 instructions, preserving per-instruction trap dispatch'\n            printf 'cpu_write_trace_policy=%s\n' 'first 32 plus rolling latest 96 periodic samples, one sample per 4,096 successful stores'\n            printf 'hot_loop_trace_policy=%s\n' 'capture one 128-instruction single-step window on first PC 0x82048640 encounter after 100M guest instructions, then resume batching'
             printf 'interpretation=%s\n' 'authentic XEX continuation with bounded guest CPU physical-write provenance; RT/rasterization require independent evidence'
           } > m3-evidence-manifest.txt
           files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
