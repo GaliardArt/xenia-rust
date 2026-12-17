@@ -470,7 +470,7 @@ mod tests {
         // Signed normalized 16:16:16:16 spans two independently packed dwords.
         h.destination_swizzle = 0b011_010_001_000;
         h.stride_dwords = 2;
-        let bytes = [0x80_u8, 0x00, 0x7F, 0xFF, 0x7F, 0xFF, 0x80, 0x00];
+        let bytes = [0x80_u8, 0x00, 0x7F, 0xFF, 0x80, 0x00, 0x7F, 0xFF];
         fetch_float_vertex_into_registers(
             &mut registers,
             &h,
