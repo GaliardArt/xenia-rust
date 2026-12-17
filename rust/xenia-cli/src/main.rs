@@ -1365,10 +1365,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             if let Some(request) = final_gpu_progress.last_scanout_request {
                 println!(
                     "probe-title: gpu last presented scanout frame base=0x{:08X} pitch_pixels={} extent={}x{}",
-                    request.physical_base,
-                    request.pitch_pixels,
-                    request.width,
-                    request.height,
+                    request.physical_base, request.pitch_pixels, request.width, request.height,
                 );
             }
             println!(
