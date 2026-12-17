@@ -1385,10 +1385,7 @@ impl GuestGpuState {
                 .guest_physical_cpu_writes
                 .writes
                 .load(Ordering::Relaxed),
-            bytes: self
-                .guest_physical_cpu_writes
-                .bytes
-                .load(Ordering::Relaxed),
+            bytes: self.guest_physical_cpu_writes.bytes.load(Ordering::Relaxed),
             samples: self
                 .guest_physical_cpu_writes
                 .samples
