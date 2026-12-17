@@ -124,10 +124,15 @@ mod tests {
     fn validates_argb_swap_resolve_surface_without_changing_extent() {
         let mut registers = regs(0x30000, 80, 16);
         registers[crate::edram_persistence::RB_COPY_DEST_INFO] |= 1 << 24;
-        let surface =
-            validate_guest_pm4_copy_target(&registers, 32, 16, &snapshot()).unwrap();
-        assert_eq!(surface.layout, crate::guest_color_target::GuestColorLayout::LinearArgb8);
-        assert_eq!((surface.width, surface.height, surface.pitch_bytes), (32, 16, 320));
+        let surface = validate_guest_pm4_copy_target(&registers, 32, 16, &snapshot()).unwrap();
+        assert_eq!(
+            surface.layout,
+            crate::guest_color_target::GuestColorLayout::LinearArgb8
+        );
+        assert_eq!(
+            (surface.width, surface.height, surface.pitch_bytes),
+            (32, 16, 320)
+        );
     }
 
     #[test]
