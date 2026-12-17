@@ -2708,7 +2708,7 @@ mod tests {
 
         assert_eq!(prepared.next_offset, words.len() as u32);
         assert_eq!(prepared.swap_requests, [(0x0003_0000, 1280, 720)]);
-        assert_eq!(prepared.pending_draw, None);
+        assert!(prepared.pending_draw.is_none());
     }
 
     #[test]
