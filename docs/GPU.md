@@ -34,6 +34,15 @@ cargo run --release -p xenia-rust -- probe-title /caminho/triangle.xex \
 
 O presenter abre uma janela Xlib de 640×480, recebe o scanout guest de 1280×720 durante a execução e mantém a última imagem por 5 segundos após o limite diagnóstico.
 
+## M3 — escopo fixo de encerramento
+
+O M3 está dividido em dois objetivos sequenciais e congelados. A checklist normativa e os critérios completos estão em [TRACKER.md — Decomposição fixa do M3](TRACKER.md).
+
+- **M3.5 — trace autêntico:** XEX upstream com SHA verificado, draw PM4 elegível capturado com RT válido, estado guest completo (draw, recursos, VS/PS, constantes e raster) e snapshot reproduzível. Scanout/flip/frames do XEX original são evidência de caminho de display, mas não substituem um draw PM4 rasterizado com RT válido.
+- **M3.6 — execução fiel:** consumir esse snapshot na rota PM4 → Vulkan físico, executar shaders/geometry guest, preservar EDRAM, resolver e ler pixels, fazer writeback físico atômico, manter causalidade de RPTR e comparar com CPU/Canary.
+- A fixture RECTANGLE_LIST continua útil como regressão e já prova um subset, mas não pode substituir a proveniência do XEX autêntico nem satisfazer os aceites finais.
+- Não ampliar o objetivo para texturas genéricas, todos os formatos/MSAA, boot de firmware/XAM, jogos comerciais ou refatorações não bloqueadoras. Cobertura adicional só entra se o trace autenticado provar que é dependência direta dos dois objetivos.
+
 ## Estado confirmado
 - **B10 — parcial.** MMIO GPU de 64 KiB, ring de 32 KiB, tratamento parcial PM4, leitura/escrita de registradores, ring circular e carregamento de microcódigo já existem.
 - Baseline histórico anterior ao scanout CRTC (2026-12-16): no homebrew real documentado havia **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. Naquele ponto, **Fence=0 e nenhum frame real**.
