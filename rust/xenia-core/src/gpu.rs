@@ -321,6 +321,7 @@ pub struct GpuCommandProgress {
     pub presented_scanout_frames_total: u64,
     pub scanout_presentation_failures_total: u64,
     pub last_scanout_request: Option<GuestScanoutRequest>,
+    pub last_presented_scanout_request: Option<GuestScanoutRequest>,
     pub last_scanout_presentation_error: Option<GpuDrawBackendError>,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
@@ -1401,6 +1402,7 @@ impl GuestGpuState {
         match result {
             Ok(true) => {
                 engine.progress.presented_scanout_frames_total += 1;
+                engine.progress.last_presented_scanout_request = Some(request);
                 engine.progress.last_scanout_presentation_error = None;
             }
             Ok(false) => {}
