@@ -91,22 +91,39 @@ fn run() -> Result<(), Box<dyn Error>> {
             )
             .map_err(io::Error::other)?;
             let (width, height) = presenter.extent();
-            let mut pixels = vec![0_u8; width as usize * height as usize * 4];
-            for y in 0..height {
-                for x in 0..width {
+            let physical_base = 0x0010_0000;
+            let pitch_pixels = width.div_ceil(32) * 32;
+            let request = xenia_core::GpuSwapRequest {
+                ring_physical_base: 0,
+                read_index: 0,
+                frontbuffer_physical_address: physical_base,
+                width,
+                height,
+                texture_fetch: Some([
+                    2 | ((pitch_pixels / 32) << 22),
+                    physical_base | 6,
+                    (width - 1) | ((height - 1) << 13),
+                    0,
+                    0,
+                    1 << 9,
+                ]),
+            };
+            let report = presenter
+                .present_guest_swap_request(&request, |address| {
+                    let offset = address - physical_base;
+                    let y = offset / (pitch_pixels * 4);
+                    let x = (offset % (pitch_pixels * 4)) / 4;
                     let color = match (x < width / 2, y < height / 2) {
                         (true, true) => [255, 0, 0, 255],
                         (false, true) => [0, 255, 0, 255],
                         (true, false) => [0, 0, 255, 255],
                         (false, false) => [0, 0, 0, 255],
                     };
-                    let offset = ((y * width + x) * 4) as usize;
-                    pixels[offset..offset + 4].copy_from_slice(&color);
-                }
-            }
-            let report = presenter.present_rgba8(&pixels).map_err(io::Error::other)?;
+                    Some(u32::from_be_bytes(color))
+                })
+                .map_err(io::Error::other)?;
             println!(
-                "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_frame=false",
+                "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_memory_fixture=true guest_frame=false",
                 report.device_name, report.width, report.height, report.suboptimal
             );
             presenter.hold_window(Duration::from_secs(3));
