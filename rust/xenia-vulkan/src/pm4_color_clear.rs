@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(
             decode_guest_color_clear_candidate(&regs),
             Ok(Some(GuestColorClearCandidate {
-                raw_clear_color: 0x0000_00ff,
+                raw_clear_color: 0xff00_0000,
             }))
         );
         regs[RB_COLOR_CLEAR] = 0x1122_3344;
@@ -445,6 +445,7 @@ mod tests {
             Err(GuestColorClearDecodeError::MissingRegister)
         );
         regs[RB_MODECONTROL] = EDRAM_MODE_COPY;
+        regs[RB_COPY_CONTROL] = COLOR_CLEAR_ENABLE | COPY_CONTROL_CONVERT;
         assert_eq!(
             decode_guest_color_clear_candidate(&regs[..RB_COLOR_CLEAR]),
             Err(GuestColorClearDecodeError::MissingRegister)
