@@ -1289,9 +1289,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             let previous = edram
                 .read_visible_rgba8(target, width, height)
                 .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-            if first_stale_physical_resolve(&destinations, &previous, surface.layout, |address| {
-                memory.read_u32_be(address).ok()
-            })
+            if first_stale_physical_resolve(
+                &destinations,
+                &previous,
+                surface.layout,
+                |address| memory.read_u32_be(address).ok(),
+            )
             .is_some()
             {
                 return Err(GpuDrawBackendError::ResourceUnavailable);
@@ -1692,13 +1695,18 @@ mod tests {
             Some(0x30004)
         );
         assert_eq!(
-            first_stale_physical_resolve(&addresses, &pixels, GuestColorLayout::LinearRgba8, |address| {
-                if address == 0x30008 {
-                    Some(0)
-                } else {
-                    Some(words[((address - 0x30000) / 4) as usize])
-                }
-            }),
+            first_stale_physical_resolve(
+                &addresses,
+                &pixels,
+                GuestColorLayout::LinearRgba8,
+                |address| {
+                    if address == 0x30008 {
+                        Some(0)
+                    } else {
+                        Some(words[((address - 0x30000) / 4) as usize])
+                    }
+                },
+            ),
             Some(0x30008)
         );
         assert_eq!(
