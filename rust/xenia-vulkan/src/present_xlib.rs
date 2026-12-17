@@ -7,8 +7,8 @@
 use ash::{Entry, Instance, vk};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
-use std::sync::mpsc::{self, SyncSender};
 use std::sync::Mutex;
+use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::Duration;
 
