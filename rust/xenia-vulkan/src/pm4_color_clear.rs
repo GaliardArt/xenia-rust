@@ -33,7 +33,13 @@ pub const XSDK_RESOLVE_VERTEX_SHADER: [u32; 12] = [
 ];
 
 pub fn is_xsdk_resolve_vertex_shader(microcode: &[u32]) -> bool {
-    microcode == XSDK_RESOLVE_VERTEX_SHADER.as_slice()
+    microcode.len() >= XSDK_RESOLVE_VERTEX_SHADER.len()
+        && microcode[..XSDK_RESOLVE_VERTEX_SHADER.len()] == XSDK_RESOLVE_VERTEX_SHADER
+        // XSDK may include zero-filled dword padding after the shader's
+        // terminal EXEC_END instruction in IM_LOAD_IMMEDIATE.
+        && microcode[XSDK_RESOLVE_VERTEX_SHADER.len()..]
+            .iter()
+            .all(|word| *word == 0)
 }
 
 /// A register-derived candidate, not proof of executed geometry or clear.
@@ -380,6 +386,15 @@ mod tests {
         let mut altered = XSDK_RESOLVE_VERTEX_SHADER;
         altered[7] ^= 1;
         assert!(!is_xsdk_resolve_vertex_shader(&altered));
+    }
+
+    #[test]
+    fn accepts_zero_padding_after_xsdk_resolve_shader_end() {
+        let mut padded = XSDK_RESOLVE_VERTEX_SHADER.to_vec();
+        padded.extend_from_slice(&[0, 0, 0]);
+        assert!(is_xsdk_resolve_vertex_shader(&padded));
+        padded[13] = 1;
+        assert!(!is_xsdk_resolve_vertex_shader(&padded));
     }
 
     #[test]
