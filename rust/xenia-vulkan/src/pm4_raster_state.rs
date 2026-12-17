@@ -346,8 +346,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         .ok_or(RasterStateError::MissingStateBank)?;
     decode_rt0_color_write_mask(registers)?;
     let vte = registers[PA_CL_VTE_CNTL];
-    let xsdk_profile =
-        registers[RB_BLENDCONTROL0] != 0 || registers[PA_SC_SCREEN_SCISSOR_BR] != 0;
+    let xsdk_profile = registers[RB_BLENDCONTROL0] != 0 || registers[PA_SC_SCREEN_SCISSOR_BR] != 0;
     if xsdk_profile {
         for &(index, expected) in &XSDK_COLOR_DRAW_STATE {
             if registers[index] != expected {
@@ -422,10 +421,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         // XSDK normal draws enable XY/Z viewport plus W0, D3D clip space,
         // and window offset with a zero offset. The supported shader subset
         // fixes z=0,w=1, so only the decoded XY transform affects pixels.
-        if clip != 0x0008_0000
-            || sc_mode != (1 << 16)
-            || registers[PA_SC_WINDOW_OFFSET] != 0
-        {
+        if clip != 0x0008_0000 || sc_mode != (1 << 16) || registers[PA_SC_WINDOW_OFFSET] != 0 {
             return Err(RasterStateError::UnsupportedRegister {
                 index: PA_CL_VTE_CNTL,
                 value: vte,
