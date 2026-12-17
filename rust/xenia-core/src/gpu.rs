@@ -5,7 +5,7 @@
 //! Host Vulkan/D3D backends, packet decoding, shader translation and
 //! synchronization are deliberately separate compatibility stages.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const XENON_GPU_MMIO_BASE: u32 = 0x7FC8_0000;
@@ -1286,6 +1286,32 @@ pub struct VideoEngineRegisterSample {
     pub flip_control: u32,
 }
 
+/// A sampled guest CPU store into the GPU physical-memory alias.
+/// This records provenance only; it does not imply GPU execution or rendering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestPhysicalCpuWriteSample {
+    pub sequence: u64,
+    pub instruction_pc: u32,
+    pub physical_address: u32,
+    pub byte_length: u32,
+    pub fnv1a64: u64,
+}
+
+/// Bounded evidence of guest CPU writes to the 512-MiB GPU physical aperture.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GuestPhysicalCpuWriteTrace {
+    pub writes: u64,
+    pub bytes: u64,
+    pub samples: Vec<GuestPhysicalCpuWriteSample>,
+}
+
+#[derive(Default)]
+struct GuestPhysicalCpuWriteRecorder {
+    writes: AtomicU64,
+    bytes: AtomicU64,
+    samples: Mutex<Vec<GuestPhysicalCpuWriteSample>>,
+}
+
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
@@ -1302,9 +1328,56 @@ pub struct GuestGpuState {
     display_causal_trace: Arc<Mutex<DisplayCausalTrace>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
+    guest_physical_cpu_writes: Arc<GuestPhysicalCpuWriteRecorder>,
 }
 
 impl GuestGpuState {
+    /// Record an architectural guest CPU store to its GPU physical-memory alias.
+    /// Sampling is sparse and bounded so diagnostic tracing does not retain every pixel store.
+    pub fn record_guest_physical_cpu_write(
+        &self,
+        instruction_pc: u32,
+        guest_address: u32,
+        bytes: &[u8],
+    ) {
+        const ALIAS_BASE: u32 = 0xA000_0000;
+        const ALIAS_END: u64 = 0xB000_0000;
+        if bytes.is_empty()
+            || guest_address < ALIAS_BASE
+            || u64::from(guest_address) + bytes.len() as u64 > ALIAS_END
+        {
+            return;
+        }
+        let sequence = self.guest_physical_cpu_writes.writes.fetch_add(1, Ordering::Relaxed);
+        self.guest_physical_cpu_writes.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if sequence >= 64 && sequence % 4096 != 0 {
+            return;
+        }
+        let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        let mut samples = self.guest_physical_cpu_writes.samples.lock().expect("GPU CPU write trace poisoned");
+        if samples.len() < 128 {
+            samples.push(GuestPhysicalCpuWriteSample {
+                sequence,
+                instruction_pc,
+                physical_address: guest_address - ALIAS_BASE,
+                byte_length: bytes.len().min(u32::MAX as usize) as u32,
+                fnv1a64: hash,
+            });
+        }
+    }
+
+    pub fn guest_physical_cpu_write_trace(&self) -> GuestPhysicalCpuWriteTrace {
+        GuestPhysicalCpuWriteTrace {
+            writes: self.guest_physical_cpu_writes.writes.load(Ordering::Relaxed),
+            bytes: self.guest_physical_cpu_writes.bytes.load(Ordering::Relaxed),
+            samples: self.guest_physical_cpu_writes.samples.lock().expect("GPU CPU write trace poisoned").clone(),
+        }
+    }
+
     fn record_display_causal_event(&self, event: DisplayCausalEvent) {
         let mut trace = self
             .display_causal_trace
