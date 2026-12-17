@@ -1847,21 +1847,38 @@ impl ProcessTable {
             // Only fully modeled PM4 operations may advance the read pointer;
             // unknown shader, DMA or rendering commands remain blocked.
             const CP_RB_WPTR_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4;
+            const CRTC_FLIP_CONTROL_ADDRESS: u32 =
+                crate::gpu::XENON_GPU_MMIO_BASE + 0x183B * 4;
             let write_start = u64::from(address.0);
             let write_end = write_start + bytes.len() as u64;
-            if write_start <= u64::from(CP_RB_WPTR_ADDRESS)
-                && write_end >= u64::from(CP_RB_WPTR_ADDRESS) + 4
-            {
+            let scanout_flip_requested = write_start <= u64::from(CRTC_FLIP_CONTROL_ADDRESS)
+                && write_end >= u64::from(CRTC_FLIP_CONTROL_ADDRESS) + 4
+                && {
+                    let offset = (u64::from(CRTC_FLIP_CONTROL_ADDRESS) - write_start) as usize;
+                    u32::from_be_bytes(
+                        bytes[offset..offset + 4]
+                            .try_into()
+                            .expect("four-byte CRTC flip write"),
+                    ) & 1
+                        != 0
+                };
+            let command_ring_kick = write_start <= u64::from(CP_RB_WPTR_ADDRESS)
+                && write_end >= u64::from(CP_RB_WPTR_ADDRESS) + 4;
+            let write_index = if command_ring_kick {
                 let index = self
                     .gpu_mmio
                     .read_mmio_bytes(CP_RB_WPTR_ADDRESS, 4)
                     .map_err(|_| KernelError::InvalidParameter)?;
-                let write_index =
-                    u32::from_be_bytes(index.try_into().expect("four-byte GPU register"));
-                // Give PM4 one exclusive process-owned physical aperture.
-                // The transactional Vulkan backend needs this same view for
-                // atomic color+RPTR commit; callbacks cannot supply it.
-                // Never implicitly map missing guest pages.
+                Some(u32::from_be_bytes(
+                    index.try_into().expect("four-byte GPU register"),
+                ))
+            } else {
+                None
+            };
+            if scanout_flip_requested || write_index.is_some() {
+                // Give scanout and PM4 one exclusive process-owned physical
+                // aperture. The Vulkan presenter reads only mapped guest pages;
+                // missing pages remain a failed presentation, never an implicit map.
                 let mut inner = self.inner.lock().expect("process table poisoned");
                 let process = inner
                     .processes
@@ -1869,8 +1886,15 @@ impl ProcessTable {
                     .ok_or(KernelError::InvalidParameter)?;
                 let mut memory =
                     crate::physical_memory::GuestPhysicalMemory::new(&mut process.address_space);
-                self.gpu_mmio
-                    .execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
+                if let Some(write_index) = write_index {
+                    self.gpu_mmio
+                        .execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
+                }
+                if scanout_flip_requested {
+                    let _ = self
+                        .gpu_mmio
+                        .present_scanout_frame_with_physical_memory(&mut memory);
+                }
             }
             return Ok(());
         }
