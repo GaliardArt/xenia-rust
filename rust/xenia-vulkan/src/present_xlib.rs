@@ -645,6 +645,25 @@ impl XlibVulkanPresenter {
         (self.extent.width, self.extent.height)
     }
 
+    /// Decode and present the guest frontbuffer described by a completed XE_SWAP.
+    /// The caller supplies the guest physical-memory view; no guest memory is
+    /// retained by the presenter after this synchronous operation.
+    pub fn present_guest_swap_request(
+        &mut self,
+        request: &xenia_core::gpu::GpuSwapRequest,
+        read_physical: impl FnMut(u32) -> Option<u32>,
+    ) -> Result<PresentReport, String> {
+        let frame = xenia_core::read_linear_guest_swap_frame(request, read_physical)
+            .map_err(|error| format!("guest frontbuffer decode: {error:?}"))?;
+        if (frame.width, frame.height) != self.extent() {
+            return Err(format!(
+                "guest frontbuffer extent {}x{} does not match Vulkan surface {}x{}",
+                frame.width, frame.height, self.extent.width, self.extent.height
+            ));
+        }
+        self.present_rgba8(&frame.pixels_rgba8)
+    }
+
     /// Upload an RGBA8 host buffer into the acquired swapchain image and present it.
     /// The caller must provide pixels already resolved from the guest render target;
     /// this method does not interpret Xenos tiling or infer a guest pixel format.
