@@ -1274,7 +1274,10 @@ mod tests {
             [255, 0, 0, 255],
             [0, 0, 255, 255],
             [0, 0, 0, 255],
-        ].iter().enumerate() {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert_eq!(&pixels[index * 4..index * 4 + 4], expected);
         }
     }
