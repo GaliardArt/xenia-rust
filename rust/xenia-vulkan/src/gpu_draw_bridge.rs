@@ -361,7 +361,9 @@ impl SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if edram.generation() != 0 {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-not-empty"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-edram-not-empty",
+            ));
         }
         let mut renderer = self
             .renderer
@@ -473,18 +475,24 @@ impl SynchronizedVulkanDrawBackend {
     ) -> Result<(), GpuDrawBackendError> {
         let writeback = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt("rect-list-writeback"))?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-writeback",
+            ))?;
         let mut binding = self
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if binding.is_some() {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("rect-list-existing-binding"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-existing-binding",
+            ));
         }
         let (width, height) = decode_guest_render_target_extent(registers)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-extent"))?;
         if width < 3 || height < 3 {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("rect-list-small-target"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-small-target",
+            ));
         }
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-target"))?;
