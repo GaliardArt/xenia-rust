@@ -207,7 +207,7 @@ pub fn decode_gpu_swap_texture_fetch(
         return Err(GpuSwapTextureFetchError::UnsupportedNumberFormat);
     }
     let swizzle = ((words[3] >> 1) & 0x0fff) as u16;
-    if swizzle != 0x0688 {
+    if !matches!(swizzle, 0x0688 | 0x060a) {
         return Err(GpuSwapTextureFetchError::UnsupportedSwizzle);
     }
     if words[3] & (0x3f << 13) != 0 {
@@ -220,7 +220,11 @@ pub fn decode_gpu_swap_texture_fetch(
     }
     let width = (words[2] & 0x1fff) + 1;
     let height = ((words[2] >> 13) & 0x1fff) + 1;
-    if width != request.width || height != request.height {
+    if request.width == 0
+        || request.height == 0
+        || width < request.width
+        || height < request.height
+    {
         return Err(GpuSwapTextureFetchError::MismatchedExtent);
     }
     let dimension = (words[5] >> 9) & 3;
@@ -229,7 +233,7 @@ pub fn decode_gpu_swap_texture_fetch(
     }
     let tiled = words[0] & 0x8000_0000 != 0;
     let pitch_pixels = ((words[0] >> 22) & 0x1ff) * 32;
-    if !tiled && pitch_pixels < width {
+    if pitch_pixels < request.width || (!tiled && pitch_pixels < width) {
         return Err(GpuSwapTextureFetchError::InvalidLinearPitch);
     }
     Ok(GpuSwapTextureFetch {
