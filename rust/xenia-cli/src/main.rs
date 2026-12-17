@@ -1356,6 +1356,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
             println!(
+                "probe-title: gpu scanout presentation requests={} accepted={} failures={} last_error={:?}",
+                final_gpu_progress.scanout_flip_requests_total,
+                final_gpu_progress.presented_scanout_frames_total,
+                final_gpu_progress.scanout_presentation_failures_total,
+                final_gpu_progress.last_scanout_presentation_error,
+            );
+            if let Some(request) = final_gpu_progress.last_scanout_request {
+                println!(
+                    "probe-title: gpu last presented scanout frame base=0x{:08X} pitch_pixels={} extent={}x{}",
+                    request.physical_base,
+                    request.pitch_pixels,
+                    request.width,
+                    request.height,
+                );
+            }
+            println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,
                 interpreter.state.pc,
