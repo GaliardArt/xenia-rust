@@ -646,3 +646,8 @@ Após o stall, o guest repete PC `0x82048640` com SP `0x10FD20` em checkpoints s
 ### Instrumentação do stall — precisão do diagnóstico
 
 O backend Vulkan agora identifica separadamente cada preflight de `execute_guest_first_full_overwrite` usando `UnsupportedStateAt(...)` (writeback, binding, pitch/extent, target/surface, raster/mask, referência de cor, raster/readback e staging). Nenhum guard foi relaxado e nenhum RPTR/fence é forçado. O trace do guest `0x82048640` captura uma única janela de 128 instruções em single-step e então retorna a batching; uma flag impede rearmar a janela a cada volta do loop.
+
+
+### Correção de extent no bootstrap do primeiro TRIANGLE_LIST (2026-12-17)
+
+O caminho `execute_guest_first_full_overwrite` usava indevidamente `RB_COPY_DEST_PITCH` como largura/altura do RT. No XEX original, `RB_SURFACE_INFO=0x14000500` fornece largura 1280; VTE `0x43F`, Y scale -360 e Y offset 360 fornecem altura 720. `RB_COPY_DEST_PITCH=0x00100300` descreve um destino de cópia/resolução distinto (768x16), não o RT do draw. O bootstrap triangular agora usa `decode_guest_render_target_extent` (surface + viewport/scissor), igual ao caminho `RECTANGLE_LIST`, sem limite local arbitrário de 1024. Nenhuma validação de raster/cobertura/readback foi removida e RPTR/fence não são forçados. Resultado ainda pendente de CI/artefato.
