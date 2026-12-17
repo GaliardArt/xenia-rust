@@ -528,12 +528,23 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limite:** esta é prova física do pipeline diagnóstico de RECTANGLE_LIST, não do draw guest real. Ainda não conecta o fluxo de execução PM4 à preparação/submissão de RECTANGLE_LIST, EDRAM guest persistente, retirement PM4, RPTR, fence ou IRQ.
 
 
-## M3 Task 13 — integrar RECTANGLE_LIST ao caminho de draw guest — EM ANDAMENTO
+## M3 Task 13 — integração guest RECTANGLE_LIST até readback e resolve — CONCLUÍDA (subset validado)
 
-- O preflight agora deriva as coordenadas de seleção do strip diretamente do export 62 do VS guest e do viewport produzido por `decode_supported_raster_subset`. O chamador não fornece mais `host_clip_xy`; posições ausentes, não finitas, z/w fora do subset e viewport inválido são rejeitados.
-- O dispatcher de `execute_draw_with_physical_memory_and_rptr` reconhece `primitive_type == 8`, valida modo color/depth e viewport e executa o staging CPU do VS/PS guest. O caminho ainda retorna `UnsupportedState` deliberadamente: não grava EDRAM, memória física, RPTR ou fence.
-- O método Vulkan de RECTANGLE_LIST agora recebe o raster subset validado e aplica viewport, scissor e cull ao pipeline `TRIANGLE_STRIP`. O bridge diagnóstico `draw_guest_rectangle_list_diagnostic` conecta leitura guest, staging, submissão Vulkan e readback, sem promover o resultado a conclusão PM4.
-- Testes CPU novos cobrem conversão clip/viewport e rejeição de posições/viewport inválidos. O teste físico existente de RECTANGLE_LIST continua exercitando os 17 atributos e strips independentes; a nova API de bridge ainda precisa de cobertura de integração com fixture guest.
-- **Ainda pendente:** ligar a submissão/readback ao dispatcher de forma segura, adicionar prova independente de cobertura/pixels para RECTANGLE_LIST e provar EDRAM tiled/persistência/resolve antes de permitir retirement. A simples submissão Vulkan não autoriza RPTR/fence.
-- **CI Linux:** [Rust Linux CI run 49931108666](https://github.com/GaliardArt/xenia-rust/actions/runs/49931108666), success no SHA de código `aef22d1b8a996d00c3a57f955d058dfbaa83dbe4` — branch purity, rustfmt, Clippy, workspace tests e SPIR-V validation aprovados. O CI valida compilação e regressões automatizadas, não execução física do novo caminho integrado.
-- Plataforma: Linux exclusivamente; alterações diretamente na branch `rust-rewrite`.
+- O preflight deriva a seleção do strip do export 62 do VS guest e do viewport decodificado; rejeita posições ausentes/não finitas, z/w fora do subset e viewport inválido.
+- O dispatcher PM4 reconhece `RECTANGLE_LIST=8`, valida o modo e o estado raster suportado e chama o caminho de transação guest. A bridge executa staging VS/PS, expansão em strips, submissão Vulkan com 17 atributos (posição + 16 interpoladores), readback e prova independente por pixel.
+- O primeiro draw só autentica o render target após prova de full overwrite contra sentinel; draws seguintes restauram EDRAM persistente com LOAD e comparam todos os pixels cobertos/não cobertos contra a referência CPU e o snapshot anterior.
+- O caminho de resolve COPY grava os pixels tiled no backing físico guest por batch atômico. A aposentadoria RPTR do draw só ocorre depois da conclusão síncrona Vulkan, readback/prova e commit de EDRAM; o marcador XE_SWAP é processado depois no ring. Isto não libera fences/IRQs.
+- **Probe guest M3:** [run 49967037693](https://github.com/GaliardArt/xenia-rust/actions/runs/49967037693), sucesso no commit `87bcb12bea429dce6001208dc16be5c8975bcef0`. O fixture XSDK customizado comprovou `PASS: M3_RECT_PROBE: the frame shows red, green and blue corners on black`, `checks: 1 passed, 0 failed`, exatamente um XE_SWAP consumido em RPTR 897 e ring drenado até WPTR/RPTR 982, `stalled=None`. O workflow valida o snapshot de progresso do parser; não lê o ring após teardown do processo guest.
+- **CI multiplataforma:** [run 49967899127](https://github.com/GaliardArt/xenia-rust/actions/runs/49967899127), sucesso no commit `ad2c43cffb06a5b7ffc891a80e8eda6e79563c7f`. Windows e Linux passaram branch purity, rustfmt, Clippy e testes do workspace: 553 testes core, 214 Vulkan, além das suites adicionais 6, 0 e 1. Linux também passou as duas validações SPIR-V com `spirv-val`; Windows compila/testa sem depender da ferramenta Linux.
+- **Limites:** o guest é uma fixture diagnóstica customizada, não o XEX upstream original. A execução CI não é prova de GPU física dedicada; a prova física local anterior da Task 12 continua sendo separada. Ainda não há janela/swapchain host, apresentação WSI, scanout físico, vblank real/HLE temporal, fence de apresentação ou IRQ de frame. O subset de shader/raster continua restrito; não representa RECTANGLE_LIST geral para todos os títulos.
+- **Estado:** CONCLUÍDA para a integração do RECTANGLE_LIST guest no subset validado, incluindo readback, persistência EDRAM, resolve e RPTR causal. M3 global permanece aberto.
+
+## M3 Task 14 — apresentação de frame via VdSwap — PRÓXIMA
+
+- Transformar o XE_SWAP já validado em uma operação de apresentação verificável, sem confundir consumo PM4 com exibição.
+- Validar a superfície física e seu formato/extent contra o render target resolvido; rejeitar swap de frontbuffer obsoleto, incompleto, fora do aperture ou sem backing guest legível.
+- Introduzir backend de apresentação host com Vulkan WSI (surface/swapchain) para Windows e Linux; manter modo headless explícito para testes, sem declarar que ele apresentou uma janela.
+- Definir sincronização acquire/submit/present e ownership de imagem/queue; só sinalizar conclusão após resultado real do backend. Ligar vblank/fence/graphics callback a eventos temporais e de conclusão documentados, não a simples leitura do marcador.
+- Testes positivos/negativos devem cobrir dimensões/formato, memória física, frame anterior, resize, perda/recriação de surface e falha de apresentação. Nenhum fence/IRQ será liberado antes de prova de conclusão.
+- A fixture M3 atual permanece o teste causal mínimo para preservar pixels e XE_SWAP enquanto o backend de janela é construído. O XEX upstream original e jogos reais continuam sendo validação posterior, não substituídos pela fixture.
+
