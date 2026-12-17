@@ -23,6 +23,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
