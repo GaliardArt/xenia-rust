@@ -1365,7 +1365,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .ok_or(GpuDrawBackendError::UnsupportedStateAt("draw-ring-missing"))?;
         let writeback = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt("draw-rptr-writeback-missing"))?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "draw-rptr-writeback-missing",
+            ))?;
         if next_read_index >= ring.size_bytes / 4
             || memory
                 .validate_u32_be_batch_writable(&[writeback.physical_address])
