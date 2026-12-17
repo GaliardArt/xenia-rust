@@ -1229,6 +1229,8 @@ pub enum DisplayCausalEvent {
 const XSDK_KERNEL_VIEWPORT_REGISTER: usize = 0x1961;
 const XSDK_LUT_AUTOFILL_REGISTER: usize = 0x1928;
 const XSDK_CRTC_FLIP_CONTROL_REGISTER: usize = 0x183B;
+const XSDK_CRTC_SCANOUT_Y_END_REGISTER: usize = 0x184E;
+const XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER: usize = 0x194C;
 const XSDK_KERNEL_VIEWPORT: u32 = (640 << 16) | 480;
 
 const MAX_DISPLAY_CAUSAL_EVENTS: usize = 256;
@@ -1456,22 +1458,88 @@ impl GuestGpuState {
     }
 
     pub fn read_mmio_bytes(&self, address: u32, length: usize) -> Result<Vec<u8>, GpuConfigError> {
+        self.read_mmio_bytes_at_clock(address, length, None)
+    }
+
+    /// Read guest MMIO using the runtime's monotonic clock. The explicit XSDK
+    /// display profile derives a 60-Hz scanline counter from this clock instead
+    /// of leaving VBLANK_LINE_COUNTER permanently at zero.
+    pub fn read_mmio_bytes_with_clock(
+        &self,
+        address: u32,
+        length: usize,
+        guest_ticks: u64,
+        tick_frequency: u64,
+    ) -> Result<Vec<u8>, GpuConfigError> {
+        self.read_mmio_bytes_at_clock(address, length, Some((guest_ticks, tick_frequency)))
+    }
+
+    fn read_mmio_bytes_at_clock(
+        &self,
+        address: u32,
+        length: usize,
+        guest_clock: Option<(u64, u64)>,
+    ) -> Result<Vec<u8>, GpuConfigError> {
         let offset = Self::check_mmio(address, length)?;
         let registers = self.registers.lock().expect("GPU registers poisoned");
+        let display_read_value = if length == 4 && offset % 4 == 0 {
+            let index = offset / 4;
+            let stored = registers.get(index).copied().unwrap_or(0);
+            if index == XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER
+                && self.display_hle_profile_enabled.load(Ordering::Acquire)
+            {
+                guest_clock
+                    .map(|(ticks, frequency)| {
+                        Self::display_scanline_from_clock(&registers, ticks, frequency)
+                    })
+                    .or(Some(stored))
+            } else {
+                Some(stored)
+            }
+        } else {
+            None
+        };
         let mut bytes = Vec::with_capacity(length);
         for relative in offset..offset + length {
-            let word = registers.get(relative / 4).copied().unwrap_or(0);
+            let mut word = registers.get(relative / 4).copied().unwrap_or(0);
+            if relative / 4 == offset / 4 {
+                if let Some(display_value) = display_read_value {
+                    word = display_value;
+                }
+            }
             let shift = 8 * (3 - (relative & 3));
             bytes.push((word >> shift) as u8);
         }
-        if length == 4 && offset % 4 == 0 {
-            self.record_display_mmio(
-                address,
-                u32::from_be_bytes(bytes.as_slice().try_into().expect("four-byte MMIO read")),
-                false,
-            );
+        if let Some(value) = display_read_value {
+            self.record_display_mmio(address, value, false);
         }
         Ok(bytes)
+    }
+
+    fn display_scanline_from_clock(
+        registers: &[u32],
+        guest_ticks: u64,
+        tick_frequency: u64,
+    ) -> u32 {
+        if tick_frequency == 0 {
+            return registers
+                .get(XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER)
+                .copied()
+                .unwrap_or(0);
+        }
+        let visible_lines = registers
+            .get(XSDK_CRTC_SCANOUT_Y_END_REGISTER)
+            .copied()
+            .unwrap_or(0);
+        let total_lines = match visible_lines {
+            480 => 525_u32,
+            720 => 750,
+            1080 => 1125,
+            0 => 525,
+            other => other.saturating_add((other.saturating_add(23)) / 24).max(other + 1),
+        };
+        let frame_ticks = ((tick_frequency as u128 + 30) / 60).max(1);
+        (((guest_ticks as u128 % frame_ticks) * total_lines as u128) / frame_ticks) as u32
     }
 
     pub fn write_mmio_bytes(&self, address: u32, bytes: &[u8]) -> Result<(), GpuConfigError> {
@@ -2792,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn xsdk_display_hle_completes_lut_and_flip_requests_without_vblank() {
+    fn xsdk_display_hle_completes_lut_and_flip_requests_without_clock_input() {
         let gpu = GuestGpuState::default();
         gpu.initialize_xsdk_display_profile();
         let lut = XENON_GPU_MMIO_BASE + XSDK_LUT_AUTOFILL_REGISTER as u32 * 4;
@@ -2820,6 +2888,65 @@ mod tests {
                 && entry.last_write == Some(1)
                 && entry.last_read == Some(0)
         }));
+    }
+
+    #[test]
+    fn xsdk_display_hle_vblank_counter_tracks_clock_and_wraps_at_total_lines() {
+        let gpu = GuestGpuState::default();
+        gpu.initialize_xsdk_display_profile();
+        let vblank =
+            XENON_GPU_MMIO_BASE + XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER as u32 * 4;
+        let scanout_y_end =
+            XENON_GPU_MMIO_BASE + XSDK_CRTC_SCANOUT_Y_END_REGISTER as u32 * 4;
+        gpu.write_mmio_bytes(scanout_y_end, &720_u32.to_be_bytes())
+            .unwrap();
+
+        let tick_frequency = 1_000_000_000_u64;
+        let frame_ticks = (tick_frequency as u128 + 30) / 60;
+        let tick_at_line = |line: u128| {
+            ((frame_ticks * line + 749) / 750).min(u64::MAX as u128) as u64
+        };
+
+        assert_eq!(
+            gpu.read_mmio_bytes_with_clock(vblank, 4, 0, tick_frequency)
+                .unwrap(),
+            0_u32.to_be_bytes()
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes_with_clock(
+                vblank,
+                4,
+                tick_at_line(720),
+                tick_frequency
+            )
+            .unwrap(),
+            720_u32.to_be_bytes()
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes_with_clock(
+                vblank,
+                4,
+                tick_at_line(749),
+                tick_frequency
+            )
+            .unwrap(),
+            749_u32.to_be_bytes()
+        );
+        assert_eq!(
+            gpu.read_mmio_bytes_with_clock(
+                vblank,
+                4,
+                frame_ticks as u64,
+                tick_frequency
+            )
+            .unwrap(),
+            0_u32.to_be_bytes()
+        );
+
+        // Direct register-bank reads without a runtime clock remain literal;
+        // the compatibility profile does not fabricate a scanline in tests
+        // or callers that have not supplied guest time.
+        assert_eq!(gpu.read_mmio_bytes(vblank, 4).unwrap(), [0; 4]);
     }
 
     #[test]
