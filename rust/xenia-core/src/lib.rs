@@ -38,10 +38,10 @@ pub use gpu::{
     GpuCommandBlocker, GpuCommandProgress, GpuConfigError, GpuDrawBackend, GpuDrawBackendError,
     GpuDrawCommand, GpuDrawDecodeError, GpuDrawIndexError, GpuDrawIndexSource,
     GpuInterruptCallback, GpuPm4DecodeError, GpuPm4Packet, GpuPm4PacketKind, GpuRingConfig,
-    GuestPhysicalCpuWriteSample, GuestPhysicalCpuWriteTrace,
     GpuSwapRequest, GpuSwapTextureFetch, GpuSwapTextureFetchError, GpuWritebackConfig,
-    GuestGpuSnapshot, GuestGpuState, decode_gpu_draw_packet, decode_gpu_swap_texture_fetch,
-    decode_pm4_packets, resolve_gpu_draw_indices,
+    GuestGpuSnapshot, GuestGpuState, GuestPhysicalCpuWriteSample, GuestPhysicalCpuWriteTrace,
+    decode_gpu_draw_packet, decode_gpu_swap_texture_fetch, decode_pm4_packets,
+    resolve_gpu_draw_indices,
 };
 pub use gpu_framebuffer::{GuestSwapFrame, GuestSwapFrameError, read_guest_swap_frame_rgba8};
 pub use imports::{
