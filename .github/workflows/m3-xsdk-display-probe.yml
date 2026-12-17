@@ -82,7 +82,7 @@ jobs:
 
           log = Path("m3-window-probe.log").read_text()
           stats = re.findall(
-              r"Vulkan CRTC scanout frame stats .*?non_black_pixels=(\\d+)/\\d+ hash=(0x[0-9A-Fa-f]+)",
+              r"Vulkan CRTC scanout frame stats .*?non_black_pixels=(\d+)/\d+ hash=(0x[0-9A-Fa-f]+)",
               log,
           )
           visible = [(int(count), pixel_hash) for count, pixel_hash in stats if int(count) > 0]
