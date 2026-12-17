@@ -1290,12 +1290,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             let previous = edram
                 .read_visible_rgba8(target, width, height)
                 .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-            if first_stale_physical_resolve(
-                &destinations,
-                &previous,
-                surface.layout,
-                |address| memory.read_u32_be(address).ok(),
-            )
+            if first_stale_physical_resolve(&destinations, &previous, surface.layout, |address| {
+                memory.read_u32_be(address).ok()
+            })
             .is_some()
             {
                 return Err(GpuDrawBackendError::ResourceUnavailable);
