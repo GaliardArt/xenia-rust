@@ -162,7 +162,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn accepts_rgba32_float16_after_cpu_fetch_conversion() {
         let mut code = shader();
         // Binary16 components are expanded to float32 before Vulkan input staging.
@@ -174,6 +173,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn rejects_fetch_format_swizzle_temp_and_export_mutations() {
         let source = shader();
         for (index, mask) in [(4, 1 << 16), (4, 1), (7, 1 << 31), (9, 1 << 20)] {
