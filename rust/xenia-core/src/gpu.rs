@@ -1540,7 +1540,9 @@ impl GuestGpuState {
             720 => 750,
             1080 => 1125,
             0 => 525,
-            other => other.saturating_add((other.saturating_add(23)) / 24).max(other + 1),
+            other => other
+                .saturating_add((other.saturating_add(23)) / 24)
+                .max(other + 1),
         };
         let frame_ticks = ((tick_frequency as u128 + 30) / 60).max(1);
         (((guest_ticks as u128 % frame_ticks) * total_lines as u128) / frame_ticks) as u32
@@ -2898,18 +2900,15 @@ mod tests {
     fn xsdk_display_hle_vblank_counter_tracks_clock_and_wraps_at_total_lines() {
         let gpu = GuestGpuState::default();
         gpu.initialize_xsdk_display_profile();
-        let vblank =
-            XENON_GPU_MMIO_BASE + XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER as u32 * 4;
-        let scanout_y_end =
-            XENON_GPU_MMIO_BASE + XSDK_CRTC_SCANOUT_Y_END_REGISTER as u32 * 4;
+        let vblank = XENON_GPU_MMIO_BASE + XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER as u32 * 4;
+        let scanout_y_end = XENON_GPU_MMIO_BASE + XSDK_CRTC_SCANOUT_Y_END_REGISTER as u32 * 4;
         gpu.write_mmio_bytes(scanout_y_end, &720_u32.to_be_bytes())
             .unwrap();
 
         let tick_frequency = 1_000_000_000_u64;
         let frame_ticks = (tick_frequency as u128 + 30) / 60;
-        let tick_at_line = |line: u128| {
-            ((frame_ticks * line + 749) / 750).min(u64::MAX as u128) as u64
-        };
+        let tick_at_line =
+            |line: u128| ((frame_ticks * line + 749) / 750).min(u64::MAX as u128) as u64;
 
         assert_eq!(
             gpu.read_mmio_bytes_with_clock(vblank, 4, 0, tick_frequency)
@@ -2917,33 +2916,18 @@ mod tests {
             0_u32.to_be_bytes()
         );
         assert_eq!(
-            gpu.read_mmio_bytes_with_clock(
-                vblank,
-                4,
-                tick_at_line(720),
-                tick_frequency
-            )
-            .unwrap(),
+            gpu.read_mmio_bytes_with_clock(vblank, 4, tick_at_line(720), tick_frequency)
+                .unwrap(),
             720_u32.to_be_bytes()
         );
         assert_eq!(
-            gpu.read_mmio_bytes_with_clock(
-                vblank,
-                4,
-                tick_at_line(749),
-                tick_frequency
-            )
-            .unwrap(),
+            gpu.read_mmio_bytes_with_clock(vblank, 4, tick_at_line(749), tick_frequency)
+                .unwrap(),
             749_u32.to_be_bytes()
         );
         assert_eq!(
-            gpu.read_mmio_bytes_with_clock(
-                vblank,
-                4,
-                frame_ticks as u64,
-                tick_frequency
-            )
-            .unwrap(),
+            gpu.read_mmio_bytes_with_clock(vblank, 4, frame_ticks as u64, tick_frequency)
+                .unwrap(),
             0_u32.to_be_bytes()
         );
 
