@@ -2281,8 +2281,9 @@ impl GuestGpuState {
                                     // the batch-start snapshot.
                                     let draw_snapshot = self.snapshot();
                                     if draw_snapshot.ring != Some(ring) {
-                                        engine.progress.stalled =
-                                            Some(GpuCommandBlocker::InvalidWritePointer(write_index));
+                                        engine.progress.stalled = Some(
+                                            GpuCommandBlocker::InvalidWritePointer(write_index),
+                                        );
                                         break;
                                     }
                                     if draw_snapshot.writeback.is_some() {
