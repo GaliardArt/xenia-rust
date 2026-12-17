@@ -3043,6 +3043,8 @@ mod tests {
                 width: 640,
                 height: 480,
                 format: 6,
+                num_format: 0,
+                swizzle: 0x0688,
                 endianness: 0,
                 tiled: false,
                 pitch_pixels: 640,
