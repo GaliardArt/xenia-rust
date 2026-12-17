@@ -90,7 +90,7 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
         ));
     }
     let byte_count = match format {
-        6 | 7 | 25 => 4_usize,
+        6 | 7 | 16 | 17 | 25 => 4_usize,
         26 | 32 => 8,
         31 => 4,
         36 => 4,
@@ -533,6 +533,55 @@ mod tests {
                 constant(0x1004, 1, 2),
                 &h,
                 [0, 26 << 16, 0],
+                0,
+            ),
+            Err(GuestVertexFetchError::ResourceOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn fetches_10_11_11_and_11_11_10_from_bounded_guest_memory() {
+        let mut memory = GuestMemory::new(GuestAddress(0x2000), 8);
+        memory
+            .write_u32_be(GuestAddress(0x2000), 0xFFFF_FFFF)
+            .unwrap();
+        memory
+            .write_u32_be(GuestAddress(0x2004), (1023_u32 << 21) | (1024 << 10) | 512)
+            .unwrap();
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b011_010_001_000;
+        let mut registers = ShaderRegisterFile::default();
+
+        fetch_float_vertex_from_guest(
+            &memory,
+            &mut registers,
+            constant(0x2000, 1, 2),
+            &h,
+            [0, 16 << 16, 0],
+            0,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 1.0, 1.0, 0.0]);
+
+        fetch_float_vertex_from_guest(
+            &memory,
+            &mut registers,
+            constant(0x2004, 1, 2),
+            &h,
+            [0, (17 << 16) | (1 << 13), 0],
+            0,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [512.0, 1024.0, 1023.0, 0.0]);
+
+        assert_eq!(
+            fetch_float_vertex_from_guest(
+                &memory,
+                &mut registers,
+                constant(0x2004, 0, 2),
+                &h,
+                [0, 16 << 16, 0],
                 0,
             ),
             Err(GuestVertexFetchError::ResourceOutOfBounds)
