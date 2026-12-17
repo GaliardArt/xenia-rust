@@ -216,6 +216,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut trace_xsdk_reentry = false;
             let mut trace_hot_loop = false;
             let mut diagnostic_gpu_vulkan = false;
+            let mut diagnostic_gpu_present = false;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -231,6 +232,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-vulkan" if !diagnostic_gpu_vulkan => {
                         diagnostic_gpu_vulkan = true;
+                    }
+                    "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
+                        diagnostic_gpu_present = true;
                     }
                     "--diagnostic-instruction-limit" if !custom_instruction_limit => {
                         let value = args.next().ok_or_else(|| {
@@ -295,6 +299,13 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "--diagnostic-gpu-present requires --diagnostic-gpu-vulkan",
+                )
+                .into());
+            }
             // Pre-title boundary: runtime exists, but no guest XEX has run.
             // Direct bank sampling does not create synthetic guest MMIO reads.
             let initial_scanout = runtime.guest_gpu_state().scanout_register_baseline();
@@ -317,9 +328,41 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu Vulkan backend attached device={:?} vendor=0x{:04X} device=0x{:04X}",
                     device.name, device.vendor_id, device.device_id,
                 );
-                runtime.guest_gpu_state().set_draw_backend(Some(Arc::new(
-                    xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new(backend),
-                )));
+                let draw_backend = if diagnostic_gpu_present {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let presenter = xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
+                            640,
+                            480,
+                            "Xenia Rust — Guest frame presentation",
+                        )
+                        .map_err(io::Error::other)?;
+                        println!(
+                            "probe-title: Linux Vulkan guest presentation enabled at 640x480"
+                        );
+                        Arc::new(
+                            xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new_with_presenter(
+                                backend,
+                                presenter,
+                            ),
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::Unsupported,
+                            "guest presentation is currently supported on Linux only",
+                        )
+                        .into());
+                    }
+                } else {
+                    Arc::new(
+                        xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new(backend),
+                    )
+                };
+                runtime
+                    .guest_gpu_state()
+                    .set_draw_backend(Some(draw_backend));
             }
             // Populate the backed xboxkrnl title globals before import patching.
             runtime
