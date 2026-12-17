@@ -1409,7 +1409,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         {
             eprintln!(
                 "Vulkan guest swap rejected: fetch/surface mismatch; fetch={fetch:?}, surface_base=0x{:08X}, surface_extent={}x{}, surface_pitch_bytes={}, surface_layout={:?}",
-                surface.physical_base, surface.width, surface.height,
+                surface.physical_base,
+                surface.width,
+                surface.height,
                 surface.pitch_bytes,
                 surface.layout
             );
@@ -1432,9 +1434,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         {
             eprintln!(
                 "Vulkan guest swap rejected: request/surface mismatch; request={request:?}, surface_base=0x{:08X}, surface_extent={}x{}",
-                surface.physical_base,
-                surface.width,
-                surface.height
+                surface.physical_base, surface.width, surface.height
             );
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "swap-request-surface-mismatch",
