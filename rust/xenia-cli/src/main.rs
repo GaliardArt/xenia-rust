@@ -458,7 +458,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut quanta_completed = 1_usize;
             let mut next_progress = 100_000_usize;
             println!("probe-title: diagnostic instruction budget={instruction_limit}");
-            println!("probe-title: quantum policy single_step_startup=5000000 batch_budget=1024");
+            println!("probe-title: quantum policy single_step_startup=100000 batch_budget=8192");
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
             let mut seen_syscall_results = BTreeSet::new();
@@ -482,10 +482,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             ];
             let mut reentry_hits = [0_usize; 5];
             while quanta_completed < instruction_limit {
-                let quantum_budget = if quanta_completed < 5_000_000 {
+                let quantum_budget = if quanta_completed < 100_000 {
                     1
                 } else {
-                    1024.min(instruction_limit - quanta_completed)
+                    8192.min(instruction_limit - quanta_completed)
                 };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed >= next_progress {
