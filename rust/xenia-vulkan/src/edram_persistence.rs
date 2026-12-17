@@ -590,9 +590,17 @@ mod tests {
         let surface = decode_copy_destination(&r, 2, 2).unwrap();
         assert_eq!(surface.layout, GuestColorLayout::LinearArgb8);
         let mut state = PersistentEdramRgba8::default();
-        state.store_verified(decode_edram_color_target(&r).unwrap(), 2, 2, &pixels(), proof())
+        state
+            .store_verified(
+                decode_edram_color_target(&r).unwrap(),
+                2,
+                2,
+                &pixels(),
+                proof(),
+            )
             .unwrap();
-        let plan = state.resolve_persistent(decode_edram_color_target(&r).unwrap(), surface, proof())
+        let plan = state
+            .resolve_persistent(decode_edram_color_target(&r).unwrap(), surface, proof())
             .unwrap();
         assert_eq!(plan.writes[0].value, 0xff00_0000);
         assert_eq!(plan.writes[2].value, 0xff0a_141e);
