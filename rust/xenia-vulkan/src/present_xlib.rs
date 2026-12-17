@@ -1115,6 +1115,13 @@ impl XlibVulkanPresenterService {
     ) -> Result<PresentReport, String> {
         let frame = xenia_core::read_guest_swap_frame_rgba8(request, read_physical)
             .map_err(|error| format!("guest frontbuffer decode: {error:?}"))?;
+        self.present_frame(frame)
+    }
+
+    pub fn present_frame(
+        &self,
+        frame: xenia_core::GuestSwapFrame,
+    ) -> Result<PresentReport, String> {
         let (reply, result) = mpsc::channel();
         self.sender
             .lock()
