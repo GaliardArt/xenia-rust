@@ -23,6 +23,8 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - name: Retrieve original XSDK triangle XEX (not a replacement)
         env:
           GH_TOKEN: ${{ github.token }}
