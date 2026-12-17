@@ -49,7 +49,12 @@ pub fn read_guest_swap_frame_rgba8(
     if raw_fetch[1] & (1 << 10) != 0 {
         return Err(GuestSwapFrameError::UnsupportedStackedTexture);
     }
-    if fetch.width == 0 || fetch.height == 0 || fetch.pitch_pixels < fetch.width {
+    if request.width == 0
+        || request.height == 0
+        || request.width > fetch.width
+        || request.height > fetch.height
+        || request.width > fetch.pitch_pixels
+    {
         return Err(GuestSwapFrameError::InvalidExtent);
     }
 
@@ -60,8 +65,8 @@ pub fn read_guest_swap_frame_rgba8(
     if !fetch.tiled && pitch_bytes & 0xff != 0 {
         return Err(GuestSwapFrameError::InvalidLinearPitch);
     }
-    let frame_bytes = u64::from(fetch.width)
-        .checked_mul(u64::from(fetch.height))
+    let frame_bytes = u64::from(request.width)
+        .checked_mul(u64::from(request.height))
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or(GuestSwapFrameError::InvalidExtent)?;
     if frame_bytes > MAX_GUEST_FRAME_BYTES {
@@ -69,8 +74,8 @@ pub fn read_guest_swap_frame_rgba8(
     }
     let max_offset = if fetch.tiled {
         let mut maximum = 0_u32;
-        for y in 0..fetch.height {
-            for x in 0..fetch.width {
+        for y in 0..request.height {
+            for x in 0..request.width {
                 maximum = maximum.max(
                     xenos_tiled_2d_offset(x, y, fetch.pitch_pixels)
                         .ok_or(GuestSwapFrameError::InvalidExtent)?,
@@ -79,9 +84,9 @@ pub fn read_guest_swap_frame_rgba8(
         }
         u64::from(maximum)
     } else {
-        u64::from(fetch.height - 1)
+        u64::from(request.height - 1)
             .checked_mul(u64::from(pitch_bytes))
-            .and_then(|offset| offset.checked_add(u64::from(fetch.width) * 4 - 4))
+            .and_then(|offset| offset.checked_add(u64::from(request.width) * 4 - 4))
             .ok_or(GuestSwapFrameError::InvalidExtent)?
     };
     let end = u64::from(fetch.physical_base)
@@ -95,8 +100,8 @@ pub fn read_guest_swap_frame_rgba8(
     let output_len =
         usize::try_from(frame_bytes).map_err(|_| GuestSwapFrameError::FrameTooLarge)?;
     let mut pixels_rgba8 = Vec::with_capacity(output_len);
-    for y in 0..fetch.height {
-        for x in 0..fetch.width {
+    for y in 0..request.height {
+        for x in 0..request.width {
             let offset = if fetch.tiled {
                 xenos_tiled_2d_offset(x, y, fetch.pitch_pixels)
                     .ok_or(GuestSwapFrameError::InvalidExtent)?
@@ -111,16 +116,24 @@ pub fn read_guest_swap_frame_rgba8(
                 .ok_or(GuestSwapFrameError::InvalidExtent)?;
             let word =
                 read_physical(address).ok_or(GuestSwapFrameError::MissingPhysicalWord(address))?;
-            pixels_rgba8
-                .extend_from_slice(&apply_xenos_endian(word, fetch.endianness).to_be_bytes());
+            let pixel = apply_xenos_endian(word, fetch.endianness).to_be_bytes();
+            match fetch.swizzle {
+                0x0688 => pixels_rgba8.extend_from_slice(&pixel),
+                0x060a => {
+                    pixels_rgba8.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                }
+                _ => return Err(GuestSwapFrameError::Descriptor(
+                    GpuSwapTextureFetchError::UnsupportedSwizzle,
+                )),
+            }
         }
     }
     debug_assert_eq!(pixels_rgba8.len(), output_len);
 
     Ok(GuestSwapFrame {
         physical_base: fetch.physical_base,
-        width: fetch.width,
-        height: fetch.height,
+        width: request.width,
+        height: request.height,
         pitch_bytes,
         pixels_rgba8,
     })
@@ -202,6 +215,29 @@ mod tests {
                 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
                 0xff, 0x00,
             ]
+        );
+    }
+
+    #[test]
+    fn reads_tiled_visible_crop_with_xenos_bgra_swizzle() {
+        let mut request = request(2, 1, 32, 0);
+        let fetch = request.texture_fetch.as_mut().unwrap();
+        fetch[0] |= 1 << 31;
+        fetch[2] = 0x1fff; // 8192-wide allocation, one visible row.
+        fetch[3] = 0x0000_0c14; // B, G, R, A component mapping.
+
+        let memory = BTreeMap::from([
+            (0x1000, 0x1122_3344),
+            (0x1004, 0x5566_7788),
+        ]);
+        let frame =
+            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied())
+                .unwrap();
+
+        assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 1, 128));
+        assert_eq!(
+            frame.pixels_rgba8,
+            [0x33, 0x22, 0x11, 0x44, 0x77, 0x66, 0x55, 0x88]
         );
     }
 
