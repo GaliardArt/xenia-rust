@@ -621,7 +621,9 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-color-mask"))?
             != 0xf
         {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-color-mask-value",
+            ));
         }
         memory
             .validate_u32_be_batch_writable(&[writeback.physical_address])
@@ -657,7 +659,9 @@ impl SynchronizedVulkanDrawBackend {
         let prepared = prepared
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-preflight"))?;
         if prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-pixel-reference",
+            ));
         }
         let mut renderer = self
             .renderer
@@ -694,7 +698,9 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         let binding = binding
             .as_mut()
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "rect-list-update-binding-disappeared",
+            ))?;
         binding.surface = None;
         binding.last_resolved_physical = None;
         Ok(())
