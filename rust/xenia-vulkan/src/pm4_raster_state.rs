@@ -242,7 +242,7 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 42] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 40] = [
     0x2000,
     0x2001,
     PA_SC_SCREEN_SCISSOR_TL,
@@ -265,10 +265,8 @@ const VERIFIED_COLOR_REGISTERS: [usize; 42] = [
     SQ_PROGRAM_CNTL,
     SQ_CONTEXT_MISC,
     SQ_INTERPOLATOR,
-    RB_DEPTHCONTROL,
     RB_BLENDCONTROL0,
     RB_COLORCONTROL,
-    RB_HIZCONTROL,
     PA_CL_CLIP_CNTL,
     PA_SU_SC_MODE_CNTL,
     PA_CL_VTE_CNTL,
