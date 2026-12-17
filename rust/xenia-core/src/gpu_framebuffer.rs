@@ -278,6 +278,34 @@ mod tests {
             Err(GuestSwapFrameError::UnsupportedTextureFormat)
         );
 
+        let mut swizzled = request(1, 1, 64, 0);
+        swizzled.texture_fetch.as_mut().unwrap()[3] = 0;
+        assert_eq!(
+            decode_gpu_swap_texture_fetch(&swizzled),
+            Err(GpuSwapTextureFetchError::UnsupportedSwizzle)
+        );
+
+        let mut integer_format = request(1, 1, 64, 0);
+        integer_format.texture_fetch.as_mut().unwrap()[3] |= 1;
+        assert_eq!(
+            decode_gpu_swap_texture_fetch(&integer_format),
+            Err(GpuSwapTextureFetchError::UnsupportedNumberFormat)
+        );
+
+        let mut signed = request(1, 1, 64, 0);
+        signed.texture_fetch.as_mut().unwrap()[0] |= 1 << 2;
+        assert_eq!(
+            decode_gpu_swap_texture_fetch(&signed),
+            Err(GpuSwapTextureFetchError::UnsupportedComponentSign)
+        );
+
+        let mut exponent_adjusted = request(1, 1, 64, 0);
+        exponent_adjusted.texture_fetch.as_mut().unwrap()[3] |= 1 << 13;
+        assert_eq!(
+            decode_gpu_swap_texture_fetch(&exponent_adjusted),
+            Err(GpuSwapTextureFetchError::UnsupportedExponentAdjust)
+        );
+
         let missing = request(1, 1, 64, 0);
         assert_eq!(
             read_guest_swap_frame_rgba8(&missing, |_| None),
