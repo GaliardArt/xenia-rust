@@ -336,9 +336,11 @@ pub fn decode_copy_destination(
     if width == 0 || height == 0 || pitch_pixels < width || height_pixels < height {
         return Err(PersistentEdramError::InvalidDestination);
     }
-    let physical_base = base
-        .checked_mul(4096)
-        .ok_or(PersistentEdramError::InvalidDestination)?;
+    // RB_COPY_DEST_BASE is the destination's physical byte address.
+    if base & 0xFFF != 0 {
+        return Err(PersistentEdramError::InvalidDestination);
+    }
+    let physical_base = base;
     let pitch_bytes = pitch_pixels
         .checked_mul(4)
         .ok_or(PersistentEdramError::InvalidDestination)?;
@@ -486,7 +488,7 @@ mod tests {
         let mut r = vec![0; RB_COPY_DEST_INFO + 1];
         r[crate::edram_tiled::RB_SURFACE_INFO] = 80;
         r[crate::edram_tiled::RB_COLOR_INFO] = 17;
-        r[RB_COPY_DEST_BASE] = 2;
+        r[RB_COPY_DEST_BASE] = 0x2000;
         r[RB_COPY_DEST_PITCH] = 16 | (2 << 16);
         r[RB_COPY_DEST_INFO] = 6 << 7;
         r
@@ -778,12 +780,12 @@ mod tests {
             Err(PersistentEdramError::UnsupportedCopyCommand)
         );
         r[RB_COPY_CONTROL] = 0;
-        r[RB_COPY_DEST_BASE] = 0x20000;
+        r[RB_COPY_DEST_BASE] = 0x2000_0000;
         assert_eq!(
             decode_copy_destination(&r, 2, 2),
             Err(PersistentEdramError::InvalidDestination)
         );
-        r[RB_COPY_DEST_BASE] = 2;
+        r[RB_COPY_DEST_BASE] = 0x2000;
         let t = decode_edram_color_target(&r).unwrap();
         assert_eq!(
             PersistentEdramRgba8::default().resolve_persistent(

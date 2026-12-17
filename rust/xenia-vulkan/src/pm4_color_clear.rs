@@ -202,8 +202,18 @@ pub fn prove_guest_copy_clear_full_coverage(
     let p0 = vertices[0];
     let p1 = vertices[1];
     let p2 = vertices[2];
-    let p3 = (p1.0 - p0.0 + p2.0, p1.1 - p0.1 + p2.1);
-    let quad = [p0, p1, p3, p2];
+    // The longest edge is the rectangle's diagonal. The fourth corner mirrors
+    // the remaining vertex across it, whatever order the guest wrote them in.
+    let squared = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2);
+    let (d01, d02, d12) = (squared(p0, p1), squared(p0, p2), squared(p1, p2));
+    let (corner, a, b) = if d12 >= d01 && d12 >= d02 {
+        (p0, p1, p2)
+    } else if d02 >= d01 {
+        (p1, p2, p0)
+    } else {
+        (p2, p0, p1)
+    };
+    let quad = [corner, a, (a.0 + b.0 - corner.0, a.1 + b.1 - corner.1), b];
     let mut twice_area = 0.0_f32;
     for index in 0..4 {
         let a = quad[index];
@@ -246,6 +256,25 @@ mod tests {
 
     fn registers() -> Vec<u32> {
         vec![0_u32; RB_COLOR_CLEAR_LO + 1]
+    }
+
+    #[test]
+    fn copy_clear_accepts_xsdk_corner_order() {
+        let mut regs = registers();
+        regs.resize(0x4802, 0);
+        regs[0x4800] = 0x1003;
+        regs[0x4801] = (6 << 2) | 2;
+        // Top left, top right, bottom right, as xsdk_gpu_rectangle writes them.
+        let corners = [-0.5_f32, -0.5, 1279.5, 0.0, 1279.5, 719.5];
+        let mut read = |address: u32| {
+            let index = (address.checked_sub(0x1000)? / 4) as usize;
+            corners.get(index).map(|f| f.to_bits())
+        };
+        assert!(prove_guest_copy_clear_full_coverage(&regs, 1280, 720, &mut read).is_ok());
+        assert_eq!(
+            prove_guest_copy_clear_full_coverage(&regs, 1280, 736, &mut read),
+            Err(GuestColorClearGeometryError::PartialCoverage)
+        );
     }
 
     #[test]

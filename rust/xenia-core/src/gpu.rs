@@ -599,6 +599,13 @@ where
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x46,
+                predicated: false,
+            } if args.len() == 1 => {
+                // One-DWORD EVENT_WRITE only latches the event initiator.
+                prepared.last_event = Some((args[0] & 0x3F) as u8);
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x2B,
                 predicated: false,
             } if args.len() >= 2 => {
@@ -2300,6 +2307,12 @@ impl GuestGpuState {
                         width,
                         height,
                     });
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x46,
+                    predicated: false,
+                } if arguments.len() == 1 => {
+                    engine.progress.last_event_initiator = Some((arguments[0] & 0x3F) as u8);
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x58,

@@ -88,7 +88,7 @@ mod tests {
 
     fn regs(base: u32, pitch: u32, height: u32) -> Vec<u32> {
         let mut r = vec![0; crate::edram_persistence::RB_COPY_DEST_INFO + 1];
-        r[crate::edram_persistence::RB_COPY_DEST_BASE] = base / 4096;
+        r[crate::edram_persistence::RB_COPY_DEST_BASE] = base;
         r[crate::edram_persistence::RB_COPY_DEST_PITCH] = pitch | (height << 16);
         r[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
         r

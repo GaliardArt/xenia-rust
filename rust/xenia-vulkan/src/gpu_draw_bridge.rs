@@ -2223,7 +2223,7 @@ mod tests {
         }
         regs[RB_SURFACE_INFO] = 80;
         regs[RB_COLOR_INFO] = 17;
-        regs[RB_COPY_DEST_BASE] = 0x30;
+        regs[RB_COPY_DEST_BASE] = 0x30000;
         regs[RB_COPY_DEST_PITCH] = 32 | (32 << 16);
         regs[RB_COPY_DEST_INFO] = 6 << 7;
         // First guest draw must explicitly allow all four RT0 channels.
@@ -2724,7 +2724,7 @@ mod tests {
             let mut regs = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
             regs[crate::edram_tiled::RB_SURFACE_INFO] = 80;
             regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
-            regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30;
+            regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30000;
             regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 32 | (32 << 16);
             regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
             regs
@@ -2774,7 +2774,7 @@ mod tests {
         let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         regs[crate::edram_tiled::RB_SURFACE_INFO] = 80;
         regs[crate::edram_tiled::RB_COLOR_INFO] = 17;
-        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30;
+        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x30000;
         regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 2 | (2 << 16);
         regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
         regs[0x2200] = 1;
@@ -2867,7 +2867,7 @@ mod tests {
             index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
         };
         let mut regs = vec![0; crate::edram_persistence::RB_COPY_DEST_INFO + 1];
-        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x20;
+        regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x20000;
         regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 80 | (16 << 16);
         regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
         let snapshot = GuestGpuSnapshot {
