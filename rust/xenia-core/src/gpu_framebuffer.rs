@@ -194,8 +194,8 @@ mod tests {
         );
 
         let mut packed = request(1, 1, 32, 0);
-        packed.texture_fetch.as_mut().unwrap()[1] =
-            (packed.texture_fetch.unwrap()[1] & !0x3f) | 54;
+        let packed_fetch = packed.texture_fetch.as_mut().unwrap();
+        packed_fetch[1] = (packed_fetch[1] & !0x3f) | 54;
         assert_eq!(
             read_linear_guest_swap_frame(&packed, |_| Some(0)),
             Err(GuestSwapFrameError::UnsupportedTextureFormat)
