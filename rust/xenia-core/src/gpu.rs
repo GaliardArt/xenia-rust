@@ -4809,11 +4809,7 @@ mod tests {
 
         let mut space = GuestAddressSpace::new();
         space
-            .map(
-                GuestAddress(0xA001_0000),
-                4,
-                MemoryPermissions::READ_WRITE,
-            )
+            .map(GuestAddress(0xA001_0000), 4, MemoryPermissions::READ_WRITE)
             .unwrap();
         space
             .write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF)
