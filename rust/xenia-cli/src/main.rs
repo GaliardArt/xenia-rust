@@ -483,7 +483,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut reentry_hits = [0_usize; 5];
             while quanta_completed < instruction_limit {
                 let quantum_budget = if quanta_completed < 100_000
-                    || (trace_hot_loop && interpreter.state.pc == 0x8204_8640)
+                    || (trace_hot_loop
+                        && (interpreter.state.pc == 0x8204_8640 || hot_trace_remaining > 0))
                 {
                     1
                 } else {
