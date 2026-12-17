@@ -1417,7 +1417,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // and COPY mode 6 without a clear is a resolve, not an ordinary
         // color draw. Never retire either as DRAW_INDX_2 color output.
         if registers.get(RB_MODECONTROL).copied() != Some(4) {
-            return Err(GpuDrawBackendError::UnsupportedState);
+            return Err(GpuDrawBackendError::UnsupportedStateAt("draw-rb-modecontrol"));
         }
         if draw.primitive_type == 8 {
             return self.execute_guest_rectangle_list_with_rptr(
@@ -1463,7 +1463,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone()
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-no-binding",
+            ))?;
         let width = binding.width;
         let height = binding.height;
         let target = validate_edram_target_extent(registers, width, height)
