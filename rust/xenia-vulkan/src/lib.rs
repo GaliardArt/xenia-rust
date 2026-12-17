@@ -28,6 +28,8 @@ pub mod pixel_spirv;
 pub mod pm4_color_clear;
 pub mod pm4_raster_proof;
 pub mod pm4_raster_state;
+#[cfg(target_os = "linux")]
+pub mod present_xlib;
 pub mod rectangle_list;
 pub mod rectangle_list_preflight;
 pub mod rectangle_list_spirv;

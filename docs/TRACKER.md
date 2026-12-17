@@ -539,12 +539,15 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limites:** o guest é uma fixture diagnóstica customizada, não o XEX upstream original. A execução CI não é prova de GPU física dedicada; a prova física local anterior da Task 12 continua sendo separada. Ainda não há janela/swapchain host, apresentação WSI, scanout físico, vblank real/HLE temporal, fence de apresentação ou IRQ de frame. O subset de shader/raster continua restrito; não representa RECTANGLE_LIST geral para todos os títulos.
 - **Estado:** CONCLUÍDA para a integração do RECTANGLE_LIST guest no subset validado, incluindo readback, persistência EDRAM, resolve e RPTR causal. M3 global permanece aberto.
 
-## M3 Task 14 — apresentação de frame via VdSwap — PRÓXIMA
+## M3 Task 14 — apresentação de frame via VdSwap — EM ANDAMENTO
 
-- Transformar o XE_SWAP já validado em uma operação de apresentação verificável, sem confundir consumo PM4 com exibição.
-- Validar a superfície física e seu formato/extent contra o render target resolvido; rejeitar swap de frontbuffer obsoleto, incompleto, fora do aperture ou sem backing guest legível.
-- Introduzir backend de apresentação host com Vulkan WSI (surface/swapchain) para Windows e Linux; manter modo headless explícito para testes, sem declarar que ele apresentou uma janela.
-- Definir sincronização acquire/submit/present e ownership de imagem/queue; só sinalizar conclusão após resultado real do backend. Ligar vblank/fence/graphics callback a eventos temporais e de conclusão documentados, não a simples leitura do marcador.
-- Testes positivos/negativos devem cobrir dimensões/formato, memória física, frame anterior, resize, perda/recriação de surface e falha de apresentação. Nenhum fence/IRQ será liberado antes de prova de conclusão.
-- A fixture M3 atual permanece o teste causal mínimo para preservar pixels e XE_SWAP enquanto o backend de janela é construído. O XEX upstream original e jogos reais continuam sendo validação posterior, não substituídos pela fixture.
+**Plataforma obrigatória: Linux somente.** O caminho inicial de janela usa Xlib, incluindo XWayland em desktops Wayland. Não criar nem validar backend Windows.
+
+- O primeiro subpasso WSI está implementado em `rust/xenia-vulkan/src/present_xlib.rs`: carrega Xlib dinamicamente, cria janela/surface, seleciona fila com suporte simultâneo a graphics/present, cria swapchain FIFO e faz acquire/submit/present com semáforos e transições explícitas de layout.
+- O backend agora aceita buffers host RGBA8, valida extent/tamanho, seleciona memória host-visible/coherent, converte RGBA/BGRA quando necessário, copia para imagem adquirida e só libera o staging depois de queue idle. Também mantém um caminho de clear-color para diagnóstico.
+- `xenia-rust probe-present` gera um padrão host de quatro quadrantes (vermelho/verde/azul/preto) e o apresenta. **É um teste do host Vulkan WSI, não pixels guest nem consumo de XE_SWAP.**
+- **CI Linux:** [run 49970526592](https://github.com/GaliardArt/xenia-rust/actions/runs/49970526592), success — branch purity, rustfmt, Clippy, workspace tests, SPIR-V e execução real do WSI sob Xvfb + lavapipe. Log: `HOST_WSI_PRESENT_ACCEPTED: device="llvmpipe (LLVM 22.1.2, 256 bits)" extent=640x480 suboptimal=false host_pattern=true guest_frame=false`.
+- Ainda falta ligar `GpuSwapRequest` ao backend: validar que o endereço físico do frontbuffer pertence ao resolve mais recente, derivar formato/stride do fetch guest, ler e converter o layout Xenos para RGBA8 e só então chamar `present_rgba8`. O backend WSI atual não lê memória guest.
+- Resize/recriação de surface, device/surface loss, integração do XE_SWAP e semântica temporal de vblank continuam pendentes. `vkQueuePresentKHR` aceito e queue idle não são prova de scanout físico nem vblank do Xbox.
+- Não liberar RPTR/fence/IRQ de apresentação com base no marcador PM4 ou no teste host. A fixture M3 permanece o teste causal mínimo para pixels guest/resolve; XEX upstream original e jogos reais continuam validação posterior.
 

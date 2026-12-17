@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
+use std::time::Duration;
 
 use xenia_core::{
     GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
@@ -72,6 +73,43 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!(
                 "  Guest rendering: NOT IMPLEMENTED (shader translator and rasterizer pending)"
             );
+            Ok(())
+        }
+        #[cfg(target_os = "linux")]
+        Some("probe-present") => {
+            if args.next().is_some() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unexpected probe-present arguments",
+                )
+                .into());
+            }
+            let mut presenter = xenia_vulkan::present_xlib::XlibVulkanPresenter::new(
+                640,
+                480,
+                "Xenia Rust — Vulkan WSI diagnostic",
+            )
+            .map_err(io::Error::other)?;
+            let (width, height) = presenter.extent();
+            let mut pixels = vec![0_u8; width as usize * height as usize * 4];
+            for y in 0..height {
+                for x in 0..width {
+                    let color = match (x < width / 2, y < height / 2) {
+                        (true, true) => [255, 0, 0, 255],
+                        (false, true) => [0, 255, 0, 255],
+                        (true, false) => [0, 0, 255, 255],
+                        (false, false) => [0, 0, 0, 255],
+                    };
+                    let offset = ((y * width + x) * 4) as usize;
+                    pixels[offset..offset + 4].copy_from_slice(&color);
+                }
+            }
+            let report = presenter.present_rgba8(&pixels).map_err(io::Error::other)?;
+            println!(
+                "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_frame=false",
+                report.device_name, report.width, report.height, report.suboptimal
+            );
+            presenter.hold_window(Duration::from_secs(3));
             Ok(())
         }
         Some("inspect-xex") => {
