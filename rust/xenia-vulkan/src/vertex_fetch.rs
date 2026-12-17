@@ -41,6 +41,28 @@ pub fn fetch_format(words: [u32; 3]) -> (u8, i8, bool) {
     (format, exponent, rounded_index)
 }
 
+
+/// Convert an IEEE-754 binary16 value to binary32. Xenos extended-range
+/// half-float encodings are not yet modeled; this implements the standard
+/// finite/zero/subnormal/infinity/NaN encoding used by common float16 data.
+fn f16_to_f32(value: u16) -> f32 {
+    let sign = u32::from(value & 0x8000) << 16;
+    let exponent = u32::from((value >> 10) & 0x1f);
+    let fraction = u32::from(value & 0x03ff);
+    let bits = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            let leading = fraction.leading_zeros() - 22;
+            let normalized = fraction << leading;
+            let adjusted_exponent = 127_u32 - 15 - leading + 1;
+            sign | (adjusted_exponent << 23) | ((normalized & 0x03ff) << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(bits)
+}
+
 /// Read float32 vertex components from a real, bounded buffer snapshot.
 ///
 /// Supported Xenos VertexFormat values: 36, 37, 57, and 38 (one to four
@@ -67,11 +89,13 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let count = match format {
-        36 => 1_usize,
-        37 => 2,
-        57 => 3,
-        38 => 4,
+    let (count, byte_count, half_float) = match format {
+        31 => (2_usize, 4_usize, true),
+        32 => (4, 8, true),
+        36 => (1, 4, false),
+        37 => (2, 8, false),
+        57 => (3, 12, false),
+        38 => (4, 16, false),
         other => return Err(VertexFetchError::UnsupportedFormat(other)),
     };
     let dword_offset = u64::from(vertex_index)
@@ -88,21 +112,32 @@ pub fn fetch_float_vertex_into_registers(
         .and_then(|value| usize::try_from(value).ok())
         .ok_or(VertexFetchError::AddressOverflow)?;
     let end = start
-        .checked_add(count * 4)
+        .checked_add(byte_count)
         .ok_or(VertexFetchError::AddressOverflow)?;
     let bytes = buffer
         .get(start..end)
         .ok_or(VertexFetchError::BufferOutOfBounds)?;
     let mut values = [0.0_f32; 4];
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        let data = [chunk[0], chunk[1], chunk[2], chunk[3]];
+    for (i, chunk) in bytes.chunks(4).enumerate() {
+        let mut data = [0_u8; 4];
+        data[..chunk.len()].copy_from_slice(chunk);
         let bits = match order {
             VertexByteOrder::BigEndian => u32::from_be_bytes(data),
             VertexByteOrder::LittleEndian => u32::from_le_bytes(data),
             VertexByteOrder::Swap8In16 => u32::from_le_bytes([data[1], data[0], data[3], data[2]]),
             VertexByteOrder::Swap16In32 => u32::from_le_bytes([data[2], data[3], data[0], data[1]]),
         };
-        values[i] = f32::from_bits(bits);
+        if half_float {
+            for lane in 0..2 {
+                let component = i * 2 + lane;
+                if component < count {
+                    let half = if lane == 0 { (bits >> 16) as u16 } else { bits as u16 };
+                    values[component] = f16_to_f32(half);
+                }
+            }
+        } else {
+            values[i] = f32::from_bits(bits);
+        }
     }
     let destination_index = usize::from(header.destination_register);
     let mut destination = registers.temporary[destination_index];
@@ -215,6 +250,27 @@ mod tests {
             assert_eq!(registers.temporary[2][0].to_bits(), expected_bits);
             assert_eq!(registers.temporary[2][1..], [99.0; 3]);
         }
+    }
+
+    #[test]
+    fn decodes_float16_vertex_formats_with_dword_endian_order() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_111_111_000;
+        // Xenos big-endian dword: component 0 in the high halfword,
+        // component 1 in the low halfword.
+        let bytes = [0x3c_u8, 0x00, 0x40, 0x00];
+        let mut registers = ShaderRegisterFile::default();
+        fetch_float_vertex_into_registers(
+            &mut registers, &h, [0, 31 << 16, 0], 0, &bytes, VertexByteOrder::BigEndian,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 0.0, 0.0]);
+
+        let bytes = [0x3c_u8, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44, 0x00];
+        fetch_float_vertex_into_registers(
+            &mut registers, &h, [0, 32 << 16, 0], 0, &bytes, VertexByteOrder::BigEndian,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]
