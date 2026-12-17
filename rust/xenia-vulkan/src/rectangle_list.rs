@@ -202,15 +202,9 @@ mod tests {
             exports([1.0, 0.0, 0.0, 1.0], None),
             exports([0.0, 1.0, 0.0, 1.0], None),
         ];
-        let expanded = expand_rectangle_list(
-            &guest,
-            [
-                [-f32::MAX, 0.0],
-                [f32::MAX, 0.0],
-                [0.0, 1.0],
-            ],
-        )
-        .expect("finite coordinates must remain comparable without f32 overflow");
+        let expanded =
+            expand_rectangle_list(&guest, [[-f32::MAX, 0.0], [f32::MAX, 0.0], [0.0, 1.0]])
+                .expect("finite coordinates must remain comparable without f32 overflow");
 
         // The edge between vertices 0 and 1 is longest, so its opposite
         // vertex (2) is the first strip vertex.
