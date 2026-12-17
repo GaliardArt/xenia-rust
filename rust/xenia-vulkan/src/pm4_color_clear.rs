@@ -15,6 +15,27 @@ pub const EDRAM_MODE_COPY: u32 = 6;
 pub const COLOR_CLEAR_ENABLE: u32 = 1 << 8;
 pub const COPY_CONTROL_CONVERT: u32 = 1 << 20;
 
+/// Exact fixed vertex shader uploaded by XSDK's resolve path. The copy-clear
+/// proof reads the same fetch constant and is valid only for this shader.
+pub const XSDK_RESOLVE_VERTEX_SHADER: [u32; 12] = [
+    0x1001_1002,
+    0x0000_1200,
+    0xC400_0000,
+    0x0000_0000,
+    0x1003_C200,
+    0x2200_0000,
+    0x0008_0000,
+    0x0025_3B48,
+    0x0000_0002,
+    0xC80F_803E,
+    0x0000_0000,
+    0xC200_0000,
+];
+
+pub fn is_xsdk_resolve_vertex_shader(microcode: &[u32]) -> bool {
+    microcode == XSDK_RESOLVE_VERTEX_SHADER
+}
+
 /// A register-derived candidate, not proof of executed geometry or clear.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestColorClearCandidate {
