@@ -143,17 +143,17 @@ jobs:
           requests = re.search(r"gpu XE_SWAP requests_observed=(\d+)", log)
           swap = re.search(r"gpu XE_SWAP consumed ring=0x[0-9A-Fa-f]+ rptr=(\d+) frontbuffer=0x([0-9A-Fa-f]+) extent=(\d+)x(\d+)", log)
           if not all((ring, progress, requests, swap)):
-              raise SystemExit("BLOCKED: PM4 parser did not provide complete VdSwap consumption evidence")
+                  raise SystemExit("BLOCKED: PM4 parser did not provide complete VdSwap consumption evidence")
           write_index = int(ring.group(1))
           read_index = int(progress.group(1))
           if int(requests.group(1)) != 1:
-              raise SystemExit(f"BLOCKED: expected exactly one parsed XE_SWAP request, got {requests.group(1)}")
+                  raise SystemExit(f"BLOCKED: expected exactly one parsed XE_SWAP request, got {requests.group(1)}")
           if read_index != write_index:
-              raise SystemExit(f"BLOCKED: PM4 ring not drained after VdSwap: RPTR={read_index}, WPTR={write_index}")
+                  raise SystemExit(f"BLOCKED: PM4 ring not drained after VdSwap: RPTR={read_index}, WPTR={write_index}")
           if int(swap.group(1)) >= read_index:
-              raise SystemExit("BLOCKED: XE_SWAP marker is not before the final drained RPTR")
+                  raise SystemExit("BLOCKED: XE_SWAP marker is not before the final drained RPTR")
           if int(swap.group(2), 16) == 0 or (int(swap.group(3)), int(swap.group(4))) != (1280, 720):
-              raise SystemExit("BLOCKED: XE_SWAP payload has an invalid frontbuffer or extent")
+                  raise SystemExit("BLOCKED: XE_SWAP payload has an invalid frontbuffer or extent")
           print(f"PASS: PM4 parser consumed XE_SWAP at RPTR={swap.group(1)} and drained ring to WPTR={write_index} without stalling")
           PY
           echo "M3_RECTANGLE_LIST_VULKAN_GUEST_DRAW_OK: Vulkan backend + full-overwrite bootstrap + interpolated RECTANGLE_LIST + EDRAM resolve + guest pixel checks + ordered XE_SWAP consumption + drained PM4 ring"
