@@ -3029,6 +3029,92 @@ mod tests {
     }
 
     #[test]
+    fn pm4_xe_swap_dispatches_to_presenter_after_rptr_writeback() {
+        struct PresentBackend {
+            rptr_written: Arc<std::sync::atomic::AtomicBool>,
+            saw_committed_rptr: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl GpuDrawBackend for PresentBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+
+            fn present_swap_request(
+                &self,
+                request: &GpuSwapRequest,
+                read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+            ) -> Result<bool, GpuDrawBackendError> {
+                let committed = self.rptr_written.load(Ordering::SeqCst);
+                self.saw_committed_rptr.store(committed, Ordering::SeqCst);
+                Ok(committed && read_physical(request.frontbuffer_physical_address).is_some())
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+        let fetch = [
+            0x0000_0002 | (20 << 22),
+            0x0002_0000 | 6,
+            639 | (479 << 13),
+            0,
+            0,
+            1 << 9,
+        ];
+        {
+            let mut registers = gpu.registers.lock().unwrap();
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+            registers[XENOS_TEXTURE_FETCH_REGISTER_BASE
+                ..XENOS_TEXTURE_FETCH_REGISTER_BASE + fetch.len()]
+                .copy_from_slice(&fetch);
+        }
+        let rptr_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_committed_rptr = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        gpu.set_draw_backend(Some(Arc::new(PresentBackend {
+            rptr_written: rptr_written.clone(),
+            saw_committed_rptr: saw_committed_rptr.clone(),
+        })));
+        let ring = [0xC003_6400, 0x5357_4150, 0x0002_0000, 640, 480];
+        let progress = gpu.execute_known_pm4_prefix(
+            ring.len() as u32,
+            |address| match address {
+                0x0002_0000 => Some(0x1122_3344),
+                _ => ring.get((address / 4) as usize).copied(),
+            },
+            |address, value| {
+                if address == 0x10000 && value == ring.len() as u32 {
+                    rptr_written.store(true, Ordering::SeqCst);
+                }
+                true
+            },
+        );
+
+        let request = GpuSwapRequest {
+            ring_physical_base: 0,
+            read_index: 0,
+            frontbuffer_physical_address: 0x0002_0000,
+            width: 640,
+            height: 480,
+            texture_fetch: Some(fetch),
+        };
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.read_index, ring.len() as u32);
+        assert!(saw_committed_rptr.load(Ordering::SeqCst));
+        assert_eq!(progress.observed_swap_requests_total, 1);
+        assert_eq!(progress.presented_swap_requests_total, 1);
+        assert_eq!(progress.last_presented_swap_request, Some(request));
+        assert_eq!(progress.swap_presentation_failures_total, 0);
+        assert_eq!(progress.last_swap_presentation_error, None);
+    }
+
+    #[test]
     fn pm4_xe_swap_rejects_bad_signature_and_invalid_surface_extent() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
