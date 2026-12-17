@@ -1186,7 +1186,8 @@ impl XlibVulkanPresenterService {
                 let (width, height) = presenter.extent();
                 let test_pattern = host_wsi_test_pattern(width, height);
                 if let Err(error) = presenter.present_rgba8(&test_pattern) {
-                    let _ = ready_sender.send(Err(format!("Vulkan host WSI test pattern: {error}")));
+                    let _ =
+                        ready_sender.send(Err(format!("Vulkan host WSI test pattern: {error}")));
                     return;
                 }
                 eprintln!(
