@@ -245,10 +245,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         let limit = value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction limit")
                         })?;
-                        if !(1..=25_000_000).contains(&limit) {
+                        if !(1..=60_000_000).contains(&limit) {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
-                                "instruction limit must be between 1 and 25000000",
+                                "instruction limit must be between 1 and 60000000",
                             )
                             .into());
                         }
@@ -493,7 +493,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
                     }
-                    if matches!(quanta_completed, 500_000 | 800_000 | 2_000_000 | 4_000_000 | 10_000_000 | 15_000_000 | 20_000_000) {
+                    if matches!(
+                        quanta_completed,
+                        500_000
+                            | 800_000
+                            | 2_000_000
+                            | 4_000_000
+                            | 10_000_000
+                            | 15_000_000
+                            | 20_000_000
+                            | 40_000_000
+                            | 45_000_000
+                    ) {
                         hot_trace_remaining = 96;
                         println!(
                             "probe-title: hottrace checkpoint instructions={quanta_completed}; next 96 guest instructions",
