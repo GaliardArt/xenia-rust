@@ -652,3 +652,15 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - O workflow `.github/workflows/m3-xsdk-display-probe.yml` foi reforçado para exigir que a execução do XEX original alcance ao menos um draw PM4 surface-less concluído, além das observações de display já exigidas. A ausência desse percurso falha o gate.
 - O workflow agora sela manifesto com SHA do código, branch, SHA esperado/real do XEX, ambiente Linux, Rust, ICD Vulkan e comandos exatos; gera SHA-256 dos logs brutos, PPM e XEX disponíveis; e publica manifesto/checksum junto ao artefato.
 - **Limite explícito:** surface-less PM4 e CRTC scanout provam execução no percurso GPU/command processor, mas não draw elegível, RT válido ou rasterização. Portanto `3.5.2` continua desmarcado até a nova execução terminar com sucesso e o artefato/log ser inspecionado.
+
+
+### Atualização de M3.5.3 — splash identificado e bloqueio de input removido (2026-12-17)
+
+- Probe de 50M no XEX original: PPM contém o logo do splash; scanout aceitou cinco flips. Trace de CPU guest mostrou gravações em endereços físicos do buffer de imagem, incluindo PC `0x8204395C`. A origem é o caminho CPU `draw_logo` + CRTC, não prova de draw PM4.
+- A mensagem de banner do triângulo ocorre antes de `xsdk_splash_show(2000)`; não a usar como evidência de que o loop de desenho foi alcançado.
+- Probe de 300M no commit `e457933`: execução parou em 141.906.130 instruções no import `xam.xex:0x0191` (`XamInputGetState`), PC `0x820303B0`, LR `0x82030C9C`. O caminho de apresentação já havia sido inicializado; o último frame observado era preto em `0x007E0000`.
+- HLE `XamInputGetState` implementado com retorno `0x48F` (controle desconectado) e sem escrita no buffer guest. Teste de resolução por ordinal e não mutação adicionado.
+- Probe agora usa trace opt-in de CPU writes e quanta single-step/batched (5M single-step; depois até 1024 instruções), limite de 300M, sem modificar o XEX.
+- CI Linux no commit `f503273`: format, Clippy, workspace tests, SPIR-V validation e Vulkan/Xvfb/lavapipe smoke aprovados.
+
+**Estado:** M3.5.3 continua em execução/validação. O próximo aceite exige capturar o primeiro `TRIANGLE_LIST` de 3 índices depois do input poll, inspecionar o estado completo de RT e demonstrar a separação entre draw PM4, resolve e scanout. M3.6 permanece bloqueada.

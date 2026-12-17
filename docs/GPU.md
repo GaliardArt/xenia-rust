@@ -610,3 +610,20 @@ Isso serve como evidência reproduzível de que o XEX alcança o command process
 - Log registra 214 pacotes PM4 executados, 862 DWORDs submetidos, VS/PS observados e 24 draws surface-less capturados (`count=24 captured=24`, sem truncamento/stall). Scanout Vulkan aceitou 5 solicitações sem falha.
 - **Aceite restrito de 3.5.2:** o XEX autêntico alcançou o percurso PM4/command processor; não foi apenas scanout. Os 24 draws têm `surface=0`, `color=0`, `pitch=0` e modo `0x4`, portanto nenhum é draw elegível com RT. Não comprova rasterização, EDRAM ou writeback.
 - Próximo: M3.5.3, identificar/capturar primeiro draw elegível com estado consumido completo. Não marcar 3.5.3 nem M3.5.4 até haver RT guest válido.
+
+
+## M3.5.3 — proveniência do scanout e primeiro draw real (2026-12-17)
+
+### Scanout não é rasterização
+
+O PPM do probe de 50M mostra o recurso `Vulkan4xenon` do splash do XSDK. Em `src/splash.c`, `fill_black` e `draw_logo` escrevem diretamente por CPU nos buffers físicos; `xsdk_display_show` submete o buffer ao caminho CRTC/scanout. Esse caminho produz pixels visíveis sem um draw PM4 com RT válido. Logo, um PPM não preto ou um flip aceito não prova rasterização.
+
+O trace de guest CPU writes registra a instrução PC, endereço físico relativo ao alias `0xA0000000`, tamanho e hash FNV-1a64. É opt-in, registra apenas gravações CPU bem-sucedidas e mantém uma janela limitada de amostras. O total agrega todas as gravações no aperture e não deve ser convertido diretamente em quantidade de pixels ou frames.
+
+### Continuação autêntica do XEX
+
+O sample imprime o banner do triângulo antes de chamar `xsdk_splash_show(2000)`. Depois do splash, o loop chama `XamInputGetState` antes de `xsdk_present_begin` e do primeiro `xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, 3)`. Portanto, o banner não é evidência de draw.
+
+O probe estendido chegou ao ordinal XAM `0x0191` (`XamInputGetState`) antes do primeiro draw. Como não há provider de controle conectado, o HLE retorna `ERROR_DEVICE_NOT_CONNECTED` (`0x48F`) sem fabricar estado de controle. O teste cobre resolução por ordinal e ausência de escrita no buffer.
+
+**Critério ainda pendente:** capturar o draw triangular real após o input poll e comprovar que os registradores de superfície/cor/pitch e demais estados PM4 formam um RT guest válido. Draws point-list de um índice, scanout do splash e framebuffer preto permanecem evidências separadas e não podem ser promovidos a rasterização.

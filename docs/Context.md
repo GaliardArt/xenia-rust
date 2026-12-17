@@ -330,3 +330,19 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 - **Fato comprovado:** XEX upstream alcançou o caminho de command processor/PM4, além do caminho CRTC/scanout; M3.5.2 aceito. **Não comprovado:** draw elegível com RT, rasterização guest, EDRAM, resolve ou writeback. Os 24 draws têm `mode=0x4`, `surface=0`, `color=0`, `pitch=0`; não converter esses comandos em prova de RT.
 - Atualização normativa: M3.5.2 marcado concluído no Tracker; checklist fixa preservada. Próximo item ativo: M3.5.3 — encontrar/capturar primeiro draw elegível e estado guest completo. M3.5.4 depende de RT válido demonstrado; M3.6 continua bloqueado pela ordem fixa.
 - Checksums internos do artifact foram conferidos pela inspeção do ZIP; manifesto declara explicitamente que o resultado não prova draw com RT nem rasterização.
+
+
+## Atualização de contexto — M3.5.3, proveniência do scanout e continuação do XEX (2026-12-17)
+
+Estado confirmado no branch `rust-rewrite`:
+
+- M3.5.2 foi validado no commit `5ed235cfd01d22ae4c58124bf907a83eb7e5071a`; Rust Linux CI e o probe de display concluíram com sucesso. Os 24 draws capturados continuam sendo point-list de um índice, sem RT.
+- O XEX autêntico continua idêntico ao upstream: SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`. Não substituir, recompilar, patchar ou alterar o XEX para obter o draw.
+- A captura de 50M de instruções mostrou o logo `Vulkan4xenon` no PPM. O XSDK `src/splash.c` cria esse conteúdo por gravações de CPU em buffers GPU e usa `xsdk_display_show` para scanout. A amostra de escrita guest `PC=0x8204395C` aponta para endereços físicos dentro do buffer de imagem. O trace agrega também outras gravações do aperture; não inferir número exato de frames só pelo total.
+- O splash é chamado antes do loop de desenho em `samples/triangle/main.c`. A mensagem de banner `triangle: a triangle whose colours move round once a second` é impressa antes de `xsdk_splash_show(2000)`; ela não prova que o triângulo foi desenhado.
+- A execução estendida de 300M, commit de probe `e457933`, chegou a 141.906.130 instruções e parou no import não implementado `xam.xex` ordinal `0x0191`, `XamInputGetState`, em `PC=0x820303B0`, `LR=0x82030C9C`. O segundo caminho de display já havia sido aberto e o último scanout capturado era preto em `0x007E0000`; o primeiro draw do triângulo vem depois da consulta de input.
+- Foi implementado `XamInputGetState` como retorno `ERROR_DEVICE_NOT_CONNECTED=0x48F`, pois este runtime não tem provider de controle conectado. O shim não escreve estado sintético. Teste verifica resolução do ordinal, retorno e preservação do buffer do guest.
+- O trace de CPU writes é opt-in e limitado: PC da instrução, endereço físico relativo ao alias `0xA0000000`, tamanho e FNV-1a64; mantém 32 amostras iniciais e 96 amostras periódicas recentes. O probe executa 5M instruções single-step e depois quanta de até 1024 instruções, sem alterar o XEX.
+- O Rust Linux CI do commit `f5032738a17f4cf230266eee9b284bc96052c435` passou formatação, Clippy, testes do workspace, validação SPIR-V e smoke Vulkan/Xvfb/lavapipe.
+
+**Próximo objetivo obrigatório:** inspecionar o probe M3 que inclui `XamInputGetState`; capturar o primeiro `TRIANGLE_LIST` real do sample, seu estado completo de render target e os registradores PM4 que o precedem. Não aceitar scanout do splash ou framebuffer preto como draw. M3.5.3 permanece aberto; M3.6 continua bloqueada até o aceite integral de M3.5.
