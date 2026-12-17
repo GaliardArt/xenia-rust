@@ -653,7 +653,7 @@ impl XlibVulkanPresenter {
         request: &xenia_core::gpu::GpuSwapRequest,
         read_physical: impl FnMut(u32) -> Option<u32>,
     ) -> Result<PresentReport, String> {
-        let frame = xenia_core::read_linear_guest_swap_frame(request, read_physical)
+        let frame = xenia_core::read_guest_swap_frame_rgba8(request, read_physical)
             .map_err(|error| format!("guest frontbuffer decode: {error:?}"))?;
         if (frame.width, frame.height) != self.extent() {
             return Err(format!(
