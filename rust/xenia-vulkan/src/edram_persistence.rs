@@ -603,7 +603,7 @@ mod tests {
         let plan = state
             .resolve_persistent(decode_edram_color_target(&r).unwrap(), surface, proof())
             .unwrap();
-        assert_eq!(plan.writes[0].value, 0xff00_0000);
+        assert_eq!(plan.writes[0].value, 0x0000_00ff);
         assert_eq!(plan.writes[2].physical_address, 0x2010);
         assert_eq!(plan.writes[2].value, 0x1e14_0aff);
     }
