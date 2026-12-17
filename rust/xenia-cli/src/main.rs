@@ -1077,6 +1077,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
                 if let Some(state) = gpu.pending_draw_diagnostic() {
+                    let snapshot = gpu.snapshot();
+                    println!(
+                        "probe-title: gpu first-draw ring-config={:?} writeback-config={:?}",
+                        snapshot.ring, snapshot.writeback
+                    );
                     let reg = |i: usize| state.registers.get(i).copied().unwrap_or(0);
                     println!(
                         "probe-title: gpu first-draw state raw=0x{:08X} mode=0x{:08X} surface=0x{:08X} color=0x{:08X} mask=0x{:08X} program=0x{:08X}",
