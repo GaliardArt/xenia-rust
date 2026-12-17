@@ -1,0 +1,261 @@
+# CONTEXT — Memória geral do projeto Xenia em Rust
+
+> Documento de continuidade técnica e operacional. Destinado a permitir que outro agente/colaborador retome o trabalho sem depender da memória da conversa. Revisado em 2026-12-17. A fonte de verdade para estados correntes continua sendo o código na branch, `TRACKER.md`, `Rules.md` e o contrato; este documento consolida contexto e histórico, não substitui essas fontes.
+
+## 1. Identidade do projeto
+
+- **Projeto:** reimplementação experimental em Rust do emulador Xenia para Xbox 360.
+- **Repositório:** `GaliardArt/xenia-rust`.
+- **Branch ativa e única:** `rust-rewrite`.
+- **Branch protegida:** `master` deve permanecer intocada.
+- **Referência C++:** branch `canary_experimental`, usada para estudar semântica, estruturas e comportamento do Xenia/Canary. Não é o alvo de implementação Rust nem prova automática de equivalência.
+- **Linguagem/workspace:** Rust, edição 2024, MSRV documentada 1.85.
+- **Plataforma ativa:** Linux exclusivamente. Não criar, executar nem exigir jobs, builds, testes ou critérios de aceite Windows. Portabilidade já existente pode ser preservada, mas Windows não é objetivo ativo.
+- **Licença indicada no README:** BSD-3-Clause; manter atribuições e avisos das referências.
+- **Estado geral:** projeto experimental em desenvolvimento; ainda não executa jogos comerciais de forma reproduzível.
+
+## 2. Objetivo de longo prazo
+
+Executar homebrew Xbox 360 legal no Linux, sem bypasses artificiais, com loader XEX, processo guest e runtime persistentes, kernel/serviços necessários, CPU Xenon/PowerPC, PM4 e GPU Xenos, shaders, memória guest, EDRAM, render targets, resolve/readback, apresentação em GPU física Linux, menu/loop, entrada, áudio e encerramento conforme a cobertura exigida.
+
+**Não declarar compatibilidade geral com jogos comerciais.** O aceite é progressivo, guiado por homebrew autêntico e critérios observáveis. Uma janela aberta, CI verde, shader sintético, clear offscreen, frame de host ou fixture customizada não prova boot nem rasterização geral do guest.
+
+## 3. Estrutura de código e documentação
+
+### Código principal
+- `rust/xenia-core`: CPU PowerPC, memória, loader XEX, kernel e interfaces do runtime.
+- `rust/xenia-cli`: interface de linha de comando e probes.
+- `rust/xenia-vulkan`: backend Vulkan, recursos, shaders, draw/readback e integração GPU.
+- `tools/`: verificadores, scripts de probes e utilitários de validação.
+- `.github/workflows/`: CI rápido Linux e workflows manuais/diagnósticos.
+
+### Documentos normativos e técnicos
+- [`TRACKER.md`](TRACKER.md): fonte oficial dos marcos M0–M8, status e checklist histórica P01–P36; também contém a checklist fixa M3.5/M3.6 e histórico técnico.
+- [`Rules.md`](Rules.md): regras obrigatórias de execução, commits, Actions, relatórios e botão Prosseguir.
+- [`CONTRATO_EXECUCAO.md`](CONTRATO_EXECUCAO.md): plataforma Linux-only, escopo fechado, invariantes e estados de encerramento.
+- [`GPU.md`](GPU.md): estado técnico da GPU Xenos, PM4, Vulkan, EDRAM, trace e apresentação.
+- [`CPU.md`](CPU.md): CPU Xenon/PowerPC e validações.
+- [`KERNEL.md`](KERNEL.md): kernel, exports, runtime, memória, loader, VFS, APU/HID e XAM.
+- [`CHANGELOG.md`](CHANGELOG.md): entregas por marco, não por microcommit.
+- [`README.md`](../README.md): identidade, estrutura, build e referências.
+- [`archive/HISTORY_LEGACY_2026-12-15.md`](archive/HISTORY_LEGACY_2026-12-15.md): histórico anterior preservado.
+
+Quando houver divergência, consultar o HEAD da branch e os documentos normativos. Este arquivo pode ficar desatualizado; atualizar quando decisões estruturais ou estado geral mudarem.
+
+## 4. Ambiente real de desenvolvimento e validação
+
+- O desenvolvimento/execução física é feito em Linux Fedora KDE.
+- GPU física já usada para prova: **AMD Radeon RX 580 2048SP, RADV POLARIS10**, Vulkan vendor `0x1002`.
+- CI com Xvfb/lavapipe é smoke/CI, não prova GPU física.
+- Ambientes locais mencionados: `~/Documentos/xenia-rust-test` e `~/Documentos/xenia-rust`. Confirmar o checkout real antes de comandos; não assumir que ambos ainda existem.
+- Binário release anteriormente usado: `target/release/xenia-rust`.
+- Fixture local mencionada: `/home/galiard/m3-fixture/upstream-xsdk/build/samples/m3_rect_probe/m3_rect_probe.xex`. É fixture diagnóstica customizada, não XEX upstream original.
+- Ativar hooks no clone Linux: `git config core.hooksPath .githooks`.
+- Checagem oficial: `sh scripts/check.sh`; comandos documentados:
+  ```sh
+  cargo fmt --all -- --check
+  cargo check --workspace --all-targets
+  cargo test --workspace
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo build --release --workspace
+  ```
+  Rodar somente o que for pertinente e declarar exatamente o que foi executado. `spirv-val --target-env vulkan1.0` e smoke Vulkan são exigidos quando a alteração toca shader/backend.
+- Não afirmar validação local se só houve CI. Não afirmar GPU física a partir de Xvfb/lavapipe.
+
+## 5. Regras de execução e preferências explícitas do usuário
+
+As regras completas estão em [`Rules.md`](Rules.md). Resumo:
+1. Permanecer em `rust-rewrite`; nunca tocar em `master` e não criar branches alternativas.
+2. Linux é a única plataforma de validação ativa. **Não introduzir trabalho Windows.**
+3. Um objetivo fechado por vez; seguir a sequência e critérios aprovados. Não ampliar escopo com tarefas laterais.
+4. No momento, executar M3.5 inteiro antes de M3.6. Não editar critérios fixos para facilitar o aceite.
+5. Um commit por unidade funcional coesa; evitar microcommits, commits cosméticos separados ou commit por arquivo. Agrupar implementação, testes e docs da mesma entrega.
+6. Não fazer reset, descartar trabalho, force-push ou reescrever histórico compartilhado. Preservar mudanças existentes.
+7. Não usar bypass, no-op inventado, estado sintético, fake fence, RPTR adiantado, sucesso vazio ou framebuffer host-only para fingir resultado guest.
+8. Testes positivos e negativos proporcionais são obrigatórios. Falhas devem ser explícitas e fail-closed.
+9. Canary é referência diferencial, não autoridade infalível. Classificar diferenças e indicar se a comparação foi fonte estática ou execução dinâmica.
+10. Acompanhar GitHub Actions para o SHA final até estado terminal; inspecionar jobs e logs de falha. Run de outro SHA não valida o commit atual. Se não houver run, declarar.
+11. Atualizar Tracker com evidências. Marcar P01–P36 apenas quando o pacote inteiro satisfizer o aceite; parcial fica desmarcado.
+12. Relatório após entrega: objetivo, implementação, arquivos, SHA completo, branch, validações locais, Actions (IDs/links/estado), Tracker, estado final e próximo passo.
+13. Estados: **CONCLUÍDO**, **BLOQUEADO**, **EM ANDAMENTO**, **SUBSTITUÍDO**.
+14. Ao encerrar sem pendência bloqueadora, apresentar botão **Prosseguir** que continua exatamente o próximo item. Não exibir se Actions estiver pendente/falhando, houver validação física necessária ou bloqueio que exija intervenção.
+15. “Prossiga”, “adiante” ou “continue” significa executar o próximo passo definido, não apenas devolver plano.
+16. Não pedir autorização para operações normais já incluídas no objetivo. Perguntar somente diante de risco de perda, decisão irreversível, conflito de escopo ou dado essencial ausente.
+
+## 6. Marcos globais M0–M8
+
+Status consolidado no Tracker em 2026-12-17:
+
+| Marco | Objetivo | Estado |
+|---|---|---|
+| M0 — Processo | Contrato, histórico, checagens e CI Linux | **CONCLUÍDO** |
+| M1 — RPTR 769 | Semântica fiel do primeiro draw/PM4 observado | **CONCLUÍDO** |
+| M2 — Xenos/SPIR-V | Tradução VS/PS reais e diferencial CPU×GPU para o homebrew observado | **CONCLUÍDO para o XEX observado** |
+| M3 — Pixels guest | Draw guest autêntico, RT, Vulkan, EDRAM, resolve/readback e writeback | **EM ANDAMENTO**, dividido em M3.5 e M3.6 |
+| M4 — Frame | Primeiro frame guest apresentado/capturado em GPU física Linux | **CONCLUÍDO para XE_SWAP da fixture RECTANGLE_LIST na RX 580** |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções, temporização | **NÃO INICIADO** |
+| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **NÃO INICIADO** |
+| M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **NÃO INICIADO** |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **NÃO INICIADO** |
+
+### Pacotes históricos P01–P36
+
+O Tracker mantém **2/36 aceitos: P01 e P25**. O placar é deliberadamente conservador:
+- P01 aceito: bootstrap MSR/FPU/VMX com prova negativa.
+- P25 aceito: bootstrap Vulkan, clear/readback offscreen inicial e build Linux, infraestrutura somente.
+- P02–P24, P26–P36 permanecem desmarcados, mesmo quando existem subfunções implementadas/testadas. Não alterar sem aceite integral.
+
+Categorias:
+- P01–P09: CPU, kernel e runtime.
+- P10–P16: loader, memória, VFS/NT I/O, HID/APU/XAM.
+- P17–P32: PM4, vertex fetch, shaders, SPIR-V, recursos Vulkan, EDRAM, raster, draw, RPTR/fence, present e GPU física.
+- P33–P36: diferencial, integração end-to-end e homebrew real.
+
+Consultar a tabela detalhada do Tracker para o aceite de cada pacote.
+
+## 7. Histórico técnico consolidado
+
+### 7.1 M0 — metodologia
+- Escopo reorganizado em M0–M8; mapa P01–P36 preservado como rastreabilidade.
+- Linux-only e um objetivo fechado por vez.
+- CI rápido Linux separado de workflows de integração/diferencial mais caros.
+- Hooks locais disponíveis; precisam ser habilitados por clone.
+- `workflow_dispatch` pode ser usado na branch de trabalho. `schedule` só opera automaticamente quando o workflow está na branch padrão; cron apenas em `rust-rewrite` não é nightly comprovado.
+
+### 7.2 M1 — primeiro draw em RPTR 769
+- Homebrew público XSDK: Homebrew App Store Xbox 360.
+- Primeiro comando observado em RPTR 769: `DRAW_INDX_2`, primitiva point-list (valor 1), um índice AutoIndex; VS 24 DWORDs, PS 9 DWORDs.
+- Estado incluía `RB_MODECONTROL=0x4`, `RB_SURFACE_INFO=0`, `RB_COLOR_INFO=0`, `RB_COLOR_MASK=0`; sem render target com pitch válido.
+- Canary Vulkan e D3D12 têm retorno antecipado quando `surface_pitch==0` e COPY mode não está ativo. Rust adotou gate restrito para esse caso, sem fabricar draw/clear.
+- Evidência Linux registrada: 24 draws sem superfície aposentados, engine RPTR 826, guest RPTR writeback 826, fence 0, 206 pacotes. O primeiro draw foi ultrapassado por semântica equivalente, não por rasterização.
+- Limite: comparação contra código-fonte Canary, não execução dinâmica do mesmo XEX no Canary.
+- Actions registrados no Tracker: runs 49588535092 (XEX) e 49588535005 (CI Linux).
+
+### 7.3 Continuidade PM4 depois de M1
+- `WAIT_REG_MEM` no RPTR 826 implementado com condição observada `COHER_STATUS_HOST=0x01000000`, bit31 limpo e máscara `0x80000000`; sem cache fictício.
+- Homebrew avançou a RPTR 873; ring writeback e fence mantidos causais.
+- `INDIRECT_BUFFER` no RPTR 873: conteúdo original 112 DWORDs; execução de 54 Type-0 + EVENT_WRITE_SHD; transação atômica de evento/RPTR; execução real em lista relocada. Testes negativos para memória não mapeada e indireto aninhado.
+- Essas fatias não promovem P17/P18/P29 automaticamente.
+
+### 7.4 M2 — shaders Xenos reais
+- Vertex shader XSDK de 24 DWORDs e pixel shader de 9 DWORDs traduzidos para SPIR-V em subconjuntos observados.
+- Tracker registra VS de 110 DWORDs SPIR-V e PS de 72 DWORDs SPIR-V; validação Vulkan 1.0.
+- Comparações CPU×GPU para o homebrew observado; prova local RX 580 leu pixel central RGBA zero com fundo preservado.
+- Uploads de microcódigo PM4 registrados somente após RPTR concluído; prova XEX registrou quatro uploads, dois microcódigos únicos (VS/PS), zero não suportados e sem truncamento.
+- Limite: M2 concluído somente para esse percurso homebrew, não todo ISA/shader Xenos, texturas, EDRAM ou frame guest.
+
+### 7.5 M3 — HLE de vídeo/kernel e caminho de apresentação
+Foram auditadas e implementadas tarefas HLE específicas:
+- `VdInitializeEngines` / `VdShutdownEngines`: ownership lógico do command processor, ABI observada, sem alegar inicialização de display/RT.
+- `VdInitializeRingBuffer`: valida faixa física, alias CPU, alinhamento, mapeamento e reset do ring.
+- `VdEnableRingBufferRPtrWriteBack`: valida destino/frequência; registra configuração e grava RPTR após aposentadoria causal.
+- `VdSetGraphicsInterruptCallback`: registro/substituição/unregister e despacho DPC causal; não fabrica IRQ/evento.
+- `VdSwap`: HLE/export cria command buffer com Type-0 e `PM4_XE_SWAP` opcode `0x64`; a export em si não prova consumo/apresentação.
+- Perfil HLE XSDK de display: viewport, video mode, LUT/CRTC explicitamente modelados; não significa boot de firmware Microsoft.
+- O requisito anterior de reproduzir `INIT_VIDEO_DRIVER`/POST 0x70 ou obter firmware/binários proprietários foi substituído. Não é mais gate do M3. A meta é XEX autêntico com RT, shader/geometry guest, raster Vulkan, EDRAM persistente, resolve/readback e writeback físico atômico.
+- Consultar as tarefas M3 no Tracker para ABIs, parâmetros, logs e commits.
+
+### 7.6 Fixture customizada RECTANGLE_LIST
+- Fixture XSDK customizada criada a partir do SDK fixado, removendo splash/sleep e usando RT explícito, VS/PS guest, geometria e `RECTANGLE_LIST=0x08`, seguida de `VdSwap`/marcador `XE_SWAP`.
+- Não é XEX upstream original e nunca pode satisfazer proveniência/trace autêntico M3.5 nem prova final M3.6.
+- Expansão RECTANGLE_LIST desenvolvida em estágios: referência CPU, preflight, interpoladores, binding de 17 atributos, strips, readback, EDRAM persistente subset, resolve e writeback batch atômico para fixture.
+- Limites: cobertura restrita ao estado/shaders/formatos exercitados. Não implica suporte geral a RECTANGLE_LIST nem a títulos arbitrários.
+- Probe CI fixture registrado no Tracker: run 49967037693 aprovou subset guest e marcador XE_SWAP; não é prova de XEX upstream.
+- A execução física local posterior na RX 580 comprovou readback e apresentação XE_SWAP da fixture, detalhada em M4.
+
+### 7.7 M4 — primeiro frame guest em GPU física Linux
+- Usuário executou `tools/m3/run_rect_probe_rx580.sh` no Fedora.
+- Dispositivo: AMD Radeon RX 580 2048SP (RADV POLARIS10), vendor 0x1002.
+- Log: `Vulkan XE_SWAP guest frame stats base=0x00440000 extent=1280x720 non_black_pixels=338400/921600`; hash `0x62D052F056551378`.
+- Readback confirmou cantos RGB e fundo preto; um XE_SWAP aceito e frame guest 1280×720 apresentado; ring PM4 drenado RPTR=WPTR=982, sem stall.
+- Marcador: `M3_RECTANGLE_LIST_RX580_OK`.
+- Usuário observou padrão host inicial, transição para preto e forma colorida sobre fundo preto. Isso corresponde ao WSI host inicial seguido pelo frame guest fixture.
+- M4 concluído para primeiro frame guest capturado/apresentado via XE_SWAP em GPU física. Não marca P30–P32 completos: fences, eventos, IRQ, device loss e outros subitens continuam próprios.
+
+### 7.8 Scanout CRTC do XEX upstream autêntico
+O estado mais recente de `GPU.md` (2026-12-17) registra uma prova distinta:
+- Caminho CRTC usa relógio monotônico do kernel para modelar VBlank XSDK em 60 Hz.
+- `ProcessTable::write_guest_bytes` observa `CRTC_FLIP_CONTROL.bit0` e encaminha superfície guest ao backend Vulkan.
+- Scanout lê memória física guest, decodifica Xenos 2D-tiled BGRA8 (formato 6, swizzle `0x60A`), converte RGBA8 e apresenta via Xlib/Vulkan.
+- XEX XSDK original: 5 frames aceitos, 0 falhas, 4 não pretos, hashes distintos; superfícies `0x00420000` e `0x007C0000`, pitch 1280, 1280×720. Log guest identifica triângulo com cores animadas.
+- Isso comprova **scanout/present de superfície guest autêntica** no probe diagnóstico. Não comprova draw PM4 rasterizado, RT associado ao draw, EDRAM persistente, resolve de draw nem writeback da rasterização. Portanto não fecha M3.5/M3.6.
+- CI Linux com Xvfb/lavapipe passou smoke Xlib/Vulkan, mas não substitui GPU física. Não assumir que o usuário executou teste físico CRTC do XEX upstream sem evidência explícita.
+
+## 8. Estado ativo e checklist fixa M3
+
+**M3 está dividido em dois blocos congelados. Não adicionar, remover, reordenar nem relaxar critérios.** A definição normativa completa está no Tracker.
+
+### M3.5 — trace autêntico e estado guest de draw pronto para execução (6 itens)
+1. Proveniência imutável do XEX upstream, URL/origem, identidade, SHA-256, comando e ambiente.
+2. Execução autêntica reproduzível no probe Linux, com log bruto e resultado hashado; alcançar percurso GPU relevante. Scanout isolado não basta.
+3. Capturar draw PM4 elegível e estado consumido: ring/RPTR/WPTR, primitiva/contagem/índices, vertex fetch/memória, VS/PS/constantes, RT regs (`RB_SURFACE_INFO`, `RB_COLOR_INFO`, `RB_MODECONTROL`), viewport/scissor e estado raster relevante.
+4. Provar RT válido com base/formato/pitch/dimensões/alias e faixa guest válidos. Não inferir RT de scanout, framebuffer sintético ou defaults.
+5. Comparar semântica com Canary e classificar divergências; produzir snapshot tipado, reproduzível e com proveniência por campo.
+6. Gate automatizado com testes positivos/negativos para hash, draw, RT, shaders, geometria e origem guest dos dados.
+
+Aceite M3.5: todos os seis itens; trace e snapshot do XEX upstream autêntico versionados como artefato/evidência.
+
+### M3.6 — rasterização Vulkan guest fiel, EDRAM e writeback físico (9 itens)
+1. Integrar dispatcher PM4 real ao snapshot M3.5 e bridge Vulkan; todos parâmetros derivados do guest.
+2. Executar shaders/geometry guest observados com tradução SPIR-V e interpolação corretas; rejeitar estados/opcodes não cobertos.
+3. RT e EDRAM persistentes, LOAD/STORE e endereçamento/tiling do estado observado.
+4. Rasterizar em GPU física Linux com pipeline/viewport/scissor/depth/blend etc. exigidos pelo trace.
+5. Resolver EDRAM para destino guest e validar readback (pixels cobertos/não cobertos, pitch, formato, tiling, endian) contra referência CPU independente.
+6. Writeback físico atômico na memória guest real, com preflight/rollback e sem mutação parcial em falha.
+7. Aposentar draw/avançar RPTR somente após submissão Vulkan concluída, readback validado e commit físico atômico; fences/IRQs apenas causalmente.
+8. Diferencial de estado/pixels contra CPU e Canary; regressões positivas/negativas para estado, persistência, resolve, alias, rollback e sincronização.
+9. Prova final repetível do mesmo XEX autêntico em GPU física Linux, com SHA do código/XEX, dispositivo, logs/readback/hash pixels e CI Linux verde, sem depender da fixture.
+
+Aceite M3.6: todos os nove itens e prova física reproduzível do mesmo XEX autenticado em M3.5. Não declara suporte Xenos geral.
+
+**Ordem obrigatória:** M3.5 inteiro → M3.6 inteiro. O próximo item ativo é M3.5.1. M3.6 não pode substituir o XEX original por fixture.
+
+## 9. XEXs, proveniência e artefatos conhecidos
+
+- **XEX upstream autêntico XSDK triangle**
+  - SHA-256: `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
+  - Tamanho anteriormente registrado: 413,696 bytes.
+  - Execuções anteriores passaram inspeção XEX2/PE, mas falharam em capturar draw/RT elegível. Um probe histórico registrou `display: no display controller`, `xsdk_splash_show failed: 0xC00000BB`, `xsdk_present_open failed: 0xC00000BB`, guest exit 1. Outro observou draws sem superfície e ring não mapeado/sem draw pendente.
+  - São resultados históricos. O scanout CRTC guest do XEX original em 7.8 é posterior, mas ainda não satisfaz draw PM4 com RT válido.
+- **Fixture customizada XSDK RECTANGLE_LIST**
+  - SHA-256: `f0acbdf54f511c3d30af1947eaf02bfed2bc2820e763b2ca0b06a085bd86bd4a`.
+  - Tamanho: 413,696 bytes.
+  - Artefato CI histórico ID `17141773230`, run `50109345259`.
+  - Derivada do XSDK fixado, com RT explícito, shaders/geometria guest e RECTANGLE_LIST; não é upstream original.
+- Scripts:
+  - `tools/verify_xsdk_triangle_trace.py`: gate antigo para classificar draw candidato; exige hash/XEX2, draw com 3 vértices/triangle-list e `RB_SURFACE_INFO.surface_pitch > 0`. Candidato não prova EDRAM/pixels/writeback.
+  - `tools/m3/run_rect_probe_rx580.sh`: prova física fixture RX580; auto-download de artefato aprovado quando XEX default local não corresponde.
+- Não presumir que artefatos temporários/URLs locais continuam acessíveis. Consultar Actions/Tracker e validar hash antes de reutilizar.
+
+## 10. Questões técnicas e limites remanescentes
+
+- M3.5: scanout autêntico observado, mas falta capturar draw PM4 elegível do XEX upstream com RT válido e snapshot completo.
+- M3.6: fixture tem caminho RECTANGLE_LIST com readback/EDRAM/resolve/writeback subset, mas isso não substitui integração alimentada pelo snapshot autêntico nem aceite final no mesmo XEX.
+- CRTC scanout usa modelagem HLE de VBlank XSDK; não alegar firmware Microsoft ou vblank físico Xbox.
+- EDRAM/tile/format/MSAA e raster têm cobertura limitada. Não generalizar além do trace aceito.
+- CRTC scanout de memória guest é caminho de display; draw PM4 com RT é caminho de rasterização. Evidências distintas.
+- XE_SWAP da fixture não prova CRTC nem draw autêntico; scanout autêntico não prova raster PM4.
+- P30–P32 permanecem desmarcados na checklist P01–P36; M4 concluído não autoriza marcar pacotes parcialmente cobertos.
+- M5/M6 não são prioridade ativa enquanto M3.5/M3.6 estiverem em execução, salvo instrução explícita e fluxo isolado autorizado.
+
+## 11. Fluxo de retomada para qualquer novo agente
+
+1. Ler `Rules.md`, `CONTRATO_EXECUCAO.md`, `TRACKER.md` (M3.5/M3.6 e histórico recente) e `GPU.md`.
+2. Confirmar branch `rust-rewrite`, HEAD e working tree antes de alterar. Nunca usar `master`.
+3. Confirmar Actions do SHA que será validado; não confiar em run antigo ou memória.
+4. Objetivo ativo: **M3.5.1 — fixar proveniência do XEX upstream autêntico e preparar captura reproduzível**.
+5. Inspecionar origem upstream, hash e mecanismos atuais de execução/trace; atualizar evidência sem confundir com fixture.
+6. Continuar M3.5 na ordem fixa. Não iniciar M3.6 antes do aceite M3.5.
+7. Executar testes Linux, revisar diff, integrar unidade funcional coesa sem microcommits, acompanhar Actions e atualizar Tracker.
+8. Reportar no formato de `Rules.md`. Botão Prosseguir somente quando não houver bloqueio ou validação pendente.
+
+## 12. Fontes internas prioritárias
+
+- [TRACKER](TRACKER.md) — status e checklist.
+- [Rules](Rules.md) — procedimento obrigatório.
+- [Contrato](CONTRATO_EXECUCAO.md) — invariantes.
+- [GPU](GPU.md) — estado técnico/histórico GPU.
+- [CPU](CPU.md) e [KERNEL](KERNEL.md) — estado dos subsistemas.
+- [CHANGELOG](CHANGELOG.md) — decisões e entregas por marco.
+- [README](../README.md) — estrutura e build.
+- Histórico completo e detalhes de cada tarefa/commit devem ser consultados no Git e Tracker, não inferidos deste resumo.
