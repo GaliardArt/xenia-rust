@@ -443,8 +443,14 @@ impl SynchronizedVulkanDrawBackend {
             .is_none();
         if uninitialized {
             self.execute_guest_first_rectangle_list_overwrite(
-                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
-                writeback_address, next_read_index,
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+                writeback_address,
+                next_read_index,
             )
         } else {
             self.execute_guest_rectangle_list_update(
@@ -476,7 +482,12 @@ impl SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         self.execute_guest_rectangle_list_transaction(
-            draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
             Some(writeback.physical_address),
             Some(next_read_index),
         )
@@ -494,8 +505,14 @@ impl SynchronizedVulkanDrawBackend {
         writeback_address: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
         self.execute_guest_rectangle_list_transaction(
-            draw, vertex_microcode, pixel_microcode, indices, registers, memory,
-            writeback_address, None,
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            writeback_address,
+            None,
         )
     }
 
@@ -638,12 +655,13 @@ impl SynchronizedVulkanDrawBackend {
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let binding = binding_guard
-            .as_ref()
-            .cloned()
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
-                "rect-list-update-no-binding",
-            ))?;
+        let binding =
+            binding_guard
+                .as_ref()
+                .cloned()
+                .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                    "rect-list-update-no-binding",
+                ))?;
         let width = binding.width;
         let height = binding.height;
         let target = validate_edram_target_extent(registers, width, height)
@@ -1344,7 +1362,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 indices,
                 registers,
                 memory,
-                snapshot.writeback.map(|writeback| writeback.physical_address),
+                snapshot
+                    .writeback
+                    .map(|writeback| writeback.physical_address),
             );
         }
 
