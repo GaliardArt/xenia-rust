@@ -89,13 +89,13 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
             VertexFetchError::UnsupportedExponentAdjustment(exponent),
         ));
     }
-    let (count, byte_count) = match format {
-        31 => (2_u64, 4_usize),
-        32 => (4, 8),
-        36 => (1, 4),
-        37 => (2, 8),
-        57 => (3, 12),
-        38 => (4, 16),
+    let byte_count = match format {
+        31 => 4_usize,
+        32 => 8,
+        36 => 4,
+        37 => 8,
+        57 => 12,
+        38 => 16,
         other => {
             return Err(GuestVertexFetchError::UnsupportedFetch(
                 VertexFetchError::UnsupportedFormat(other),
