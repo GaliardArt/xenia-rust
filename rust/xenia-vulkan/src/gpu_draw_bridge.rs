@@ -156,10 +156,14 @@ impl SynchronizedVulkanDrawBackend {
             return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-color"));
         }
         if !crate::pm4_color_clear::is_xsdk_resolve_vertex_shader(vertex_microcode) {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-resolve-vs"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-resolve-vs",
+            ));
         }
         if draw.primitive_type != 8 || draw.index_count != 3 || indices != [0, 1, 2] {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-primitive"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-primitive",
+            ));
         }
         let rptr = snapshot
             .writeback
@@ -200,7 +204,9 @@ impl SynchronizedVulkanDrawBackend {
             || raster.cull_back
             || raster.front_clockwise
         {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-raster-extent"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-raster-extent",
+            ));
         }
         prove_guest_copy_clear_full_coverage(registers, width, height, &mut |at| {
             memory.read_u32_be(at).ok()
@@ -211,7 +217,9 @@ impl SynchronizedVulkanDrawBackend {
         let surface = validate_guest_pm4_copy_target(&copy_regs, width, height, snapshot)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-surface"))?;
         if target != binding.target || surface.width != width || surface.height != height {
-            return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-target-mismatch"));
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-target-mismatch",
+            ));
         }
         let mut edram = self
             .edram
