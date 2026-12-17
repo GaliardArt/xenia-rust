@@ -116,8 +116,8 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) =
-        match format {
+    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) = match format
+    {
             6 => (
                 4_usize,
                 4_usize,
@@ -388,7 +388,10 @@ mod tests {
             VertexByteOrder::BigEndian,
         )
         .unwrap();
-        assert_eq!(registers.temporary[2], [1.0, 192.0 / 255.0, 128.0 / 255.0, 64.0 / 255.0]);
+        assert_eq!(
+            registers.temporary[2],
+            [1.0, 192.0 / 255.0, 128.0 / 255.0, 64.0 / 255.0]
+        );
 
         // Unsigned integer mode returns the unpacked integer magnitudes.
         fetch_float_vertex_into_registers(
@@ -467,9 +470,7 @@ mod tests {
         // Signed normalized 16:16:16:16 spans two independently packed dwords.
         h.destination_swizzle = 0b011_010_001_000;
         h.stride_dwords = 2;
-        let bytes = [
-            0x80_u8, 0x00, 0x7F, 0xFF, 0x7F, 0xFF, 0x80, 0x00,
-        ];
+        let bytes = [0x80_u8, 0x00, 0x7F, 0xFF, 0x7F, 0xFF, 0x80, 0x00];
         fetch_float_vertex_into_registers(
             &mut registers,
             &h,
@@ -479,10 +480,7 @@ mod tests {
             VertexByteOrder::BigEndian,
         )
         .unwrap();
-        assert_eq!(
-            registers.temporary[2],
-            [32767.0 / 32767.0, -1.0, 1.0, -1.0]
-        );
+        assert_eq!(registers.temporary[2], [32767.0 / 32767.0, -1.0, 1.0, -1.0]);
     }
 
     #[test]
