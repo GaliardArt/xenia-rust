@@ -33,7 +33,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 **Objetivo fechado:** obter, do XEX upstream autêntico e com SHA-256 registrado, um trace reproduzível de um draw guest elegível com render target válido, e materializar um snapshot completo derivado do guest — sem substituir dados por valores da fixture.
 
 - [x] **3.5.1 — Proveniência imutável:** origem, identidade, SHA-256 do XEX original e receita reproduzível de build/execução Linux registrados abaixo. A fixture customizada RECTANGLE_LIST não satisfaz este item.
-- [ ] **3.5.2 — Execução autêntica reproduzível:** executar o mesmo XEX original no probe Linux, guardar log bruto e resultado com SHA, e demonstrar que o processo alcança o percurso de GPU relevante. Scanout/flip/frames apresentados, isoladamente, não contam como draw PM4 rasterizado.
+- [x] **3.5.2 — Execução autêntica reproduzível:** executar o mesmo XEX original no probe Linux, guardar log bruto e resultado com SHA, e demonstrar que o processo alcança o percurso de GPU relevante. Scanout/flip/frames apresentados, isoladamente, não contam como draw PM4 rasterizado.
 - [ ] **3.5.3 — Captura do primeiro draw elegível:** registrar o pacote PM4 e o estado guest imediatamente anterior à execução: ring/RPTR/WPTR, tipo/primitiva/contagem/índices, vertex fetch e memória referenciada, microcódigos VS/PS e constantes, registradores de RT (incluindo RB_SURFACE_INFO/RB_COLOR_INFO/RB_MODECONTROL), viewport/scissor e demais estados efetivamente consumidos pelo draw.
 - [ ] **3.5.4 — RT válido comprovado:** demonstrar, a partir dos registradores e da memória guest, base/formato/pitch/dimensões/alias e faixa de memória válidos; não inferir RT de scanout, de uma superfície sintética ou de estado default.
 - [ ] **3.5.5 — Semântica e snapshot:** comparar os campos relevantes com a implementação de referência Canary e classificar divergências; produzir um snapshot tipado e reproduzível consumido pela bridge, preservando a proveniência de cada campo.
@@ -74,6 +74,19 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 **Limite da conclusão:** M3.5.1 está aceito porque origem, identidade, hash, receita Linux e comandos de execução estão fixados e rastreáveis. Isso **não** aceita M3.5.2–M3.5.6: a captura de draw PM4 com RT válido, snapshot completo e gate positivo/negativo continuam pendentes.
 
 **Aceite M3.5:** todos os seis itens concluídos; trace e snapshot do XEX autêntico reproduzíveis e versionados como artefato/evidência. Nenhuma rasterização artificial pode substituir esse aceite.
+
+### Evidência de M3.5.2 — execução autêntica e percurso PM4 (2026-12-17)
+
+- Commit Rust validado: `f23b53869231c872c2445d7eb2c0f559c5a08698`, branch `rust-rewrite`.
+- GitHub Actions: [run 50129937966](https://github.com/GaliardArt/xenia-rust/actions/runs/50129937966), job `authentic-display-probe`, conclusão **success** no SHA exato.
+- Artifact `m3-authentic-display-mmio-probe-linux`, ID `17149929344`, ZIP SHA-256 `b111088fc2f84ad3db52a76ca458fa5e9d868340c18cdcca6e6d94afa4db7bd9`.
+- Manifesto confirma SHA do XEX esperado e real idênticos: `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`; código SHA, branch, runner Linux, Rust 1.100.1, comandos e hashes dos logs/PPM/XEX foram selados em `m3-evidence-manifest.txt` e `m3-evidence.sha256`.
+- `m3-display-probe.log`: ring físico `0x00000000`, 214 pacotes executados, 862 DWORDs submetidos, VS 24 DWORDs, PS 9 DWORDs; 24 draws PM4 surface-less concluídos e capturados, `truncated=false`, `stalled=None`. O resumo exigido pelo gate foi `count=24 captured=24`.
+- `m3-window-probe.log`: 5 solicitações de scanout Vulkan aceitas, zero falhas; imagem PPM incluída no artifact.
+- **Classificação:** execução autêntica chega ao command processor/PM4 e captura draws surface-less; isso satisfaz o percurso GPU relevante de 3.5.2. Os draws têm `RB_MODECONTROL=0x4`, `RB_SURFACE_INFO=0`, `RB_COLOR_INFO=0`, `pitch=0`; portanto não são elegíveis para rasterização e não provam RT válido, EDRAM, pixels de draw ou writeback. Scanout CRTC permanece evidência distinta.
+- Checksums do artifact foram preservados e inspecionados; o manifesto declara explicitamente que a evidência não é prova de draw com RT nem rasterização.
+
+**Limite:** M3.5.2 aceito. Próximo item: **M3.5.3 — capturar o primeiro draw elegível e todo o estado guest consumido**. O estado observado atualmente é surface-less; não relaxar o critério nem promover os 24 draws a draw elegível.
 
 ### M3.6 — rasterização Vulkan guest fiel, EDRAM e writeback físico
 

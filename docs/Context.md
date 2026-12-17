@@ -218,7 +218,7 @@ Aceite M3.5: todos os seis itens; trace e snapshot do XEX upstream autêntico ve
 
 Aceite M3.6: todos os nove itens e prova física reproduzível do mesmo XEX autenticado em M3.5. Não declara suporte Xenos geral.
 
-**Ordem obrigatória:** M3.5 inteiro → M3.6 inteiro. O próximo item ativo é M3.5.2. M3.6 não pode substituir o XEX original por fixture.
+**Ordem obrigatória:** M3.5 inteiro → M3.6 inteiro. O próximo item ativo é M3.5.3. M3.6 não pode substituir o XEX original por fixture.
 
 ## 9. XEXs, proveniência e artefatos conhecidos
 
@@ -293,9 +293,9 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 1. Ler `Rules.md`, `CONTRATO_EXECUCAO.md`, `TRACKER.md` (M3.5/M3.6 e histórico recente) e `GPU.md`.
 2. Confirmar branch `rust-rewrite`, HEAD e working tree antes de alterar. Nunca usar `master`.
 3. Confirmar Actions do SHA que será validado; não confiar em run antigo ou memória.
-4. Objetivo ativo: **M3.5.2 — execução autêntica reproduzível do XEX upstream com log bruto e percurso GPU relevante**.
-5. M3.5.1 foi concluído: origem upstream, commit SDK, sample, XEX2, tamanho, SHA-256, receita de build Linux e comandos de probe estão registrados na seção 9.1. Não reabrir sem evidência de divergência do binário.
-6. Continuar M3.5 pela sequência fixa a partir de 3.5.2. Não iniciar M3.6 antes do aceite integral de M3.5.
+4. Objetivo ativo: **M3.5.3 — capturar o primeiro draw PM4 elegível e o estado guest consumido**.
+5. M3.5.1 e M3.5.2 foram concluídos: proveniência imutável e execução autêntica com captura PM4 reproduzível estão registradas nas seções 9.1 e no histórico de 2026-12-17. Não reabrir sem evidência de divergência.
+6. Continuar M3.5 pela sequência fixa a partir de 3.5.3. Não iniciar M3.6 antes do aceite integral de M3.5.
 7. Executar testes Linux, revisar diff, integrar unidade funcional coesa sem microcommits, acompanhar Actions e atualizar Tracker.
 8. Reportar no formato de `Rules.md`. Botão Prosseguir somente quando não houver bloqueio ou validação pendente.
 
@@ -319,3 +319,14 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 - O probe continua usando XEX upstream imutável: SDK `xenosworks/xsdk` commit `9e6de98f6b5d737bce0fecd2864edae94bdd2637`; XEX2 de 413696 bytes; SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
 - **Classificação:** PM4 surface-less concluído + scanout CRTC é evidência de execução autêntica chegando ao percurso de command processor/GPU; não é draw elegível, RT válido, rasterização, EDRAM ou writeback. A checklist fixa M3.5 não foi alterada e 3.5.2 permanece aberto até a execução instrumentada passar e seus artefatos serem inspecionados.
 - **Retomada:** verificar o novo commit e Actions do mesmo SHA; após sucesso, inspecionar manifesto, checksum e logs do artifact. Se o gate falhar, usar a evidência bruta para localizar por que o PM4 surface-less não foi capturado, sem relaxar o gate. Só então decidir o próximo passo dentro de 3.5.2.
+
+
+## 2026-12-17 — fechamento de M3.5.2 e retomada M3.5.3
+
+- HEAD validado no início desta entrega: `f23b53869231c872c2445d7eb2c0f559c5a08698`, branch `rust-rewrite`; Actions run `50129937966` concluiu success para esse SHA. Job `authentic-display-probe` e todos os passos, inclusive geração/selagem de evidência e upload, concluíram success.
+- Artifact baixado e inspecionado: `m3-authentic-display-mmio-probe-linux.zip`, ID `17149929344`, ZIP SHA-256 informado pela API `b111088fc2f84ad3db52a76ca458fa5e9d868340c18cdcca6e6d94afa4db7bd9`. Conteúdo: `m3-inspect.log`, `m3-display-probe.log`, `m3-window-probe.log`, `m3-guest-scanout.ppm`, `m3-evidence-manifest.txt`, `m3-evidence.sha256` e XEX upstream.
+- Manifesto: `code_sha=f23b53869231c872c2445d7eb2c0f559c5a08698`; branch `rust-rewrite`; XEX SHA esperado/real idênticos `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`; Linux runner; Rust `1.100.1`; comandos explícitos; SHA-256 individuais de todos os arquivos relevantes.
+- Log autêntico: ring físico `0x00000000`, RPTR/WPTR observados em 862; 214 pacotes executados, 862 DWORDs submetidos; VS 24 DWORDs e PS 9 DWORDs; 24 draws surface-less capturados, `truncated=false`, `stalled=None`. Gate confirma `count=24 captured=24`. Scanout Vulkan teve 5 aceites e 0 falhas.
+- **Fato comprovado:** XEX upstream alcançou o caminho de command processor/PM4, além do caminho CRTC/scanout; M3.5.2 aceito. **Não comprovado:** draw elegível com RT, rasterização guest, EDRAM, resolve ou writeback. Os 24 draws têm `mode=0x4`, `surface=0`, `color=0`, `pitch=0`; não converter esses comandos em prova de RT.
+- Atualização normativa: M3.5.2 marcado concluído no Tracker; checklist fixa preservada. Próximo item ativo: M3.5.3 — encontrar/capturar primeiro draw elegível e estado guest completo. M3.5.4 depende de RT válido demonstrado; M3.6 continua bloqueado pela ordem fixa.
+- Checksums internos do artifact foram conferidos pela inspeção do ZIP; manifesto declara explicitamente que o resultado não prova draw com RT nem rasterização.

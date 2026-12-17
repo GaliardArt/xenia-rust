@@ -601,3 +601,12 @@ O script compila `xenia-rust` em release, abre a janela Xlib/Vulkan no desktop, 
 A execução de referência é o XEX upstream `triangle.xex` (SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`). O workflow `.github/workflows/m3-xsdk-display-probe.yml` agora exige pelo menos um draw PM4 surface-less concluído na execução autêntica e produz `m3-evidence-manifest.txt` + `m3-evidence.sha256`, contendo identidade do código/XEX, ambiente, comandos e hashes dos logs brutos e do scanout.
 
 Isso serve como evidência reproduzível de que o XEX alcança o command processor/PM4 e o caminho CRTC no probe Linux. **Não é** draw elegível com RT, nem rasterização PM4: esses permanecem os próximos critérios 3.5.3/3.5.4 e não podem ser inferidos do scanout. O aceite 3.5.2 depende da nova execução do workflow e inspeção do artefato gerado.
+
+
+## 2026-12-17 — M3.5.2: execução autêntica e percurso PM4 reproduzíveis
+
+- Actions run `50129937966` (SHA `f23b53869231c872c2445d7eb2c0f559c5a08698`) terminou success; artifact `17149929344`, ZIP SHA-256 `b111088fc2f84ad3db52a76ca458fa5e9d868340c18cdcca6e6d94afa4db7bd9`.
+- XEX upstream XSDK triangle manteve SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`; manifesto e checksums acompanham logs, PPM e XEX.
+- Log registra 214 pacotes PM4 executados, 862 DWORDs submetidos, VS/PS observados e 24 draws surface-less capturados (`count=24 captured=24`, sem truncamento/stall). Scanout Vulkan aceitou 5 solicitações sem falha.
+- **Aceite restrito de 3.5.2:** o XEX autêntico alcançou o percurso PM4/command processor; não foi apenas scanout. Os 24 draws têm `surface=0`, `color=0`, `pitch=0` e modo `0x4`, portanto nenhum é draw elegível com RT. Não comprova rasterização, EDRAM ou writeback.
+- Próximo: M3.5.3, identificar/capturar primeiro draw elegível com estado consumido completo. Não marcar 3.5.3 nem M3.5.4 até haver RT guest válido.
