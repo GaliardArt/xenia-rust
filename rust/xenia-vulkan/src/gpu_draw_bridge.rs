@@ -715,7 +715,12 @@ impl SynchronizedVulkanDrawBackend {
                 "rect-list-update-target-mismatch",
             ));
         }
-        let raster = decode_supported_raster_subset(registers, width, height)
+        // The clear colour is read only by COPY-mode draws. A resolve leaves it
+        // set, so hide it from the raster guard of the next colour draw.
+        let mut raster_regs = registers.to_vec();
+        raster_regs[0x231c] = 0;
+        raster_regs[0x231d] = 0;
+        let raster = decode_supported_raster_subset(&raster_regs, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-raster"))?;
         if decode_rt0_color_write_mask(registers)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-color-mask"))?
