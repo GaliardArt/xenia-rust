@@ -128,9 +128,8 @@ fn xenos_tiled_2d_offset(x: u32, y: u32, pitch_aligned: u32) -> Option<u32> {
     if pitch_aligned == 0 || pitch_aligned & 31 != 0 || x >= pitch_aligned {
         return None;
     }
-    let outer_blocks = ((u64::from(y >> 5) * u64::from(pitch_aligned >> 5)
-        + u64::from(x >> 5))
-        << 6);
+    let outer_blocks =
+        ((u64::from(y >> 5) * u64::from(pitch_aligned >> 5) + u64::from(x >> 5)) << 6);
     let inner_blocks = (u64::from((y >> 1) & 7) << 3) | u64::from(x & 7);
     let outer_inner_bytes = (outer_blocks | inner_blocks) << 2;
     let bank = u64::from((y >> 4) & 1);
@@ -190,8 +189,8 @@ mod tests {
             (0x1080, 0x99aa_bbcc),
             (0x1084, 0xddee_ff00),
         ]);
-        let frame = read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied())
-            .unwrap();
+        let frame =
+            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
         assert_eq!(frame.physical_base, 0x1000);
         assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 2, 128));
         assert_eq!(
@@ -265,10 +264,8 @@ mod tests {
             (0x1010, 0x99aa_bbcc),
             (0x1014, 0xddee_ff00),
         ]);
-        let frame = read_guest_swap_frame_rgba8(&tiled, |address| {
-            memory.get(&address).copied()
-        })
-        .unwrap();
+        let frame =
+            read_guest_swap_frame_rgba8(&tiled, |address| memory.get(&address).copied()).unwrap();
         assert_eq!(
             frame.pixels_rgba8,
             [
