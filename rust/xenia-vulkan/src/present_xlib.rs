@@ -1067,10 +1067,7 @@ fn scale_rgba8_to_extent(
     destination_width: u32,
     destination_height: u32,
 ) -> Result<Vec<u8>, String> {
-    if source_width == 0
-        || source_height == 0
-        || destination_width == 0
-        || destination_height == 0
+    if source_width == 0 || source_height == 0 || destination_width == 0 || destination_height == 0
     {
         return Err("guest or Vulkan frame extent is zero".to_owned());
     }
@@ -1099,14 +1096,12 @@ fn scale_rgba8_to_extent(
     let (scaled_width, scaled_height) = if width_limited {
         (
             destination_width,
-            (u64::from(source_height) * u64::from(destination_width)
-                / u64::from(source_width))
+            (u64::from(source_height) * u64::from(destination_width) / u64::from(source_width))
                 .max(1) as u32,
         )
     } else {
         (
-            (u64::from(source_width) * u64::from(destination_height)
-                / u64::from(source_height))
+            (u64::from(source_width) * u64::from(destination_height) / u64::from(source_height))
                 .max(1) as u32,
             destination_height,
         )
@@ -1121,15 +1116,13 @@ fn scale_rgba8_to_extent(
     for y in 0..scaled_height {
         let source_y = u64::from(y) * u64::from(source_height) / u64::from(scaled_height);
         for x in 0..scaled_width {
-            let source_x =
-                u64::from(x) * u64::from(source_width) / u64::from(scaled_width);
+            let source_x = u64::from(x) * u64::from(source_width) / u64::from(scaled_width);
             let source_offset = ((source_y * u64::from(source_width) + source_x) * 4) as usize;
             let destination_x = x + offset_x;
             let destination_y = y + offset_y;
-            let destination_offset =
-                ((u64::from(destination_y) * u64::from(destination_width)
-                    + u64::from(destination_x))
-                    * 4) as usize;
+            let destination_offset = ((u64::from(destination_y) * u64::from(destination_width)
+                + u64::from(destination_x))
+                * 4) as usize;
             destination[destination_offset..destination_offset + 4]
                 .copy_from_slice(&source[source_offset..source_offset + 4]);
         }
@@ -1239,10 +1232,15 @@ mod tests {
         let source = [255, 0, 0, 255, 0, 255, 0, 255];
         let scaled = scale_rgba8_to_extent(&source, 2, 1, 4, 4).unwrap();
         assert_eq!(scaled.len(), 4 * 4 * 4);
-        assert_eq!(&scaled[0..16], &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(
+            &scaled[0..16],
+            &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        );
         assert_eq!(
             &scaled[16..32],
-            &[255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]
+            &[
+                255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255
+            ]
         );
         assert_eq!(&scaled[32..48], &scaled[16..32]);
         assert_eq!(&scaled[48..64], &scaled[0..16]);
@@ -1251,10 +1249,7 @@ mod tests {
     #[test]
     fn aspect_fit_returns_exact_pixels_for_matching_extent() {
         let source = [1, 2, 3, 4, 5, 6, 7, 8];
-        assert_eq!(
-            scale_rgba8_to_extent(&source, 2, 1, 2, 1).unwrap(),
-            source
-        );
+        assert_eq!(scale_rgba8_to_extent(&source, 2, 1, 2, 1).unwrap(), source);
     }
 
     #[test]
