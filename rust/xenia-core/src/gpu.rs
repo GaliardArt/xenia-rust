@@ -143,6 +143,17 @@ pub struct GpuSwapRequest {
     pub texture_fetch: Option<[u32; 6]>,
 }
 
+/// Guest CRTC scanout state captured when the guest requests a page flip.
+/// This is independent of PM4 XE_SWAP and is presented through the display
+/// controller compatibility path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestScanoutRequest {
+    pub physical_base: u32,
+    pub pitch_pixels: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 const XENOS_TEXTURE_FETCH_REGISTER_BASE: usize = 0x4800;
 
 fn capture_swap_texture_fetch(registers: &[u32]) -> Option<[u32; 6]> {
@@ -304,6 +315,13 @@ pub struct GpuCommandProgress {
     pub last_presented_swap_request: Option<GpuSwapRequest>,
     pub swap_presentation_failures_total: u64,
     pub last_swap_presentation_error: Option<GpuDrawBackendError>,
+    /// Guest CRTC flip-control writes observed by the display compatibility path.
+    pub scanout_flip_requests_total: u64,
+    /// Scanout frames accepted by the host WSI presenter.
+    pub presented_scanout_frames_total: u64,
+    pub scanout_presentation_failures_total: u64,
+    pub last_scanout_request: Option<GuestScanoutRequest>,
+    pub last_scanout_presentation_error: Option<GpuDrawBackendError>,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
@@ -956,6 +974,16 @@ pub trait GpuDrawBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Optionally present a guest CRTC scanout flip. This path is independent
+    /// of PM4 XE_SWAP and must not mutate guest fences or command-ring state.
+    fn present_scanout_request(
+        &self,
+        _request: &GuestScanoutRequest,
+        _read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<bool, GpuDrawBackendError> {
+        Ok(false)
+    }
+
     /// Provide access to physical guest words while the PM4 draw is pending.
     /// Values match the CPU-visible big-endian word convention used by the
     /// command processor; the backend must not retain this callback.
@@ -1230,6 +1258,9 @@ pub enum DisplayCausalEvent {
 const XSDK_KERNEL_VIEWPORT_REGISTER: usize = 0x1961;
 const XSDK_LUT_AUTOFILL_REGISTER: usize = 0x1928;
 const XSDK_CRTC_FLIP_CONTROL_REGISTER: usize = 0x183B;
+const XSDK_CRTC_SCANOUT_SURFACE_REGISTER: usize = 0x1844;
+const XSDK_CRTC_SCANOUT_PITCH_REGISTER: usize = 0x1848;
+const XSDK_CRTC_SCANOUT_X_END_REGISTER: usize = 0x184D;
 const XSDK_CRTC_SCANOUT_Y_END_REGISTER: usize = 0x184E;
 const XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER: usize = 0x194C;
 const XSDK_KERNEL_VIEWPORT: u32 = (640 << 16) | 480;
@@ -1312,6 +1343,65 @@ impl GuestGpuState {
             value(0x183B),
             value(0x0A10),
         ]
+    }
+
+    /// Present the current guest CRTC surface after a flip-control write.
+    /// The physical-memory callback is borrowed for this synchronous call only.
+    pub fn present_scanout_frame_with_physical_memory(
+        &self,
+        memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+    ) -> Result<bool, GpuDrawBackendError> {
+        let request = {
+            let registers = self.registers.lock().expect("GPU registers poisoned");
+            let value = |index: usize| registers.get(index).copied().unwrap_or(0);
+            let request = GuestScanoutRequest {
+                physical_base: value(XSDK_CRTC_SCANOUT_SURFACE_REGISTER),
+                pitch_pixels: value(XSDK_CRTC_SCANOUT_PITCH_REGISTER),
+                width: value(XSDK_CRTC_SCANOUT_X_END_REGISTER),
+                height: value(XSDK_CRTC_SCANOUT_Y_END_REGISTER),
+            };
+            (request.physical_base != 0
+                && request.pitch_pixels != 0
+                && request.width != 0
+                && request.height != 0)
+                .then_some(request)
+        };
+
+        let Some(request) = request else {
+            let mut engine = self.command_engine.lock().expect("GPU command engine poisoned");
+            engine.progress.scanout_flip_requests_total += 1;
+            engine.progress.last_scanout_request = None;
+            let error = GpuDrawBackendError::UnsupportedStateAt("scanout-config-unavailable");
+            engine.progress.scanout_presentation_failures_total += 1;
+            engine.progress.last_scanout_presentation_error = Some(error);
+            return Err(error);
+        };
+
+        let backend = self
+            .draw_backend
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .clone();
+        let mut read_physical = |address| memory.read_u32_be(address).ok();
+        let result = backend.as_ref().map_or(Ok(false), |backend| {
+            backend.present_scanout_request(&request, &mut read_physical)
+        });
+
+        let mut engine = self.command_engine.lock().expect("GPU command engine poisoned");
+        engine.progress.scanout_flip_requests_total += 1;
+        engine.progress.last_scanout_request = Some(request);
+        match result {
+            Ok(true) => {
+                engine.progress.presented_scanout_frames_total += 1;
+                engine.progress.last_scanout_presentation_error = None;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                engine.progress.scanout_presentation_failures_total += 1;
+                engine.progress.last_scanout_presentation_error = Some(error);
+            }
+        }
+        result
     }
 
     /// Ordered, bounded diagnostics only; this cannot prove a firmware/XAM
