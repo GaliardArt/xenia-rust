@@ -418,11 +418,12 @@ impl SynchronizedVulkanDrawBackend {
         Ok(())
     }
 
-    /// RECTANGLE_LIST guest path. The transaction lock covers guest fetch,
-    /// Vulkan submission/readback, independent raster proof, tiled EDRAM
-    /// staging, physical resolve and RPTR publication.
+    /// Execute RECTANGLE_LIST while holding the serialized guest-draw
+    /// transaction. An optional RPTR commit is supplied only by the direct
+    /// ring path; an INDIRECT_BUFFER draw commits EDRAM here and leaves parent
+    /// RPTR publication to the command processor.
     #[allow(clippy::too_many_arguments)]
-    fn execute_guest_rectangle_list_with_rptr(
+    fn execute_guest_rectangle_list_transaction(
         &self,
         draw: &GpuDrawCommand,
         vertex_microcode: &[u32],
@@ -430,13 +431,14 @@ impl SynchronizedVulkanDrawBackend {
         indices: &[u32],
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
-        snapshot: &GuestGpuSnapshot,
-        next_read_index: u32,
+        rptr_commit: Option<(u32, u32)>,
     ) -> Result<(), GpuDrawBackendError> {
         let _transaction = self
             .transaction
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let writeback_address = rptr_commit.map(|(address, _)| address);
+        let next_read_index = rptr_commit.map(|(_, next)| next);
         let uninitialized = self
             .guest_render_target
             .lock()
@@ -444,31 +446,19 @@ impl SynchronizedVulkanDrawBackend {
             .is_none();
         if uninitialized {
             self.execute_guest_first_rectangle_list_overwrite(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-                snapshot,
-                next_read_index,
+                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+                writeback_address, next_read_index,
             )
         } else {
             self.execute_guest_rectangle_list_update(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-                snapshot,
-                next_read_index,
+                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+                writeback_address, next_read_index,
             )
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_guest_first_rectangle_list_overwrite(
+    fn execute_guest_rectangle_list_with_rptr(
         &self,
         draw: &GpuDrawCommand,
         vertex_microcode: &[u32],
@@ -484,6 +474,39 @@ impl SynchronizedVulkanDrawBackend {
             .ok_or(GpuDrawBackendError::UnsupportedStateAt(
                 "rect-list-writeback",
             ))?;
+        self.execute_guest_rectangle_list_transaction(
+            draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+            Some((writeback.physical_address, next_read_index)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_guest_rectangle_list_without_rptr(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<(), GpuDrawBackendError> {
+        self.execute_guest_rectangle_list_transaction(
+            draw, vertex_microcode, pixel_microcode, indices, registers, memory, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_guest_first_rectangle_list_overwrite(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        writeback_address: Option<u32>,
+        next_read_index: Option<u32>,
+    ) -> Result<(), GpuDrawBackendError> {
         let mut binding = self
             .guest_render_target
             .lock()
@@ -512,12 +535,14 @@ impl SynchronizedVulkanDrawBackend {
                 "rect-list-color-mask-value",
             ));
         }
-        memory
-            .validate_u32_be_batch_writable(&[writeback.physical_address])
-            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        if let Some(address) = writeback_address {
+            memory
+                .validate_u32_be_batch_writable(&[address])
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        }
         let mut writeback_alias = false;
         let mut reader = |address| {
-            if address == writeback.physical_address {
+            if writeback_address == Some(address) {
                 writeback_alias = true;
                 None
             } else {
@@ -573,9 +598,11 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage"))?;
         // EDRAM persistence and RPTR publication share the transaction lock.
         // Guest physical memory is touched only by a later COPY/resolve packet.
-        memory
-            .write_u32_be_batch_atomic(&[(writeback.physical_address, next_read_index)])
-            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        if let (Some(address), Some(next_index)) = (writeback_address, next_read_index) {
+            memory
+                .write_u32_be_batch_atomic(&[(address, next_index)])
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        }
         *edram = next;
         *binding = Some(GuestRenderTargetBinding {
             target,
@@ -596,14 +623,9 @@ impl SynchronizedVulkanDrawBackend {
         indices: &[u32],
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
-        snapshot: &GuestGpuSnapshot,
-        next_read_index: u32,
+        writeback_address: Option<u32>,
+        next_read_index: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
-        let writeback = snapshot
-            .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
-                "rect-list-update-writeback",
-            ))?;
         let binding = self
             .guest_render_target
             .lock()
@@ -631,9 +653,11 @@ impl SynchronizedVulkanDrawBackend {
                 "rect-list-update-color-mask-value",
             ));
         }
-        memory
-            .validate_u32_be_batch_writable(&[writeback.physical_address])
-            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        if let Some(address) = writeback_address {
+            memory
+                .validate_u32_be_batch_writable(&[address])
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        }
         let mut edram = self
             .edram
             .lock()
@@ -643,7 +667,7 @@ impl SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-edram-read"))?;
         let mut writeback_alias = false;
         let mut reader = |address| {
-            if address == writeback.physical_address {
+            if writeback_address == Some(address) {
                 writeback_alias = true;
                 None
             } else {
@@ -694,9 +718,11 @@ impl SynchronizedVulkanDrawBackend {
         let mut next = edram.clone();
         next.store_verified(target, width, height, &readback, proof)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-edram-stage"))?;
-        memory
-            .write_u32_be_batch_atomic(&[(writeback.physical_address, next_read_index)])
-            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        if let (Some(address), Some(next_index)) = (writeback_address, next_read_index) {
+            memory
+                .write_u32_be_batch_atomic(&[(address, next_index)])
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        }
         *edram = next;
         let mut binding = self
             .guest_render_target
@@ -1281,8 +1307,38 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .transaction
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        // Read actual mapped physical inputs and require supported RB_COLOR,
-        // RB_COPY and PM4-protected destination before considering submission.
+        // RECTANGLE_LIST inside an INDIRECT_BUFFER shares the guest
+        // render/EDRAM transaction with ring draws, but must not publish the
+        // parent's RPTR. The PM4 engine advances its persistent IB cursor
+        // only after this synchronous transaction returns Completed.
+        if draw.primitive_type == 1 {
+            return Err(GpuDrawBackendError::UnsupportedPrimitive);
+        }
+        if draw.primitive_type == 8 {
+            match decode_guest_color_clear_candidate(registers) {
+                Ok(Some(_)) => {
+                    return Err(GpuDrawBackendError::UnsupportedStateAt(
+                        "ib-rect-list-copy-clear",
+                    ));
+                }
+                Err(_) => {
+                    return Err(GpuDrawBackendError::UnsupportedStateAt(
+                        "ib-rect-list-copy-clear-decode",
+                    ));
+                }
+                Ok(None) => {}
+            }
+            if registers.get(RB_MODECONTROL).copied() != Some(4) {
+                return Err(GpuDrawBackendError::UnsupportedStateAt(
+                    "ib-rect-list-rb-modecontrol",
+                ));
+            }
+            return self.execute_guest_rectangle_list_without_rptr(
+                draw, vertex_microcode, pixel_microcode, indices, registers, memory,
+            );
+        }
+
+        // Other primitive types retain the existing diagnostic-only path.
         // Never treat the host-only diagnostic framebuffer as guest EDRAM.
         let (width, height) = self
             .renderer
