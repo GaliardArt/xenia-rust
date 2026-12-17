@@ -493,7 +493,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
                     }
-                    if matches!(quanta_completed, 500_000 | 800_000 | 2_000_000 | 4_000_000) {
+                    if matches!(quanta_completed, 500_000 | 800_000 | 2_000_000 | 4_000_000 | 10_000_000 | 15_000_000 | 20_000_000) {
                         hot_trace_remaining = 96;
                         println!(
                             "probe-title: hottrace checkpoint instructions={quanta_completed}; next 96 guest instructions",
