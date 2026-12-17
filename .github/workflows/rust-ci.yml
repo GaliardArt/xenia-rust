@@ -46,6 +46,8 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-workspace-crates: true
       - name: Rust branch purity
         run: python tools/check_branch_purity.py
       - name: Formatting
