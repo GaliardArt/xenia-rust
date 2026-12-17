@@ -1337,6 +1337,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
+            let guest_physical_writes = runtime.guest_gpu_state().guest_physical_cpu_write_trace();
+            println!(
+                "probe-title: guest physical CPU writes total={} bytes={} samples={}",
+                guest_physical_writes.writes,
+                guest_physical_writes.bytes,
+                guest_physical_writes.samples.len(),
+            );
+            for sample in &guest_physical_writes.samples {
+                println!(
+                    "probe-title: guest physical CPU write sequence={} pc=0x{:08X} physical=0x{:08X} bytes={} fnv1a64=0x{:016X}",
+                    sample.sequence,
+                    sample.instruction_pc,
+                    sample.physical_address,
+                    sample.byte_length,
+                    sample.fnv1a64,
+                );
+            }
             let final_gpu_progress = runtime.guest_gpu_state().command_progress();
             println!(
                 "probe-title: gpu presentation accepted={} failures={} observed={} last_error={:?}",
