@@ -1,8 +1,8 @@
 //! Strict Xenos fetch -> temporary ADDv -> position export lowering to SPIR-V.
 //! Fetch resource lookup, endian conversion and bounds checking occur on the
 //! CPU, but the two Xenos ALU additions execute in the generated vertex shader.
-//! Only exact, unpredicated, straight-line RGBA32_FLOAT, RGBA32_FLOAT16, and
-//! signed RGBA32 integer fetches are accepted.
+//! Only exact, unpredicated, straight-line RGBA32_FLOAT, RGBA32_FLOAT16,
+//! signed RGBA32 integer, and signed packed 10/11/11 fetches are accepted.
 
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, ShaderDecodeError, ShaderStage, decode_shader_inspection_ir,
@@ -43,15 +43,21 @@ pub fn translate_fetch_temp_add_export(
     let fetch_word = clauses[0].words[1];
     let fetch_format = ((fetch_word >> 16) & 0x3F) as u8;
     let conversion_flags = fetch_word & ((1 << 12) | (1 << 13) | (1 << 14));
+    let signed_integer_flags = (1 << 12) | (1 << 13);
     let supported_conversion = (fetch_format == 38 && conversion_flags == 0)
-        || (fetch_format == 35 && conversion_flags == ((1 << 12) | (1 << 13)))
-        || (fetch_format == 32 && conversion_flags == 0);
-    let fetch_swizzle_and_other_fields =
-        fetch_word & !((0x3F << 16) | (7 << 12)) == 0b011_010_001_000;
+        || (fetch_format == 35 && conversion_flags == signed_integer_flags)
+        || (fetch_format == 32 && conversion_flags == 0)
+        || (matches!(fetch_format, 16 | 17) && conversion_flags == signed_integer_flags);
+    let fetch_swizzle = fetch_word & !((0x3F << 16) | (7 << 12));
+    let expected_swizzle = if matches!(fetch_format, 16 | 17) {
+        0b100_010_001_000 // XYZ, with W supplied as the Xenos zero constant.
+    } else {
+        0b011_010_001_000 // XYZW.
+    };
     if clauses[0].kind != ClauseInstructionKind::VertexFetch
         || clauses[0].words[0] != ((2 << 12) | (1 << 20) | (1 << 25))
         || !supported_conversion
-        || !fetch_swizzle_and_other_fields
+        || fetch_swizzle != expected_swizzle
         || clauses[0].words[2] != 4
         || clauses[0].serialize
     {
@@ -154,6 +160,17 @@ mod tests {
         // The CPU resolves the guest RGBA32_SINT fetch to float32 input values;
         // the Vulkan shader still executes the guest ALU and position export.
         code[4] = (35 << 16) | (1 << 12) | (1 << 13) | 0b011_010_001_000;
+        let words = translate_fetch_temp_add_export(&code).unwrap();
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&words),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn accepts_signed_packed_10_11_11_after_cpu_fetch_conversion() {
+        let mut code = shader();
+        code[4] = (16 << 16) | (1 << 12) | (1 << 13) | 0b100_010_001_000;
         let words = translate_fetch_temp_add_export(&code).unwrap();
         assert_eq!(
             crate::spirv_validation::validate_spirv_structure(&words),
