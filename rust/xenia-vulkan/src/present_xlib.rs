@@ -1062,13 +1062,14 @@ struct PresenterCommand {
 /// the command channel carries only owned pixel buffers and result channels.
 pub struct XlibVulkanPresenterService {
     sender: Mutex<SyncSender<PresenterCommand>>,
+    extent: (u32, u32),
 }
 
 impl XlibVulkanPresenterService {
     pub fn new(width: u32, height: u32, title: &str) -> Result<Self, String> {
         let title = title.to_owned();
         let (sender, receiver) = mpsc::sync_channel::<PresenterCommand>(1);
-        let (ready_sender, ready_receiver) = mpsc::channel::<Result<(), String>>();
+        let (ready_sender, ready_receiver) = mpsc::channel::<Result<(u32, u32), String>>();
         thread::Builder::new()
             .name("xenia-vulkan-presenter".to_owned())
             .spawn(move || {
@@ -1079,7 +1080,7 @@ impl XlibVulkanPresenterService {
                         return;
                     }
                 };
-                if ready_sender.send(Ok(())).is_err() {
+                if ready_sender.send(Ok(presenter.extent())).is_err() {
                     return;
                 }
                 while let Ok(command) = receiver.recv() {
@@ -1098,12 +1099,17 @@ impl XlibVulkanPresenterService {
                 }
             })
             .map_err(|error| format!("Vulkan presenter thread: {error}"))?;
-        ready_receiver
+        let extent = ready_receiver
             .recv()
             .map_err(|error| format!("Vulkan presenter startup channel: {error}"))??;
         Ok(Self {
             sender: Mutex::new(sender),
+            extent,
         })
+    }
+
+    pub fn extent(&self) -> (u32, u32) {
+        self.extent
     }
 
     /// Snapshot guest pixels synchronously, then hand the owned frame to the
