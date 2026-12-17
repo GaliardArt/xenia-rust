@@ -140,6 +140,27 @@ pub struct SynchronizedVulkanDrawBackend {
     presenter: Option<Arc<XlibVulkanPresenterService>>,
 }
 
+
+/// Optional diagnostic snapshot of the decoded guest CRTC frame.
+/// Set XENIA_SCANOUT_DUMP_PATH to a PPM path; the last observed flip wins.
+#[cfg(target_os = "linux")]
+fn dump_guest_scanout_ppm(frame: &xenia_core::GuestSwapFrame) -> Result<(), String> {
+    let Some(path) = std::env::var_os("XENIA_SCANOUT_DUMP_PATH") else {
+        return Ok(());
+    };
+    let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+    for pixel in frame.pixels_rgba8.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(&path, ppm)
+        .map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
+    eprintln!(
+        "Vulkan CRTC scanout diagnostic PPM written path={:?} extent={}x{}",
+        path, frame.width, frame.height
+    );
+    Ok(())
+}
+
 impl SynchronizedVulkanDrawBackend {
     /// Execute the narrow RT0 COPY-mode raw resolve + opaque-black clear.
     /// The previous EDRAM source must already be guest-authenticated and
@@ -1498,27 +1519,6 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 GpuDrawBackendError::UnsupportedStateAt("swap-presenter-failed")
             })
     }
-
-
-/// Optional diagnostic snapshot of the decoded guest CRTC frame.
-/// Set XENIA_SCANOUT_DUMP_PATH to a PPM path; the last observed flip wins.
-#[cfg(target_os = "linux")]
-fn dump_guest_scanout_ppm(frame: &xenia_core::GuestSwapFrame) -> Result<(), String> {
-    let Some(path) = std::env::var_os("XENIA_SCANOUT_DUMP_PATH") else {
-        return Ok(());
-    };
-    let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-    for pixel in frame.pixels_rgba8.chunks_exact(4) {
-        ppm.extend_from_slice(&pixel[..3]);
-    }
-    std::fs::write(&path, ppm)
-        .map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
-    eprintln!(
-        "Vulkan CRTC scanout diagnostic PPM written path={:?} extent={}x{}",
-        path, frame.width, frame.height
-    );
-    Ok(())
-}
 
     #[cfg(target_os = "linux")]
     fn present_scanout_request(
