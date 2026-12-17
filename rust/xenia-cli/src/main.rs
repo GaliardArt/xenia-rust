@@ -470,6 +470,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // guest control flow on Windows and Linux. Two fixed checkpoints
             // avoid a trace biased by wall-clock or random guest behavior.
             let mut hot_trace_remaining = 0_usize;
+            let mut guest_loop_trace_captured = false;
             let mut hot_pc_pages = BTreeMap::<u32, u32>::new();
             // Trace specific, observed guest control-flow entries. Sampling is
             // logarithmic so a runaway recursion does not flood CI logs.
@@ -484,7 +485,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             while quanta_completed < instruction_limit {
                 let quantum_budget = if quanta_completed < 100_000
                     || (trace_hot_loop
-                        && (interpreter.state.pc == 0x8204_8640 || hot_trace_remaining > 0))
+                        && ((interpreter.state.pc == 0x8204_8640
+                            && !guest_loop_trace_captured)
+                            || hot_trace_remaining > 0))
                 {
                     1
                 } else {
@@ -507,7 +510,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
                     }
-                    if interpreter.state.pc == 0x8204_8640 && hot_trace_remaining == 0 {
+                    if interpreter.state.pc == 0x8204_8640
+                        && !guest_loop_trace_captured
+                        && hot_trace_remaining == 0
+                    {
+                        guest_loop_trace_captured = true;
                         hot_trace_remaining = 128;
                         println!(
                             "probe-title: hottrace guest-loop entry pc=0x82048640 instructions={quanta_completed}; next 128 guest instructions",
