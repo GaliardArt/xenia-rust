@@ -12,6 +12,7 @@ pub enum GuestSwapFrameError {
     UnsupportedTextureFormat,
     UnsupportedStackedTexture,
     InvalidExtent,
+    InvalidLinearPitch,
     FrameTooLarge,
     PhysicalAddressOutOfRange,
     MissingPhysicalWord(u32),
@@ -56,6 +57,9 @@ pub fn read_guest_swap_frame_rgba8(
         .pitch_pixels
         .checked_mul(4)
         .ok_or(GuestSwapFrameError::InvalidExtent)?;
+    if !fetch.tiled && pitch_bytes & 0xff != 0 {
+        return Err(GuestSwapFrameError::InvalidLinearPitch);
+    }
     let frame_bytes = u64::from(fetch.width)
         .checked_mul(u64::from(fetch.height))
         .and_then(|pixels| pixels.checked_mul(4))
@@ -182,12 +186,12 @@ mod tests {
 
     #[test]
     fn reads_pitched_linear_rgba8_rows_and_skips_padding() {
-        let request = request(2, 2, 32, 0);
+        let request = request(2, 2, 64, 0);
         let memory = BTreeMap::from([
             (0x1000, 0x1122_3344),
             (0x1004, 0x5566_7788),
-            (0x1080, 0x99aa_bbcc),
-            (0x1084, 0xddee_ff00),
+            (0x1100, 0x99aa_bbcc),
+            (0x1104, 0xddee_ff00),
         ]);
         let frame =
             read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
@@ -222,7 +226,7 @@ mod tests {
         let request = GpuSwapRequest {
             frontbuffer_physical_address: base,
             texture_fetch: Some([
-                2 | (1 << 22),
+                2 | (2 << 22),
                 6 | base,
                 1 | (1 << 13),
                 0,
@@ -231,7 +235,7 @@ mod tests {
             ]),
             width: 2,
             height: 2,
-            ..request(2, 2, 32, 0)
+            ..request(2, 2, 64, 0)
         };
         assert_eq!(
             read_guest_swap_frame_rgba8(&request, |_| Some(0)),
@@ -248,7 +252,7 @@ mod tests {
             [0x33, 0x44, 0x11, 0x22],
         ];
         for (endianness, bytes) in expected.into_iter().enumerate() {
-            let request = request(1, 1, 32, endianness as u8);
+            let request = request(1, 1, 64, endianness as u8);
             let frame = read_guest_swap_frame_rgba8(&request, |_| Some(0x1122_3344)).unwrap();
             assert_eq!(frame.pixels_rgba8, bytes);
         }
@@ -274,7 +278,7 @@ mod tests {
             ]
         );
 
-        let mut packed = request(1, 1, 32, 0);
+        let mut packed = request(1, 1, 64, 0);
         let packed_fetch = packed.texture_fetch.as_mut().unwrap();
         packed_fetch[1] = (packed_fetch[1] & !0x3f) | 54;
         assert_eq!(
@@ -282,7 +286,7 @@ mod tests {
             Err(GuestSwapFrameError::UnsupportedTextureFormat)
         );
 
-        let missing = request(1, 1, 32, 0);
+        let missing = request(1, 1, 64, 0);
         assert_eq!(
             read_guest_swap_frame_rgba8(&missing, |_| None),
             Err(GuestSwapFrameError::MissingPhysicalWord(0x1000))
