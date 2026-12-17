@@ -350,9 +350,9 @@ pub fn decode_copy_destination(
         height,
         pitch_bytes,
         layout: if info & COPY_DEST_SWAP != 0 {
-            GuestColorLayout::LinearArgb8
+            GuestColorLayout::TiledBgra8
         } else {
-            GuestColorLayout::LinearRgba8
+            GuestColorLayout::TiledRgba8
         },
     };
     crate::guest_color_target::validate_guest_color_surface(result)

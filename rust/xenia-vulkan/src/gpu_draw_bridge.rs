@@ -71,11 +71,10 @@ fn first_stale_physical_resolve(
         let Some(&[r, g, b, a]) = pixel else {
             return Some(address);
         };
-        let expected = match layout {
-            GuestColorLayout::LinearRgba8 => u32::from_be_bytes([r, g, b, a]),
-            GuestColorLayout::LinearArgb8 => u32::from_be_bytes([a, r, g, b]),
-            GuestColorLayout::EdRamTiled => return Some(address),
+        let Some(bytes) = layout.memory_bytes([r, g, b, a]) else {
+            return Some(address);
         };
+        let expected = u32::from_be_bytes(bytes);
         if read(address) != Some(expected) {
             return Some(address);
         }
@@ -88,7 +87,8 @@ fn first_stale_physical_resolve(
 // replays of a stalled command depend on partially updated guest memory.
 // Destination words are ordered by row/pitch in the accepted linear target.
 fn guest_fetch_overlaps_resolve(address: u32, destination_words: &[u32]) -> bool {
-    destination_words.binary_search(&address).is_ok()
+    // Tiled destinations are listed in pixel order, not address order.
+    destination_words.contains(&address)
 }
 
 /// Inputs are borrowed for one bounded guest diagnostic transaction.
@@ -278,19 +278,13 @@ impl SynchronizedVulkanDrawBackend {
             for x in 0..width {
                 let offset = (y as usize * width as usize + x as usize) * 4;
                 let rgba: [u8; 4] = previous[offset..offset + 4].try_into().expect("RGBA8");
-                let memory_bytes = match surface.layout {
-                    GuestColorLayout::LinearRgba8 => rgba,
-                    GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
-                    GuestColorLayout::EdRamTiled => {
-                        return Err(GpuDrawBackendError::UnsupportedStateAt(
-                            "copy-clear-edram-layout",
-                        ));
-                    }
+                let Some(memory_bytes) = surface.layout.memory_bytes(rgba) else {
+                    return Err(GpuDrawBackendError::UnsupportedStateAt(
+                        "copy-clear-edram-layout",
+                    ));
                 };
                 let value = u32::from_be_bytes(memory_bytes);
-                let address = u64::from(surface.physical_base)
-                    + u64::from(y) * u64::from(surface.pitch_bytes)
-                    + u64::from(x) * 4;
+                let address = surface.pixel_address(x, y);
                 let address =
                     u32::try_from(address).map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
                 writes.push((address, value));
@@ -363,9 +357,7 @@ impl SynchronizedVulkanDrawBackend {
         let mut destinations = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
             for x in 0..width {
-                let address = u64::from(surface.physical_base)
-                    + u64::from(y) * u64::from(surface.pitch_bytes)
-                    + u64::from(x) * 4;
+                let address = surface.pixel_address(x, y);
                 destinations.push(
                     u32::try_from(address).map_err(|_| GpuDrawBackendError::ResourceUnavailable)?,
                 );
@@ -1014,9 +1006,7 @@ impl SynchronizedVulkanDrawBackend {
             Vec::with_capacity((checked.width as usize) * (checked.height as usize));
         for y in 0..checked.height {
             for x in 0..checked.width {
-                let address = u64::from(checked.physical_base)
-                    + u64::from(y) * u64::from(checked.pitch_bytes)
-                    + u64::from(x) * 4;
+                let address = checked.pixel_address(x, y);
                 addresses.push(u32::try_from(address).map_err(|_| {
                     GuestDiagnosticError::Pm4Target(GuestPm4TargetError::InvalidCopyDestination(
                         PersistentEdramError::InvalidDestination,
@@ -1452,9 +1442,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let mut destinations = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
             for x in 0..width {
-                let address = u64::from(surface.physical_base)
-                    + u64::from(y) * u64::from(surface.pitch_bytes)
-                    + u64::from(x) * 4;
+                let address = surface.pixel_address(x, y);
                 destinations.push(
                     u32::try_from(address).map_err(|_| GpuDrawBackendError::UnsupportedState)?,
                 );
@@ -1645,7 +1633,10 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         let mut destinations = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
             for x in 0..width {
-                destinations.push(surface.physical_base + y * surface.pitch_bytes + x * 4);
+                destinations.push(
+                    u32::try_from(surface.pixel_address(x, y))
+                        .map_err(|_| GpuDrawBackendError::UnsupportedState)?,
+                );
             }
         }
         let mut all_writes = destinations.clone();

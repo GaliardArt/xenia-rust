@@ -8,7 +8,45 @@ pub enum GuestColorLayout {
     LinearRgba8,
     /// XSDK COPY_DEST_SWAP output is A, R, G, B in big-endian guest memory.
     LinearArgb8,
+    /// Xenos 2D tiled resolve destination, bytes R, G, B, A.
+    TiledRgba8,
+    /// The same with red and blue swapped (RB_COPY_DEST_INFO), bytes B, G, R, A.
+    TiledBgra8,
     EdRamTiled,
+}
+
+impl GuestColorLayout {
+    pub fn memory_bytes(self, [r, g, b, a]: [u8; 4]) -> Option<[u8; 4]> {
+        match self {
+            Self::LinearRgba8 | Self::TiledRgba8 => Some([r, g, b, a]),
+            Self::LinearArgb8 => Some([a, r, g, b]),
+            Self::TiledBgra8 => Some([b, g, r, a]),
+            Self::EdRamTiled => None,
+        }
+    }
+
+    fn is_tiled(self) -> bool {
+        matches!(self, Self::TiledRgba8 | Self::TiledBgra8)
+    }
+}
+
+/// Byte offset of a 32-bit pixel in a Xenos 2D tiled surface, as Xenia's
+/// TiledOffset2DRow/Column compute it. `pitch` is a multiple of 32 pixels.
+fn tiled_offset(x: u32, y: u32, pitch: u32) -> u64 {
+    let (x, y, pitch) = (u64::from(x), u64::from(y), u64::from(pitch));
+    let row_micro = ((y & 6) << 2) << 2;
+    let row = (((y >> 5) * (pitch >> 5)) << 9)
+        + ((row_micro & !15) << 1)
+        + (row_micro & 15)
+        + ((y & 8) << 5)
+        + ((y & 1) << 4);
+    let micro = (x & 7) << 2;
+    let offset = row + ((x >> 5) << 9) + ((micro & !15) << 1) + (micro & 15);
+    ((offset & !511) << 3)
+        + ((offset & 448) << 2)
+        + (offset & 63)
+        + ((y & 16) << 7)
+        + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +56,30 @@ pub struct GuestColorSurface {
     pub height: u32,
     pub pitch_bytes: u32,
     pub layout: GuestColorLayout,
+}
+
+impl GuestColorSurface {
+    /// Physical address of pixel (x, y).
+    pub fn pixel_address(&self, x: u32, y: u32) -> u64 {
+        let offset = if self.layout.is_tiled() {
+            tiled_offset(x, y, self.pitch_bytes / 4)
+        } else {
+            u64::from(y) * u64::from(self.pitch_bytes) + u64::from(x) * 4
+        };
+        u64::from(self.physical_base) + offset
+    }
+
+    /// One past the last byte the surface can touch.
+    pub fn footprint_end(&self) -> u64 {
+        let base = u64::from(self.physical_base);
+        if self.layout.is_tiled() {
+            // Whole 32x32 tiles, in rows of macro tiles.
+            base + u64::from(self.height.next_multiple_of(32)) * u64::from(self.pitch_bytes)
+        } else {
+            base + u64::from(self.height - 1) * u64::from(self.pitch_bytes)
+                + u64::from(self.width) * 4
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +124,10 @@ pub fn validate_guest_color_surface(
 ) -> Result<usize, GuestColorResolveError> {
     if !matches!(
         surface.layout,
-        GuestColorLayout::LinearRgba8 | GuestColorLayout::LinearArgb8
+        GuestColorLayout::LinearRgba8
+            | GuestColorLayout::LinearArgb8
+            | GuestColorLayout::TiledRgba8
+            | GuestColorLayout::TiledBgra8
     ) {
         return Err(GuestColorResolveError::UnsupportedEdRamLayout);
     }
@@ -81,10 +146,10 @@ pub fn validate_guest_color_surface(
     }
     // The last visible pixel's last byte must fit within the 512 MiB physical
     // aperture; padding after the final row does not require backing memory.
-    let end = u64::from(surface.physical_base)
-        + u64::from(surface.height - 1) * u64::from(surface.pitch_bytes)
-        + u64::from(width_bytes);
-    if end > 0x2000_0000 {
+    if surface.layout.is_tiled() && surface.pitch_bytes % 128 != 0 {
+        return Err(GuestColorResolveError::InvalidPitch);
+    }
+    if surface.footprint_end() > 0x2000_0000 {
         return Err(GuestColorResolveError::AddressOutOfRange);
     }
     usize::try_from(u64::from(surface.width) * u64::from(surface.height) * 4)
@@ -127,15 +192,12 @@ pub fn stage_guest_color_resolve(
             let rgba: [u8; 4] = rgba8[index..index + 4]
                 .try_into()
                 .expect("four RGBA8 bytes");
-            let memory_bytes = match surface.layout {
-                GuestColorLayout::LinearRgba8 => rgba,
-                GuestColorLayout::LinearArgb8 => [rgba[3], rgba[0], rgba[1], rgba[2]],
-                GuestColorLayout::EdRamTiled => unreachable!("layout validated above"),
-            };
+            let memory_bytes = surface
+                .layout
+                .memory_bytes(rgba)
+                .expect("layout validated above");
             let value = u32::from_be_bytes(memory_bytes);
-            let address = u64::from(surface.physical_base)
-                + u64::from(y) * u64::from(surface.pitch_bytes)
-                + u64::from(x) * 4;
+            let address = surface.pixel_address(x, y);
             writes.push(GuestColorWrite {
                 physical_address: u32::try_from(address).expect("surface bounds validated"),
                 value,
@@ -151,6 +213,22 @@ pub fn stage_guest_color_resolve(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tiled_addresses_are_a_permutation_of_whole_tiles() {
+        let surface = GuestColorSurface {
+            physical_base: 0,
+            width: 64,
+            height: 64,
+            pitch_bytes: 256,
+            layout: GuestColorLayout::TiledBgra8,
+        };
+        let mut seen: Vec<u64> = (0..64)
+            .flat_map(|y| (0..64).map(move |x| surface.pixel_address(x, y)))
+            .collect();
+        seen.sort_unstable();
+        assert!(seen.into_iter().eq((0..64 * 64).map(|i| i * 4)));
+    }
+
     use super::*;
 
     fn surface() -> GuestColorSurface {

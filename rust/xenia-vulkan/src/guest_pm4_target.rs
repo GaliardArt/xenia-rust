@@ -62,10 +62,11 @@ pub fn validate_guest_pm4_copy_target(
             return Err(GuestPm4TargetError::RingWritebackOverlap);
         }
     }
-    for y in 0..height {
-        let row_start =
-            u64::from(surface.physical_base) + u64::from(y) * u64::from(surface.pitch_bytes);
-        let row_end = row_start + u64::from(width) * 4;
+    // A resolve writes whole tiles, so check its whole footprint.
+    let _ = width;
+    {
+        let row_start = u64::from(surface.physical_base);
+        let row_end = surface.footprint_end();
         if intersects(row_start, row_end, ring_start, ring_end) {
             return Err(GuestPm4TargetError::RingOverlap);
         }
