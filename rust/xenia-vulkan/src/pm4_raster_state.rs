@@ -27,6 +27,7 @@ pub const PA_CL_VPORT_ZSCALE: usize = 0x2113;
 pub const PA_CL_VPORT_ZOFFSET: usize = 0x2114;
 pub const SQ_PROGRAM_CNTL: usize = 0x2180;
 pub const SQ_CONTEXT_MISC: usize = 0x2181;
+pub const SQ_INTERPOLATOR: usize = 0x2182;
 pub const RB_DEPTHCONTROL: usize = 0x2200;
 pub const RB_BLENDCONTROL0: usize = 0x2201;
 pub const RB_COLORCONTROL: usize = 0x2202;
@@ -241,7 +242,7 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 41] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 42] = [
     0x2000,
     0x2001,
     PA_SC_SCREEN_SCISSOR_TL,
@@ -263,6 +264,7 @@ const VERIFIED_COLOR_REGISTERS: [usize; 41] = [
     PA_CL_VPORT_ZOFFSET,
     SQ_PROGRAM_CNTL,
     SQ_CONTEXT_MISC,
+    SQ_INTERPOLATOR,
     RB_DEPTHCONTROL,
     RB_BLENDCONTROL0,
     RB_COLORCONTROL,
@@ -285,7 +287,7 @@ const VERIFIED_COLOR_REGISTERS: [usize; 41] = [
     crate::pm4_color_clear::RB_COLOR_CLEAR_LO,
 ];
 
-const XSDK_COLOR_DRAW_STATE: [(usize, u32); 17] = [
+const XSDK_COLOR_DRAW_STATE: [(usize, u32); 18] = [
     (PA_SC_SCREEN_SCISSOR_TL, 0),
     (PA_SC_SCREEN_SCISSOR_BR, 0x2000_2000),
     (VGT_MAX_VTX_INDX, 0x00ff_ffff),
@@ -303,6 +305,7 @@ const XSDK_COLOR_DRAW_STATE: [(usize, u32); 17] = [
     (PA_SU_POINT_MINMAX, 0xffff_0000),
     (PA_SU_VTX_CNTL, 4),
     (PA_SC_AA_MASK, 0x0000_ffff),
+    (SQ_INTERPOLATOR, 0xffff_ffff),
 ];
 
 const XSDK_SHADER_DRAW_STATE: [(usize, u32); 4] = [
