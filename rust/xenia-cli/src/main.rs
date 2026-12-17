@@ -1337,7 +1337,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             println!("probe-title: total virtual allocation calls={allocation_calls}");
-            let guest_physical_writes = runtime.guest_gpu_state().guest_physical_cpu_write_trace();
+            let guest_physical_writes = runtime
+                .guest_gpu_state()
+                .guest_physical_cpu_write_trace();
             println!(
                 "probe-title: guest physical CPU writes total={} bytes={} samples={}",
                 guest_physical_writes.writes,
