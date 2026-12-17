@@ -332,15 +332,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let draw_backend = if diagnostic_gpu_present {
                     #[cfg(target_os = "linux")]
                     {
-                        let presenter = xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
-                            640,
-                            480,
-                            "Xenia Rust — Guest frame presentation",
-                        )
-                        .map_err(io::Error::other)?;
-                        println!(
-                            "probe-title: Linux Vulkan guest presentation enabled at 640x480"
-                        );
+                        let presenter =
+                            xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
+                                640,
+                                480,
+                                "Xenia Rust — Guest frame presentation",
+                            )
+                            .map_err(io::Error::other)?;
+                        println!("probe-title: Linux Vulkan guest presentation enabled at 640x480");
                         Arc::new(
                             xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new_with_presenter(
                                 backend,
