@@ -1381,8 +1381,14 @@ impl GuestGpuState {
 
     pub fn guest_physical_cpu_write_trace(&self) -> GuestPhysicalCpuWriteTrace {
         GuestPhysicalCpuWriteTrace {
-            writes: self.guest_physical_cpu_writes.writes.load(Ordering::Relaxed),
-            bytes: self.guest_physical_cpu_writes.bytes.load(Ordering::Relaxed),
+            writes: self
+                .guest_physical_cpu_writes
+                .writes
+                .load(Ordering::Relaxed),
+            bytes: self
+                .guest_physical_cpu_writes
+                .bytes
+                .load(Ordering::Relaxed),
             samples: self
                 .guest_physical_cpu_writes
                 .samples
