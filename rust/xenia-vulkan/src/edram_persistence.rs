@@ -294,9 +294,9 @@ pub struct GuestColorCommitRequest<'a> {
     pub proof: [PixelSample; 2],
 }
 
-/// The Xenos destination base register is in 4 KiB pages. Only a single
-/// non-array, non-swizzled, unsigned normalized RGBA8 linear copy is decoded.
-/// More copy control combinations must be implemented separately and tested.
+/// The Xenos destination base register is in 4 KiB pages. Decode the supported
+/// 2D-tiled, non-array, unsigned normalized RGBA8 copy destination. Other copy
+/// control combinations remain unsupported until separately implemented.
 pub fn decode_copy_destination(
     registers: &[u32],
     width: u32,
@@ -412,9 +412,7 @@ fn writeback_guest_resolve_inner<M: AtomicGuestColorMemory>(
     for (index, write) in resolve.writes.iter().enumerate() {
         let x = index as u32 % resolve.surface.width;
         let y = index as u32 / resolve.surface.width;
-        let addr = u64::from(resolve.surface.physical_base)
-            + u64::from(y) * u64::from(resolve.surface.pitch_bytes)
-            + u64::from(x) * 4;
+        let addr = resolve.surface.pixel_address(x, y);
         if u64::from(write.physical_address) != addr {
             return Err(PersistentEdramError::InvalidDestination);
         }
@@ -489,7 +487,8 @@ mod tests {
         r[crate::edram_tiled::RB_SURFACE_INFO] = 80;
         r[crate::edram_tiled::RB_COLOR_INFO] = 17;
         r[RB_COPY_DEST_BASE] = 0x2000;
-        r[RB_COPY_DEST_PITCH] = 16 | (2 << 16);
+        // Xenos 2D tiled surfaces require a pitch aligned to 32 pixels.
+        r[RB_COPY_DEST_PITCH] = 32 | (2 << 16);
         r[RB_COPY_DEST_INFO] = 6 << 7;
         r
     }
@@ -560,13 +559,13 @@ mod tests {
         );
         let dst = decode_copy_destination(&r, 2, 2).unwrap();
         assert_eq!(dst.physical_base, 0x2000);
-        assert_eq!(dst.pitch_bytes, 64);
+        assert_eq!(dst.pitch_bytes, 128);
         let plan = state.resolve_persistent(t, dst, proof()).unwrap();
         let mut mem = Memory::default();
         writeback_guest_resolve(&plan, &mut mem).unwrap();
         assert_eq!(mem.words[&0x2000], 0x0000_00ff);
         assert_eq!(mem.words[&0x2004], 0xffff_ffff);
-        assert_eq!(mem.words[&0x2040], 0x0a14_1eff);
+        assert_eq!(mem.words[&0x2010], 0x0a14_1eff);
         let updated = [
             1, 2, 3, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
         ];
@@ -590,7 +589,7 @@ mod tests {
         let mut r = registers();
         r[RB_COPY_DEST_INFO] |= 1 << 24;
         let surface = decode_copy_destination(&r, 2, 2).unwrap();
-        assert_eq!(surface.layout, GuestColorLayout::LinearArgb8);
+        assert_eq!(surface.layout, GuestColorLayout::TiledBgra8);
         let mut state = PersistentEdramRgba8::default();
         state
             .store_verified(
@@ -605,7 +604,8 @@ mod tests {
             .resolve_persistent(decode_edram_color_target(&r).unwrap(), surface, proof())
             .unwrap();
         assert_eq!(plan.writes[0].value, 0xff00_0000);
-        assert_eq!(plan.writes[2].value, 0xff0a_141e);
+        assert_eq!(plan.writes[2].physical_address, 0x2010);
+        assert_eq!(plan.writes[2].value, 0x1e14_0aff);
     }
 
     #[test]
@@ -670,7 +670,7 @@ mod tests {
         assert_eq!(memory.words[&0x10000], 2);
         assert_eq!(memory.words[&0x2000], 0x0000_00ff);
         assert_eq!(memory.words[&0x2004], 0xffff_ffff);
-        assert_eq!(memory.words[&0x2040], 0x0a14_1eff);
+        assert_eq!(memory.words[&0x2010], 0x0a14_1eff);
         assert_eq!(edram.generation(), 1);
     }
 
@@ -841,7 +841,7 @@ mod tests {
         );
         assert_eq!(state.generation(), 1);
         assert_eq!(memory.words[&0x2000], 0x0000_00ff);
-        assert_eq!(memory.words[&0x2040], 0x0a14_1eff);
+        assert_eq!(memory.words[&0x2010], 0x0a14_1eff);
     }
 
     #[test]
