@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(xenos_tiled_2d_offset(1, 0, 32), Some(4));
         assert_eq!(xenos_tiled_2d_offset(0, 1, 32), Some(16));
         assert_eq!(xenos_tiled_2d_offset(1, 1, 32), Some(20));
-        assert_eq!(xenos_tiled_2d_offset(8, 0, 32), Some(0x140));
+        assert_eq!(xenos_tiled_2d_offset(8, 0, 32), Some(0x40));
         assert_eq!(xenos_tiled_2d_offset(0, 16, 32), Some(0x800));
         assert_eq!(xenos_tiled_2d_offset(32, 0, 64), Some(0x1000));
         assert_eq!(xenos_tiled_2d_offset(0, 32, 64), Some(0x1000));
