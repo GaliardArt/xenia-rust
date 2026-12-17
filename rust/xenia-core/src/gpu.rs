@@ -160,9 +160,11 @@ pub struct GpuSwapTextureFetch {
     pub width: u32,
     pub height: u32,
     pub format: u8,
+    pub num_format: u8,
+    pub swizzle: u16,
     pub endianness: u8,
     pub tiled: bool,
-    /// Linear row pitch in pixels. Xenos stores this field in units of 32.
+    /// Row pitch in pixels. Xenos stores this field in units of 32.
     pub pitch_pixels: u32,
 }
 
@@ -172,6 +174,10 @@ pub enum GpuSwapTextureFetchError {
     InvalidFetchType,
     UnsupportedDimension,
     UnsupportedFormat,
+    UnsupportedComponentSign,
+    UnsupportedNumberFormat,
+    UnsupportedSwizzle,
+    UnsupportedExponentAdjust,
     InvalidBaseAddress,
     MismatchedExtent,
     InvalidLinearPitch,
@@ -192,6 +198,20 @@ pub fn decode_gpu_swap_texture_fetch(
     let format = (words[1] & 0x3f) as u8;
     if !matches!(format, 6 | 54) {
         return Err(GpuSwapTextureFetchError::UnsupportedFormat);
+    }
+    if words[0] & 0x0000_03fc != 0 {
+        return Err(GpuSwapTextureFetchError::UnsupportedComponentSign);
+    }
+    let num_format = (words[3] & 1) as u8;
+    if num_format != 0 {
+        return Err(GpuSwapTextureFetchError::UnsupportedNumberFormat);
+    }
+    let swizzle = ((words[3] >> 1) & 0x0fff) as u16;
+    if swizzle != 0x0688 {
+        return Err(GpuSwapTextureFetchError::UnsupportedSwizzle);
+    }
+    if words[3] & (0x3f << 13) != 0 {
+        return Err(GpuSwapTextureFetchError::UnsupportedExponentAdjust);
     }
     let endianness = ((words[1] >> 6) & 3) as u8;
     let physical_base = ((words[1] >> 12) & 0x000f_ffff) << 12;
@@ -217,6 +237,8 @@ pub fn decode_gpu_swap_texture_fetch(
         width,
         height,
         format,
+        num_format,
+        swizzle,
         endianness,
         tiled,
         pitch_pixels,
