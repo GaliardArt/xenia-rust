@@ -346,3 +346,14 @@ Estado confirmado no branch `rust-rewrite`:
 - O Rust Linux CI do commit `f5032738a17f4cf230266eee9b284bc96052c435` passou formatação, Clippy, testes do workspace, validação SPIR-V e smoke Vulkan/Xvfb/lavapipe.
 
 **Próximo objetivo obrigatório:** inspecionar o probe M3 que inclui `XamInputGetState`; capturar o primeiro `TRIANGLE_LIST` real do sample, seu estado completo de render target e os registradores PM4 que o precedem. Não aceitar scanout do splash ou framebuffer preto como draw. M3.5.3 permanece aberto; M3.6 continua bloqueada até o aceite integral de M3.5.
+
+
+## Atualização de contexto — eficiência do probe autêntico M3 (2026-12-17)
+
+A investigação do workflow `M3 authentic triangle display MMIO trace (reuse verified XEX)` confirmou que o cache Rust estava efetivamente positivo: `Swatinem/rust-cache@v2` reportou `full match: true`, restaurando aproximadamente 19 MiB; a compilação Release terminou em cerca de 10 segundos. Portanto, os cancelamentos não eram causados por cache frio nem por compilação. As execuções `50145512262` e `50145584432` foram canceladas pelo limite de 30 minutos durante o passo de execução do XEX com Vulkan.
+
+O artefato parcial de `50146500850` mostrou que a execução alcançou aproximadamente 226,6 milhões de instruções antes do cancelamento. A partir de cerca de 141,9 milhões, os checkpoints repetem `PC=0x82048640`, com `SP=0x10FD20` estável; o guest permanece no mesmo ponto de controle por dezenas de milhões de instruções. Não foram capturados draws PM4 adicionais (`M3 surface-less draw` count zero no log parcial). O scanout CRTC, por outro lado, produziu frames não pretos com hashes variáveis; isso continua sendo evidência de scanout, não de rasterização PM4.
+
+Para evitar repetir uma execução de 30 minutos sem progresso observável, o CLI `probe-title` e o workflow foram ajustados em `rust-rewrite`: single-step limitado aos primeiros 100.000 passos, depois quanta de até 8.192 instruções, mantendo despacho de traps por instrução; limite do probe Vulkan reduzido para 143.000.000 instruções; timeout do job reduzido para 12 minutos. O probe de 5.000.000 instruções da validação HLE preliminar permanece separado e inalterado. O manifesto do artefato registra a nova política. O cache continua habilitado via `Swatinem/rust-cache@v2`.
+
+**Estado após ajuste:** a alteração foi commitada, mas precisa de CI e artefato novos para validar tempo real e confirmar se a política em quanta maiores preserva todas as observações esperadas. O XEX original e seu SHA-256 permanecem inalterados; `master` permanece intocada. O loop estável em `0x82048640` é um bloqueio de execução guest a investigar separadamente; não deve ser disfarçado como conclusão do draw triangular nem como rasterização.
