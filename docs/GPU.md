@@ -36,7 +36,7 @@ O presenter abre uma janela Xlib de 640×480, recebe o scanout guest de 1280×72
 
 ## Estado confirmado
 - **B10 — parcial.** MMIO GPU de 64 KiB, ring de 32 KiB, tratamento parcial PM4, leitura/escrita de registradores, ring circular e carregamento de microcódigo já existem.
-- No homebrew real documentado, **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. **Fence=0, nenhum frame real.**
+- Baseline histórico anterior ao scanout CRTC (2026-12-16): no homebrew real documentado havia **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. Naquele ponto, **Fence=0 e nenhum frame real**.
 - DRAW_INDX/DRAW_INDX_2 têm decodificação tipada, resolução inicial de índices/AutoIndex e interface `GpuDrawBackend`. Trabalho não completado não pode adiantar RPTR ou fence.
 - Existem tratamento parcial de EVENT_WRITE_SHD, WAIT_REG_MEM e operações de ordenação; ainda não constituem semântica PM4 integral.
 - Shader frontend possui interpretador CPU restrito, ALU/export parciais e avanço recente no controle de fluxo booleano/incondicional, calls/returns e fixtures. As correções no commit `6f4f778a` passaram pelos workflows, **sem prova de rasterização ou frame**.
