@@ -370,7 +370,7 @@ impl SynchronizedVulkanDrawBackend {
         let (width, height) = decode_guest_render_target_extent(registers).map_err(|_| {
             GpuDrawBackendError::UnsupportedStateAt("first-overwrite-extent")
         })?;
-        if width < 3 || height < 3 || width > 1024 || height > 1024 {
+        if width < 3 || height < 3 {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "first-overwrite-extent",
             ));
