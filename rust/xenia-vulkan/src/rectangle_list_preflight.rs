@@ -306,7 +306,7 @@ mod tests {
         let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         let fetch = 0x4800 + 4 * 2;
         registers[fetch] = 0x1003;
-        registers[fetch + 1] = (16 << 2) | 2;
+        registers[fetch + 1] = (24 << 2) | 2;
         let input = [
             [-0.20_f32, -0.20, 0.0, 0.25],
             [0.20, -0.20, 0.0, 0.25],
