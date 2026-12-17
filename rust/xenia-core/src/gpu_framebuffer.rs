@@ -122,9 +122,11 @@ pub fn read_guest_swap_frame_rgba8(
                 0x060a => {
                     pixels_rgba8.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
                 }
-                _ => return Err(GuestSwapFrameError::Descriptor(
-                    GpuSwapTextureFetchError::UnsupportedSwizzle,
-                )),
+                _ => {
+                    return Err(GuestSwapFrameError::Descriptor(
+                        GpuSwapTextureFetchError::UnsupportedSwizzle,
+                    ));
+                }
             }
         }
     }
@@ -226,13 +228,9 @@ mod tests {
         fetch[2] = 0x1fff; // 8192-wide allocation, one visible row.
         fetch[3] = 0x0000_0c14; // B, G, R, A component mapping.
 
-        let memory = BTreeMap::from([
-            (0x1000, 0x1122_3344),
-            (0x1004, 0x5566_7788),
-        ]);
+        let memory = BTreeMap::from([(0x1000, 0x1122_3344), (0x1004, 0x5566_7788)]);
         let frame =
-            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied())
-                .unwrap();
+            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
 
         assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 1, 128));
         assert_eq!(
