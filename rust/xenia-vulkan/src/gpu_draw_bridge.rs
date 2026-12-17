@@ -1360,10 +1360,12 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // The atomic color+RPTR primitive exists but is not PM4 evidence.
         // Before even preparing a Vulkan draw, prove the RPTR is mapped,
         // writable and the supplied packet boundary is inside the ring.
-        let ring = snapshot.ring.ok_or(GpuDrawBackendError::UnsupportedState)?;
+        let ring = snapshot
+            .ring
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt("draw-ring-missing"))?;
         let writeback = snapshot
             .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt("draw-rptr-writeback-missing"))?;
         if next_read_index >= ring.size_bytes / 4
             || memory
                 .validate_u32_be_batch_writable(&[writeback.physical_address])
