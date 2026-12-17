@@ -116,17 +116,48 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let (count, byte_count, half_float, packed_widths, packed_offsets) = match format {
-        6 => (4_usize, 4_usize, false, [8_u32; 4], [0_u32, 8, 16, 24]),
-        7 => (4, 4, false, [10_u32, 10, 10, 2], [0_u32, 10, 20, 30]),
-        31 => (2, 4, true, [0; 4], [0; 4]),
-        32 => (4, 8, true, [0; 4], [0; 4]),
-        36 => (1, 4, false, [0; 4], [0; 4]),
-        37 => (2, 8, false, [0; 4], [0; 4]),
-        57 => (3, 12, false, [0; 4], [0; 4]),
-        38 => (4, 16, false, [0; 4], [0; 4]),
-        other => return Err(VertexFetchError::UnsupportedFormat(other)),
-    };
+    let (count, byte_count, half_float, packed_widths, packed_offsets, packed_words) =
+        match format {
+            6 => (
+                4_usize,
+                4_usize,
+                false,
+                [8_u32; 4],
+                [0_u32, 8, 16, 24],
+                [0_usize; 4],
+            ),
+            7 => (
+                4,
+                4,
+                false,
+                [10_u32, 10, 10, 2],
+                [0_u32, 10, 20, 30],
+                [0_usize; 4],
+            ),
+            25 => (
+                2,
+                4,
+                false,
+                [16_u32, 16, 0, 0],
+                [0_u32, 16, 0, 0],
+                [0_usize; 4],
+            ),
+            26 => (
+                4,
+                8,
+                false,
+                [16_u32; 4],
+                [0_u32, 16, 0, 16],
+                [0_usize, 0, 1, 1],
+            ),
+            31 => (2, 4, true, [0; 4], [0; 4], [0; 4]),
+            32 => (4, 8, true, [0; 4], [0; 4], [0; 4]),
+            36 => (1, 4, false, [0; 4], [0; 4], [0; 4]),
+            37 => (2, 8, false, [0; 4], [0; 4], [0; 4]),
+            57 => (3, 12, false, [0; 4], [0; 4], [0; 4]),
+            38 => (4, 16, false, [0; 4], [0; 4], [0; 4]),
+            other => return Err(VertexFetchError::UnsupportedFormat(other)),
+        };
     let dword_offset = u64::from(vertex_index)
         .checked_mul(u64::from(header.stride_dwords))
         .and_then(|value| i64::try_from(value).ok())
@@ -156,12 +187,15 @@ pub fn fetch_float_vertex_into_registers(
             VertexByteOrder::Swap8In16 => u32::from_le_bytes([data[1], data[0], data[3], data[2]]),
             VertexByteOrder::Swap16In32 => u32::from_le_bytes([data[2], data[3], data[0], data[1]]),
         };
-        if format == 6 || format == 7 {
+        if matches!(format, 6 | 7 | 25 | 26) {
             let is_signed = (instruction[1] & (1 << 12)) != 0;
             let is_integer = (instruction[1] & (1 << 13)) != 0;
             let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
-            for component in 0..4 {
+            for component in 0..count {
                 let width = packed_widths[component];
+                if width == 0 || packed_words[component] != i {
+                    continue;
+                }
                 let raw = (bits >> packed_offsets[component]) & ((1_u32 << width) - 1);
                 values[component] = decode_packed_component(
                     raw,
@@ -393,6 +427,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [-1.0, 0.0, 1.0, -1.0 / 127.0]);
+    }
+
+    #[test]
+    fn decodes_packed_16_16_and_16_16_16_16_numeric_modes() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b100_100_001_000;
+        let mut registers = ShaderRegisterFile::default();
+
+        // Unsigned normalized 16:16, with X=32767 and Y=32768.
+        let bytes = [0x80_u8, 0x00, 0x7F, 0xFF];
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, 25 << 16, 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(
+            registers.temporary[2],
+            [32767.0 / 65535.0, 32768.0 / 65535.0, 0.0, 0.0]
+        );
+
+        // Integer mode preserves the unsigned 16-bit magnitudes.
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (25 << 16) | (1 << 13), 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [32767.0, 32768.0, 0.0, 0.0]);
+
+        // Signed normalized 16:16:16:16 spans two independently packed dwords.
+        h.destination_swizzle = 0b011_010_001_000;
+        h.stride_dwords = 2;
+        let bytes = [
+            0x80_u8, 0x00, 0x7F, 0xFF, 0x7F, 0xFF, 0x80, 0x00,
+        ];
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (26 << 16) | (1 << 12), 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(
+            registers.temporary[2],
+            [32767.0 / 32767.0, -1.0, 1.0, -1.0]
+        );
     }
 
     #[test]
