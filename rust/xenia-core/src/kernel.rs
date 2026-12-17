@@ -2234,6 +2234,17 @@ where
 struct ProcessGuestMemory<'a> {
     processes: &'a ProcessTable,
     process_id: u32,
+    instruction_pc: u32,
+}
+
+impl ProcessGuestMemory<'_> {
+    fn record_physical_cpu_write(&self, address: GuestAddress, bytes: &[u8]) {
+        self.processes.gpu_mmio.record_guest_physical_cpu_write(
+            self.instruction_pc,
+            address.0,
+            bytes,
+        );
+    }
 }
 
 fn process_memory_ppc_error(error: KernelError) -> PpcError {
@@ -2246,6 +2257,10 @@ fn process_memory_ppc_error(error: KernelError) -> PpcError {
 impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     type Error = PpcError;
 
+    fn set_instruction_pc(&mut self, pc: u32) {
+        self.instruction_pc = pc;
+    }
+
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
         self.processes
             .read_guest_bytes(self.process_id, address, 1)
@@ -2254,6 +2269,7 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error> {
+        self.record_physical_cpu_write(address, &[value]);
         self.processes
             .write_guest_bytes(self.process_id, address, &[value])
             .map_err(process_memory_ppc_error)
@@ -2269,6 +2285,7 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_bytes(&mut self, address: GuestAddress, data: &[u8]) -> Result<(), Self::Error> {
+        self.record_physical_cpu_write(address, data);
         self.processes
             .write_guest_bytes(self.process_id, address, data)
             .map_err(process_memory_ppc_error)
@@ -2299,12 +2316,14 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Self::Error> {
+        self.record_physical_cpu_write(address, &value.to_be_bytes());
         self.processes
             .write_guest_bytes(self.process_id, address, &value.to_be_bytes())
             .map_err(process_memory_ppc_error)
     }
 
     fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Self::Error> {
+        self.record_physical_cpu_write(address, &value.to_be_bytes());
         self.processes
             .write_guest_bytes(self.process_id, address, &value.to_be_bytes())
             .map_err(process_memory_ppc_error)
@@ -10771,6 +10790,7 @@ impl KernelRuntime {
                 Ok(ProcessGuestMemory {
                     processes: &self.processes,
                     process_id,
+                    instruction_pc: 0,
                 })
             },
             resolve_syscall,
@@ -10852,6 +10872,7 @@ impl KernelRuntime {
             }
         }
 
+        memory.set_instruction_pc(interpreter.state.pc);
         let (step_result, memory_fault) = {
             let mut tracked_memory = FaultTrackingMemory::new(memory);
             let step_result = interpreter.step(&mut tracked_memory);
