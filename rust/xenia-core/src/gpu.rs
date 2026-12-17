@@ -779,6 +779,7 @@ pub enum GpuDrawBackendError {
     UnsupportedPrimitive,
     UnsupportedState,
     UnsupportedStateAt(&'static str),
+    UnsupportedRegisterState { index: usize, value: u32 },
     ResourceUnavailable,
     DeviceLost,
 }
