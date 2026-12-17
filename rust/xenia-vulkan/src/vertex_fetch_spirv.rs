@@ -1,7 +1,8 @@
 //! Strict Xenos fetch -> temporary ADDv -> position export lowering to SPIR-V.
 //! Fetch resource lookup, endian conversion and bounds checking occur on the
 //! CPU, but the two Xenos ALU additions execute in the generated vertex shader.
-//! Only the exact, unpredicated, straight-line RGBA32_FLOAT subset is accepted.
+//! Only exact, unpredicated, straight-line RGBA32_FLOAT, RGBA32_FLOAT16, and
+//! signed RGBA32 integer fetches are accepted.
 
 use crate::shader::{
     CfOpcode, ClauseInstructionKind, ShaderDecodeError, ShaderStage, decode_shader_inspection_ir,
@@ -43,7 +44,8 @@ pub fn translate_fetch_temp_add_export(
     let fetch_format = ((fetch_word >> 16) & 0x3F) as u8;
     let conversion_flags = fetch_word & ((1 << 12) | (1 << 13) | (1 << 14));
     let supported_conversion = (fetch_format == 38 && conversion_flags == 0)
-        || (fetch_format == 35 && conversion_flags == (1 << 12) | (1 << 13));
+        || (fetch_format == 35 && conversion_flags == ((1 << 12) | (1 << 13)))
+        || (fetch_format == 32 && conversion_flags == 0);
     let fetch_swizzle_and_other_fields =
         fetch_word & !((0x3F << 16) | (7 << 12)) == 0b011_010_001_000;
     if clauses[0].kind != ClauseInstructionKind::VertexFetch
@@ -160,6 +162,18 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn accepts_rgba32_float16_after_cpu_fetch_conversion() {
+        let mut code = shader();
+        // Binary16 components are expanded to float32 before Vulkan input staging.
+        code[4] = (32 << 16) | 0b011_010_001_000;
+        let words = translate_fetch_temp_add_export(&code).unwrap();
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&words),
+            Ok(())
+        );
+    }
+
     fn rejects_fetch_format_swizzle_temp_and_export_mutations() {
         let source = shader();
         for (index, mask) in [(4, 1 << 16), (4, 1), (7, 1 << 31), (9, 1 << 20)] {
