@@ -224,10 +224,10 @@ mod tests {
         let base = GPU_PHYSICAL_APERTURE_SIZE - 0x1000;
         let request = GpuSwapRequest {
             frontbuffer_physical_address: base,
-            texture_fetch: Some([2 | (2 << 22), 6 | base, 1 | (1 << 13), 0, 0, 1 << 9]),
+            texture_fetch: Some([2 | (32 << 22), 6 | base, 1 | (1 << 13), 0, 0, 1 << 9]),
             width: 2,
             height: 2,
-            ..request(2, 2, 64, 0)
+            ..request(2, 2, 1024, 0)
         };
         assert_eq!(
             read_guest_swap_frame_rgba8(&request, |_| Some(0)),
