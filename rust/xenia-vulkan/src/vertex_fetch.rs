@@ -44,6 +44,34 @@ pub fn fetch_format(words: [u32; 3]) -> (u8, i8, bool) {
 /// Convert an IEEE-754 binary16 value to binary32. Xenos extended-range
 /// half-float encodings are not yet modeled; this implements the standard
 /// finite/zero/subnormal/infinity/NaN encoding used by common float16 data.
+fn decode_packed_component(
+    bits: u32,
+    width: u32,
+    is_signed: bool,
+    is_integer: bool,
+    signed_rf_mode_no_zero: bool,
+) -> f32 {
+    let mask = (1_u32 << width) - 1;
+    let value = bits & mask;
+    if is_signed {
+        let shift = 32 - width;
+        let signed = ((value << shift) as i32) >> shift;
+        if is_integer {
+            signed as f32
+        } else if signed_rf_mode_no_zero {
+            let denominator = ((1_u32 << width) - 1) as f32;
+            (2.0 * signed as f32 + 1.0) / denominator
+        } else {
+            let maximum = ((1_u32 << (width - 1)) - 1) as f32;
+            (signed as f32 / maximum).max(-1.0)
+        }
+    } else if is_integer {
+        value as f32
+    } else {
+        value as f32 / mask as f32
+    }
+}
+
 fn f16_to_f32(value: u16) -> f32 {
     let sign = u32::from(value & 0x8000) << 16;
     let exponent = u32::from((value >> 10) & 0x1f);
@@ -88,13 +116,15 @@ pub fn fetch_float_vertex_into_registers(
     if exponent != 0 {
         return Err(VertexFetchError::UnsupportedExponentAdjustment(exponent));
     }
-    let (count, byte_count, half_float) = match format {
-        31 => (2_usize, 4_usize, true),
-        32 => (4, 8, true),
-        36 => (1, 4, false),
-        37 => (2, 8, false),
-        57 => (3, 12, false),
-        38 => (4, 16, false),
+    let (count, byte_count, half_float, packed_widths, packed_offsets) = match format {
+        6 => (4_usize, 4_usize, false, [8_u32; 4], [0_u32, 8, 16, 24]),
+        7 => (4, 4, false, [10_u32, 10, 10, 2], [0_u32, 10, 20, 30]),
+        31 => (2, 4, true, [0; 4], [0; 4]),
+        32 => (4, 8, true, [0; 4], [0; 4]),
+        36 => (1, 4, false, [0; 4], [0; 4]),
+        37 => (2, 8, false, [0; 4], [0; 4]),
+        57 => (3, 12, false, [0; 4], [0; 4]),
+        38 => (4, 16, false, [0; 4], [0; 4]),
         other => return Err(VertexFetchError::UnsupportedFormat(other)),
     };
     let dword_offset = u64::from(vertex_index)
@@ -126,7 +156,22 @@ pub fn fetch_float_vertex_into_registers(
             VertexByteOrder::Swap8In16 => u32::from_le_bytes([data[1], data[0], data[3], data[2]]),
             VertexByteOrder::Swap16In32 => u32::from_le_bytes([data[2], data[3], data[0], data[1]]),
         };
-        if half_float {
+        if format == 6 || format == 7 {
+            let is_signed = (instruction[1] & (1 << 12)) != 0;
+            let is_integer = (instruction[1] & (1 << 13)) != 0;
+            let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
+            for component in 0..4 {
+                let width = packed_widths[component];
+                let raw = (bits >> packed_offsets[component]) & ((1_u32 << width) - 1);
+                values[component] = decode_packed_component(
+                    raw,
+                    width,
+                    is_signed,
+                    is_integer,
+                    signed_rf_mode_no_zero,
+                );
+            }
+        } else if half_float {
             for lane in 0..2 {
                 let component = i * 2 + lane;
                 if component < count {
@@ -289,6 +334,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn decodes_packed_8888_and_2101010_integer_and_normalized_modes() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_110_101_100;
+
+        // Big-endian guest word packs X in the least-significant byte.
+        let bytes = [0x40_u8, 0x80, 0xC0, 0xFF];
+        let mut registers = ShaderRegisterFile::default();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, 6 << 16, 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 192.0 / 255.0, 128.0 / 255.0, 64.0 / 255.0]);
+
+        // Unsigned integer mode returns the unpacked integer magnitudes.
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (6 << 16) | (1 << 13), 0],
+            0,
+            &bytes,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [255.0, 192.0, 128.0, 64.0]);
+
+        // 10:10:10:2 normalized unsigned, with X/Y/Z = 1 and W = 1.
+        let packed = 0xFFFF_FFFF_u32.to_be_bytes();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, 7 << 16, 0],
+            0,
+            &packed,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [1.0; 4]);
+
+        // Signed 8-bit normalized clamps the most-negative encoding to -1.
+        let signed = [0x80_u8, 0x7F, 0x00, 0xFF];
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (6 << 16) | (1 << 12), 0],
+            0,
+            &signed,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [-1.0, -1.0 / 127.0, 127.0 / 127.0, 0.0]);
     }
 
     #[test]
