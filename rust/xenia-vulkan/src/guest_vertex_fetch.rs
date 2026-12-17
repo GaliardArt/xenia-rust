@@ -399,7 +399,7 @@ mod tests {
             .unwrap();
         let mut h = header();
         h.stride_dwords = 1;
-        h.destination_swizzle = 0b100_100_001_000;
+        h.destination_swizzle = 0b111_111_111_000;
         for (mode, expected_bits) in [
             (0, 0x0403_0201_u32),
             (1, 0x0304_0102),
@@ -431,7 +431,7 @@ mod tests {
             .unwrap();
         let mut h = header();
         h.stride_dwords = 1;
-        h.destination_swizzle = 0b111_111_111_000;
+        h.destination_swizzle = 0b100_100_001_000;
         let mut registers = ShaderRegisterFile::default();
         fetch_float_vertex_from_guest(
             &memory,
@@ -444,6 +444,7 @@ mod tests {
         .unwrap();
         assert_eq!(registers.temporary[2], [1.0, 2.0, 0.0, 0.0]);
 
+        h.destination_swizzle = 0b011_010_001_000;
         fetch_float_vertex_from_guest(
             &memory,
             &mut registers,
@@ -616,7 +617,7 @@ mod tests {
                 &mut registers,
                 constant(0x1000, 8, 2),
                 &header(),
-                [0, 16 << 16, 0],
+                [0, 18 << 16, 0],
                 0,
             ),
             Err(GuestVertexFetchError::UnsupportedFetch(
