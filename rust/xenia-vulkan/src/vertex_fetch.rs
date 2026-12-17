@@ -52,9 +52,9 @@ fn f16_to_f32(value: u16) -> f32 {
     let bits = match exponent {
         0 if fraction == 0 => sign,
         0 => {
-            let leading = fraction.leading_zeros() - 22;
+            let leading = fraction.leading_zeros() - 21;
             let normalized = fraction << leading;
-            let adjusted_exponent = 127_u32 - 15 - leading + 1;
+            let adjusted_exponent = 127_u32 - 14 - leading;
             sign | (adjusted_exponent << 23) | ((normalized & 0x03ff) << 13)
         }
         0x1f => sign | 0x7f80_0000 | (fraction << 13),
