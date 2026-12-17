@@ -5809,8 +5809,7 @@ impl KernelRuntime {
         // No host controller provider is connected to this runtime. Match Xenia's
         // XamInputGetState behavior for an absent controller instead of inventing
         // neutral input as a successful controller state.
-        let input_get_state: ContextualKernelCall =
-            Arc::new(|_context, _arguments| Ok(0x48F));
+        let input_get_state: ContextualKernelCall = Arc::new(|_context, _arguments| Ok(0x48F));
         self.exports.bind_contextual_export(
             &self.modules,
             "xam.xex",
@@ -12059,11 +12058,9 @@ mod tests {
             Ok(0x48F)
         );
         assert_eq!(
-            runtime.exports.dispatch_syscall_with_context(
-                context,
-                export.syscall_id,
-                &[0, 0, 0],
-            ),
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, export.syscall_id, &[0, 0, 0],),
             Ok(0x48F)
         );
         assert_eq!(
