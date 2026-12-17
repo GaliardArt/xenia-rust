@@ -159,31 +159,31 @@ pub fn decode_supported_raster_subset(
         if vte == 0 || vte == 0x300 {
             (0, 0, width, height, false)
         } else {
-        let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
-        let xo = f32::from_bits(registers[PA_CL_VPORT_XOFFSET]);
-        let ys = f32::from_bits(registers[PA_CL_VPORT_YSCALE]);
-        let yo = f32::from_bits(registers[PA_CL_VPORT_YOFFSET]);
-        let x0 = xo - xs;
-        let y0 = if ys < 0.0 { yo + ys } else { yo - ys };
-        let w = 2.0 * xs;
-        let h = 2.0 * ys.abs();
-        let flip_y = ys < 0.0;
-        if ![xs, xo, ys, yo, x0, y0, w, h].iter().all(|v| v.is_finite())
-            || w <= 0.0
-            || h <= 0.0
-            || x0 < 0.0
-            || y0 < 0.0
-            || x0 + w > width as f32
-            || y0 + h > height as f32
-            || x0.fract() != 0.0
-            || y0.fract() != 0.0
-            || w.fract() != 0.0
-            || h.fract() != 0.0
-        {
-            return Err(RasterStateError::InvalidViewport);
-        }
-        (x0 as u32, y0 as u32, w as u32, h as u32, flip_y)
-    };
+            let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
+            let xo = f32::from_bits(registers[PA_CL_VPORT_XOFFSET]);
+            let ys = f32::from_bits(registers[PA_CL_VPORT_YSCALE]);
+            let yo = f32::from_bits(registers[PA_CL_VPORT_YOFFSET]);
+            let x0 = xo - xs;
+            let y0 = if ys < 0.0 { yo + ys } else { yo - ys };
+            let w = 2.0 * xs;
+            let h = 2.0 * ys.abs();
+            let flip_y = ys < 0.0;
+            if ![xs, xo, ys, yo, x0, y0, w, h].iter().all(|v| v.is_finite())
+                || w <= 0.0
+                || h <= 0.0
+                || x0 < 0.0
+                || y0 < 0.0
+                || x0 + w > width as f32
+                || y0 + h > height as f32
+                || x0.fract() != 0.0
+                || y0.fract() != 0.0
+                || w.fract() != 0.0
+                || h.fract() != 0.0
+            {
+                return Err(RasterStateError::InvalidViewport);
+            }
+            (x0 as u32, y0 as u32, w as u32, h as u32, flip_y)
+        };
     let tl = registers[PA_SC_WINDOW_SCISSOR_TL];
     let br = registers[PA_SC_WINDOW_SCISSOR_BR];
     let (x, y, right, bottom) = if tl == 0 && br == 0 {
