@@ -1124,6 +1124,8 @@ impl XlibVulkanPresenterService {
         self.present_frame(frame)
     }
 
+    /// Present an owned RGBA8 snapshot. Runtime callers must establish
+    /// guest resolve provenance before passing the frame here.
     pub fn present_frame(
         &self,
         frame: xenia_core::GuestSwapFrame,
