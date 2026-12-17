@@ -1499,6 +1499,75 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             })
     }
 
+    #[cfg(target_os = "linux")]
+    fn present_scanout_request(
+        &self,
+        request: &xenia_core::gpu::GuestScanoutRequest,
+        read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<bool, GpuDrawBackendError> {
+        let Some(presenter) = self.presenter.as_ref() else {
+            return Ok(false);
+        };
+        if request.physical_base & 0x0fff != 0
+            || request.pitch_pixels == 0
+            || request.pitch_pixels % 32 != 0
+            || request.pitch_pixels / 32 > 0x1ff
+            || request.width == 0
+            || request.width > request.pitch_pixels
+            || request.width > 0x2000
+            || request.height == 0
+            || request.height > 0x2000
+        {
+            eprintln!("Vulkan CRTC scanout rejected: invalid scanout request {request:?}");
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "scanout-invalid-request",
+            ));
+        }
+
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        self.renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .make_coherent()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+
+        // The observed Xenos CRTC surface is a 2D-tiled 8:8:8:8 buffer with
+        // BGRA guest byte order. Reuse the validated Xenos fetch/readback path
+        // so scanout and VdSwap share the same address and channel semantics.
+        let texture_fetch = [
+            0x8000_0002 | ((request.pitch_pixels / 32) << 22),
+            (request.physical_base & 0xffff_f000) | 6,
+            (request.width - 1) | ((request.height - 1) << 13),
+            0x0000_0c14,
+            0,
+            1 << 9,
+        ];
+        let swap_request = xenia_core::gpu::GpuSwapRequest {
+            ring_physical_base: 0,
+            read_index: 0,
+            frontbuffer_physical_address: request.physical_base,
+            width: request.width,
+            height: request.height,
+            texture_fetch: Some(texture_fetch),
+        };
+        let frame =
+            xenia_core::read_guest_swap_frame_rgba8(&swap_request, read_physical).map_err(
+                |error| {
+                    eprintln!(
+                        "Vulkan CRTC scanout rejected: guest readback failed: {error:?}; request={request:?}"
+                    );
+                    GpuDrawBackendError::UnsupportedStateAt("scanout-readback-failed")
+                },
+            )?;
+        presenter.present_frame(frame).map(|_| true).map_err(|error| {
+            eprintln!("Vulkan CRTC scanout rejected by Xlib presenter: {error:?}");
+            GpuDrawBackendError::UnsupportedStateAt("scanout-presenter-failed")
+        })
+    }
+
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
         let _transaction = self
             .transaction
