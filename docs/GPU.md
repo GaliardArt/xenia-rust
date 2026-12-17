@@ -10,8 +10,31 @@
 
 Implementar a **GPU Xenos completa dentro da Etapa 5**: processador de comandos PM4, registradores e memória compartilhada, vertex/pixel shaders, tradução Xenos -> SPIR-V, recursos, texturas, EDRAM, rasterização, fences e apresentação por **Vulkan em Linux**. Um backend inicializado ou clear offscreen não equivale a renderizar o guest.
 
-## Estado confirmado
+## Atualização M3 — primeiro scanout guest apresentado (2026-12-17)
 
+O caminho de apresentação agora alcança frames produzidos pelo XEX original, sem depender de um marcador PM4 `XE_SWAP`:
+
+- O perfil XSDK usa o relógio monotônico do kernel para modelar o contador VBlank em 60 Hz. O guest observa linhas acima de 720 e emite escritas de flip no CRTC.
+- `ProcessTable::write_guest_bytes` detecta `CRTC_FLIP_CONTROL.bit0` e encaminha a superfície configurada pelo guest ao backend Vulkan.
+- O caminho CRTC lê a memória física guest, decodifica a superfície Xenos 2D-tiled BGRA8 (formato 6, swizzle `0x60A`), converte para RGBA8 e apresenta via Xlib/Vulkan.
+- XEX XSDK original: 5 frames aceitos, 0 falhas, 4 frames não pretos e hashes distintos entre frames; superfícies observadas em `0x00420000` e `0x007C0000`, pitch 1280 e extensão 1280×720. O log guest identifica o exemplo como um triângulo com cores animadas.
+- Fixture `RECTANGLE_LIST`: caminho separado `XE_SWAP` aceitou o frame; readback confirmou os canais RGB esperados e o ring PM4 foi drenado.
+- CI Linux: `cargo fmt`, Clippy, testes do workspace, validação SPIR-V e smoke test Vulkan/Xlib passaram. A janela do CI usa Xvfb; o teste local no Fedora/XWayland ainda precisa ser executado.
+
+**Limites que permanecem:** isso comprova scanout e apresentação de frames no probe diagnóstico, não boot completo de firmware/XAM nem rasterização PM4 geral. O diagnóstico ainda registra draws *surface-less*; vínculo geral de render target/EDRAM, shaders Xenos completos, fences e loop persistente continuam em aberto.
+
+Para abrir o probe no desktop Linux com um XEX local:
+
+```bash
+cargo run --release -p xenia-rust -- probe-title /caminho/triangle.xex \
+  --diagnostic-instruction-limit 50000000 \
+  --diagnostic-gpu-vulkan \
+  --diagnostic-gpu-present
+```
+
+O presenter abre uma janela Xlib de 640×480, recebe o scanout guest de 1280×720 durante a execução e mantém a última imagem por 5 segundos após o limite diagnóstico.
+
+## Estado confirmado
 - **B10 — parcial.** MMIO GPU de 64 KiB, ring de 32 KiB, tratamento parcial PM4, leitura/escrita de registradores, ring circular e carregamento de microcódigo já existem.
 - No homebrew real documentado, **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. **Fence=0, nenhum frame real.**
 - DRAW_INDX/DRAW_INDX_2 têm decodificação tipada, resolução inicial de índices/AutoIndex e interface `GpuDrawBackend`. Trabalho não completado não pode adiantar RPTR ou fence.
