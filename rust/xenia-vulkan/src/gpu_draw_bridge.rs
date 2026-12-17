@@ -1396,7 +1396,7 @@ fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
         }
         GuestDrawPreflightError::Resource(DrawPreparationError::UnsupportedVertexFetchOpcode(
             _,
-        )) => GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-fetch-opcode")
+        )) => GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-fetch-opcode"),
         GuestDrawPreflightError::Resource(DrawPreparationError::UnsupportedTextureFetch) => {
             GpuDrawBackendError::UnsupportedStateAt("preflight-texture-fetch")
         }
