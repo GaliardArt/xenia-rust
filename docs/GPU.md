@@ -641,3 +641,8 @@ O probe foi reduzido para 143 M instruções e timeout de 12 min; o CLI usa sing
 O XEX original alcança um `TRIANGLE_LIST` decodificado (`primitive_type=4`, três índices `AutoIndex`) com VS/PS carregados. Estado observado: `RB_SURFACE_INFO=0x14000500`, `RB_COLOR_INFO=0x2D0`, `RB_MODECONTROL=4`, máscara RT0 `0xF`, `RB_COPY_DEST_PITCH=0x00100300`. O draw permanece pendente dentro de `INDIRECT_BUFFER` no parent RPTR 873 (`0xC0013F00`, base `0x20000`, `0xEA` dwords) porque o backend retorna `UnsupportedState`. Não interpretar esses valores isolados como RT validado.
 
 Após o stall, o guest repete PC `0x82048640` com SP `0x10FD20` em checkpoints sucessivos, até o limite de 143 M instruções. A apresentação CRTC registrada nesse artefato é totalmente preta; PM4 presentation aceita permanece zero. O workflow agora ativa trace adaptativo que, ao atingir esse PC, muda para single-step e registra 128 instruções com registradores. Isso deverá distinguir polling de fence/evento, spin loop ou outro caminho; ainda não há diagnóstico conclusivo da condição do loop.
+
+
+### Instrumentação do stall — precisão do diagnóstico
+
+O backend Vulkan agora identifica separadamente cada preflight de `execute_guest_first_full_overwrite` usando `UnsupportedStateAt(...)` (writeback, binding, pitch/extent, target/surface, raster/mask, referência de cor, raster/readback e staging). Nenhum guard foi relaxado e nenhum RPTR/fence é forçado. O trace do guest `0x82048640` captura uma única janela de 128 instruções em single-step e então retorna a batching; uma flag impede rearmar a janela a cada volta do loop.
