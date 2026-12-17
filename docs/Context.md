@@ -1,6 +1,6 @@
 # CONTEXT — Memória geral do projeto Xenia em Rust
 
-> Documento de continuidade técnica e operacional. Destinado a permitir que outro agente/colaborador retome o trabalho sem depender da memória da conversa. Revisado em 2026-12-17. A fonte de verdade para estados correntes continua sendo o código na branch, `TRACKER.md`, `Rules.md` e o contrato; este documento consolida contexto e histórico, não substitui essas fontes.
+> **Memória bruta, geral, cumulativa e permanente do projeto.** Este documento existe para que qualquer IA/agente consiga entender o Xenia Rust e continuar o trabalho sem depender deste chat, de conversas anteriores ou da memória de um agente específico. Não é Tracker, não é changelog e não é um resumo de status: preserva contexto, motivação, arquitetura, decisões, alternativas descartadas, histórico técnico, evidências, falhas, limitações, ambiente e instruções de retomada. Deve ser atualizado obrigatoriamente em toda execução que produza informação relevante, preservando o histórico e identificando explicitamente fatos, hipóteses e informações superadas. Revisado em 2026-12-17.
 
 ## 1. Identidade do projeto
 
@@ -40,7 +40,7 @@ Executar homebrew Xbox 360 legal no Linux, sem bypasses artificiais, com loader 
 - [`README.md`](../README.md): identidade, estrutura, build e referências.
 - [`archive/HISTORY_LEGACY_2026-12-15.md`](archive/HISTORY_LEGACY_2026-12-15.md): histórico anterior preservado.
 
-Quando houver divergência, consultar o HEAD da branch e os documentos normativos. Este arquivo pode ficar desatualizado; atualizar quando decisões estruturais ou estado geral mudarem.
+Quando houver divergência, consultar o HEAD da branch e os documentos normativos para determinar o estado operacional atual, mas preservar aqui o contexto histórico que explica como e por que se chegou a ele. **Este arquivo não pode ser deliberadamente deixado desatualizado:** toda descoberta, execução relevante, decisão, alteração técnica, teste, falha ou evidência nova deve ser incorporada nesta memória na mesma entrega funcional. O Tracker informa o que está concluído; esta memória explica o projeto de forma que uma IA sem histórico de conversa consiga compreendê-lo.
 
 ## 4. Ambiente real de desenvolvimento e validação
 
@@ -81,6 +81,16 @@ As regras completas estão em [`Rules.md`](Rules.md). Resumo:
 14. Ao encerrar sem pendência bloqueadora, apresentar botão **Prosseguir** que continua exatamente o próximo item. Não exibir se Actions estiver pendente/falhando, houver validação física necessária ou bloqueio que exija intervenção.
 15. “Prossiga”, “adiante” ou “continue” significa executar o próximo passo definido, não apenas devolver plano.
 16. Não pedir autorização para operações normais já incluídas no objetivo. Perguntar somente diante de risco de perda, decisão irreversível, conflito de escopo ou dado essencial ausente.
+
+### 5.1. Protocolo obrigatório de manutenção desta memória
+
+- **Papel:** memória geral de continuidade do projeto, não mecanismo de tracking de tarefas. O Tracker permanece responsável por estado, checklists e aceite; Context preserva entendimento profundo e cumulativo.
+- **Regra de atualização:** atualizar em toda execução relevante, no mesmo commit funcional que contém a mudança relacionada. Isso inclui descobertas positivas e negativas, falhas, logs, hashes, comandos, decisões, mudanças de arquitetura, comportamento observado, hipóteses testadas/rejeitadas e novos bloqueios.
+- **Profundidade:** registrar contexto suficiente para uma IA que nunca viu o chat: motivação, problema original, raciocínio técnico, arquivos e símbolos, fluxo de dados/controle, invariantes, ambiente, pré-condições, reprodução, resultado esperado/obtido e próximos passos.
+- **Histórico:** manter a narrativa cumulativa. Não apagar informação histórica válida quando a implementação muda; marcar a informação antiga como superada e registrar a nova evidência que a substituiu.
+- **Qualidade epistemológica:** rotular claramente comprovado, observado, inferido, hipótese, não testado e bloqueado. Incluir SHAs e proveniência quando disponíveis. Nunca preencher lacunas com suposições.
+- **Teste de autonomia:** antes de encerrar, perguntar se outro agente sem o chat conseguiria entender o estado, as decisões e retomar o trabalho lendo Context e as fontes internas citadas. Se não, expandir a memória.
+- **Sem duplicação de função:** Context pode explicar marcos e situação técnica para dar contexto, mas não substitui o Tracker nem passa a ser a fonte de status/checklists. Os dois documentos devem permanecer coerentes.
 
 ## 6. Marcos globais M0–M8
 

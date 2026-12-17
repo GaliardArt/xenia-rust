@@ -56,7 +56,28 @@ Para cada objetivo:
 7. Diferenciar CI de prova física: runner virtual ou Xvfb não prova execução na GPU física. Para prova física, registrar modelo/dispositivo, driver/backend, comando, XEX/SHA, resultado e artefato/log.
 8. Nunca reportar “Actions verde” sem verificar o estado real dos runs associados ao SHA final.
 
-## 6. Evidências e atualização documental
+## 6. Evidências, Tracker e memória permanente do projeto
+
+1. Toda mudança de status exige evidência rastreável: commit, teste, log, artefato, hash, trace ou execução física conforme o critério.
+2. Marcar `[x]` nos 36 pacotes somente quando o pacote inteiro cumprir seu próprio aceite. Trabalho parcial permanece `[ ]`; não usar a contagem como estimativa de progresso.
+3. Não alterar a checklist fixa M3.5/M3.6 para acomodar o código existente. O código deve satisfazer os critérios, não o contrário.
+4. Não duplicar histórico detalhado em `CHANGELOG.md`; commits registram alterações granulares e o Tracker registra status/evidência dos marcos.
+5. Ao registrar artefatos, incluir origem, SHA-256, versão/commit do código, comando, ambiente e resultado relevante. Não confundir XEX upstream com fixture.
+6. Manter explícitas as limitações: formato não suportado, estado ausente, teste sem GPU, caminho diagnóstico, scanout sem raster PM4 e comparação estática com Canary não são equivalentes a prova dinâmica.
+
+### 6.1. `docs/Context.md` — memória bruta, cumulativa e obrigatória
+
+1. `Context.md` é a **memória geral e permanente do projeto**, não é Tracker, changelog, relatório resumido nem substituto dos documentos técnicos. Sua finalidade é permitir que qualquer IA/agente, mesmo sem acesso a esta conversa ou às conversas anteriores, compreenda o projeto, suas razões, arquitetura, decisões, histórico, estado técnico, evidências, limitações, ambiente e forma correta de continuar.
+2. **Atualização obrigatória em toda execução relevante:** ao final de cada tarefa/run que produza descoberta, implementação, teste, evidência, falha, hipótese descartada, decisão, mudança de arquitetura, alteração de escopo ou novo procedimento, atualizar `Context.md` no mesmo conjunto de entrega. Não deixar a memória para “uma próxima vez”.
+3. Registrar contexto com profundidade suficiente para reconstrução independente: o que foi feito, por que foi feito, alternativas consideradas e descartadas, arquivos/componentes envolvidos, semântica/invariantes, comandos, ambiente, entradas e hashes, resultados positivos e negativos, logs/artefatos, limitações, dependências, decisões e próximo ponto de retomada.
+4. Preservar o histórico anterior. A memória é **cumulativa**: complementar e corrigir com rastreabilidade; não apagar contexto histórico válido, não reduzir a um resumo curto e não substituir detalhes por frases genéricas. Quando uma informação antiga for superada, marcar claramente como histórica/substituída e explicar por qual evidência/decisão.
+5. Separar fatos comprovados, observações, hipóteses, inferências e questões em aberto. Identificar datas, SHAs, branch, versões e proveniência sempre que disponíveis. Nunca transformar suposição em fato nem completar lacunas por invenção.
+6. Manter a distinção entre memória e fontes operacionais: `TRACKER.md` controla status/checklists; `Rules.md` define regras; contrato define invariantes; documentos técnicos detalham subsistemas; `Context.md` preserva o contexto amplo e a narrativa técnica necessária para entender por que esses arquivos e decisões existem.
+7. Não usar `Context.md` como placar de progresso e não mover para ele a responsabilidade do Tracker. Também não usar o Tracker como desculpa para omitir do Context decisões, explicações ou histórico que uma IA futura precisará compreender.
+8. Antes de encerrar qualquer entrega, verificar se o Context recebeu todas as informações novas relevantes e se um agente sem histórico de chat conseguiria retomar o trabalho a partir dele e dos documentos apontados. Se não, completar a memória antes do commit.
+9. Mudanças relevantes no código, testes ou documentação devem manter Context e arquivos técnicos coerentes no mesmo commit funcional sempre que fizerem parte da mesma entrega. Não criar microcommit separado apenas para atualizar a memória.
+10. Se uma execução não produzir nenhuma informação nova relevante, não inventar conteúdo; ainda assim, a obrigação de revisar a necessidade de atualização permanece.
+
 
 1. Toda mudança de status exige evidência rastreável: commit, teste, log, artefato, hash, trace ou execução física conforme o critério.
 2. Marcar `[x]` nos 36 pacotes somente quando o pacote inteiro cumprir seu próprio aceite. Trabalho parcial permanece `[ ]`; não usar a contagem como estimativa de progresso.
@@ -108,4 +129,4 @@ Não declarar sucesso antes de obter o resultado da operação. Não omitir test
 
 ---
 
-**Regra final:** terminar a unidade de trabalho com evidência antes de iniciar outra. A velocidade nunca justifica reduzir fidelidade, pular validação, esconder falhas ou ampliar o objetivo ativo.
+**Regra final:** terminar a unidade de trabalho com evidência antes de iniciar outra e com a memória geral atualizada. A velocidade nunca justifica reduzir fidelidade, pular validação, deixar o Context desatualizado, esconder falhas ou ampliar o objetivo ativo.
