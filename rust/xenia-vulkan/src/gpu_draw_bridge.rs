@@ -140,7 +140,6 @@ pub struct SynchronizedVulkanDrawBackend {
     presenter: Option<Arc<XlibVulkanPresenterService>>,
 }
 
-
 /// Optional diagnostic snapshot of the decoded guest CRTC frame.
 /// Set XENIA_SCANOUT_DUMP_PATH to a PPM path; the last observed flip wins.
 #[cfg(target_os = "linux")]
@@ -152,8 +151,7 @@ fn dump_guest_scanout_ppm(frame: &xenia_core::GuestSwapFrame) -> Result<(), Stri
     for pixel in frame.pixels_rgba8.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3]);
     }
-    std::fs::write(&path, ppm)
-        .map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
+    std::fs::write(&path, ppm).map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
     eprintln!(
         "Vulkan CRTC scanout diagnostic PPM written path={:?} extent={}x{}",
         path, frame.width, frame.height
