@@ -5805,6 +5805,19 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("XamLoaderGetLaunchData".to_owned()),
             launch_data,
         )?;
+
+        // No host controller provider is connected to this runtime. Match Xenia's
+        // XamInputGetState behavior for an absent controller instead of inventing
+        // neutral input as a successful controller state.
+        let input_get_state: ContextualKernelCall =
+            Arc::new(|_context, _arguments| Ok(0x48F));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamInputGetState".to_owned()),
+            input_get_state,
+        )?;
+
         // The Xbox ABI marks this export as non-returning. It is handled
         // by the trap completion lifecycle path below, not by a callable
         // function that could erroneously return to the guest.
@@ -12006,6 +12019,58 @@ mod tests {
                 .processes
                 .read_memory(process_id, GuestAddress(0x5000)),
             Ok(0)
+        );
+    }
+
+    #[test]
+    fn xam_input_get_state_reports_disconnected_without_fabricating_input() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(4, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x6000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .processes
+            .write_memory(process_id, GuestAddress(0x6000), 0xA5A5_5A5A)
+            .unwrap();
+
+        let export = runtime
+            .modules
+            .resolve("xam.xex", &KernelImportSymbol::Ordinal(0x0191))
+            .unwrap();
+        assert_eq!(export.name, "XamInputGetState");
+        assert!(export.implemented);
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                export.syscall_id,
+                &[0, 0, 0x6000],
+            ),
+            Ok(0x48F)
+        );
+        assert_eq!(
+            runtime.exports.dispatch_syscall_with_context(
+                context,
+                export.syscall_id,
+                &[0, 0, 0],
+            ),
+            Ok(0x48F)
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x6000)),
+            Ok(0xA5A5_5A5A)
         );
     }
 
