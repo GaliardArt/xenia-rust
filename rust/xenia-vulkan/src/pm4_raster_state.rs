@@ -484,7 +484,7 @@ mod tests {
         let mut registers = vec![0_u32; RASTER_STATE_END];
         registers[crate::edram_tiled::RB_SURFACE_INFO] = 0x1400_0500;
         registers[crate::edram_persistence::RB_COPY_DEST_PITCH] = 4;
-        registers[PA_CL_VTE_CNTL] = 0xf;
+        registers[PA_CL_VTE_CNTL] = 0x43f;
         registers[PA_CL_VPORT_YSCALE] = (-360.0_f32).to_bits();
         registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
         registers[PA_SC_WINDOW_SCISSOR_BR] = 0x02D0_0500;
@@ -492,6 +492,35 @@ mod tests {
         assert_eq!(
             decode_guest_render_target_extent(&registers),
             Ok((1280, 720))
+        );
+    }
+
+    #[test]
+    fn accepts_xsdk_normal_draw_viewport_and_d3d_clip_state() {
+        let mut registers = vec![0_u32; RASTER_STATE_END];
+        registers[RB_COLOR_MASK] = 0xf;
+        registers[0x2208] = 4;
+        registers[PA_CL_CLIP_CNTL] = 0x0008_0000;
+        registers[PA_SU_SC_MODE_CNTL] = 1 << 16;
+        registers[PA_CL_VTE_CNTL] = 0x43f;
+        registers[PA_SC_WINDOW_SCISSOR_BR] = 0x02D0_0500;
+        registers[PA_CL_VPORT_XSCALE] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_XOFFSET] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_YSCALE] = (-360.0_f32).to_bits();
+        registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
+
+        let raster = decode_supported_raster_subset(&registers, 1280, 720).unwrap();
+        assert_eq!(
+            (
+                raster.viewport_x,
+                raster.viewport_y,
+                raster.viewport_width,
+                raster.viewport_height,
+                raster.flip_y,
+                raster.cull_front,
+                raster.cull_back,
+            ),
+            (0, 0, 1280, 720, true, false, false)
         );
     }
 
