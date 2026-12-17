@@ -1,5 +1,5 @@
-//! Bounded decoding of linear Xenos VdSwap frontbuffers.
-//! Tiled textures and non-8:8:8:8 formats remain explicitly unsupported.
+//! Bounded decoding of linear and 2D-tiled Xenos VdSwap frontbuffers.
+//! Non-8:8:8:8 formats and stacked textures remain explicitly unsupported.
 
 use crate::gpu::{GpuSwapRequest, GpuSwapTextureFetchError, decode_gpu_swap_texture_fetch};
 use crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE;
@@ -9,7 +9,6 @@ const MAX_GUEST_FRAME_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestSwapFrameError {
     Descriptor(GpuSwapTextureFetchError),
-    UnsupportedTiledTexture,
     UnsupportedTextureFormat,
     UnsupportedStackedTexture,
     InvalidExtent,
@@ -33,14 +32,11 @@ pub struct GuestSwapFrame {
 ///
 /// This deliberately rejects tiled frontbuffers and the 64bpp VdSwap format:
 /// no guessed untile or component conversion is allowed.
-pub fn read_linear_guest_swap_frame(
+pub fn read_guest_swap_frame_rgba8(
     request: &GpuSwapRequest,
     mut read_physical: impl FnMut(u32) -> Option<u32>,
 ) -> Result<GuestSwapFrame, GuestSwapFrameError> {
     let fetch = decode_gpu_swap_texture_fetch(request).map_err(GuestSwapFrameError::Descriptor)?;
-    if fetch.tiled {
-        return Err(GuestSwapFrameError::UnsupportedTiledTexture);
-    }
     if fetch.format != 6 {
         return Err(GuestSwapFrameError::UnsupportedTextureFormat);
     }
@@ -67,12 +63,26 @@ pub fn read_linear_guest_swap_frame(
     if frame_bytes > MAX_GUEST_FRAME_BYTES {
         return Err(GuestSwapFrameError::FrameTooLarge);
     }
-    let last_row_offset = u64::from(fetch.height - 1)
-        .checked_mul(u64::from(pitch_bytes))
-        .ok_or(GuestSwapFrameError::InvalidExtent)?;
+    let max_offset = if fetch.tiled {
+        let mut maximum = 0_u32;
+        for y in 0..fetch.height {
+            for x in 0..fetch.width {
+                maximum = maximum.max(
+                    xenos_tiled_2d_offset(x, y, fetch.pitch_pixels)
+                        .ok_or(GuestSwapFrameError::InvalidExtent)?,
+                );
+            }
+        }
+        u64::from(maximum)
+    } else {
+        u64::from(fetch.height - 1)
+            .checked_mul(u64::from(pitch_bytes))
+            .and_then(|offset| offset.checked_add(u64::from(fetch.width) * 4 - 4))
+            .ok_or(GuestSwapFrameError::InvalidExtent)?
+    };
     let end = u64::from(fetch.physical_base)
-        .checked_add(last_row_offset)
-        .and_then(|address| address.checked_add(u64::from(fetch.width) * 4))
+        .checked_add(max_offset)
+        .and_then(|address| address.checked_add(4))
         .ok_or(GuestSwapFrameError::InvalidExtent)?;
     if end > u64::from(GPU_PHYSICAL_APERTURE_SIZE) {
         return Err(GuestSwapFrameError::PhysicalAddressOutOfRange);
@@ -82,16 +92,18 @@ pub fn read_linear_guest_swap_frame(
         usize::try_from(frame_bytes).map_err(|_| GuestSwapFrameError::FrameTooLarge)?;
     let mut pixels_rgba8 = Vec::with_capacity(output_len);
     for y in 0..fetch.height {
-        let row = fetch
-            .physical_base
-            .checked_add(
-                y.checked_mul(pitch_bytes)
-                    .ok_or(GuestSwapFrameError::InvalidExtent)?,
-            )
-            .ok_or(GuestSwapFrameError::InvalidExtent)?;
         for x in 0..fetch.width {
-            let address = row
-                .checked_add(x.checked_mul(4).ok_or(GuestSwapFrameError::InvalidExtent)?)
+            let offset = if fetch.tiled {
+                xenos_tiled_2d_offset(x, y, fetch.pitch_pixels)
+                    .ok_or(GuestSwapFrameError::InvalidExtent)?
+            } else {
+                y.checked_mul(pitch_bytes)
+                    .and_then(|row| row.checked_add(x.checked_mul(4)?))
+                    .ok_or(GuestSwapFrameError::InvalidExtent)?
+            };
+            let address = fetch
+                .physical_base
+                .checked_add(offset)
                 .ok_or(GuestSwapFrameError::InvalidExtent)?;
             let word =
                 read_physical(address).ok_or(GuestSwapFrameError::MissingPhysicalWord(address))?;
@@ -108,6 +120,30 @@ pub fn read_linear_guest_swap_frame(
         pitch_bytes,
         pixels_rgba8,
     })
+}
+
+/// Canary's texture_address::Tiled2D for 32-bit texels (2^2 bytes).
+/// The fetch pitch is already expressed in pixels and aligned to 32.
+fn xenos_tiled_2d_offset(x: u32, y: u32, pitch_aligned: u32) -> Option<u32> {
+    if pitch_aligned == 0 || pitch_aligned & 31 != 0 || x >= pitch_aligned {
+        return None;
+    }
+    let outer_blocks = ((u64::from(y >> 5) * u64::from(pitch_aligned >> 5)
+        + u64::from(x >> 5))
+        << 6);
+    let inner_blocks = (u64::from((y >> 1) & 7) << 3) | u64::from(x & 7);
+    let outer_inner_bytes = (outer_blocks | inner_blocks) << 2;
+    let bank = u64::from((y >> 4) & 1);
+    let pipe = u64::from(((x >> 3) & 3) ^ (((y >> 3) & 1) << 1));
+    let y_lsb = u64::from(y & 1);
+    let offset = (y_lsb << 4)
+        | (pipe << 6)
+        | (bank << 11)
+        | (outer_inner_bytes & 0xf)
+        | (((outer_inner_bytes >> 4) & 1) << 5)
+        | (((outer_inner_bytes >> 5) & 7) << 8)
+        | ((outer_inner_bytes >> 8) << 12);
+    u32::try_from(offset).ok()
 }
 
 fn apply_xenos_endian(value: u32, endianness: u8) -> u32 {
@@ -154,7 +190,7 @@ mod tests {
             (0x1080, 0x99aa_bbcc),
             (0x1084, 0xddee_ff00),
         ]);
-        let frame = read_linear_guest_swap_frame(&request, |address| memory.get(&address).copied())
+        let frame = read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied())
             .unwrap();
         assert_eq!(frame.physical_base, 0x1000);
         assert_eq!((frame.width, frame.height, frame.pitch_bytes), (2, 2, 128));
@@ -177,31 +213,44 @@ mod tests {
         ];
         for (endianness, bytes) in expected.into_iter().enumerate() {
             let request = request(1, 1, 32, endianness as u8);
-            let frame = read_linear_guest_swap_frame(&request, |_| Some(0x1122_3344)).unwrap();
+            let frame = read_guest_swap_frame_rgba8(&request, |_| Some(0x1122_3344)).unwrap();
             assert_eq!(frame.pixels_rgba8, bytes);
         }
     }
 
     #[test]
-    fn rejects_tiled_non_rgba_and_missing_guest_memory() {
-        let mut tiled = request(1, 1, 32, 0);
+    fn reads_tiled_rgba8_and_rejects_non_rgba_or_missing_guest_memory() {
+        let mut tiled = request(2, 2, 32, 0);
         tiled.texture_fetch.as_mut().unwrap()[0] |= 1 << 31;
+        let memory = BTreeMap::from([
+            (0x1000, 0x1122_3344),
+            (0x1004, 0x5566_7788),
+            (0x1010, 0x99aa_bbcc),
+            (0x1014, 0xddee_ff00),
+        ]);
+        let frame = read_guest_swap_frame_rgba8(&tiled, |address| {
+            memory.get(&address).copied()
+        })
+        .unwrap();
         assert_eq!(
-            read_linear_guest_swap_frame(&tiled, |_| Some(0)),
-            Err(GuestSwapFrameError::UnsupportedTiledTexture)
+            frame.pixels_rgba8,
+            [
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+                0xff, 0x00,
+            ]
         );
 
         let mut packed = request(1, 1, 32, 0);
         let packed_fetch = packed.texture_fetch.as_mut().unwrap();
         packed_fetch[1] = (packed_fetch[1] & !0x3f) | 54;
         assert_eq!(
-            read_linear_guest_swap_frame(&packed, |_| Some(0)),
+            read_guest_swap_frame_rgba8(&packed, |_| Some(0)),
             Err(GuestSwapFrameError::UnsupportedTextureFormat)
         );
 
         let missing = request(1, 1, 32, 0);
         assert_eq!(
-            read_linear_guest_swap_frame(&missing, |_| None),
+            read_guest_swap_frame_rgba8(&missing, |_| None),
             Err(GuestSwapFrameError::MissingPhysicalWord(0x1000))
         );
     }
