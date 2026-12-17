@@ -89,24 +89,28 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
             VertexFetchError::UnsupportedExponentAdjustment(exponent),
         ));
     }
-    let count = match format {
-        36 => 1_u64,
-        37 => 2,
-        57 => 3,
-        38 => 4,
+    let (count, byte_count) = match format {
+        31 => (2_u64, 4_usize),
+        32 => (4, 8),
+        36 => (1, 4),
+        37 => (2, 8),
+        57 => (3, 12),
+        38 => (4, 16),
         other => {
             return Err(GuestVertexFetchError::UnsupportedFetch(
                 VertexFetchError::UnsupportedFormat(other),
             ));
         }
     };
+    let dword_count = u64::try_from(byte_count.div_ceil(4))
+        .map_err(|_| GuestVertexFetchError::AddressOverflow)?;
     let effective_dwords = u64::from(vertex_index)
         .checked_mul(u64::from(header.stride_dwords))
         .and_then(|v| i64::try_from(v).ok())
         .and_then(|v| v.checked_add(i64::from(header.offset_dwords)))
         .ok_or(GuestVertexFetchError::AddressOverflow)?;
     let end = effective_dwords
-        .checked_add(i64::try_from(count).map_err(|_| GuestVertexFetchError::AddressOverflow)?)
+        .checked_add(i64::try_from(dword_count).map_err(|_| GuestVertexFetchError::AddressOverflow)?)
         .ok_or(GuestVertexFetchError::AddressOverflow)?;
     if effective_dwords < 0 || end > i64::from(constant.size_dwords) {
         return Err(GuestVertexFetchError::ResourceOutOfBounds);
@@ -118,8 +122,6 @@ pub fn fetch_float_vertex_from_guest<M: GuestMemoryAccess>(
     let address = u64::from(constant.base_address)
         .checked_add(offset_bytes)
         .ok_or(GuestVertexFetchError::AddressOverflow)?;
-    let byte_count =
-        usize::try_from(count * 4).map_err(|_| GuestVertexFetchError::AddressOverflow)?;
     if address
         .checked_add(u64::try_from(byte_count).map_err(|_| GuestVertexFetchError::AddressOverflow)?)
         .is_none_or(|end_address| end_address > u64::from(u32::MAX) + 1)
