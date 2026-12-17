@@ -83,6 +83,9 @@ run_end = text.index("\nint main(void)", run_start)
 run = r"""static void run(
     const XsdkShader *vertex, const XsdkShader *pixel, volatile uint32_t *vertices, uint32_t width, uint32_t height)
 {
+    // Keep the resolve clear color-only; depth clear is not part of this
+    // fixture's authenticated EDRAM path.
+    xsdk_gpu_set_resolve_clears(true, false);
     // First prove a guest-authored full overwrite so the Vulkan backend can
     // authenticate the RT. The resolve then clears EDRAM before the RGB test.
     write_bootstrap_vertices(vertices);
