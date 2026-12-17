@@ -481,6 +481,34 @@ mod tests {
     }
 
     #[test]
+    fn accepts_xsdk_screen_space_resolve_raster_state() {
+        let mut registers = vec![0_u32; RASTER_STATE_END];
+        registers[RB_COLOR_MASK] = 0xf;
+        registers[PA_CL_CLIP_CNTL] = 1 << 16;
+        registers[PA_SU_SC_MODE_CNTL] = 1 << 16;
+        registers[PA_CL_VTE_CNTL] = 0x300;
+        registers[PA_SC_WINDOW_SCISSOR_BR] = 0x02D0_0500;
+        registers[PA_CL_VPORT_XSCALE] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_XOFFSET] = 640.0_f32.to_bits();
+        registers[PA_CL_VPORT_YSCALE] = (-360.0_f32).to_bits();
+        registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
+
+        let raster = decode_supported_raster_subset(&registers, 1280, 720).unwrap();
+        assert_eq!(
+            (
+                raster.viewport_x,
+                raster.viewport_y,
+                raster.viewport_width,
+                raster.viewport_height,
+                raster.flip_y,
+                raster.cull_front,
+                raster.cull_back,
+            ),
+            (0, 0, 1280, 720, false, false, false)
+        );
+    }
+
+    #[test]
     fn accepts_negative_xenos_viewport_y_scale_as_vertical_flip() {
         let mut registers = vec![0_u32; RASTER_STATE_END];
         registers[0x2208] = 4;
