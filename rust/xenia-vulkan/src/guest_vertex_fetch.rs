@@ -524,10 +524,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(
-            registers.temporary[2],
-            [32767.0 / 32767.0, -1.0, 1.0, -1.0]
-        );
+        assert_eq!(registers.temporary[2], [32767.0 / 32767.0, -1.0, 1.0, -1.0]);
 
         assert_eq!(
             fetch_float_vertex_from_guest(
