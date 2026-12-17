@@ -275,6 +275,12 @@ pub struct GpuCommandProgress {
     /// First 64 validated guest swap requests, retained across ring resets.
     pub swap_request_history: Vec<GpuSwapRequest>,
     pub swap_request_history_truncated: bool,
+    /// Swap requests accepted by an attached host presentation backend.
+    /// This is WSI submission evidence, not Xbox scanout or vblank evidence.
+    pub presented_swap_requests_total: u64,
+    pub last_presented_swap_request: Option<GpuSwapRequest>,
+    pub swap_presentation_failures_total: u64,
+    pub last_swap_presentation_error: Option<GpuDrawBackendError>,
     pub last_indirect_commit: Option<GpuIndirectCommit>,
     /// Bounded causal evidence retained across guest ring reinitialization.
     pub indirect_commit_history: Vec<GpuIndirectCommit>,
@@ -914,6 +920,18 @@ pub trait GpuDrawBackend: Send + Sync {
         indices: &[u32],
         registers: &[u32],
     ) -> Result<(), GpuDrawBackendError>;
+
+    /// Optionally present a retired XE_SWAP request. Return Ok(false) when
+    /// this backend has no display sink. Ok(true) means the host WSI accepted
+    /// the frame; it does not imply physical scanout, vblank or guest fence.
+    /// The callback is valid only for this synchronous call and must not be retained.
+    fn present_swap_request(
+        &self,
+        _request: &GpuSwapRequest,
+        _read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+    ) -> Result<bool, GpuDrawBackendError> {
+        Ok(false)
+    }
 
     /// Provide access to physical guest words while the PM4 draw is pending.
     /// Values match the CPU-visible big-endian word convention used by the
@@ -2601,6 +2619,23 @@ impl GuestGpuState {
                     engine.progress.swap_request_history.push(request);
                 } else {
                     engine.progress.swap_request_history_truncated = true;
+                }
+                // RPTR has been committed above. Host presentation is an
+                // optional display side effect and never advances guest
+                // fences, IRQs or vblank state.
+                if let Some(renderer) = backend.as_ref() {
+                    match renderer.present_swap_request(&request, &mut read_physical) {
+                        Ok(true) => {
+                            engine.progress.presented_swap_requests_total += 1;
+                            engine.progress.last_presented_swap_request = Some(request);
+                            engine.progress.last_swap_presentation_error = None;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            engine.progress.swap_presentation_failures_total += 1;
+                            engine.progress.last_swap_presentation_error = Some(error);
+                        }
+                    }
                 }
             }
         }
