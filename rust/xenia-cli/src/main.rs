@@ -126,12 +126,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map_err(io::Error::other)?;
             println!(
                 "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_memory_fixture=true guest_extent={}x{} guest_frame=false",
-                report.device_name,
-                report.width,
-                report.height,
-                report.suboptimal,
-                width,
-                height
+                report.device_name, report.width, report.height, report.suboptimal, width, height
             );
             std::thread::sleep(Duration::from_secs(3));
             Ok(())
