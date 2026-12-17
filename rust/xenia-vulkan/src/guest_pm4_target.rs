@@ -115,35 +115,35 @@ mod tests {
     #[test]
     fn safe_color_copy_destination_can_be_checked_before_any_submission() {
         let dest =
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).unwrap();
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &snapshot()).unwrap();
         assert_eq!(dest.physical_base, 0x30000);
-        assert_eq!(dest.pitch_bytes, 320);
+        assert_eq!(dest.pitch_bytes, 256);
         assert_eq!(dest.width, 32);
     }
 
     #[test]
     fn validates_argb_swap_resolve_surface_without_changing_extent() {
-        let mut registers = regs(0x30000, 80, 16);
+        let mut registers = regs(0x30000, 64, 16);
         registers[crate::edram_persistence::RB_COPY_DEST_INFO] |= 1 << 24;
         let surface = validate_guest_pm4_copy_target(&registers, 32, 16, &snapshot()).unwrap();
         assert_eq!(
             surface.layout,
-            crate::guest_color_target::GuestColorLayout::LinearArgb8
+            crate::guest_color_target::GuestColorLayout::TiledBgra8
         );
         assert_eq!(
             (surface.width, surface.height, surface.pitch_bytes),
-            (32, 16, 320)
+            (32, 16, 256)
         );
     }
 
     #[test]
     fn rejects_live_ring_and_rptr_or_fence_writeback_aliases() {
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x10000, 80, 16), 32, 16, &snapshot(),),
+            validate_guest_pm4_copy_target(&regs(0x10000, 64, 16), 32, 16, &snapshot(),),
             Err(GuestPm4TargetError::RingOverlap)
         );
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &snapshot(),),
+            validate_guest_pm4_copy_target(&regs(0x20000, 64, 16), 32, 16, &snapshot(),),
             Err(GuestPm4TargetError::ReadPointerOverlap)
         );
         // The fence can intersect without RPTR intersecting: put its
@@ -155,7 +155,7 @@ mod tests {
             update_frequency_dwords: 16,
         });
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x20000, 80, 16), 32, 16, &state,),
+            validate_guest_pm4_copy_target(&regs(0x20000, 64, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::FenceOverlap)
         );
     }
@@ -165,13 +165,13 @@ mod tests {
         let mut state = snapshot();
         state.ring.as_mut().unwrap().physical_base += 1;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidRing)
         );
         state = snapshot();
         state.ring.as_mut().unwrap().size_bytes = 0x6000;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidRing)
         );
     }
@@ -181,34 +181,34 @@ mod tests {
         let mut state = snapshot();
         state.ring.as_mut().unwrap().size_log2 = 13;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidRing)
         );
         state = snapshot();
         state.ring.as_mut().unwrap().physical_base = 0x11000;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidRing)
         );
         state = snapshot();
         state.writeback.as_mut().unwrap().physical_address = 0x10000;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::RingWritebackOverlap)
         );
         state.writeback.as_mut().unwrap().physical_address = 0x0ffe0;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::RingWritebackOverlap)
         );
         state = snapshot();
         state.writeback.as_mut().unwrap().block_size_log2 = 0;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state),
             Err(GuestPm4TargetError::InvalidWriteback)
         );
         assert!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &snapshot()).is_ok()
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &snapshot()).is_ok()
         );
     }
 
@@ -217,22 +217,22 @@ mod tests {
         let mut state = snapshot();
         state.ring = None;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::MissingRing)
         );
         state = snapshot();
         state.ring.as_mut().unwrap().physical_base = 0x1fff_f000;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::InvalidRing)
         );
         state = snapshot();
         state.writeback.as_mut().unwrap().physical_address = 0x1fff_fff0;
         assert_eq!(
-            validate_guest_pm4_copy_target(&regs(0x30000, 80, 16), 32, 16, &state,),
+            validate_guest_pm4_copy_target(&regs(0x30000, 64, 16), 32, 16, &state,),
             Err(GuestPm4TargetError::InvalidWriteback)
         );
-        let mut bad = regs(0x30000, 80, 16);
+        let mut bad = regs(0x30000, 64, 16);
         bad[crate::edram_persistence::RB_COPY_DEST_INFO] |= 1;
         assert!(matches!(
             validate_guest_pm4_copy_target(&bad, 32, 16, &snapshot()),
