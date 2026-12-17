@@ -139,7 +139,13 @@ pub fn inspect_guest_color_clear_rectangle(
         .iter()
         .map(|p| p.1)
         .fold(f32::NEG_INFINITY, f32::max);
-    if min_x != 0.0 || min_y != 0.0 || max_x != width as f32 || max_y != height as f32 {
+    // Xenos pixel centers are at integer coordinates. XSDK places the
+    // resolve quad's outer edges half a pixel up and left of the surface.
+    if min_x != -0.5
+        || min_y != -0.5
+        || max_x != width as f32 - 0.5
+        || max_y != height as f32 - 0.5
+    {
         return Err(GuestColorClearGeometryError::PartialCoverage);
     }
     Ok(GuestColorClearRectangle { width, height })
@@ -178,10 +184,10 @@ fn read_guest_copy_triangle_positions(
 }
 
 /// Independently prove that *every* pixel center is covered by the guest
-/// triangle, not merely enclosed by its bounding box. This is intentionally
-/// stricter than GPU edge rules: the four extreme pixel centers must lie
-/// at least one pixel inside all three edges, so no sample relies on
-/// top-left tie-breaking or fractional boundary rounding.
+/// rectangle, not merely enclosed by its bounding box. Xenos sample
+/// centers are integer coordinates; XSDK places the outer quad edges half
+/// a pixel outside the first/last centers. Require every center to be
+/// strictly inside all four edges, avoiding edge-rule ambiguity.
 ///
 /// A passing result still does NOT authenticate the clear: scissor, primitive
 /// decoding, the previous EDRAM source and ordered COPY+clear retirement
@@ -216,7 +222,7 @@ pub fn prove_guest_copy_clear_full_coverage(
     // float2 vertices. Prove every pixel center against all four edges.
     for y in 0..height {
         for x in 0..width {
-            let point = (x as f32 + 0.5, y as f32 + 0.5);
+            let point = (x as f32, y as f32);
             for index in 0..4 {
                 let a = quad[index];
                 let b = quad[(index + 1) % 4];
@@ -253,7 +259,7 @@ mod tests {
         regs[0x4801] = (6 << 2) | 2;
         // Three vertices complete a full 32x16 parallelogram; the source
         // packet is RECTANGLE_LIST, so the fourth corner is part of the draw.
-        let half_triangle = [0.0_f32, 0.0, 32.0, 0.0, 0.0, 16.0];
+        let half_triangle = [-0.5_f32, -0.5, 31.5, 0.0, -0.5, 15.5];
         let mut half_read = |address: u32| {
             let index = (address.checked_sub(0x1000)? / 4) as usize;
             half_triangle.get(index).map(|f| f.to_bits())
@@ -343,7 +349,7 @@ mod tests {
         regs.resize(0x4802, 0);
         regs[0x4800] = 0x1003;
         regs[0x4801] = (6 << 2) | 2;
-        let vertices = [0.0_f32, 0.0, 32.0, 0.0, 0.0, 16.0];
+        let vertices = [-0.5_f32, -0.5, 31.5, 0.0, -0.5, 15.5];
         let mut read = |address: u32| {
             let index = (address.checked_sub(0x1000)? / 4) as usize;
             vertices.get(index).map(|v| v.to_bits())
