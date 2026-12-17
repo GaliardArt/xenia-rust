@@ -1190,7 +1190,7 @@ impl XlibVulkanPresenterService {
                     return;
                 }
                 eprintln!(
-                    "Vulkan host WSI test pattern presented extent={}x{}; waiting for guest scanout",
+                    "Vulkan host WSI test pattern presented extent={}x{}; waiting for guest frame",
                     width, height
                 );
                 if ready_sender.send(Ok(presenter.extent())).is_err() {
