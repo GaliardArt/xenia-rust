@@ -613,7 +613,7 @@ mod tests {
         fetch_float_vertex_from_guest(
             &memory,
             &mut registers,
-            constant(0x3000, 1, 2),
+            constant(0x3000, 4, 2),
             &h,
             [0, (35 << 16) | (1 << 12) | (1 << 13), 0],
             0,
