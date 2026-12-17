@@ -7,6 +7,7 @@ on:
       - "rust/xenia-core/src/kernel.rs"
       - "rust/xenia-core/src/gpu.rs"
       - "rust/xenia-cli/src/main.rs"
+      - "rust/xenia-vulkan/src/**"
       - "docs/GPU.md"
       - "docs/TRACKER.md"
   workflow_dispatch:
@@ -53,6 +54,25 @@ jobs:
             exit 1
           fi
           echo 'M3_DISPLAY_HLE_PROFILE_OK: viewport and LUT compatibility path observed; no frame or boot claim'
+      - name: Run authentic XSDK triangle with Linux Vulkan window enabled
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb mesa-vulkan-drivers
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
+          test -n "$lvp_icd"
+          XEX=m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
+          VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
+            target/release/xenia-rust probe-title "$XEX" \
+              --diagnostic-instruction-limit 5000000 \
+              --diagnostic-gpu-vulkan --diagnostic-gpu-present \
+              > m3-window-probe.log 2>&1 || {
+                cat m3-window-probe.log
+                exit 1
+              }
+          cat m3-window-probe.log
+          grep -Fq 'Linux Vulkan guest presentation enabled at 640x480' m3-window-probe.log
+          grep -Fq 'probe-title: gpu presentation accepted=' m3-window-probe.log
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -61,3 +81,4 @@ jobs:
           path: |
             m3-inspect.log
             m3-display-probe.log
+            m3-window-probe.log
