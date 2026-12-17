@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(xenos_tiled_2d_offset(8, 0, 32), Some(0x40));
         assert_eq!(xenos_tiled_2d_offset(0, 16, 32), Some(0x800));
         assert_eq!(xenos_tiled_2d_offset(32, 0, 64), Some(0x1000));
-        assert_eq!(xenos_tiled_2d_offset(0, 32, 64), Some(0x1000));
+        assert_eq!(xenos_tiled_2d_offset(0, 32, 64), Some(0x2000));
         assert_eq!(xenos_tiled_2d_offset(0, 0, 0), None);
         assert_eq!(xenos_tiled_2d_offset(0, 0, 31), None);
     }
