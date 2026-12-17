@@ -150,7 +150,7 @@ impl SynchronizedVulkanDrawBackend {
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
         snapshot: &GuestGpuSnapshot,
-        next_read_index: u32,
+        next_read_index: Option<u32>,
     ) -> Result<(), GpuDrawBackendError> {
         if candidate.raw_clear_color != 0xff00_0000 {
             return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-color"));
@@ -165,12 +165,12 @@ impl SynchronizedVulkanDrawBackend {
                 "copy-clear-primitive",
             ));
         }
-        let rptr = snapshot
-            .writeback
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+        let rptr = snapshot.writeback.map(|writeback| writeback.physical_address);
+        if next_read_index.is_some() && rptr.is_none() {
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "copy-clear-writeback",
-            ))?
-            .physical_address;
+            ));
+        }
         let _transaction = self
             .transaction
             .lock()
@@ -237,7 +237,9 @@ impl SynchronizedVulkanDrawBackend {
         let cleared = edram
             .staged_full_black_clear(target, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("copy-clear-edram-stage"))?;
-        let mut writes = Vec::with_capacity(width as usize * height as usize + 1);
+        let mut writes = Vec::with_capacity(
+            width as usize * height as usize + usize::from(next_read_index.is_some()),
+        );
         for y in 0..height {
             for x in 0..width {
                 let offset = (y as usize * width as usize + x as usize) * 4;
@@ -260,7 +262,9 @@ impl SynchronizedVulkanDrawBackend {
                 writes.push((address, value));
             }
         }
-        writes.push((rptr, next_read_index));
+        if let (Some(rptr), Some(next_read_index)) = (rptr, next_read_index) {
+            writes.push((rptr, next_read_index));
+        }
         memory
             .write_u32_be_batch_atomic(&writes)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
@@ -1330,24 +1334,26 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         memory: &mut GuestPhysicalMemory<'_>,
         snapshot: &GuestGpuSnapshot,
     ) -> Result<(), GpuDrawBackendError> {
-        // No PM4 preflight can race the EDRAM/physical diagnostic commit.
-        let _transaction = self
-            .transaction
-            .lock()
-            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        // RECTANGLE_LIST inside an INDIRECT_BUFFER shares the guest
-        // render/EDRAM transaction with ring draws, but must not publish the
-        // parent's RPTR. The PM4 engine advances its persistent IB cursor
-        // only after this synchronous transaction returns Completed.
+        // Reject point-list work before acquiring the EDRAM transaction.
         if draw.primitive_type == 1 {
             return Err(GpuDrawBackendError::UnsupportedPrimitive);
         }
+        // COPY-mode clear is a distinct guest operation. It may publish
+        // physical resolve writes and EDRAM state, but the parent INDIRECT_BUFFER
+        // retains ownership of RPTR until the complete list retires.
         if draw.primitive_type == 8 {
             match decode_guest_color_clear_candidate(registers) {
-                Ok(Some(_)) => {
-                    return Err(GpuDrawBackendError::UnsupportedStateAt(
-                        "ib-rect-list-copy-clear",
-                    ));
+                Ok(Some(candidate)) => {
+                    return self.execute_guest_copy_clear(
+                        candidate,
+                        draw,
+                        vertex_microcode,
+                        indices,
+                        registers,
+                        memory,
+                        snapshot,
+                        None,
+                    );
                 }
                 Err(_) => {
                     return Err(GpuDrawBackendError::UnsupportedStateAt(
@@ -1361,6 +1367,10 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     "ib-rect-list-rb-modecontrol",
                 ));
             }
+            let _transaction = self
+                .transaction
+                .lock()
+                .map_err(|_| GpuDrawBackendError::DeviceLost)?;
             return self.execute_guest_rectangle_list_without_rptr(
                 draw,
                 vertex_microcode,
@@ -1373,6 +1383,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     .map(|writeback| writeback.physical_address),
             );
         }
+        // No PM4 preflight can race the EDRAM/physical diagnostic commit.
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
 
         // Other primitive types retain the existing diagnostic-only path.
         // Never treat the host-only diagnostic framebuffer as guest EDRAM.
@@ -1511,7 +1526,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     registers,
                     memory,
                     snapshot,
-                    next_read_index,
+                    Some(next_read_index),
                 );
             }
             Err(_) => return Err(GpuDrawBackendError::UnsupportedStateAt("copy-clear-decode")),
