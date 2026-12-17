@@ -39,9 +39,17 @@ pub fn translate_fetch_temp_add_export(
     // An exact raw-word match rejects relative registers, predication,
     // non-identity swizzles, non-float fetches, scalar co-issue, alternate
     // CF serialization and unknown instruction flags.
+    let fetch_word = clauses[0].words[1];
+    let fetch_format = ((fetch_word >> 16) & 0x3F) as u8;
+    let conversion_flags = fetch_word & ((1 << 12) | (1 << 13) | (1 << 14));
+    let supported_conversion = (fetch_format == 38 && conversion_flags == 0)
+        || (fetch_format == 35 && conversion_flags == (1 << 12) | (1 << 13));
+    let fetch_swizzle_and_other_fields =
+        fetch_word & !((0x3F << 16) | (7 << 12)) == 0b011_010_001_000;
     if clauses[0].kind != ClauseInstructionKind::VertexFetch
         || clauses[0].words[0] != ((2 << 12) | (1 << 20) | (1 << 25))
-        || clauses[0].words[1] != ((38 << 16) | 0b011_010_001_000)
+        || !supported_conversion
+        || !fetch_swizzle_and_other_fields
         || clauses[0].words[2] != 4
         || clauses[0].serialize
     {
@@ -132,6 +140,22 @@ mod tests {
         assert_eq!(words[3], 19);
         assert!(words.windows(5).any(|x| x == [0x0005_0081, 4, 16, 15, 15]));
         assert!(words.windows(5).any(|x| x == [0x0005_0081, 4, 17, 16, 16]));
+        assert_eq!(
+            crate::spirv_validation::validate_spirv_structure(&words),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn accepts_signed_rgba32_integer_after_cpu_fetch_conversion() {
+        let mut code = shader();
+        // The CPU resolves the guest RGBA32_SINT fetch to float32 input values;
+        // the Vulkan shader still executes the guest ALU and position export.
+        code[4] = (35 << 16)
+            | (1 << 12)
+            | (1 << 13)
+            | 0b011_010_001_000;
+        let words = translate_fetch_temp_add_export(&code).unwrap();
         assert_eq!(
             crate::spirv_validation::validate_spirv_structure(&words),
             Ok(())
