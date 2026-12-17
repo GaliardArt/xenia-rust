@@ -81,7 +81,9 @@ pub fn decode_guest_render_target_extent(
             offset - scale
         };
         let bottom = origin + 2.0 * scale.abs();
-        if ![scale, offset, origin, bottom].iter().all(|value| value.is_finite())
+        if ![scale, offset, origin, bottom]
+            .iter()
+            .all(|value| value.is_finite())
             || scale == 0.0
             || origin < 0.0
             || bottom <= 0.0
@@ -153,11 +155,10 @@ pub fn decode_supported_raster_subset(
             value: vte,
         });
     }
-    let (viewport_x, viewport_y, viewport_width, viewport_height, flip_y) = if vte == 0
-        || vte == 0x300
-    {
-        (0, 0, width, height, false)
-    } else {
+    let (viewport_x, viewport_y, viewport_width, viewport_height, flip_y) =
+        if vte == 0 || vte == 0x300 {
+            (0, 0, width, height, false)
+        } else {
         let xs = f32::from_bits(registers[PA_CL_VPORT_XSCALE]);
         let xo = f32::from_bits(registers[PA_CL_VPORT_XOFFSET]);
         let ys = f32::from_bits(registers[PA_CL_VPORT_YSCALE]);
@@ -314,10 +315,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
     } else if vte == 0x300 {
         // XSDK's resolve rectangle emits screen-space XY with clipping
         // disabled and window offset enabled. The window offset must be zero.
-        if clip != (1 << 16)
-            || sc_mode != (1 << 16)
-            || registers[PA_SC_WINDOW_OFFSET] != 0
-        {
+        if clip != (1 << 16) || sc_mode != (1 << 16) || registers[PA_SC_WINDOW_OFFSET] != 0 {
             return Err(RasterStateError::UnsupportedRegister {
                 index: PA_CL_VTE_CNTL,
                 value: vte,
@@ -476,7 +474,10 @@ mod tests {
         registers[PA_CL_VPORT_YOFFSET] = 360.0_f32.to_bits();
         registers[PA_SC_WINDOW_SCISSOR_BR] = 0x02D0_0500;
 
-        assert_eq!(decode_guest_render_target_extent(&registers), Ok((1280, 720)));
+        assert_eq!(
+            decode_guest_render_target_extent(&registers),
+            Ok((1280, 720))
+        );
     }
 
     #[test]
