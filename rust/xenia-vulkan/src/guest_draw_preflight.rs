@@ -417,6 +417,71 @@ mod tests {
     }
 
     #[test]
+    fn gpu_fetch_preflight_stages_signed_packed_10_11_11_as_float_input() {
+        // The packed XYZ values are expanded by CPU Xenos fetch conversion;
+        // W is the format's defined zero lane and guest ALU executes in SPIR-V.
+        let cf = (2_u64 << 44) | 1 | (3 << 12) | (1 << 16);
+        let mut vs = vec![cf as u32, (cf >> 32) as u32, 0];
+        vs.extend_from_slice(&[
+            (2 << 12) | (1 << 20) | (1 << 25),
+            (16 << 16) | (1 << 12) | (1 << 13) | 0b100_010_001_000,
+            4,
+        ]);
+        vs.extend_from_slice(&[
+            3 | (15 << 16),
+            0,
+            (2 << 16) | (2 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        vs.extend_from_slice(&[
+            62 | (1 << 15) | (15 << 16),
+            0,
+            (3 << 16) | (3 << 8) | (1 << 31) | (1 << 30),
+        ]);
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let fetch_constant = 0x4800 + 4 * 2;
+        regs[fetch_constant] = 0x1003;
+        regs[fetch_constant + 1] = (16 << 2) | 2;
+        // Big-endian guest DWORDs: signed 11/11/10-bit XYZ, then stride padding.
+        let guest_words = [
+            0x0080_0ffe_u32, 0, 0, 0,
+            0x0147_fc03, 0, 0, 0,
+            0xffc0_3800, 0, 0, 0,
+        ];
+        let mut reads = 0;
+        let prepared = prepare_guest_gpu_fetch_triangle(
+            &draw(),
+            &vs,
+            &shader(0),
+            &[0, 1, 2],
+            &regs,
+            &mut |address| {
+                reads += 1;
+                let offset = address.checked_sub(0x1000)? as usize / 4;
+                guest_words.get(offset).copied()
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert_eq!(prepared.input_bytes.len(), 48);
+        let first_vertex: [f32; 4] = std::array::from_fn(|lane| {
+            let offset = lane * 4;
+            f32::from_le_bytes(prepared.input_bytes[offset..offset + 4].try_into().unwrap())
+        });
+        assert_eq!(first_vertex, [-2.0, 1.0, 2.0, 0.0]);
+        let first_position: [f32; 4] = std::array::from_fn(|lane| {
+            let offset = lane * 4;
+            f32::from_le_bytes(
+                prepared.expected_position_bytes[offset..offset + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        });
+        assert_eq!(first_position, [-8.0, 4.0, 8.0, 0.0]);
+        assert_eq!(validate_spirv_structure(&prepared.vertex_spirv), Ok(()));
+        assert_eq!(validate_spirv_structure(&prepared.pixel_spirv), Ok(()));
+    }
+
+    #[test]
     fn gpu_fetch_preflight_stages_rgba32_float16_as_float_input() {
         // Two packed binary16 pairs per vertex are expanded by the guest
         // reference fetch; Vulkan receives the resulting float32 vec4.
