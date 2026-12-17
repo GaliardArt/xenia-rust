@@ -1367,19 +1367,52 @@ impl AtomicGuestColorMemory for GuestPhysicalMemory<'_> {
 }
 
 fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
+    use crate::draw_resources::DrawPreparationError;
     match error {
-        GuestDrawPreflightError::Resource(
-            crate::draw_resources::DrawPreparationError::MissingVertexShader
-            | crate::draw_resources::DrawPreparationError::MissingPixelShader,
-        ) => GpuDrawBackendError::MissingShader,
+        GuestDrawPreflightError::Resource(DrawPreparationError::MissingVertexShader)
+        | GuestDrawPreflightError::Resource(DrawPreparationError::MissingPixelShader) => {
+            GpuDrawBackendError::MissingShader
+        }
         GuestDrawPreflightError::UnsupportedPrimitive => GpuDrawBackendError::UnsupportedPrimitive,
         GuestDrawPreflightError::VertexReference(_)
         | GuestDrawPreflightError::InvalidVertexPositions(_)
         | GuestDrawPreflightError::InvalidFetchedData
-        | GuestDrawPreflightError::Resource(
-            crate::draw_resources::DrawPreparationError::FetchConstant(_),
-        ) => GpuDrawBackendError::ResourceUnavailable,
-        _ => GpuDrawBackendError::UnsupportedState,
+        | GuestDrawPreflightError::Resource(DrawPreparationError::FetchConstant(_)) => {
+            GpuDrawBackendError::ResourceUnavailable
+        }
+        GuestDrawPreflightError::UnsupportedCount => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-unsupported-count")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::VertexShaderDecode(_)) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-shader-decode")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::PixelShaderDecode(_)) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-pixel-shader-decode")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::InvalidGpuRegisterBank) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-register-bank")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::InvalidDrawIndexCount) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-index-count")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::UnsupportedVertexFetchOpcode(_)) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-fetch-opcode")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::UnsupportedTextureFetch) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-texture-fetch")
+        }
+        GuestDrawPreflightError::VertexTranslation(_) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-translation")
+        }
+        GuestDrawPreflightError::PixelTranslation(_) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-pixel-translation")
+        }
+        GuestDrawPreflightError::InvalidSpirv(_) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-spirv-validation")
+        }
+        GuestDrawPreflightError::VertexFetchTranslation(_) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-fetch-translation")
+        }
     }
 }
 
