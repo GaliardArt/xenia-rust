@@ -42,9 +42,7 @@ pub use gpu::{
     GuestGpuSnapshot, GuestGpuState, decode_gpu_draw_packet, decode_gpu_swap_texture_fetch,
     decode_pm4_packets, resolve_gpu_draw_indices,
 };
-pub use gpu_framebuffer::{
-    GuestSwapFrame, GuestSwapFrameError, read_linear_guest_swap_frame,
-};
+pub use gpu_framebuffer::{GuestSwapFrame, GuestSwapFrameError, read_linear_guest_swap_frame};
 pub use imports::{
     XEX_HEADER_IMPORT_LIBRARIES, XexImportError, XexImportLibrary, XexImportTable,
     parse_xex_import_table,
