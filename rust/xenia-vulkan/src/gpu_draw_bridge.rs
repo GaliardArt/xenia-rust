@@ -145,6 +145,7 @@ impl SynchronizedVulkanDrawBackend {
         &self,
         candidate: GuestColorClearCandidate,
         draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
         indices: &[u32],
         registers: &[u32],
         memory: &mut GuestPhysicalMemory<'_>,
@@ -1369,6 +1370,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 return self.execute_guest_copy_clear(
                     candidate,
                     draw,
+                    vertex_microcode,
                     indices,
                     registers,
                     memory,
