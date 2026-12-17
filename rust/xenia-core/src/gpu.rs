@@ -2247,6 +2247,24 @@ impl GuestGpuState {
                                 } else {
                                     engine.progress.swap_request_history_truncated = true;
                                 }
+                                // The parent INDIRECT_BUFFER RPTR was committed
+                                // atomically above. Dispatch the nested XE_SWAP
+                                // now, using the same fail-closed presentation
+                                // contract as a swap found directly in the ring.
+                                if let Some(renderer) = backend.as_ref() {
+                                    match renderer.present_swap_request(&request, &mut read_physical) {
+                                        Ok(true) => {
+                                            engine.progress.presented_swap_requests_total += 1;
+                                            engine.progress.last_presented_swap_request = Some(request);
+                                            engine.progress.last_swap_presentation_error = None;
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            engine.progress.swap_presentation_failures_total += 1;
+                                            engine.progress.last_swap_presentation_error = Some(error);
+                                        }
+                                    }
+                                }
                             }
                             draw_committed_rptr = snapshot.writeback.is_some();
                             break;
@@ -2968,6 +2986,123 @@ mod tests {
         assert_eq!(prepared.next_offset, words.len() as u32);
         assert_eq!(prepared.swap_requests, [(0x0003_0000, 1280, 720, None)]);
         assert!(prepared.pending_draw.is_none());
+    }
+
+    #[test]
+    fn indirect_xe_swap_dispatches_to_presenter_after_parent_rptr_commit() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PresentBackend {
+            calls: Arc<AtomicUsize>,
+            saw_committed_rptr_and_frontbuffer: Arc<AtomicBool>,
+        }
+
+        impl GpuDrawBackend for PresentBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                Err(GpuDrawBackendError::UnsupportedState)
+            }
+
+            fn present_swap_request(
+                &self,
+                request: &GpuSwapRequest,
+                read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+            ) -> Result<bool, GpuDrawBackendError> {
+                let committed_rptr = read_physical(0x100) == Some(3);
+                let frontbuffer_ready =
+                    read_physical(request.frontbuffer_physical_address) == Some(0x1122_3344);
+                self.saw_committed_rptr_and_frontbuffer.store(
+                    committed_rptr && frontbuffer_ready,
+                    Ordering::SeqCst,
+                );
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(committed_rptr && frontbuffer_ready)
+            }
+        }
+
+        let mut space = GuestAddressSpace::new();
+        for (address, size) in [
+            (0xA000_0000, 0x8000),
+            (0xA003_0000, 0x1000),
+            (0xA044_0000, 0x1000),
+        ] {
+            space
+                .map(GuestAddress(address), size, MemoryPermissions::READ_WRITE)
+                .unwrap();
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+
+        let fetch = [
+            0x0000_0002 | (20 << 22),
+            0x0003_0000 | 6,
+            639 | (479 << 13),
+            0x0000_0d10,
+            0,
+            1 << 9,
+        ];
+        {
+            let mut registers = gpu.registers.lock().unwrap();
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+            registers[XENOS_TEXTURE_FETCH_REGISTER_BASE
+                ..XENOS_TEXTURE_FETCH_REGISTER_BASE + fetch.len()]
+                .copy_from_slice(&fetch);
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let saw_committed_rptr_and_frontbuffer = Arc::new(AtomicBool::new(false));
+        gpu.set_draw_backend(Some(Arc::new(PresentBackend {
+            calls: calls.clone(),
+            saw_committed_rptr_and_frontbuffer: saw_committed_rptr_and_frontbuffer.clone(),
+        })));
+
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        memory
+            .write_u32_be_batch_atomic(&[
+                (0, 0xC001_3F00),
+                (4, 0x0044_0000),
+                (8, 5),
+                (0x0044_0000, 0xC003_6400),
+                (0x0044_0004, 0x5357_4150),
+                (0x0044_0008, 0x0003_0000),
+                (0x0044_000C, 640),
+                (0x0044_0010, 480),
+                (0x0003_0000, 0x1122_3344),
+            ])
+            .unwrap();
+
+        let progress = gpu.execute_known_pm4_prefix_with_physical_memory(3, &mut memory);
+        let request = GpuSwapRequest {
+            ring_physical_base: 0,
+            read_index: 0,
+            frontbuffer_physical_address: 0x0003_0000,
+            width: 640,
+            height: 480,
+            texture_fetch: Some(fetch),
+        };
+
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.read_index, 3);
+        assert_eq!(progress.observed_swap_requests_total, 1);
+        assert_eq!(progress.last_swap_request, Some(request));
+        assert_eq!(progress.presented_swap_requests_total, 1);
+        assert_eq!(progress.last_presented_swap_request, Some(request));
+        assert_eq!(progress.swap_presentation_failures_total, 0);
+        assert_eq!(progress.last_swap_presentation_error, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(saw_committed_rptr_and_frontbuffer.load(Ordering::SeqCst));
+        assert_eq!(memory.read_u32_be(0x100), Ok(3));
     }
 
     #[test]
