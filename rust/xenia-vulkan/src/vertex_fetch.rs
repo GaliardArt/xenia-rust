@@ -134,6 +134,22 @@ pub fn fetch_float_vertex_into_registers(
             [0_u32, 10, 20, 30],
             [0_usize; 4],
         ),
+        16 => (
+            3,
+            4,
+            false,
+            [11_u32, 11, 10, 0],
+            [0_u32, 11, 22, 0],
+            [0_usize; 4],
+        ),
+        17 => (
+            3,
+            4,
+            false,
+            [10_u32, 11, 11, 0],
+            [0_u32, 10, 21, 0],
+            [0_usize; 4],
+        ),
         25 => (
             2,
             4,
@@ -187,7 +203,7 @@ pub fn fetch_float_vertex_into_registers(
             VertexByteOrder::Swap8In16 => u32::from_le_bytes([data[1], data[0], data[3], data[2]]),
             VertexByteOrder::Swap16In32 => u32::from_le_bytes([data[2], data[3], data[0], data[1]]),
         };
-        if matches!(format, 6 | 7 | 25 | 26) {
+        if matches!(format, 6 | 7 | 16 | 17 | 25 | 26) {
             let is_signed = (instruction[1] & (1 << 12)) != 0;
             let is_integer = (instruction[1] & (1 << 13)) != 0;
             let signed_rf_mode_no_zero = (instruction[1] & (1 << 14)) != 0;
@@ -481,6 +497,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(registers.temporary[2], [32767.0 / 32767.0, -1.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn decodes_packed_10_11_11_and_11_11_10_vertex_formats() {
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b011_010_001_000;
+        let mut registers = ShaderRegisterFile::default();
+
+        // 10:11:11 stores X and Y in 11 bits and Z in 10 bits.
+        let all_ones = 0xFFFF_FFFF_u32.to_be_bytes();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, 16 << 16, 0],
+            0,
+            &all_ones,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 1.0, 1.0, 0.0]);
+
+        // 11:11:10 stores X in 10 bits, then Y and Z in 11 bits.
+        let packed = ((1023_u32 << 21) | (1024 << 10) | 512).to_be_bytes();
+        fetch_float_vertex_into_registers(
+            &mut registers,
+            &h,
+            [0, (17 << 16) | (1 << 13), 0],
+            0,
+            &packed,
+            VertexByteOrder::BigEndian,
+        )
+        .unwrap();
+        assert_eq!(registers.temporary[2], [512.0, 1024.0, 1023.0, 0.0]);
     }
 
     #[test]
