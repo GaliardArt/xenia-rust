@@ -154,6 +154,75 @@ fn capture_swap_texture_fetch(registers: &[u32]) -> Option<[u32; 6]> {
     (words[0] & 3 == 2).then_some(words)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuSwapTextureFetch {
+    pub physical_base: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u8,
+    pub endianness: u8,
+    pub tiled: bool,
+    /// Linear row pitch in pixels. Xenos stores this field in units of 32.
+    pub pitch_pixels: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuSwapTextureFetchError {
+    MissingFetch,
+    InvalidFetchType,
+    UnsupportedDimension,
+    UnsupportedFormat,
+    InvalidBaseAddress,
+    MismatchedExtent,
+    InvalidLinearPitch,
+}
+
+/// Decode the VdSwap texture fetch fields documented by Canary's
+/// xe_gpu_texture_fetch_t. This validates metadata only; it does not read,
+/// untile, endian-convert or present guest pixels.
+pub fn decode_gpu_swap_texture_fetch(
+    request: &GpuSwapRequest,
+) -> Result<GpuSwapTextureFetch, GpuSwapTextureFetchError> {
+    let words = request
+        .texture_fetch
+        .ok_or(GpuSwapTextureFetchError::MissingFetch)?;
+    if words[0] & 3 != 2 {
+        return Err(GpuSwapTextureFetchError::InvalidFetchType);
+    }
+    let format = (words[1] & 0x3f) as u8;
+    if !matches!(format, 6 | 54) {
+        return Err(GpuSwapTextureFetchError::UnsupportedFormat);
+    }
+    let endianness = ((words[1] >> 6) & 3) as u8;
+    let physical_base = ((words[1] >> 12) & 0x000f_ffff) << 12;
+    if physical_base != request.frontbuffer_physical_address {
+        return Err(GpuSwapTextureFetchError::InvalidBaseAddress);
+    }
+    let width = (words[2] & 0x1fff) + 1;
+    let height = ((words[2] >> 13) & 0x1fff) + 1;
+    if width != request.width || height != request.height {
+        return Err(GpuSwapTextureFetchError::MismatchedExtent);
+    }
+    let dimension = (words[5] >> 9) & 3;
+    if dimension != 1 {
+        return Err(GpuSwapTextureFetchError::UnsupportedDimension);
+    }
+    let tiled = words[0] & 0x8000_0000 != 0;
+    let pitch_pixels = ((words[0] >> 22) & 0x1ff) * 32;
+    if !tiled && pitch_pixels < width {
+        return Err(GpuSwapTextureFetchError::InvalidLinearPitch);
+    }
+    Ok(GpuSwapTextureFetch {
+        physical_base,
+        width,
+        height,
+        format,
+        endianness,
+        tiled,
+        pitch_pixels,
+    })
+}
+
 /// Provenance of a PM4 IM_LOAD_IMMEDIATE packet whose RPTR was committed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuShaderStage {
