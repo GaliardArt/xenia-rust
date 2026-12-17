@@ -418,6 +418,33 @@ mod tests {
     }
 
     #[test]
+    fn fetches_float16_vertex_data_from_exact_guest_dword_ranges() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 16);
+        memory.write_u32_be(GuestAddress(0x1000), 0x3c00_4000).unwrap();
+        memory.write_u32_be(GuestAddress(0x1004), 0x4200_4400).unwrap();
+        let mut h = header();
+        h.stride_dwords = 1;
+        h.destination_swizzle = 0b111_111_111_000;
+        let mut registers = ShaderRegisterFile::default();
+        fetch_float_vertex_from_guest(
+            &memory, &mut registers, constant(0x1000, 1, 2), &h, [0, 31 << 16, 0], 0,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 0.0, 0.0]);
+
+        fetch_float_vertex_from_guest(
+            &memory, &mut registers, constant(0x1000, 2, 2), &h, [0, 32 << 16, 0], 0,
+        ).unwrap();
+        assert_eq!(registers.temporary[2], [1.0, 2.0, 3.0, 4.0]);
+
+        assert_eq!(
+            fetch_float_vertex_from_guest(
+                &memory, &mut registers, constant(0x1000, 1, 2), &h, [0, 32 << 16, 0], 0,
+            ),
+            Err(GuestVertexFetchError::ResourceOutOfBounds)
+        );
+    }
+
+    #[test]
     fn refuses_non_float_and_invalid_endian_without_mutating_registers() {
         let memory = GuestMemory::new(GuestAddress(0x1000), 64);
         let mut registers = ShaderRegisterFile::default();
