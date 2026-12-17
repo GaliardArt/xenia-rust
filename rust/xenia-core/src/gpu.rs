@@ -4742,6 +4742,113 @@ mod tests {
     }
 
     #[test]
+    fn pm4_draw_refreshes_rptr_writeback_enabled_during_batch_drain() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+        use crate::physical_memory::GuestPhysicalMemory;
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RetiringBackend(AtomicUsize);
+        impl GpuDrawBackend for RetiringBackend {
+            fn execute_draw(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+            ) -> Result<(), GpuDrawBackendError> {
+                panic!("physical draw must not use legacy entrypoint");
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn execute_draw_with_physical_memory_and_rptr(
+                &self,
+                draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+                memory: &mut GuestPhysicalMemory<'_>,
+                snapshot: &GuestGpuSnapshot,
+                next_read_index: u32,
+            ) -> Result<(), GpuDrawBackendError> {
+                assert_eq!(draw.header_opcode, 0x36);
+                assert_eq!(next_read_index, 2);
+                assert_eq!(snapshot.ring.unwrap().physical_base, 0);
+                let writeback = snapshot.writeback.unwrap();
+                assert_eq!(writeback.physical_address, 0x10000);
+                memory
+                    .write_u32_be_batch_atomic(&[(writeback.physical_address, next_read_index)])
+                    .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn execute_draw_with_physical_memory(
+                &self,
+                _draw: &GpuDrawCommand,
+                _vertex_microcode: &[u32],
+                _pixel_microcode: &[u32],
+                _indices: &[u32],
+                _registers: &[u32],
+                _memory: &mut GuestPhysicalMemory<'_>,
+                _snapshot: &GuestGpuSnapshot,
+            ) -> Result<(), GpuDrawBackendError> {
+                panic!("fresh RPTR writeback snapshot must select atomic retirement path");
+            }
+        }
+
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        let backend = Arc::new(RetiringBackend(AtomicUsize::new(0)));
+        gpu.set_draw_backend(Some(backend.clone()));
+
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA001_0000),
+                4,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0xA001_0000), 0xDEAD_BEEF)
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        let context = RefCell::new(&mut memory);
+        let mut first_read = true;
+
+        // The batch snapshot is captured before this callback runs. Model the
+        // guest enabling RPTR writeback while the already-started ring drain
+        // is reading its first packet.
+        let progress = gpu.execute_known_pm4_prefix_inner(
+            2,
+            |address| {
+                if first_read {
+                    gpu.enable_read_pointer_writeback(0x10000, 6).unwrap();
+                    first_read = false;
+                }
+                match address {
+                    0 => Some(0xC000_3600),
+                    4 => Some(0x0003_0084),
+                    _ => None,
+                }
+            },
+            |_, _| true,
+            Some(&context),
+        );
+
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.read_index, 2);
+        assert_eq!(progress.packets_executed, 1);
+        assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+        assert_eq!(context.borrow().read_u32_be(0x10000), Ok(2));
+    }
+
+    #[test]
     fn physical_draw_legacy_success_never_retires_rptr_without_atomic_contract() {
         use crate::address_space::{GuestAddressSpace, MemoryPermissions};
         use crate::memory::GuestAddress;
