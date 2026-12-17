@@ -2905,7 +2905,7 @@ mod tests {
         let tick_frequency = 1_000_000_000_u64;
         let frame_ticks = (tick_frequency as u128 + 30) / 60;
         let tick_at_line =
-            |line: u128| ((frame_ticks * line + 749) / 750).min(u64::MAX as u128) as u64;
+            |line: u128| (frame_ticks * line).div_ceil(750).min(u64::MAX as u128) as u64;
 
         assert_eq!(
             gpu.read_mmio_bytes_with_clock(vblank, 4, 0, tick_frequency)
