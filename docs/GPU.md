@@ -515,3 +515,14 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - **Limites preservados:** o probe do splash não demonstra que `xsdk_present_open` foi alcançado. Não há vblank, flip, scanout físico, rasterização, pixels, RPTR/fence de apresentação ou frame guest comprovados. O perfil não substitui a sequência temporal do kernel nem altera M5.
 - **Estado:** CONCLUÍDO somente para o perfil HLE de display e sua validação Linux. M3 global continua aberto.
 
+## M3 — guest RECTANGLE_LIST integrado até readback/resolve (2026-12-17)
+
+A bridge PM4 agora executa o subset de `RECTANGLE_LIST=8` no fluxo guest: VS CPU-reference por índice, expansão para strips, upload Vulkan de posição + 16 interpoladores, raster subset validado, readback e prova independente por pixel. O primeiro draw exige full overwrite contra sentinel; atualizações restauram EDRAM persistente e verificam pixels cobertos e preservados. O resolve COPY grava a superfície tiled em memória física guest.
+
+**Evidência:** [probe M3 #165](https://github.com/GaliardArt/xenia-rust/actions/runs/49967037693) passou: fixture guest observou vermelho/verde/azul nos cantos sobre fundo preto, uma verificação guest aprovada, exatamente um XE_SWAP consumido em RPTR 897 e ring drenado em 982 sem stall. A validação do marcador usa o snapshot do parser, pois a alocação do ring é liberada no teardown do guest.
+
+**CI multiplataforma:** [Rust Cross-Platform CI #1923](https://github.com/GaliardArt/xenia-rust/actions/runs/49967899127) passou em Windows e Linux. Ambos executaram branch purity, rustfmt, Clippy e testes do workspace (553 core + 214 Vulkan e suites auxiliares); Linux também executou `spirv-val` para os módulos gerados.
+
+**Escopo exato:** a prova M3 usa fixture customizada XSDK e subset de shaders/estado raster, não o XEX upstream original nem um jogo comercial. A execução no CI não é prova de GPU física dedicada. Ainda não existe apresentação em janela/swapchain host, WSI, scanout físico, vblank temporal, fence de apresentação ou IRQ de frame. O consumo de XE_SWAP não será rotulado como apresentação.
+
+**Próxima dependência:** implementar apresentação Vulkan WSI em Windows/Linux, validar o frontbuffer guest resolvido antes do swap e ligar fences/IRQs somente a conclusão real do backend. M3 global permanece aberto.
