@@ -202,6 +202,12 @@ impl SynchronizedVulkanDrawBackend {
         // validator below; exclude them only from raster-state validation.
         raster_regs[0x231c] = 0;
         raster_regs[0x231d] = 0;
+        // The copy-clear uses fixed indices [0, 1, 2]; the guest's
+        // 0x0000FFFF VGT_MAX_VTX_INDX is a valid bound for those indices,
+        // although the color-draw profile's raster guard expects the
+        // conventional 0x00FFFFFF. Normalize only this non-raster guard in
+        // the temporary raster view; the original register bank stays intact.
+        raster_regs[crate::pm4_raster_state::VGT_MAX_VTX_INDX] = 0x00FF_FFFF;
         let raster = decode_supported_raster_subset(&raster_regs, width, height).map_err(
             |error| match error {
                 crate::pm4_raster_state::RasterStateError::UnsupportedRegister { index, value } => {
