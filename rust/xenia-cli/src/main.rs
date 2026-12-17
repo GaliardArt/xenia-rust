@@ -103,7 +103,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     2 | ((pitch_pixels / 32) << 22),
                     physical_base | 6,
                     (width - 1) | ((height - 1) << 13),
-                    0,
+                    0x0000_0d10,
                     0,
                     1 << 9,
                 ]),
