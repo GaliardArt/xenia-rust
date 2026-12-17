@@ -1368,7 +1368,10 @@ impl GuestGpuState {
         };
 
         let Some(request) = request else {
-            let mut engine = self.command_engine.lock().expect("GPU command engine poisoned");
+            let mut engine = self
+                .command_engine
+                .lock()
+                .expect("GPU command engine poisoned");
             engine.progress.scanout_flip_requests_total += 1;
             engine.progress.last_scanout_request = None;
             let error = GpuDrawBackendError::UnsupportedStateAt("scanout-config-unavailable");
@@ -1383,11 +1386,16 @@ impl GuestGpuState {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone();
         let mut read_physical = |address| memory.read_u32_be(address).ok();
-        let result = backend.as_ref().map_or(Ok(false), |backend| {
-            backend.present_scanout_request(&request, &mut read_physical)
-        });
+        let result = backend
+            .as_ref()
+            .map_or(Ok(false), |backend| {
+                backend.present_scanout_request(&request, &mut read_physical)
+            });
 
-        let mut engine = self.command_engine.lock().expect("GPU command engine poisoned");
+        let mut engine = self
+            .command_engine
+            .lock()
+            .expect("GPU command engine poisoned");
         engine.progress.scanout_flip_requests_total += 1;
         engine.progress.last_scanout_request = Some(request);
         match result {
