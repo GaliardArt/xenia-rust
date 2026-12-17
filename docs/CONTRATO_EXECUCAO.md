@@ -2,7 +2,7 @@
 
 ## Plataforma
 
-**Linux é obrigatório em todas as etapas. Windows deve ser OMITIdo** Cada alteração de código deve preservar compilação e validação de testes nas duas plataformas; Linux não é opcional nem secundário. Probes que dependem de GPU Vulkan física ou de infraestrutura específica podem ser Linux-only, desde que isso seja explicitamente limitado ao probe e não substitua a matriz multiplataforma do workspace.
+**Linux é a única plataforma obrigatória do projeto.** Toda alteração deve preservar compilação, formatação, Clippy e testes no ambiente Linux. Windows está fora dos requisitos ativos: não criar nem executar jobs, builds, testes ou critérios de aceite para essa plataforma. O código pode manter portabilidade existente, mas isso não gera obrigação de validar Windows.
 
 ## Objetivo único e escopo fechado
 
@@ -10,7 +10,7 @@
 2. Reproduzir o problema real e consultar o Canary no início, sem investigar indefinidamente caminhos irrelevantes ao XEX.
 3. Implementar a solução até o resultado definido; testes positivos/negativos são obrigatórios, mas proporcionais.
 4. Resolver novos bloqueios apenas se forem dependências diretas. Melhorias opcionais, bugs adjacentes e grandes refatorações vão ao backlog; não adicionar tarefas infinitamente.
-5. Validar fmt/Clippy/testes **antes** de integrar em Windows e Linux. Preferir branch de trabalho e squash, com um commit por mudança funcional, não commits de rustfmt.
+5. Validar fmt/Clippy/testes **em Linux** antes de integrar. Preferir branch de trabalho e squash, com um commit por mudança funcional, não commits de rustfmt.
 6. Encerrar o objetivo com **CONCLUÍDO** (efeito e provas), **BLOQUEADO** (impedimento técnico reproduzido) ou **SUBSTITUÍDO** (nova abordagem justificada). Identificar o bloqueio não equivale a concluir a implementação.
 
 ## Invariantes
@@ -18,7 +18,7 @@
 - Nenhum bypass silencioso, sucesso vazio em export, no-op inventado ou fake fence.
 - RPTR, fence, EDRAM e IRQ avançam somente com efeito guest concluído e verificado.
 - CI verde, shader sintético e framebuffer host-only **não** comprovam primeiro frame guest.
-- GPU física Linux e trace/proveniência são necessários para aceitar rasterização real; isso não dispensa build e testes Windows.
+- GPU física Linux e trace/proveniência são necessários para aceitar rasterização real.
 - O Canary é referência diferencial, não verdade infalível: divergências corrigidas, intencionais ou bloqueadoras devem ser classificadas.
 
 ## Forma de entrega
