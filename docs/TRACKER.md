@@ -688,3 +688,10 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - Corrigido o trace adaptativo para capturar uma única janela de 128 instruções em `0x82048640`, mantendo single-step somente durante essa janela e retornando a quanta de 8.192 depois. Antes, o loop rearmava o trace em cada volta, o que invalidava o objetivo de reduzir runtime.
 - O primeiro RT bootstrap agora retorna rótulos `UnsupportedStateAt` distintos por gate, sem alterar as condições de aceitação. O próximo artefato precisa mostrar o gate exato que rejeita o TRIANGLE_LIST.
 - Commit de instrumentação `fbab05485893d58698d920875ec8ce72dee1f79d`; CI e probe M3 pendentes.
+
+
+### Correção de estado do RT — largura/altura do primeiro TRIANGLE_LIST
+
+- Encontrada causa objetiva no bootstrap: dimensões eram extraídas de `RB_COPY_DEST_PITCH=0x00100300` (destino de cópia 768x16), embora o RT do guest seja definido por `RB_SURFACE_INFO=0x14000500` (1280 px) e viewport (720 px). O código ainda aplicava limite arbitrário 1024.
+- `execute_guest_first_full_overwrite` agora usa `decode_guest_render_target_extent` e mantém os limites gerais/validações do helper; removido limite local 1024. Nenhum guard de cobertura ou commit foi relaxado.
+- Commits `efbd8382` e `ca42ccd0`; aguardar CI + artefato M3 para confirmar se o primeiro gate foi ultrapassado.
