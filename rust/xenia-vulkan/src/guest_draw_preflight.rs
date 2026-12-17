@@ -442,15 +442,15 @@ mod tests {
         regs[fetch_constant] = 0x1003;
         regs[fetch_constant + 1] = (12 << 2) | 2;
         let guest_words = [
-            0x3c00_3c00_u32,
+            0x003c_003c_u32,
             0,
             0,
             0,
-            0x3c00_3c00,
+            0x003c_003c,
             0,
             0,
             0,
-            0x3c00_3c00,
+            0x003c_003c,
             0,
             0,
             0,
