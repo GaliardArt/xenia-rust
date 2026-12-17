@@ -2275,7 +2275,17 @@ impl GuestGpuState {
                                         }
                                     };
                                 let result = if let Some(context) = physical_context {
-                                    if snapshot.writeback.is_some() {
+                                    // Ring setup and RPTR writeback can be completed by
+                                    // guest HLE while this batch is already being drained.
+                                    // Refresh at the draw boundary instead of relying on
+                                    // the batch-start snapshot.
+                                    let draw_snapshot = self.snapshot();
+                                    if draw_snapshot.ring != Some(ring) {
+                                        engine.progress.stalled =
+                                            Some(GpuCommandBlocker::InvalidWritePointer(write_index));
+                                        break;
+                                    }
+                                    if draw_snapshot.writeback.is_some() {
                                         // Atomic RPTR+color commit happens inside
                                         // this backend transaction, never after Ok.
                                         draw_committed_rptr = true;
@@ -2286,7 +2296,7 @@ impl GuestGpuState {
                                             &indices,
                                             &register_values,
                                             &mut context.borrow_mut(),
-                                            &snapshot,
+                                            &draw_snapshot,
                                             (index + total_packet_dwords) % total_dwords,
                                         )
                                     } else {
@@ -2297,7 +2307,7 @@ impl GuestGpuState {
                                             &indices,
                                             &register_values,
                                             &mut context.borrow_mut(),
-                                            &snapshot,
+                                            &draw_snapshot,
                                         )
                                     }
                                 } else {
