@@ -90,7 +90,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "Xenia Rust — Vulkan WSI diagnostic",
             )
             .map_err(io::Error::other)?;
-            let (width, height) = presenter.extent();
+            let (surface_width, surface_height) = presenter.extent();
+            let width = 1280;
+            let height = 720;
             let physical_base = 0x0010_0000;
             let pitch_pixels = width.div_ceil(32) * 32;
             let request = xenia_core::GpuSwapRequest {
@@ -124,8 +126,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .present_guest_swap_request(&request, &mut read_guest)
                 .map_err(io::Error::other)?;
             println!(
-                "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_memory_fixture=true guest_frame=false",
-                report.device_name, report.width, report.height, report.suboptimal
+                "HOST_WSI_PRESENT_ACCEPTED: device={:?} extent={}x{} suboptimal={} host_pattern=true guest_memory_fixture=true guest_extent={}x{} guest_frame=false",
+                report.device_name,
+                report.width,
+                report.height,
+                report.suboptimal,
+                width,
+                height
             );
             std::thread::sleep(Duration::from_secs(3));
             Ok(())
