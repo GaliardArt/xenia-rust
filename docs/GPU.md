@@ -43,6 +43,19 @@ O M3 está dividido em dois objetivos sequenciais e congelados. A checklist norm
 - A fixture RECTANGLE_LIST continua útil como regressão e já prova um subset, mas não pode substituir a proveniência do XEX autêntico nem satisfazer os aceites finais.
 - Não ampliar o objetivo para texturas genéricas, todos os formatos/MSAA, boot de firmware/XAM, jogos comerciais ou refatorações não bloqueadoras. Cobertura adicional só entra se o trace autenticado provar que é dependência direta dos dois objetivos.
 
+## M3.5.1 — proveniência imutável do XEX upstream (2026-12-17)
+
+A identidade do executável usado como alvo autêntico está agora fixada:
+- Repositório: [xenosworks/xsdk](https://github.com/xenosworks/xsdk), commit `9e6de98f6b5d737bce0fecd2864edae94bdd2637`.
+- Fonte do sample: `samples/triangle`; saída: `build/samples/triangle/triangle.xex`.
+- XEX2, 413696 bytes; SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
+- Receita Linux comprovada no workflow histórico: construir toolchain PPC via `bash tools/toolchain/build.sh` (JOBS=4), então `make -j4 TOOLCHAIN="$XSDK_TOOLCHAIN/bin/powerpc-xsdk-elf-"` e `make samples TOOLCHAIN="$XSDK_TOOLCHAIN/bin/powerpc-xsdk-elf-"`; validar cabeçalho XEX2, tamanho e SHA-256.
+- Runner de proveniência: GitHub Actions `ubuntu-latest`, dependências APT, toolchain Rust 1.100.1. O artifact de proveniência é ID `16947547214`, run `49680294324`; o job compilou toolchain e XEX com sucesso, embora a etapa de probe tenha falhado no gate de draw. Isso é proveniência/build bem-sucedido, não execução gráfica aprovada.
+- Comandos de execução registrados: `xenia-rust inspect-xex "$XEX"` e `xenia-rust probe-title "$XEX" --diagnostic-instruction-limit 10000000`. O workflow CRTC também executou com limite 50000000 e flags Vulkan/present sob Xvfb/lavapipe.
+- O XEX original foi reusado por workflows posteriores após validação SHA-256. A fixture RECTANGLE_LIST tem hash distinto e permanece excluída deste aceite.
+
+**Conclusão restrita:** proveniência e receita reproduzível de Linux estão estabelecidas (M3.5.1). O scanout CRTC já observado no mesmo XEX é somente caminho de display; não prova draw PM4 com RT válido. M3.5.2–M3.5.6 permanecem abertos.
+
 ## Estado confirmado
 - **B10 — parcial.** MMIO GPU de 64 KiB, ring de 32 KiB, tratamento parcial PM4, leitura/escrita de registradores, ring circular e carregamento de microcódigo já existem.
 - Baseline histórico anterior ao scanout CRTC (2026-12-16): no homebrew real documentado havia **179 pacotes, RPTR=769**, microcódigo vertex com 24 dwords e pixel com 9 dwords; primeiro pacote não executado: **PM4_DRAW_INDX_2 (0x36)**. Naquele ponto, **Fence=0 e nenhum frame real**.

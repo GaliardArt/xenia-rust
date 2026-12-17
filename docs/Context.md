@@ -218,7 +218,7 @@ Aceite M3.5: todos os seis itens; trace e snapshot do XEX upstream autêntico ve
 
 Aceite M3.6: todos os nove itens e prova física reproduzível do mesmo XEX autenticado em M3.5. Não declara suporte Xenos geral.
 
-**Ordem obrigatória:** M3.5 inteiro → M3.6 inteiro. O próximo item ativo é M3.5.1. M3.6 não pode substituir o XEX original por fixture.
+**Ordem obrigatória:** M3.5 inteiro → M3.6 inteiro. O próximo item ativo é M3.5.2. M3.6 não pode substituir o XEX original por fixture.
 
 ## 9. XEXs, proveniência e artefatos conhecidos
 
@@ -237,6 +237,46 @@ Aceite M3.6: todos os nove itens e prova física reproduzível do mesmo XEX aute
   - `tools/m3/run_rect_probe_rx580.sh`: prova física fixture RX580; auto-download de artefato aprovado quando XEX default local não corresponde.
 - Não presumir que artefatos temporários/URLs locais continuam acessíveis. Consultar Actions/Tracker e validar hash antes de reutilizar.
 
+## 9.1. M3.5.1 — proveniência do XEX upstream fixada (2026-12-17)
+
+Esta seção registra a cadeia de identidade do executável original para que um agente futuro não precise inferir qual binário foi usado nem confundir o sample upstream com a fixture local.
+
+### Fonte e identidade
+- Projeto: [xenosworks/xsdk](https://github.com/xenosworks/xsdk).
+- Revisão upstream imutável: `9e6de98f6b5d737bce0fecd2864edae94bdd2637`.
+- Sample: `samples/triangle`.
+- Caminho de saída no checkout upstream: `build/samples/triangle/triangle.xex`.
+- Container: XEX2.
+- Tamanho: 413,696 bytes.
+- SHA-256 do executável: `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
+- URL de origem: `https://github.com/xenosworks/xsdk/tree/9e6de98f6b5d737bce0fecd2864edae94bdd2637/samples/triangle`.
+- URL do commit: `https://github.com/xenosworks/xsdk/commit/9e6de98f6b5d737bce0fecd2864edae94bdd2637`.
+
+### Receita de build autenticada no histórico
+A execução de build foi registrada em `.github/workflows/m3-xsdk-triangle-xex.yml` no commit Rust `25ba5f279662606eb1e04b103e5fbe04a9748058`. O workflow fez checkout do SDK no SHA acima, em runner `ubuntu-latest`, toolchain Rust `1.100.1`, instalou dependências de compilação Linux via APT e executou:
+```bash
+cd upstream-xsdk
+bash tools/toolchain/build.sh
+"${PREFIX}/bin/powerpc-xsdk-elf-gcc" --version
+
+sudo apt-get install -y glslang-tools
+make -j4 TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+make samples TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+```
+Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSPACE/xsdk-toolchain-work`, `JOBS=4`, `XSDK_TOOLCHAIN=$GITHUB_WORKSPACE/xsdk-gcc`, `XSDK_GLSLANG=/usr/bin/glslangValidator`. O workflow exigiu que o arquivo existisse, tivesse cabeçalho `XEX2` e imprimiu SHA-256 e tamanho.
+
+### Execução do XEX e proveniência dos logs
+- Artifact de build `m3-authentic-xsdk-triangle-provenance-linux`, ID `16947547214`, criado pelo run [49680294324](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294324), commit Rust `25ba5f279662606eb1e04b103e5fbe04a9748058`.
+- O artifact ZIP tinha SHA-256 `83b359f20ddb4cf31b57536f81edba6addcb13d115a699349905870b71bdaa00`; o XEX interno manteve SHA `5c0f...` acima. O artifact tem retenção temporária e expira; não tratar o ZIP como fonte primária permanente.
+- Build do toolchain PPC e XEX concluídos com sucesso no job; a etapa de inspeção/probe terminou em falha porque o gate exigia draw pendente. Essa falha não invalida a proveniência do binário; tampouco pode ser relatada como probe gráfico aprovado.
+- Comandos posteriores de inspeção/probe: `target/release/xenia-rust inspect-xex "$XEX"` e `target/release/xenia-rust probe-title "$XEX" --diagnostic-instruction-limit 10000000`. Para o probe CRTC Xlib/Vulkan foi usado limite `50000000`, `--diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present`, em Xvfb/lavapipe.
+- Run [49610900045](https://github.com/GaliardArt/xenia-rust/actions/runs/49610900045) é uma execução autêntica de probe cuja inspeção passou, mas cujo gate de draw/RT falhou. Resultados CRTC posteriores registram scanout guest do mesmo hash, mas não satisfazem draw PM4 rasterizado.
+
+### Estado epistemológico
+- **Comprovado:** fonte upstream e commit fixos; identidade do sample; build Linux reproduzido em Actions; XEX2, tamanho e SHA-256; comandos de inspeção/probe; artefato e run rastreáveis.
+- **Não comprovado por esta etapa:** draw PM4 elegível com RT válido, estado consumido completo, snapshot tipado, rasterização guest, EDRAM, resolve, readback ou writeback físico.
+- **Aceite:** somente M3.5.1. Próximo item ativo: **M3.5.2 — execução autêntica reproduzível com captura bruta/hash e percurso GPU relevante**.
+
 ## 10. Questões técnicas e limites remanescentes
 
 - M3.5: scanout autêntico observado, mas falta capturar draw PM4 elegível do XEX upstream com RT válido e snapshot completo.
@@ -253,9 +293,9 @@ Aceite M3.6: todos os nove itens e prova física reproduzível do mesmo XEX aute
 1. Ler `Rules.md`, `CONTRATO_EXECUCAO.md`, `TRACKER.md` (M3.5/M3.6 e histórico recente) e `GPU.md`.
 2. Confirmar branch `rust-rewrite`, HEAD e working tree antes de alterar. Nunca usar `master`.
 3. Confirmar Actions do SHA que será validado; não confiar em run antigo ou memória.
-4. Objetivo ativo: **M3.5.1 — fixar proveniência do XEX upstream autêntico e preparar captura reproduzível**.
-5. Inspecionar origem upstream, hash e mecanismos atuais de execução/trace; atualizar evidência sem confundir com fixture.
-6. Continuar M3.5 na ordem fixa. Não iniciar M3.6 antes do aceite M3.5.
+4. Objetivo ativo: **M3.5.2 — execução autêntica reproduzível do XEX upstream com log bruto e percurso GPU relevante**.
+5. M3.5.1 foi concluído: origem upstream, commit SDK, sample, XEX2, tamanho, SHA-256, receita de build Linux e comandos de probe estão registrados na seção 9.1. Não reabrir sem evidência de divergência do binário.
+6. Continuar M3.5 pela sequência fixa a partir de 3.5.2. Não iniciar M3.6 antes do aceite integral de M3.5.
 7. Executar testes Linux, revisar diff, integrar unidade funcional coesa sem microcommits, acompanhar Actions e atualizar Tracker.
 8. Reportar no formato de `Rules.md`. Botão Prosseguir somente quando não houver bloqueio ou validação pendente.
 

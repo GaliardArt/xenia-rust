@@ -79,13 +79,6 @@ Para cada objetivo:
 10. Se uma execução não produzir nenhuma informação nova relevante, não inventar conteúdo; ainda assim, a obrigação de revisar a necessidade de atualização permanece.
 
 
-1. Toda mudança de status exige evidência rastreável: commit, teste, log, artefato, hash, trace ou execução física conforme o critério.
-2. Marcar `[x]` nos 36 pacotes somente quando o pacote inteiro cumprir seu próprio aceite. Trabalho parcial permanece `[ ]`; não usar a contagem como estimativa de progresso.
-3. Não alterar a checklist fixa M3.5/M3.6 para acomodar o código existente. O código deve satisfazer os critérios, não o contrário.
-4. Não duplicar histórico detalhado em `CHANGELOG.md`; commits registram alterações granulares e o Tracker registra status/evidência dos marcos.
-5. Ao registrar artefatos, incluir origem, SHA-256, versão/commit do código, comando, ambiente e resultado relevante. Não confundir XEX upstream com fixture gerada.
-6. Manter explícitas as limitações: formato não suportado, estado ausente, teste sem GPU, caminho diagnóstico, scanout sem raster PM4 e comparação estática com Canary não são equivalentes a prova dinâmica.
-
 ## 7. Relatório obrigatório após cada entrega de código
 
 A resposta ao usuário deve ser curta, verificável e conter sempre:

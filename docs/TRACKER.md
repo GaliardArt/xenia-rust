@@ -32,12 +32,46 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 
 **Objetivo fechado:** obter, do XEX upstream autêntico e com SHA-256 registrado, um trace reproduzível de um draw guest elegível com render target válido, e materializar um snapshot completo derivado do guest — sem substituir dados por valores da fixture.
 
-- [ ] **3.5.1 — Proveniência imutável:** fixar URL/origem, identidade do sample, SHA-256 do XEX original e comando/ambiente Linux usados na execução. A fixture customizada RECTANGLE_LIST não pode satisfazer este item.
+- [x] **3.5.1 — Proveniência imutável:** origem, identidade, SHA-256 do XEX original e receita reproduzível de build/execução Linux registrados abaixo. A fixture customizada RECTANGLE_LIST não satisfaz este item.
 - [ ] **3.5.2 — Execução autêntica reproduzível:** executar o mesmo XEX original no probe Linux, guardar log bruto e resultado com SHA, e demonstrar que o processo alcança o percurso de GPU relevante. Scanout/flip/frames apresentados, isoladamente, não contam como draw PM4 rasterizado.
 - [ ] **3.5.3 — Captura do primeiro draw elegível:** registrar o pacote PM4 e o estado guest imediatamente anterior à execução: ring/RPTR/WPTR, tipo/primitiva/contagem/índices, vertex fetch e memória referenciada, microcódigos VS/PS e constantes, registradores de RT (incluindo RB_SURFACE_INFO/RB_COLOR_INFO/RB_MODECONTROL), viewport/scissor e demais estados efetivamente consumidos pelo draw.
 - [ ] **3.5.4 — RT válido comprovado:** demonstrar, a partir dos registradores e da memória guest, base/formato/pitch/dimensões/alias e faixa de memória válidos; não inferir RT de scanout, de uma superfície sintética ou de estado default.
 - [ ] **3.5.5 — Semântica e snapshot:** comparar os campos relevantes com a implementação de referência Canary e classificar divergências; produzir um snapshot tipado e reproduzível consumido pela bridge, preservando a proveniência de cada campo.
 - [ ] **3.5.6 — Gate automatizado:** adicionar verificador e testes positivos/negativos que aceitem o trace autêntico válido e rejeitem hash incorreto, ausência de draw, RT inválido, shader/geometry ausentes ou valores não derivados do guest.
+
+### Evidência de M3.5.1 — proveniência fixada (2026-12-17)
+
+**Identidade do executável autêntico**
+- Projeto upstream: [xenosworks/xsdk](https://github.com/xenosworks/xsdk).
+- Commit imutável do SDK: [`9e6de98f6b5d737bce0fecd2864edae94bdd2637`](https://github.com/xenosworks/xsdk/commit/9e6de98f6b5d737bce0fecd2864edae94bdd2637).
+- Sample original: `samples/triangle`; artefato gerado: `build/samples/triangle/triangle.xex`.
+- Binário: XEX2, 413696 bytes.
+- SHA-256: `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90`.
+- Origem de distribuição: build reproduzível do código-fonte upstream fixado; não é fixture RECTANGLE_LIST nem binário reempacotado.
+
+**Receita de geração Linux registrada no workflow histórico**
+- Workflow: [`.github/workflows/m3-xsdk-triangle-xex.yml`](../.github/workflows/m3-xsdk-triangle-xex.yml), versão executada no commit Rust `25ba5f279662606eb1e04b103e5fbe04a9748058`.
+- Runner: GitHub Actions `ubuntu-latest`; toolchain Rust `1.100.1`; dependências Linux instaladas por APT; compilador PPC XSDK construído pelo script upstream `bash tools/toolchain/build.sh`, com `JOBS=4`.
+- Compilação do sample:
+  ```bash
+  make -j4 TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+  make samples TOOLCHAIN="${XSDK_TOOLCHAIN}/bin/powerpc-xsdk-elf-"
+  ```
+- Gate de identidade executado após build: confirmar cabeçalho `XEX2`, imprimir SHA-256 e tamanho; o resultado corresponde exatamente aos valores acima.
+- Execução de inspeção e probe Linux usada na reexecução posterior:
+  ```bash
+  target/release/xenia-rust inspect-xex "$XEX"
+  target/release/xenia-rust probe-title "$XEX" --diagnostic-instruction-limit 10000000
+  ```
+  Para a captura de scanout diagnóstico no workflow Xlib/Vulkan, o limite registrado foi `50000000`, com `--diagnostic-trace-hot-loop --diagnostic-gpu-vulkan --diagnostic-gpu-present` sob Xvfb/lavapipe. Isso é evidência de execução/scanout, não prova de draw PM4 rasterizado.
+
+**Artefatos e rastreabilidade**
+- Build/proveniência: [run 49680294324](https://github.com/GaliardArt/xenia-rust/actions/runs/49680294324), commit Rust `25ba5f279662606eb1e04b103e5fbe04a9748058`; job concluiu build do toolchain e XEX com sucesso, mas a etapa de probe falhou no gate de draw. O workflow fez upload do binário mesmo assim.
+- Artifact `m3-authentic-xsdk-triangle-provenance-linux`, ID `16947547214`, SHA-256 do ZIP `83b359f20ddb4cf31b57536f81edba6addcb13d115a699349905870b71bdaa00`; contém o XEX e logs. Artifact expirável; a origem permanente é o commit upstream + hash do XEX, não a retenção do ZIP.
+- Reexecução de inspeção/probe: [run 49610900045](https://github.com/GaliardArt/xenia-rust/actions/runs/49610900045); o binário passou inspeção, mas o gate de draw/RT falhou corretamente.
+- Reexecuções posteriores validaram scanout CRTC do mesmo XEX original; isso não altera o hash nem transforma scanout em draw PM4 elegível.
+
+**Limite da conclusão:** M3.5.1 está aceito porque origem, identidade, hash, receita Linux e comandos de execução estão fixados e rastreáveis. Isso **não** aceita M3.5.2–M3.5.6: a captura de draw PM4 com RT válido, snapshot completo e gate positivo/negativo continuam pendentes.
 
 **Aceite M3.5:** todos os seis itens concluídos; trace e snapshot do XEX autêntico reproduzíveis e versionados como artefato/evidência. Nenhuma rasterização artificial pode substituir esse aceite.
 
