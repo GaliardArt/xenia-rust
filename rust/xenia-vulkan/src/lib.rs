@@ -12,6 +12,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod alu_pipeline;
+#[cfg(test)]
+mod anarch_fixtures;
 mod diagnostic_pipeline;
 pub mod draw_guest_memory;
 pub mod draw_resources;
@@ -40,6 +42,7 @@ pub mod rectangle_list;
 pub mod rectangle_list_preflight;
 pub mod rectangle_list_spirv;
 pub mod rectangle_list_vertex_stream;
+pub mod sampled_texture;
 pub mod scalar_alu;
 pub mod shader;
 pub mod shader_addressing;

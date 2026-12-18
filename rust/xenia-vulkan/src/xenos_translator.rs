@@ -972,6 +972,7 @@ fn string_words(text: &str) -> Vec<u32> {
 mod tests {
 
     use super::*;
+    use crate::anarch_fixtures::{ANARCH_QUAD_PS, ANARCH_QUAD_VS};
     use crate::guest_draw_snapshot::tests::{PS, VS};
 
     fn validate(words: &[u32]) {
@@ -1088,15 +1089,6 @@ mod tests {
         );
     }
 
-    /// The vertex shader of anarch360's textured quad, as Canary submits it (draw 3 of every
-    /// frame): a `vfetch_full` of the position and a `vfetch_mini` of the texture coordinates.
-    const ANARCH_QUAD_VS: [u32; 24] = [
-        0x30052003, 0x00001200, 0xC2000000, 0x00001005, 0x00001200, 0xC4000000, 0x00001006,
-        0x00002200, 0x00000000, 0x2DF81000, 0x00263688, 0x00000006, 0x05F80000, 0x40253FC8,
-        0x00000406, 0xC80F803E, 0x00000000, 0xE2010100, 0xC8038000, 0x00B0B000, 0xE2000000, 0, 0,
-        0,
-    ];
-
     #[test]
     fn a_mini_fetch_inherits_the_slot_and_stride_of_the_full_fetch_before_it() {
         let shader = translate_vertex_shader(&ANARCH_QUAD_VS).unwrap();
@@ -1119,13 +1111,6 @@ mod tests {
             Err(TranslateError::UnsupportedFetch("mini-index-overwritten"))
         );
     }
-
-    /// The pixel shader of anarch360's textured quad, as Canary submits it: sample fetch
-    /// constant 0 at interpolator 0 and export the result.
-    pub(super) const ANARCH_QUAD_PS: [u32; 15] = [
-        0x00011002, 0x00001200, 0xC4000000, 0x00001003, 0x00002200, 0x00000000, 0x10080001,
-        0x1F1FF688, 0x00004000, 0xC80F8000, 0x00000000, 0xE2000000, 0, 0, 0,
-    ];
 
     #[test]
     fn a_plain_2d_texture_fetch_translates_with_one_binding() {

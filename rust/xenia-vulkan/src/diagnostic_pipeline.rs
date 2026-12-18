@@ -18,6 +18,7 @@ pub enum DiagnosticDrawError {
     MissingVertexBuffer,
     UnsupportedVertexCount,
     ShaderModule(vk::Result),
+    Texture(crate::sampled_texture::TextureResourceError),
     RenderPass(vk::Result),
     Framebuffer(vk::Result),
     PipelineLayout(vk::Result),
@@ -673,6 +674,75 @@ impl VulkanBackend {
         attribute_count: usize,
         draw_ranges: &[Range<u32>],
     ) -> Result<(), DiagnosticDrawError> {
+        self.draw_uploaded_with_texture(
+            vertex_words,
+            pixel_words,
+            preserve,
+            color_mask,
+            guest_raster,
+            topology,
+            vertex_stride,
+            attribute_count,
+            draw_ranges,
+            None,
+        )
+    }
+
+    /// Diagnostic draw of an already uploaded vertex stream with one sampled texture
+    /// (descriptor set 0, binding 0). Not PM4 retirement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_translated_guest_textured_diagnostic(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        stream: &[u8],
+        stride_bytes: usize,
+        topology: vk::PrimitiveTopology,
+        vertex_count: u32,
+        texture: &crate::sampled_texture::SampledTexture<'_>,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+    ) -> Result<(), DiagnosticDrawError> {
+        if stride_bytes == 0 || stride_bytes % 16 != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        self.upload_interleaved_vertex_bytes(stream, stride_bytes)
+            .map_err(DiagnosticDrawError::Upload)?;
+        let range = 0..vertex_count;
+        self.draw_uploaded_with_texture(
+            vertex_words,
+            pixel_words,
+            false,
+            vk::ColorComponentFlags::RGBA,
+            guest_raster,
+            topology,
+            stride_bytes,
+            stride_bytes / 16,
+            std::slice::from_ref(&range),
+            Some(texture),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_uploaded_with_texture(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        preserve: bool,
+        color_mask: vk::ColorComponentFlags,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+        topology: vk::PrimitiveTopology,
+        vertex_stride: usize,
+        attribute_count: usize,
+        draw_ranges: &[Range<u32>],
+        texture: Option<&crate::sampled_texture::SampledTexture<'_>>,
+    ) -> Result<(), DiagnosticDrawError> {
+        let texture_resources = match texture {
+            Some(texture) => Some(
+                self.create_texture_resources(texture)
+                    .map_err(DiagnosticDrawError::Texture)?,
+            ),
+            None => None,
+        };
         let buffer = self
             .vertex_position_buffer
             .as_ref()
@@ -750,8 +820,15 @@ impl VulkanBackend {
             .layers(1);
         objects.framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
             .map_err(DiagnosticDrawError::Framebuffer)?;
+        let set_layouts: Vec<vk::DescriptorSetLayout> = texture_resources
+            .iter()
+            .map(|resources| resources.set_layout)
+            .collect();
         objects.layout = unsafe {
-            device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )
         }
         .map_err(DiagnosticDrawError::PipelineLayout)?;
         let name = c"main";
@@ -880,6 +957,34 @@ impl VulkanBackend {
                 )
             }
             .map_err(DiagnosticDrawError::CommandBegin)?;
+            if let Some(resources) = &texture_resources {
+                // The host wrote the linear image in PREINITIALIZED; make it readable.
+                let to_shader = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::PREINITIALIZED)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(resources.image)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    );
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        objects.command,
+                        vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[to_shader],
+                    );
+                }
+            }
             let clear = [vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [0.0, 0.0, 0.0, 1.0],
@@ -897,6 +1002,16 @@ impl VulkanBackend {
                     vk::PipelineBindPoint::GRAPHICS,
                     objects.pipeline,
                 );
+                if let Some(resources) = &texture_resources {
+                    device.cmd_bind_descriptor_sets(
+                        objects.command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        objects.layout,
+                        0,
+                        &[resources.set],
+                        &[],
+                    );
+                }
                 device.cmd_bind_vertex_buffers(objects.command, 0, &[buffer.buffer], &[0]);
                 for range in draw_ranges {
                     device.cmd_draw(objects.command, range.end - range.start, 1, range.start, 0);
