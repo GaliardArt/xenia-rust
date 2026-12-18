@@ -1075,11 +1075,44 @@ pub trait GpuDrawBackend: Send + Sync {
         }
     }
 
+    /// Submit a draw that runs inside a guest INDIRECT_BUFFER, with the buffer
+    /// that contains it. Backends that build a typed guest snapshot (M3.5/M3.6)
+    /// override this; the default keeps the pre-snapshot behaviour.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_draw(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut crate::physical_memory::GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        _indirect_buffer: GpuIndirectBufferSource,
+    ) -> GpuDrawSubmissionOutcome {
+        self.execute_draw_with_physical_memory_only(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            snapshot,
+        )
+    }
+
     /// Poll an asynchronous submission. The default fails closed and never
     /// authorizes replay when the backend cannot establish completion.
     fn poll_draw_submission(&self, _submission_id: u64) -> GpuDrawCompletionStatus {
         GpuDrawCompletionStatus::Indeterminate
     }
+}
+
+/// The guest INDIRECT_BUFFER (physical base, length in dwords) that holds a draw.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GpuIndirectBufferSource {
+    pub base: u32,
+    pub dwords: u32,
 }
 
 /// Read-only state observed at a blocked guest draw. Never completes PM4.
@@ -2411,7 +2444,7 @@ impl GuestGpuState {
                                             break;
                                         }
                                     };
-                                    match renderer.execute_draw_with_physical_memory_only(
+                                    match renderer.execute_indirect_draw(
                                         &diagnostic.draw,
                                         &diagnostic.vertex_microcode,
                                         &diagnostic.pixel_microcode,
@@ -2419,6 +2452,10 @@ impl GuestGpuState {
                                         &diagnostic.registers,
                                         &mut context.borrow_mut(),
                                         &snapshot,
+                                        GpuIndirectBufferSource {
+                                            base: resume.base,
+                                            dwords: resume.dwords,
+                                        },
                                     ) {
                                         GpuDrawSubmissionOutcome::Completed => {
                                             resume.pending_draw = None;

@@ -464,3 +464,8 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 
 - `guest_trace_gate.rs`: verificador + `sha256_hex`; negativos para hash, sem draw, RT, shader/geometria e não-derivado-do-guest. Probe imprime `M3.5.6 gate PASS`; o workflow o exige. Local PASS, fingerprint `0x697910F35A0C0E7D`.
 - M3.5 completo. Retomada: M3.6.1; o primeiro bloqueio técnico é a tradução do VS (`UnsupportedControlFlow`, 3.6.2).
+
+### M3.6.1 — Dispatcher conectado ao snapshot (2026-12-18; EM ANDAMENTO)
+
+- `GpuDrawBackend::execute_indirect_draw` (core) + override na bridge: lê IB, cria `GuestDrawSnapshot` da memória viva (`GuestPhysicalMemory::region`), preflight só sobre o snapshot, `last_indirect_snapshot_fingerprint()` para evidência. Bloqueio real agora: `preflight-vertex-fetch-translation` (antes `ib-draw-no-host-target`). Fingerprint do dispatcher = `0x697910F35A0C0E7D` (igual ao M3.5).
+- Se o preflight passar, ainda cai no caminho diagnóstico antigo; substituição em 3.6.3/3.6.4. Retomada: confirmar CI/artefato, marcar 3.6.1, seguir 3.6.2 (tradução do VS com `UnsupportedControlFlow`).

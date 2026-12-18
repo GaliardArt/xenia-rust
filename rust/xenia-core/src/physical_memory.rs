@@ -26,6 +26,14 @@ pub fn gpu_physical_to_guest_address(
     Ok(GuestAddress(GPU_PHYSICAL_ALIAS_BASE + physical))
 }
 
+/// A mapped region of the physical aperture, in physical addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalRegionInfo {
+    pub base: u32,
+    pub size: u32,
+    pub writable: bool,
+}
+
 /// Exposes one exclusive, checked physical-memory window. The caller must map
 /// the alias explicitly in the core address space before using the GPU path.
 pub struct GuestPhysicalMemory<'a> {
@@ -48,6 +56,26 @@ impl<'a> GuestPhysicalMemory<'a> {
         self.address_space
             .read_u32_be(address)
             .map_err(PhysicalGuestMemoryError::Mapping)
+    }
+
+    /// The mapped region containing `physical`, or an error if it is unmapped.
+    pub fn region(&self, physical: u32) -> Result<PhysicalRegionInfo, PhysicalGuestMemoryError> {
+        let address = gpu_physical_to_guest_address(physical)?;
+        let info = self
+            .address_space
+            .query_region(address)
+            .map_err(PhysicalGuestMemoryError::Mapping)?;
+        let base = info
+            .base
+            .0
+            .checked_sub(GPU_PHYSICAL_ALIAS_BASE)
+            .ok_or(PhysicalGuestMemoryError::OutOfAperture)?;
+        let size = u32::try_from(info.size).map_err(|_| PhysicalGuestMemoryError::OutOfAperture)?;
+        Ok(PhysicalRegionInfo {
+            base,
+            size,
+            writable: info.permissions.write,
+        })
     }
 
     /// Validate a future atomic GPU color resolve without writing any bytes.

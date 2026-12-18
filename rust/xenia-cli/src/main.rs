@@ -326,6 +326,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             // Opt-in authentic PM4 Vulkan attempt. This is a guest renderer,
             // not a diagnostic fabricated RT; all unsupported operations must
             // remain pending with RPTR/fence unchanged. No software fallback.
+            let mut bridge_handle: Option<
+                Arc<xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend>,
+            > = None;
             if diagnostic_gpu_vulkan {
                 let backend = xenia_vulkan::VulkanBackend::new()?;
                 let device = backend.device_info();
@@ -364,6 +367,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend::new(backend),
                     )
                 };
+                bridge_handle = Some(Arc::clone(&draw_backend));
                 runtime
                     .guest_gpu_state()
                     .set_draw_backend(Some(draw_backend));
@@ -1489,6 +1493,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         &mut |physical| read_phys_word(physical),
                                     )
                                     .ok();
+                                // M3.6.1: the live dispatcher built its own snapshot from guest
+                                // memory; it must equal the one derived here.
+                                let dispatcher = bridge_handle
+                                    .as_ref()
+                                    .and_then(|bridge| bridge.last_indirect_snapshot_fingerprint());
+                                println!(
+                                    "probe-title: M3.6.1 dispatcher snapshot fingerprint={} matches_probe_snapshot={}",
+                                    dispatcher.map_or("none".to_owned(), |f| format!("0x{f:016X}")),
+                                    dispatcher.is_some()
+                                        && dispatcher == typed.as_ref().map(|t| t.fingerprint()),
+                                );
                                 match xenia_vulkan::guest_trace_gate::verify_authentic_triangle_trace(
                                     &xex_sha256,
                                     typed.as_ref(),

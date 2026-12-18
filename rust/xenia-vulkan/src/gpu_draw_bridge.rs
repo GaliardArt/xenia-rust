@@ -38,7 +38,7 @@ use crate::rectangle_list_preflight::{
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::sync::Mutex;
-use xenia_core::gpu::GuestGpuSnapshot;
+use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource, GuestGpuSnapshot};
 use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand};
 use xenia_core::{GuestAddress, GuestAddressSpace, GuestPhysicalMemory};
 
@@ -136,6 +136,7 @@ pub struct SynchronizedVulkanDrawBackend {
     // populate this field. No guest clear/init command is implemented yet;
     // therefore the first DRAW_INDX_2 must continue failing closed.
     guest_render_target: Mutex<Option<GuestRenderTargetBinding>>,
+    last_indirect_snapshot_fingerprint: Mutex<Option<u64>>,
     #[cfg(target_os = "linux")]
     presenter: Option<Arc<XlibVulkanPresenterService>>,
 }
@@ -845,6 +846,7 @@ impl SynchronizedVulkanDrawBackend {
             renderer: Mutex::new(backend),
             edram: Mutex::new(PersistentEdramRgba8::default()),
             guest_render_target: Mutex::new(None),
+            last_indirect_snapshot_fingerprint: Mutex::new(None),
             #[cfg(target_os = "linux")]
             presenter: None,
         }
@@ -860,8 +862,75 @@ impl SynchronizedVulkanDrawBackend {
             renderer: Mutex::new(backend),
             edram: Mutex::new(PersistentEdramRgba8::default()),
             guest_render_target: Mutex::new(None),
+            last_indirect_snapshot_fingerprint: Mutex::new(None),
             presenter: Some(Arc::new(presenter)),
         }
+    }
+
+    /// Fingerprint of the typed guest snapshot built by the last INDIRECT_BUFFER
+    /// triangle draw the dispatcher submitted. Evidence only, never completion.
+    pub fn last_indirect_snapshot_fingerprint(&self) -> Option<u64> {
+        *self
+            .last_indirect_snapshot_fingerprint
+            .lock()
+            .expect("snapshot fingerprint poisoned")
+    }
+
+    /// Builds the M3.5 snapshot of an in-IB triangle from live guest memory and
+    /// runs the real preflight on it alone. Fail-closed: any value that cannot
+    /// be read from the guest rejects the draw. No GPU work, writes, RPTR or
+    /// fence change happen here.
+    #[allow(clippy::too_many_arguments)]
+    fn snapshot_and_preflight_indirect_triangle(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        registers: &[u32],
+        memory: &GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        indirect_buffer: GpuIndirectBufferSource,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::guest_draw_snapshot::GuestDrawSnapshot;
+        use crate::guest_rt_evidence::GuestRegion;
+
+        let words = (0..indirect_buffer.dwords)
+            .map(|index| {
+                indirect_buffer
+                    .base
+                    .checked_add(index.checked_mul(4)?)
+                    .and_then(|address| memory.read_u32_be(address).ok())
+            })
+            .collect::<Option<Vec<u32>>>()
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-snapshot-indirect-unreadable",
+            ))?;
+        let pending = xenia_core::gpu::GpuPendingDrawDiagnostic {
+            draw: *draw,
+            registers: registers.to_vec(),
+            vertex_microcode: vertex_microcode.to_vec(),
+            pixel_microcode: pixel_microcode.to_vec(),
+        };
+        let typed = GuestDrawSnapshot::capture(
+            &pending,
+            indirect_buffer.base,
+            &words,
+            snapshot,
+            &mut |physical| {
+                memory.region(physical).ok().map(|info| GuestRegion {
+                    base: info.base,
+                    size: info.size,
+                    writable: info.writable,
+                })
+            },
+            &mut |physical| memory.read_u32_be(physical).ok(),
+        )
+        .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-snapshot-derivation"))?;
+        *self
+            .last_indirect_snapshot_fingerprint
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(typed.fingerprint());
+        preflight_guest_draw_snapshot(&typed)
     }
 
     /// Synchronous HOST-ONLY Vulkan diagnostic. This cannot be used as
@@ -1760,6 +1829,49 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
     ) -> Result<(), GpuDrawBackendError> {
         // No physical memory reader and no guest render target.
         Err(GpuDrawBackendError::UnsupportedState)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_draw(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        indirect_buffer: GpuIndirectBufferSource,
+    ) -> GpuDrawSubmissionOutcome {
+        // Triangle lists inside a guest INDIRECT_BUFFER must first become a
+        // typed, sourced snapshot (M3.5). Every parameter the later stages use
+        // is then read from that snapshot, never from host defaults. Other
+        // primitives keep their existing path.
+        if draw.primitive_type == 4 {
+            if let Err(error) = self.snapshot_and_preflight_indirect_triangle(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                registers,
+                memory,
+                snapshot,
+                indirect_buffer,
+            ) {
+                return GpuDrawSubmissionOutcome::Rejected(error);
+            }
+        }
+        match self.execute_draw_with_physical_memory(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            snapshot,
+        ) {
+            Ok(()) => GpuDrawSubmissionOutcome::Completed,
+            Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3421,6 +3533,172 @@ mod tests {
             result,
             Err(GuestDiagnosticError::Pm4Target(
                 GuestPm4TargetError::ReadPointerOverlap,
+            ))
+        );
+    }
+
+    /// Maps the authentic triangle's guest memory (IB, vertex buffers, resolve
+    /// vertices, destination) at its physical addresses.
+    fn map_authentic_triangle_memory(space: &mut GuestAddressSpace, with_vertex_buffer: bool) {
+        use crate::guest_draw_snapshot::tests::VERTEX_WORDS;
+        use crate::guest_rt_evidence::tests::{AUTHENTIC_IB, AUTHENTIC_RESOLVE_WORDS};
+        use xenia_core::MemoryPermissions;
+        let mut regions = vec![
+            (0x20000_u32, 0x1000_u32),
+            (0x10000, 0x1000),
+            (0x440000, 0x40_0000),
+        ];
+        if with_vertex_buffer {
+            regions.push((0x430000, 0x1000));
+        }
+        for (base, size) in regions {
+            space
+                .map(
+                    GuestAddress(0xA000_0000 + base),
+                    size as usize,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .unwrap();
+        }
+        let mut memory = GuestPhysicalMemory::new(space);
+        let mut words: Vec<(u32, u32)> = AUTHENTIC_IB
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (0x20000 + 4 * i as u32, *w))
+            .collect();
+        words.extend(
+            AUTHENTIC_RESOLVE_WORDS
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (0x10400 + 4 * i as u32, *w)),
+        );
+        if with_vertex_buffer {
+            words.extend(
+                VERTEX_WORDS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| (0x430000 + 4 * i as u32, *w)),
+            );
+        }
+        memory.write_u32_be_batch_atomic(&words).unwrap();
+    }
+
+    #[test]
+    fn indirect_triangle_dispatch_consumes_the_guest_snapshot_before_any_gpu_work() {
+        use crate::guest_draw_snapshot::tests::{PS, VS, authentic_snapshot, pending};
+        use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource};
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let pending = pending(&[]);
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        let gpu = crate::guest_rt_evidence::tests::snapshot();
+        let outcome = backend.execute_indirect_draw(
+            &pending.draw,
+            &VS,
+            &PS,
+            &[0, 1, 2],
+            &pending.registers,
+            &mut memory,
+            &gpu,
+            GpuIndirectBufferSource {
+                base: 0x20000,
+                dwords: 234,
+            },
+        );
+        // The dispatcher now stops at the real next gate, not at the host
+        // target, and the snapshot it built is the M3.5 one.
+        assert_eq!(
+            outcome,
+            GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
+                "preflight-vertex-fetch-translation"
+            ))
+        );
+        assert_eq!(
+            backend.last_indirect_snapshot_fingerprint(),
+            Some(authentic_snapshot(&[]).fingerprint())
+        );
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+        assert!(backend.guest_render_target.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn indirect_triangle_dispatch_fails_closed_when_guest_state_is_not_derivable() {
+        use crate::guest_draw_snapshot::tests::{PS, VS, pending};
+        use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource};
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let pending = pending(&[]);
+        let gpu = crate::guest_rt_evidence::tests::snapshot();
+        let source = GpuIndirectBufferSource {
+            base: 0x20000,
+            dwords: 234,
+        };
+        // Vertex buffer not mapped: the snapshot cannot be derived.
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, false);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            backend.execute_indirect_draw(
+                &pending.draw,
+                &VS,
+                &PS,
+                &[0, 1, 2],
+                &pending.registers,
+                &mut memory,
+                &gpu,
+                source,
+            ),
+            GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-snapshot-derivation"
+            ))
+        );
+        assert_eq!(backend.last_indirect_snapshot_fingerprint(), None);
+        // Indirect buffer longer than the mapped region.
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            backend.execute_indirect_draw(
+                &pending.draw,
+                &VS,
+                &PS,
+                &[0, 1, 2],
+                &pending.registers,
+                &mut memory,
+                &gpu,
+                GpuIndirectBufferSource {
+                    base: 0x20000,
+                    dwords: 0x2000,
+                },
+            ),
+            GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-snapshot-indirect-unreadable"
+            ))
+        );
+        // Guest registers that disagree with the IB are not accepted.
+        let tampered = crate::guest_draw_snapshot::tests::pending(&[(0x2001, 0x2D1)]);
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            backend.execute_indirect_draw(
+                &tampered.draw,
+                &VS,
+                &PS,
+                &[0, 1, 2],
+                &tampered.registers,
+                &mut memory,
+                &gpu,
+                source,
+            ),
+            GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-snapshot-derivation"
             ))
         );
     }

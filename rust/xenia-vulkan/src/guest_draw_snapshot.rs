@@ -413,19 +413,19 @@ pub(crate) mod tests {
 
     // Shader microcode of the authentic triangle, captured from the guest's
     // shader store by the M3.5.5 probe run (RX 580, 2026-12-17).
-    const VS: [u32; 24] = [
+    pub(crate) const VS: [u32; 24] = [
         0x30052003, 0x00001200, 0xC2000000, 0x00022005, 0x00001200, 0xC4000000, 0x00001007,
         0x00002200, 0x00000000, 0x05F81000, 0x00392A88, 0x00000205, 0x05F80000, 0x00252B08,
         0x00000005, 0xC888C03E, 0x00000000, 0xE2000000, 0xC803803E, 0x00000000, 0xE2000000,
         0xC80F8000, 0x00000000, 0xE2010100,
     ];
-    const PS: [u32; 9] = [
+    pub(crate) const PS: [u32; 9] = [
         0x00000000, 0x2001C400, 0x22000000, 0xC8888000, 0x00000000, 0xE2000000, 0xC8078000,
         0x00000000, 0xE2000000,
     ];
 
     // The triangle's vertex buffer at physical 0x430000, as read from the guest.
-    const VERTEX_WORDS: [u32; 15] = [
+    pub(crate) const VERTEX_WORDS: [u32; 15] = [
         0x0000_0000,
         0x3F40_0000,
         0x3F80_0000,
@@ -443,7 +443,7 @@ pub(crate) mod tests {
         0x3F80_0000,
     ];
 
-    fn pending(patches: &[(usize, u32)]) -> GpuPendingDrawDiagnostic {
+    pub(crate) fn pending(patches: &[(usize, u32)]) -> GpuPendingDrawDiagnostic {
         // Draw packet at IB dword 83: [header, initiator, ...].
         let initiator = AUTHENTIC_IB[84];
         GpuPendingDrawDiagnostic {
