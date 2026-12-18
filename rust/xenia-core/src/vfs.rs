@@ -59,11 +59,15 @@ struct VfsState {
     files: HashMap<String, Vec<u8>>,
     handles: HashMap<u32, OpenHandle>,
     next_handle: u32,
+    /// Content packages that exist (directories are otherwise implied by files).
+    packages: std::collections::HashSet<String>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct GuestVfs {
     inner: Arc<Mutex<VfsState>>,
+    /// Mounted content roots (`save` -> canonical package prefix), lower-case.
+    mounts: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GuestVfs {
@@ -76,6 +80,8 @@ impl GuestVfs {
         } else if let Some(relative) = path.strip_prefix("cache:\\") {
             format!("cache:\\{relative}")
         } else if let Some(relative) = path.strip_prefix("\\device\\harddisk0\\partition1\\") {
+            format!("hdd:\\{relative}")
+        } else if let Some(relative) = path.strip_prefix("hdd:\\") {
             format!("hdd:\\{relative}")
         } else if let Some(relative) = path.strip_prefix("\\device\\mass0\\") {
             format!("mass:\\{relative}")
@@ -93,6 +99,70 @@ impl GuestVfs {
         Ok(canonical)
     }
 
+    /// Rewrites a path under a mounted content root (`save:\x`) to its package
+    /// location, then normalizes it.
+    fn canonical(&self, name: &str) -> Result<String, NtStatus> {
+        let lowered = name.replace('/', "\\").to_ascii_lowercase();
+        if let Some((root, rest)) = lowered.split_once(":\\") {
+            let mounts = self.mounts.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if let Some(prefix) = mounts.get(root) {
+                return Self::normalize(&format!("{prefix}\\{rest}"));
+            }
+        } else if let Some(prefix) = self
+            .mounts
+            .lock()
+            .map_err(|_| STATUS_INVALID_PARAMETER)?
+            .get(lowered.strip_suffix(':').unwrap_or("\0"))
+        {
+            return Self::normalize(prefix);
+        }
+        Self::normalize(name)
+    }
+
+    /// Whether the package at `prefix` (a canonical `hdd:\content\...` path) exists.
+    pub(crate) fn package_exists(&self, prefix: &str) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|state| state.packages.contains(&prefix.to_ascii_lowercase()))
+    }
+
+    /// Creates an empty package (or empties an existing one) at `prefix`.
+    pub(crate) fn create_package(&self, prefix: &str, truncate: bool) -> Result<(), NtStatus> {
+        let prefix = Self::normalize(prefix)?;
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if truncate {
+            let inside = format!("{prefix}\\");
+            state.files.retain(|key, _| !key.starts_with(&inside));
+        }
+        state.packages.insert(prefix);
+        Ok(())
+    }
+
+    /// Mounts `root:` onto an existing package. False if the root is taken.
+    pub(crate) fn mount_root(&self, root: &str, prefix: &str) -> Result<bool, NtStatus> {
+        let prefix = Self::normalize(prefix)?;
+        let mut mounts = self.mounts.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let root = root.to_ascii_lowercase();
+        if mounts.contains_key(&root) {
+            return Ok(false);
+        }
+        mounts.insert(root, prefix);
+        Ok(true)
+    }
+
+    pub(crate) fn is_root_mounted(&self, root: &str) -> bool {
+        self.mounts
+            .lock()
+            .is_ok_and(|mounts| mounts.contains_key(&root.to_ascii_lowercase()))
+    }
+
+    /// Unmounts a content root; false if it was not mounted.
+    pub(crate) fn unmount_root(&self, root: &str) -> bool {
+        self.mounts
+            .lock()
+            .is_ok_and(|mut mounts| mounts.remove(&root.to_ascii_lowercase()).is_some())
+    }
+
     pub(crate) fn open(
         &self,
         process_id: u32,
@@ -100,13 +170,13 @@ impl GuestVfs {
         access: u32,
         disposition: u32,
     ) -> Result<OpenedFile, NtStatus> {
-        let path = Self::normalize(name)?;
+        let path = self.canonical(name)?;
         if !(FILE_OPEN..=FILE_OVERWRITE_IF).contains(&disposition) {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         let directory_path = path.trim_end_matches('\\').to_owned();
-        if is_directory(&state.files, &directory_path) {
+        if is_directory(&state.files, &directory_path) || state.packages.contains(&directory_path) {
             if disposition != FILE_OPEN {
                 return Err(STATUS_FILE_IS_A_DIRECTORY);
             }
@@ -394,7 +464,7 @@ impl GuestVfs {
     /// Installs a file at a virtual Xbox path (a title's content). The bytes
     /// are supplied by the caller; the VFS never reads the host itself.
     pub(crate) fn mount_file(&self, name: &str, bytes: Vec<u8>) -> Result<(), NtStatus> {
-        let path = Self::normalize(name)?;
+        let path = self.canonical(name)?;
         if bytes.len() > MAX_VFS_FILE_SIZE {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -409,7 +479,7 @@ impl GuestVfs {
     /// Read-only diagnostic copy of the bytes written to a virtual Xbox file.
     /// Never opens a path on the host. The caller decides how much to display.
     pub(crate) fn snapshot_file(&self, name: &str) -> Option<Vec<u8>> {
-        let path = Self::normalize(name).ok()?;
+        let path = self.canonical(name).ok()?;
         let state = self.inner.lock().ok()?;
         state.files.get(&path).cloned()
     }
@@ -602,6 +672,51 @@ mod tests {
         );
         assert!(wildcard_matches("a?c*", "abcdef"));
         assert!(!wildcard_matches("a?c", "abcd"));
+    }
+
+    #[test]
+    fn content_packages_mount_under_a_root_and_unmount() {
+        let vfs = GuestVfs::default();
+        let package = "hdd:\\content\\0000000000000000\\5853444b\\00000001\\slot1";
+        assert!(!vfs.package_exists(package));
+        assert_eq!(
+            vfs.open(1, "save:\\a.dat", GENERIC_WRITE, FILE_CREATE),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        vfs.create_package(package, false).unwrap();
+        assert!(vfs.package_exists(package));
+        assert_eq!(vfs.mount_root("save", package), Ok(true));
+        assert_eq!(vfs.mount_root("SAVE", package), Ok(false));
+        let file = vfs
+            .open(1, "SAVE:\\a.dat", GENERIC_WRITE, FILE_CREATE)
+            .unwrap();
+        vfs.write_at(1, file.handle, None, b"slot").unwrap();
+        vfs.close(1, file.handle).unwrap();
+        // The root itself opens as the package directory.
+        let root = vfs.open(1, "save:\\", GENERIC_READ, FILE_OPEN).unwrap();
+        assert_eq!(
+            vfs.next_directory_entry(1, root.handle, None, false)
+                .unwrap()
+                .name,
+            "a.dat"
+        );
+        assert!(vfs.unmount_root("save"));
+        assert!(!vfs.unmount_root("save"));
+        assert_eq!(
+            vfs.open(1, "save:\\a.dat", GENERIC_READ, FILE_OPEN),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        // The data survives the unmount and is reachable by remounting.
+        assert_eq!(vfs.mount_root("again", package), Ok(true));
+        assert!(
+            vfs.open(1, "again:\\a.dat", GENERIC_READ, FILE_OPEN)
+                .is_ok()
+        );
+        vfs.create_package(package, true).unwrap();
+        assert_eq!(
+            vfs.open(1, "again:\\a.dat", GENERIC_READ, FILE_OPEN),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
     }
 
     #[test]

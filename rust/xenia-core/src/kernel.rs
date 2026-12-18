@@ -4447,6 +4447,69 @@ pub struct UserProfile {
 
 const X_E_NO_SUCH_USER: u64 = 0x8007_0525;
 const X_E_INVALIDARG: u64 = 0x8007_0057;
+const ERROR_IO_PENDING: u64 = 0x3E5;
+const ERROR_IO_INCOMPLETE: u64 = 0x3E4;
+const ERROR_FUNCTION_FAILED: u32 = 0x65B;
+const XAM_OVERLAPPED_SIZE: usize = 0x1C;
+
+/// Writes an `XAM_OVERLAPPED` result (result, length, extended error) and signals
+/// its event, as XAM does when an asynchronous call finishes.
+fn complete_xam_overlapped(
+    processes: &ProcessTable,
+    objects: &ObjectTable,
+    process_id: u32,
+    overlapped: u32,
+    result: u32,
+    length: u32,
+    extended_error: u32,
+) -> Result<(), NtStatus> {
+    let current = processes
+        .read_guest_bytes(process_id, GuestAddress(overlapped), XAM_OVERLAPPED_SIZE)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let event = u32::from_be_bytes([current[12], current[13], current[14], current[15]]);
+    processes
+        .write_guest_bytes(process_id, GuestAddress(overlapped), &result.to_be_bytes())
+        .and_then(|()| {
+            processes.write_guest_bytes(
+                process_id,
+                GuestAddress(overlapped + 4),
+                &length.to_be_bytes(),
+            )
+        })
+        .and_then(|()| {
+            processes.write_guest_bytes(
+                process_id,
+                GuestAddress(overlapped + 0x18),
+                &extended_error.to_be_bytes(),
+            )
+        })
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    if event != 0 {
+        objects.set_event(event).map_err(kernel_error_status)?;
+    }
+    Ok(())
+}
+
+/// Reads a NUL-terminated ASCII string of at most `limit` bytes.
+fn read_guest_c_string(
+    processes: &ProcessTable,
+    process_id: u32,
+    address: u32,
+    limit: usize,
+) -> Result<String, NtStatus> {
+    let mut bytes = Vec::new();
+    for offset in 0..=limit as u32 {
+        let byte = processes
+            .read_guest_bytes(process_id, GuestAddress(address + offset), 1)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?[0];
+        if byte == 0 {
+            return String::from_utf8(bytes).map_err(|_| STATUS_INVALID_PARAMETER);
+        }
+        bytes.push(byte);
+    }
+    Err(STATUS_INVALID_PARAMETER)
+}
+
 const FILE_DIRECTORY_INFORMATION: u32 = 1;
 const FILE_DIRECTORY_INFORMATION_HEADER: usize = 64;
 const FILE_STANDARD_INFORMATION: u32 = 5;
@@ -6387,6 +6450,217 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamGetExecutionId".to_owned()),
             get_execution_id,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let objects = self.objects.clone();
+        let profile = self.user_profile.clone();
+        let execution_info = self.execution_info_address.clone();
+        let content_processes = self.processes.clone();
+        let create_ex: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (user, root, XCONTENT_DATA*, flags, disposition*, license_mask*, cache, content_bytes, overlapped*)
+            let (user, root, data, flags) = (
+                arguments.first().copied().unwrap_or(0) as u32,
+                arguments.get(1).copied().unwrap_or(0) as u32,
+                arguments.get(2).copied().unwrap_or(0) as u32,
+                arguments.get(3).copied().unwrap_or(0) as u32,
+            );
+            let (disposition_pointer, license_pointer, overlapped) = (
+                arguments.get(4).copied().unwrap_or(0) as u32,
+                arguments.get(5).copied().unwrap_or(0) as u32,
+                arguments.get(8).copied().unwrap_or(0) as u32,
+            );
+            if root == 0 || data == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let root = read_guest_c_string(&content_processes, context.process_id, root, 32)?;
+            let content = content_processes
+                .read_guest_bytes(context.process_id, GuestAddress(data), 8 + 256 + 42)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let content_type = u32::from_be_bytes([content[4], content[5], content[6], content[7]]);
+            let file_name = content[264..306]
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| char::from(*byte))
+                .collect::<String>();
+            let signed_in = profile
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .clone();
+            // Outcome: (XAM result, extended error, disposition).
+            let outcome = (|| {
+                // User 0 needs a signed-in profile; 0xFE/0xFF address the title's own area.
+                let scope = match (&signed_in, user) {
+                    (Some(profile), 0) => profile.xuid,
+                    (None, 0) => return (ERROR_FUNCTION_FAILED, 0x8007_0525, 0),
+                    _ => 0,
+                };
+                if root.is_empty()
+                    || file_name.is_empty()
+                    || file_name.contains(['\\', '/', ':'])
+                    || root.contains(['\\', '/', ':'])
+                {
+                    return (ERROR_FUNCTION_FAILED, 0x8007_0057, 0);
+                }
+                let title_id = execution_info
+                    .lock()
+                    .ok()
+                    .and_then(|address| *address)
+                    .and_then(|address| {
+                        content_processes
+                            .read_shared_kernel_bytes(GuestAddress(address + 12), 4)
+                            .ok()
+                    })
+                    .map_or(0, |bytes| {
+                        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    });
+                let prefix = format!(
+                    "hdd:\\content\\{scope:016x}\\{title_id:08x}\\{content_type:08x}\\{file_name}"
+                );
+                let existed = vfs.package_exists(&prefix);
+                // 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING, 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING.
+                let (create, truncate) = match flags {
+                    1 if existed => return (ERROR_FUNCTION_FAILED, 0x8007_00B7, 0),
+                    1 => (true, false),
+                    2 => (true, true),
+                    3 | 5 if !existed => return (ERROR_FUNCTION_FAILED, 0x8007_0002, 0),
+                    3 => (false, false),
+                    4 => (!existed, false),
+                    5 => (false, true),
+                    _ => return (ERROR_FUNCTION_FAILED, 0x8007_0057, 0),
+                };
+                if vfs.mount_root(&root, &prefix) != Ok(true) {
+                    return (ERROR_FUNCTION_FAILED, 0x8007_00B7, 0);
+                }
+                if (create || truncate) && vfs.create_package(&prefix, truncate).is_err() {
+                    vfs.unmount_root(&root);
+                    return (ERROR_FUNCTION_FAILED, 0x8007_0057, 0);
+                }
+                // 1 = a new package was made, 2 = an existing one was opened.
+                (
+                    0,
+                    0,
+                    if existed && !truncate || existed && !create {
+                        2
+                    } else {
+                        1
+                    },
+                )
+            })();
+            let (result, extended, disposition) = outcome;
+            if result == 0 {
+                if disposition_pointer != 0 {
+                    content_processes
+                        .write_memory(
+                            context.process_id,
+                            GuestAddress(disposition_pointer),
+                            disposition,
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                if license_pointer != 0 {
+                    content_processes
+                        .write_memory(context.process_id, GuestAddress(license_pointer), 0)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+            }
+            if overlapped == 0 {
+                return Ok(u64::from(result));
+            }
+            // The console reports ERROR_IO_PENDING and finishes a few frames later; this
+            // finishes the overlapped before returning, so a poll sees it complete at once.
+            complete_xam_overlapped(
+                &content_processes,
+                &objects,
+                context.process_id,
+                overlapped,
+                result,
+                if result == 0 { disposition } else { 0 },
+                extended,
+            )?;
+            Ok(ERROR_IO_PENDING)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentCreateEx".to_owned()),
+            create_ex,
+        )?;
+
+        for (name, unmount) in [("XamContentClose", true), ("XamContentFlush", false)] {
+            let vfs = self.vfs.clone();
+            let objects = self.objects.clone();
+            let content_processes = self.processes.clone();
+            let call: ContextualKernelCall = Arc::new(move |context, arguments| {
+                let root = arguments.first().copied().unwrap_or(0) as u32;
+                let overlapped = arguments.get(1).copied().unwrap_or(0) as u32;
+                if root == 0 {
+                    return Ok(X_E_INVALIDARG);
+                }
+                let root = read_guest_c_string(&content_processes, context.process_id, root, 32)?;
+                let mounted = if unmount {
+                    vfs.unmount_root(&root)
+                } else {
+                    vfs.is_root_mounted(&root)
+                };
+                let (result, extended) = if mounted {
+                    (0, 0)
+                } else {
+                    (ERROR_FUNCTION_FAILED, 0x8007_0002)
+                };
+                if overlapped == 0 {
+                    return Ok(u64::from(result));
+                }
+                complete_xam_overlapped(
+                    &content_processes,
+                    &objects,
+                    context.process_id,
+                    overlapped,
+                    result,
+                    0,
+                    extended,
+                )?;
+                Ok(ERROR_IO_PENDING)
+            });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                call,
+            )?;
+        }
+
+        let overlapped_processes = self.processes.clone();
+        let get_overlapped_result: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let overlapped = arguments.first().copied().unwrap_or(0) as u32;
+            let length_pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+            if overlapped == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let state = overlapped_processes
+                .read_guest_bytes(context.process_id, GuestAddress(overlapped), 8)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let result = u32::from_be_bytes([state[0], state[1], state[2], state[3]]);
+            if u64::from(result) == ERROR_IO_PENDING {
+                // Still running: the length stays untouched, as on the console.
+                return Ok(ERROR_IO_INCOMPLETE);
+            }
+            if length_pointer != 0 {
+                overlapped_processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(length_pointer),
+                        &state[4..8],
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            Ok(u64::from(result))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamGetOverlappedResult".to_owned()),
+            get_overlapped_result,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -10212,6 +10486,26 @@ impl KernelRuntime {
                         &KernelImportSymbol::Name("VdSwap".to_owned()),
                     )
                     .is_ok_and(|export| export.syscall_id == syscall_id);
+                let is_content_create_ex = self
+                    .modules
+                    .resolve(
+                        "xam.xex",
+                        &KernelImportSymbol::Name("XamContentCreateEx".to_owned()),
+                    )
+                    .is_ok_and(|export| export.syscall_id == syscall_id);
+                if is_content_create_ex {
+                    // The ninth argument (the XAM_OVERLAPPED*) is the first stack slot.
+                    let stack_address = (context.gpr[1] as u32)
+                        .checked_add(0x54)
+                        .ok_or(STATUS_INVALID_PARAMETER)?;
+                    let word = self
+                        .processes
+                        .read_guest_bytes(process_id, GuestAddress(stack_address), 4)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    arguments.push(u64::from(u32::from_be_bytes(
+                        word.try_into().expect("four-byte stack argument"),
+                    )));
+                }
                 if is_vd_swap {
                     // VdSwap has ten 32-bit pointer arguments. Xenon PPC puts
                     // arguments 9 and 10 in 8-byte stack slots at r1 + 0x54.
@@ -13512,6 +13806,143 @@ mod tests {
                 .unwrap(),
             0x1234_5678_u32.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn xam_content_packages_follow_the_console_overlapped_protocol() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x2000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let word = |address: u32| {
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(address))
+                .unwrap()
+        };
+        // XCONTENT_DATA at 0x2000: device 1, saved game (type 1), file name "slot1" at +264.
+        let mut data = vec![0_u8; 308];
+        data[0..4].copy_from_slice(&1_u32.to_be_bytes());
+        data[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        data[264..269].copy_from_slice(b"slot1");
+        for (address, bytes) in [(0x2000, data.as_slice()), (0x2200, b"save\0".as_slice())] {
+            runtime
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap();
+        }
+        let (overlapped, disposition, license) = (0x2300_u64, 0x2400_u64, 0x2404_u64);
+        let create = |user: u64, flags: u64| {
+            call(
+                "XamContentCreateEx",
+                &[
+                    user,
+                    0x2200,
+                    0x2000,
+                    flags,
+                    disposition,
+                    license,
+                    0,
+                    0,
+                    overlapped,
+                ],
+            )
+        };
+        // User 0 without a profile: pending, then 0x65B with ERROR_NO_SUCH_USER as the extended error.
+        assert_eq!(create(0, 4), Ok(0x3E5));
+        assert_eq!(word(0x2300), 0x65B);
+        assert_eq!(word(0x2318), 0x8007_0525);
+        // User 0xFE needs no profile; a new package reports disposition 1, length 1.
+        assert_eq!(create(0xFE, 4), Ok(0x3E5));
+        assert_eq!((word(0x2300), word(0x2304), word(0x2400)), (0, 1, 1));
+        assert_eq!(
+            call("XamGetOverlappedResult", &[overlapped, 0x2500, 1]),
+            Ok(0)
+        );
+        assert_eq!(word(0x2500), 1);
+        let file = runtime
+            .vfs
+            .open(process_id, "save:\\probe.dat", 0x4000_0000, 2)
+            .unwrap();
+        runtime
+            .vfs
+            .write_at(process_id, file.handle, None, b"saved bytes")
+            .unwrap();
+        runtime.vfs.close(process_id, file.handle).unwrap();
+        assert_eq!(call("XamContentFlush", &[0x2200, overlapped]), Ok(0x3E5));
+        assert_eq!(word(0x2300), 0);
+        // The root is taken until closed; closing twice fails with the not-found HRESULT.
+        assert_eq!(create(0xFE, 3), Ok(0x3E5));
+        assert_eq!(word(0x2300), 0x65B);
+        assert_eq!(call("XamContentClose", &[0x2200, overlapped]), Ok(0x3E5));
+        assert_eq!(word(0x2300), 0);
+        assert_eq!(call("XamContentClose", &[0x2200, overlapped]), Ok(0x3E5));
+        assert_eq!((word(0x2300), word(0x2318)), (0x65B, 0x8007_0002));
+        // Reopen: the existing package is disposition 2 and the file is still there.
+        assert_eq!(create(0xFE, 3), Ok(0x3E5));
+        assert_eq!((word(0x2300), word(0x2304), word(0x2400)), (0, 2, 2));
+        let file = runtime
+            .vfs
+            .open(process_id, "save:\\probe.dat", 0x8000_0000, 1)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .vfs
+                .read_at(process_id, file.handle, None, 64)
+                .unwrap(),
+            b"saved bytes"
+        );
+        runtime.vfs.close(process_id, file.handle).unwrap();
+        assert_eq!(call("XamContentClose", &[0x2200, 0]), Ok(0));
+        // OPEN_EXISTING of an absent package fails; a profile's saves live apart from the 0xFE ones.
+        runtime.set_user_profile(Some(UserProfile {
+            gamertag: "P".to_owned(),
+            xuid: 0xE000_0000_0000_0001,
+        }));
+        assert_eq!(create(0, 3), Ok(0x3E5));
+        assert_eq!((word(0x2300), word(0x2318)), (0x65B, 0x8007_0002));
+        assert_eq!(create(0, 4), Ok(0x3E5));
+        assert_eq!((word(0x2300), word(0x2400)), (0, 1));
+        assert_eq!(call("XamContentClose", &[0x2200, 0]), Ok(0));
+        // A pending overlapped answers ERROR_IO_INCOMPLETE and leaves the length alone.
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x2300), &0x3E5_u32.to_be_bytes())
+            .unwrap();
+        runtime
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0x2500),
+                &0xA5A5_A5A5_u32.to_be_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            call("XamGetOverlappedResult", &[overlapped, 0x2500, 0]),
+            Ok(0x3E4)
+        );
+        assert_eq!(word(0x2500), 0xA5A5_A5A5);
     }
 
     #[test]
