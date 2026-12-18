@@ -242,7 +242,7 @@ pub fn decode_supported_raster_subset(
     })
 }
 
-const VERIFIED_COLOR_REGISTERS: [usize; 40] = [
+const VERIFIED_COLOR_REGISTERS: [usize; 42] = [
     0x2000,
     0x2001,
     PA_SC_SCREEN_SCISSOR_TL,
@@ -281,6 +281,11 @@ const VERIFIED_COLOR_REGISTERS: [usize; 40] = [
     0x2319,
     0x231a,
     0x231b,
+    // RB_COPY_DEST_PIXEL_OFFSET: resolve-only state. The guest sets it for a
+    // resolve and it persists into the next frame's draws, which never read it.
+    0x231c,
+    // RB_DEPTH_CLEAR: also resolve-only (the resolve's depth clear value).
+    0x231d,
     crate::pm4_color_clear::RB_COLOR_CLEAR,
     crate::pm4_color_clear::RB_COLOR_CLEAR_LO,
 ];

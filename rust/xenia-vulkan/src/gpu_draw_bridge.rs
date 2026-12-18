@@ -937,7 +937,10 @@ impl SynchronizedVulkanDrawBackend {
             },
             &mut |physical| memory.read_u32_be(physical).ok(),
         )
-        .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-snapshot-derivation"))?;
+        .map_err(|error| {
+            eprintln!("Vulkan guest draw rejected: snapshot derivation failed: {error:?}");
+            GpuDrawBackendError::UnsupportedStateAt("ib-snapshot-derivation")
+        })?;
         *self
             .last_indirect_snapshot_fingerprint
             .lock()
@@ -1154,8 +1157,11 @@ impl SynchronizedVulkanDrawBackend {
         use crate::guest_rt_draw::{
             RtDrawError, decode_guest_rt_state, draw_triangle_through_edram,
         };
-        let label = |error: RtDrawError| match error {
-            RtDrawError::Raster(_) => GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"),
+        let label = |error: RtDrawError| match &error {
+            RtDrawError::Raster(raster) => {
+                eprintln!("Vulkan guest draw rejected: raster state not modelled: {raster:?}");
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster")
+            }
             RtDrawError::UnsupportedPipelineState { .. } => {
                 GpuDrawBackendError::UnsupportedStateAt("ib-draw-pipeline-state")
             }
@@ -1172,6 +1178,7 @@ impl SynchronizedVulkanDrawBackend {
                 GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-ownership")
             }
             RtDrawError::VerificationFailed { .. } | RtDrawError::NotEnoughSamples { .. } => {
+                eprintln!("Vulkan guest draw rejected: readback verification: {error:?}");
                 GpuDrawBackendError::UnsupportedStateAt("ib-draw-verification")
             }
             RtDrawError::Store(_) => GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-store"),
@@ -2259,8 +2266,10 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // Reject nonzero render-state values not yet translated into the
         // fixed Vulkan triangle pipeline. This is necessary but not sufficient
         // to demonstrate Xenos raster-state equivalence.
-        decode_supported_raster_subset(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"))?;
+        decode_supported_raster_subset(registers, width, height).map_err(|error| {
+            eprintln!("Vulkan guest draw rejected: raster state not modelled: {error:?}");
+            GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster")
+        })?;
         // Decode RT0 write enables even though the full PM4 state is not
         // yet eligible for completion. RT1-RT3 masks reject in the guard.
         let _write_mask = decode_rt0_color_write_mask(registers)

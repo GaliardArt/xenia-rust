@@ -1297,6 +1297,7 @@ const XSDK_CRTC_SCANOUT_PITCH_REGISTER: usize = 0x1848;
 const XSDK_CRTC_SCANOUT_X_END_REGISTER: usize = 0x184D;
 const XSDK_CRTC_SCANOUT_Y_END_REGISTER: usize = 0x184E;
 const XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER: usize = 0x194C;
+const XSDK_CRTC_INTERRUPT_STATUS_REGISTER: usize = 0x1951;
 const XSDK_KERNEL_VIEWPORT: u32 = (640 << 16) | 480;
 
 const MAX_DISPLAY_CAUSAL_EVENTS: usize = 256;
@@ -1475,6 +1476,21 @@ impl GuestGpuState {
         registers[XSDK_KERNEL_VIEWPORT_REGISTER] = XSDK_KERNEL_VIEWPORT;
         self.display_hle_profile_enabled
             .store(true, Ordering::Release);
+    }
+
+    /// Whether the explicit XSDK display profile (CRTC/vblank model) is active.
+    pub fn display_profile_enabled(&self) -> bool {
+        self.display_hle_profile_enabled.load(Ordering::Acquire)
+    }
+
+    /// Latches bit 0 (vblank) of the display interrupt status register that the
+    /// guest's graphics-interrupt callback reads. Cleared for the mid-frame call.
+    pub fn set_vblank_interrupt_status(&self, active: bool) {
+        let mut registers = self.registers.lock().expect("GPU registers poisoned");
+        if registers.is_empty() {
+            registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+        }
+        registers[XSDK_CRTC_INTERRUPT_STATUS_REGISTER] = u32::from(active);
     }
 
     /// Read-only state at a precise boundary, without generating guest MMIO

@@ -589,7 +589,13 @@ pub fn derive_guest_rt_evidence(
     // --- Live guest memory -------------------------------------------------
     let dest_region = region_of(dest_base)
         .filter(|region| region.writable && region.contains(dest_base, footprint_end))
-        .ok_or(RtEvidenceError::DestinationNotInOneWritableRegion)?;
+        .ok_or_else(|| {
+            eprintln!(
+                "Vulkan guest resolve evidence: destination 0x{dest_base:08X}..0x{footprint_end:08X} is not inside one writable guest region (region={:?})",
+                region_of(dest_base)
+            );
+            RtEvidenceError::DestinationNotInOneWritableRegion
+        })?;
     let indirect_end = u64::from(input.indirect_base) + 4 * input.indirect_words.len() as u64;
     let indirect_region = region_of(input.indirect_base)
         .filter(|region| region.contains(input.indirect_base, indirect_end))

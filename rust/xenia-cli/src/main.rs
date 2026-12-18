@@ -219,6 +219,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut trace_hot_loop = false;
             let mut diagnostic_gpu_vulkan = false;
             let mut diagnostic_gpu_present = false;
+            let mut diagnostic_display_interrupts = false;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -237,6 +238,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--diagnostic-display-interrupts" if !diagnostic_display_interrupts => {
+                        diagnostic_display_interrupts = true;
                     }
                     "--diagnostic-instruction-limit" if !custom_instruction_limit => {
                         let value = args.next().ok_or_else(|| {
@@ -304,6 +308,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime
                 .guest_gpu_state()
                 .enable_guest_physical_cpu_write_trace();
+            runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
             if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,

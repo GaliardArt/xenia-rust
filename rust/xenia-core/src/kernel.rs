@@ -4318,6 +4318,10 @@ pub struct KernelRuntime {
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
+    /// Last half-frame (1/120 s) of the kernel clock for which a display
+    /// interrupt was raised.
+    display_interrupt_half_frame: Arc<AtomicU64>,
+    display_interrupts_enabled: Arc<AtomicBool>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4460,6 +4464,8 @@ impl KernelRuntime {
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
+            display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
+            display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4591,6 +4597,45 @@ impl KernelRuntime {
             .write_shared_kernel_bytes(GuestAddress(command_address), &command_bytes)?;
         self.processes
             .write_shared_kernel_bytes(GuestAddress(image_address), &image_bytes)
+    }
+
+    /// Raises the display graphics interrupt twice per 60 Hz frame while the
+    /// explicit display profile is active and the guest has registered a
+    /// callback. Only the first call of each frame has the vblank status bit
+    /// (as the XSDK's on_interrupt expects). At most one is pending at a time,
+    /// so a slow guest sees fewer interrupts instead of a growing backlog.
+    fn raise_display_interrupt(&self, hardware_thread: u8) -> Result<(), KernelError> {
+        if !self.display_interrupts_enabled.load(Ordering::Acquire)
+            || !self.gpu.display_profile_enabled()
+        {
+            return Ok(());
+        }
+        let half_frame = (self.clock.interrupt_time_ticks() as u128 * 120
+            / self.clock.tick_frequency as u128) as u64;
+        if half_frame <= self.display_interrupt_half_frame.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let backlog = self
+            .pending_graphics_interrupts
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .len();
+        if backlog > 0 {
+            return Ok(());
+        }
+        self.gpu.set_vblank_interrupt_status(half_frame % 2 == 0);
+        if self.queue_graphics_interrupt(0, u32::from(hardware_thread))? {
+            self.display_interrupt_half_frame
+                .store(half_frame, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Opt in to the timed display (vblank) graphics interrupt. Off by default
+    /// until the frames it lets the guest submit beyond the first are modelled.
+    pub fn set_display_interrupts_enabled(&self, enabled: bool) {
+        self.display_interrupts_enabled
+            .store(enabled, Ordering::Release);
     }
 
     fn refresh_ke_timestamp_bundle(&self) -> Result<(), KernelError> {
@@ -10704,6 +10749,8 @@ impl KernelRuntime {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
         self.refresh_ke_timestamp_bundle()
+            .map_err(KernelExecutionError::Kernel)?;
+        self.raise_display_interrupt(hardware_thread)
             .map_err(KernelExecutionError::Kernel)?;
         let Some(thread_id) = self
             .scheduler
