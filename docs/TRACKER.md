@@ -17,7 +17,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | M0 — Processo | Contrato, histórico arquivado, checagens locais e CI Linux enxuto | Organização | **CONCLUÍDO** |
 | M1 — RPTR 769 | Estado real VS/PS/RT/PM4, diferencial Canary e primeiro draw concluído **por semântica fiel** | P17, P18, P29 | **CONCLUÍDO** |
 | M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **CONCLUÍDO para o XEX homebrew observado** |
-| M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | **EM ANDAMENTO — M3.5: 3.5.1–3.5.3 concluídos; próximo 3.5.4 (RT válido); M3.6 ainda não iniciado** |
+| M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | **EM ANDAMENTO — M3.5: 3.5.1–3.5.4 concluídos; próximo 3.5.5 (Canary + snapshot tipado); M3.6 ainda não iniciado** |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | **CONCLUÍDO — XE_SWAP guest frame 1280×720 validado na RX 580 (fixture; evidência 2026-12-17)** |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | NÃO INICIADO |
@@ -35,7 +35,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 - [x] **3.5.1 — Proveniência imutável:** origem, identidade, SHA-256 do XEX original e receita reproduzível de build/execução Linux registrados abaixo. A fixture customizada RECTANGLE_LIST não satisfaz este item.
 - [x] **3.5.2 — Execução autêntica reproduzível:** executar o mesmo XEX original no probe Linux, guardar log bruto e resultado com SHA, e demonstrar que o processo alcança o percurso de GPU relevante. Scanout/flip/frames apresentados, isoladamente, não contam como draw PM4 rasterizado.
 - [x] **3.5.3 — Captura do primeiro draw elegível:** registrar o pacote PM4 e o estado guest imediatamente anterior à execução: ring/RPTR/WPTR, tipo/primitiva/contagem/índices, vertex fetch e memória referenciada, microcódigos VS/PS e constantes, registradores de RT (incluindo RB_SURFACE_INFO/RB_COLOR_INFO/RB_MODECONTROL), viewport/scissor e demais estados efetivamente consumidos pelo draw.
-- [ ] **3.5.4 — RT válido comprovado:** demonstrar, a partir dos registradores e da memória guest, base/formato/pitch/dimensões/alias e faixa de memória válidos; não inferir RT de scanout, de uma superfície sintética ou de estado default.
+- [x] **3.5.4 — RT válido comprovado:** demonstrar, a partir dos registradores e da memória guest, base/formato/pitch/dimensões/alias e faixa de memória válidos; não inferir RT de scanout, de uma superfície sintética ou de estado default.
 - [ ] **3.5.5 — Semântica e snapshot:** comparar os campos relevantes com a implementação de referência Canary e classificar divergências; produzir um snapshot tipado e reproduzível consumido pela bridge, preservando a proveniência de cada campo.
 - [ ] **3.5.6 — Gate automatizado:** adicionar verificador e testes positivos/negativos que aceitem o trace autêntico válido e rejeitem hash incorreto, ausência de draw, RT inválido, shader/geometry ausentes ou valores não derivados do guest.
 
@@ -738,7 +738,7 @@ Execução local, RX 580 (RADV POLARIS10), XEX SHA-256 `5c0f9c26…1e90`, códig
 **Limites:** captura ≠ RT validado. 3.5.4 (base/formato/pitch/faixa do RT a partir de registradores + memória) segue aberto; `RB_COLOR_INFO=0x2D0` e `RB_SURFACE_INFO` ainda não foram confrontados com o Canary. **Confirmação (CI):** artefato do run [50204835585](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835585) (`code_sha=7f7f57cc38497274599b41e7eb9015d3b82dd63b`, XEX SHA-256 idêntico, checksums OK) reproduz o mesmo estado, inclusive slot 95/`0x430000` e RPTR 873/WPTR 954. Checkbox 3.5.3 marcado. Rust CI [50204835593](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835593) e fixture probe [50204835607](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835607) também success.
 
 
-### M3.5.4 — RT do primeiro TRIANGLE_LIST derivado de registradores e memória guest (2026-12-17; checkbox aguarda artefato do CI)
+### M3.5.4 — RT do primeiro TRIANGLE_LIST derivado de registradores e memória guest (2026-12-17; CONCLUÍDO)
 
 **Método.** Novo módulo `rust/xenia-vulkan/src/guest_rt_evidence.rs` (`derive_guest_rt_evidence`): replaya as escritas de registrador (PM4 tipo 0) do `INDIRECT_BUFFER` de 234 dwords em `0x20000`, localiza o draw (dword 83) e o resolve (`RB_MODECONTROL=6` + draw RECTANGLE_LIST, dword 185), confere que o IB reproduz exatamente os registradores capturados quando o draw foi estacionado, e valida o RT. Não usa Vulkan, EDRAM, scanout nem estado default, e não altera memória, RPTR ou fence. Pacotes que alteram registradores por caminho não modelado (tipo 1, `REG_RMW 0x21`, `SET_CONSTANT 0x2D/0x55`, `LOAD_ALU_CONSTANT 0x2F`, `SET_SHADER_CONSTANTS 0x56`) antes do resolve falham fechado. Semântica dos campos conferida **estaticamente** contra o Canary (`registers.h`, `xenos.h`, `register_table.inc`, `canary_experimental`); não houve execução diferencial.
 
@@ -764,3 +764,5 @@ Execução local, RX 580 (RADV POLARIS10), XEX SHA-256 `5c0f9c26…1e90`, códig
 **Questão aberta (não é evidência de RT).** O scanout CRTC observado antes em `0x00420000`, 1280×720 (3,5 MiB), atravessaria as alocações vizinhas `[0x430000)` e `[0x440000)`; o layout vivo é IB `[0x20000,0x420000)`, `[0x430000,0x440000)` vertex, `[0x440000,0x7E0000)` destino. Não foi investigado: scanout continua evidência distinta do RT, e o destino do resolve não depende dele.
 
 **Limites.** Isto demonstra o RT do draw em estado **pré-execução**; não houve raster, EDRAM nem escrita no destino. Limitações do subconjunto: 1x MSAA, `k_8_8_8_8`, sem wrap de EDRAM, RT0 apenas, destino tiled de base 4 KiB. M3.5.5 (comparação com Canary e snapshot tipado consumido pela bridge) e M3.5.6 (gate automatizado) permanecem abertos.
+
+**Confirmação (CI):** artefato do run [50206971416](https://github.com/GaliardArt/xenia-rust/actions/runs/50206971416) (`code_sha=81e8fbf6a580d2e4d75925313002f726701bc35e`, XEX SHA-256 idêntico, checksums OK) contém `M3.5.4 rt-evidence VALID` com os mesmos valores e as mesmas regiões da RX 580. Rust CI [50206971420](https://github.com/GaliardArt/xenia-rust/actions/runs/50206971420) (fmt, Clippy, testes) e fixture probe [50206971441](https://github.com/GaliardArt/xenia-rust/actions/runs/50206971441) success. Checkbox 3.5.4 marcado.

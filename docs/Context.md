@@ -293,7 +293,7 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 1. Ler `Rules.md`, `CONTRATO_EXECUCAO.md`, `TRACKER.md` (M3.5/M3.6 e histórico recente) e `GPU.md`.
 2. Confirmar branch `rust-rewrite`, HEAD e working tree antes de alterar. Nunca usar `master`.
 3. Confirmar Actions do SHA que será validado; não confiar em run antigo ou memória.
-4. Objetivo ativo: **M3.5.4 — demonstrar RT válido a partir dos registradores e da memória guest** (3.5.3 concluído em 2026-12-17, run `50204835585`).
+4. Objetivo ativo: **M3.5.5 — comparar com o Canary, classificar divergências e produzir o snapshot tipado** (3.5.3 e 3.5.4 concluídos em 2026-12-17; runs `50204835585` e `50206971416`).
 5. M3.5.1 e M3.5.2 foram concluídos: proveniência imutável e execução autêntica com captura PM4 reproduzível estão registradas nas seções 9.1 e no histórico de 2026-12-17. Não reabrir sem evidência de divergência.
 6. Continuar M3.5 pela sequência fixa a partir de 3.5.3. Não iniciar M3.6 antes do aceite integral de M3.5.
 7. Executar testes Linux, revisar diff, integrar unidade funcional coesa sem microcommits, acompanhar Actions e atualizar Tracker.
@@ -448,3 +448,5 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 **Hipóteses/pontos em aberto:** (1) o scanout de `0x420000` 1280×720 não cabe na região `[0x420000,0x430000)` — causa não investigada, possivelmente o scanout usa outro pitch/tamanho no splash; (2) as `UnsupportedMicrocode` do VS/PS do triângulo (ver seção anterior) bloqueiam M3.6.2; (3) a comparação com o Canary foi só por leitura de fonte.
 
 **Ponto de retomada:** confirmar o artefato do CI (linha `M3.5.4 rt-evidence VALID`) e marcar 3.5.4; depois **3.5.5** — comparar campos relevantes com o Canary, classificar divergências (incluindo `kConvert`+clear) e produzir snapshot tipado consumido pela bridge preservando a proveniência de cada campo. O módulo `guest_rt_evidence` já separa os campos por origem e é o ponto de partida natural para esse snapshot.
+
+**2026-12-17 — M3.5.4 CONCLUÍDO** (commit `81e8fbf6`, run `50206971416`: o CI reproduz o `VALID` da RX 580). Próximo: 3.5.5.
