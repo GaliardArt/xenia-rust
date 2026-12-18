@@ -2,6 +2,7 @@
 //! This crate starts with small, testable primitives; it does not yet emulate games.
 
 pub mod address_space;
+pub mod apu;
 pub mod cpu;
 pub mod gpu;
 pub mod gpu_framebuffer;

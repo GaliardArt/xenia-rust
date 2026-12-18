@@ -4324,6 +4324,7 @@ pub struct KernelRuntime {
     display_interrupts_enabled: Arc<AtomicBool>,
     /// Injected controller 0: (packet number, button mask). `None` = absent.
     gamepad: Arc<Mutex<crate::input::Gamepad>>,
+    audio: Arc<Mutex<crate::apu::AudioDriver>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4515,6 +4516,7 @@ impl KernelRuntime {
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
             gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
+            audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4706,6 +4708,18 @@ impl KernelRuntime {
     /// The last vibration (left, right motor) the guest set on controller 0.
     pub fn gamepad_vibration(&self) -> (u16, u16) {
         self.gamepad.lock().expect("gamepad poisoned").vibration()
+    }
+
+    /// Drains the audio frames the guest submitted (256 samples x 6 channels,
+    /// interleaved f32).
+    pub fn take_audio_frames(&self) -> Vec<Vec<f32>> {
+        self.audio.lock().expect("audio poisoned").take_frames()
+    }
+
+    /// Frames submitted so far and frames dropped because nobody drained them.
+    pub fn audio_frame_counts(&self) -> (u64, u64) {
+        let audio = self.audio.lock().expect("audio poisoned");
+        (audio.submitted_frames(), audio.dropped_frames())
     }
 
     /// Opt in to the timed display (vblank) graphics interrupt. Off by default
@@ -6054,6 +6068,88 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamInputGetKeystroke".to_owned()),
             input_get_keystroke,
+        )?;
+
+        let audio = self.audio.clone();
+        let audio_processes = self.processes.clone();
+        let register_client: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let callback = arguments.first().copied().unwrap_or(0) as u32;
+            let output = arguments.get(1).copied().unwrap_or(0) as u32;
+            if callback == 0 || output == 0 {
+                return Ok(crate::apu::X_E_INVALIDARG);
+            }
+            let words = audio_processes
+                .read_guest_bytes(context.process_id, GuestAddress(callback), 8)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let client = crate::apu::AudioClient {
+                callback: u32::from_be_bytes([words[0], words[1], words[2], words[3]]),
+                argument: u32::from_be_bytes([words[4], words[5], words[6], words[7]]),
+            };
+            let Some(handle) = audio
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .register(client)
+            else {
+                return Ok(crate::apu::X_E_FAIL);
+            };
+            audio_processes
+                .write_memory(context.process_id, GuestAddress(output), handle)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(crate::apu::X_E_SUCCESS)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XAudioRegisterRenderDriverClient".to_owned()),
+            register_client,
+        )?;
+
+        let audio = self.audio.clone();
+        let unregister_client: ContextualKernelCall = Arc::new(move |_, arguments| {
+            let handle = arguments.first().copied().unwrap_or(0) as u32;
+            let removed = audio
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .unregister(handle);
+            Ok(if removed {
+                crate::apu::X_E_SUCCESS
+            } else {
+                crate::apu::X_E_INVALIDARG
+            })
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XAudioUnregisterRenderDriverClient".to_owned()),
+            unregister_client,
+        )?;
+
+        let audio = self.audio.clone();
+        let audio_processes = self.processes.clone();
+        let submit_frame: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let handle = arguments.first().copied().unwrap_or(0) as u32;
+            let samples = arguments.get(1).copied().unwrap_or(0) as u32;
+            if samples == 0 {
+                return Ok(crate::apu::X_E_INVALIDARG);
+            }
+            let bytes = audio_processes
+                .read_guest_bytes(
+                    context.process_id,
+                    GuestAddress(samples),
+                    crate::apu::FRAME_BYTES,
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(audio
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .submit(handle, &bytes)
+                .map_or_else(|error| error, |()| crate::apu::X_E_SUCCESS))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XAudioSubmitRenderDriverFrame".to_owned()),
+            submit_frame,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -12935,6 +13031,82 @@ mod tests {
         assert_eq!(runtime.gamepad_vibration(), (0x1234, 0xABCD));
         runtime.set_gamepad_buttons(None);
         assert_eq!(call("XamInputSetState", &[0, 0x2300]), Ok(0x48F));
+    }
+
+    #[test]
+    fn xaudio_render_driver_clients_submit_frames_the_host_can_drain() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x10000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let mut callback = Vec::new();
+        callback.extend_from_slice(&0x8200_2000_u32.to_be_bytes());
+        callback.extend_from_slice(&0xABCD_u32.to_be_bytes());
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x10000), &callback)
+            .unwrap();
+        assert_eq!(
+            call("XAudioRegisterRenderDriverClient", &[0x10000, 0x10100]),
+            Ok(0)
+        );
+        let handle = u64::from(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x10100))
+                .unwrap(),
+        );
+        assert_eq!(handle, 0x4155_0000);
+        let frame: Vec<u8> = (0..crate::apu::FRAME_SAMPLES * crate::apu::FRAME_CHANNELS)
+            .flat_map(|index| (index as f32 / 8.0).to_bits().to_be_bytes())
+            .collect();
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x11000), &frame)
+            .unwrap();
+        assert_eq!(
+            call("XAudioSubmitRenderDriverFrame", &[handle, 0x11000]),
+            Ok(0)
+        );
+        assert_eq!(runtime.audio_frame_counts(), (1, 0));
+        let frames = runtime.take_audio_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][16], 2.0);
+        assert!(runtime.take_audio_frames().is_empty());
+        assert_eq!(
+            call("XAudioSubmitRenderDriverFrame", &[0x4155_0005, 0x11000]),
+            Ok(0x8007_0057)
+        );
+        assert_eq!(call("XAudioUnregisterRenderDriverClient", &[handle]), Ok(0));
+        assert_eq!(
+            call("XAudioUnregisterRenderDriverClient", &[handle]),
+            Ok(0x8007_0057)
+        );
+        assert_eq!(
+            call("XAudioRegisterRenderDriverClient", &[0, 0x10100]),
+            Ok(0x8007_0057)
+        );
     }
 
     #[test]
