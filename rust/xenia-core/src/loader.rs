@@ -514,7 +514,13 @@ pub fn load_xex2_image_with_keys(
         build_image(raw_payload)?
     };
 
-    let pe = parse_xbox_pe32(&image)?;
+    let mut pe = parse_xbox_pe32(&image)?;
+    // Homebrew tools strip sections such as `.idata`/`.reloc` from the loaded image, yet the PE
+    // headers still list them. A section that starts at or after the end of the XEX image has
+    // no bytes to map, so it is left out of the layout; one that starts inside the image but
+    // runs past its end is still rejected below.
+    pe.sections
+        .retain(|section| (section.virtual_address as usize) < image.len());
     let load_base = header
         .optional_header_value(XEX_HEADER_IMAGE_BASE_ADDRESS)
         .unwrap_or(security.load_address);
@@ -805,6 +811,35 @@ mod tests {
                 .all(|byte| *byte == 0)
         );
         assert_eq!(loaded.layout.entry_point, 0x8200_1000);
+    }
+
+    /// `valid_xex` with a second PE section header at the given RVA and virtual size.
+    fn xex_with_extra_section(virtual_address: u32, virtual_size: u32) -> Vec<u8> {
+        let mut bytes = valid_xex();
+        let image_offset = 0x40 + 0x184 + 0x18 + 8;
+        let file_header = image_offset + 0x80 + 4;
+        let section = file_header + 20 + 224;
+        bytes[file_header + 2..file_header + 4].copy_from_slice(&2_u16.to_le_bytes());
+        let extra = section + 40;
+        bytes[extra..extra + 6].copy_from_slice(b".idata");
+        bytes[extra + 8..extra + 12].copy_from_slice(&virtual_size.to_le_bytes());
+        bytes[extra + 12..extra + 16].copy_from_slice(&virtual_address.to_le_bytes());
+        bytes[extra + 36..extra + 40].copy_from_slice(&0x4000_0040_u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn sections_stripped_from_the_loaded_image_are_left_out_not_fatal() {
+        // The image is 0x2000 bytes. A section that starts at its end has nothing to map
+        // (homebrew tools strip `.idata`/`.reloc`) ...
+        let loaded = load_xex2_image(&xex_with_extra_section(0x2000, 0x100)).unwrap();
+        assert_eq!(loaded.pe.sections.len(), 1);
+        assert_eq!(loaded.layout.sections.len(), 1);
+        // ... but one that starts inside the image and runs past its end is still rejected.
+        assert_eq!(
+            load_xex2_image(&xex_with_extra_section(0x1F80, 0x100)).unwrap_err(),
+            XexLoadError::SectionOutsideImage
+        );
     }
 
     fn basic_fixture() -> Vec<u8> {

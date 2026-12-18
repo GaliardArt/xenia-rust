@@ -522,6 +522,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 boot.imports.len(),
                 image.layout.entry_point
             );
+            let mut unimplemented: Vec<(String, u16)> = boot
+                .imports
+                .iter()
+                .filter(|import| import.variable_address.is_none() && !import.implemented)
+                .map(|import| (import.library_name.clone(), import.ordinal))
+                .collect();
+            unimplemented.sort();
+            unimplemented.dedup();
+            println!(
+                "probe-title: imported functions without a handler={}",
+                unimplemented.len()
+            );
+            for (library, ordinal) in &unimplemented {
+                println!("probe-title: no handler {library} ordinal=0x{ordinal:04X}");
+            }
             println!(
                 "probe-title: XEX requested stack=0x{:X}",
                 image

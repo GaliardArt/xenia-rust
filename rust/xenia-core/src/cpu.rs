@@ -2685,6 +2685,14 @@ impl PpcInterpreter {
                         }
                         return Ok(());
                     }
+                    // dcbst, dcbf, dcbtst, dcbt, icbi, eieio: cache-management hints and a
+                    // memory-ordering barrier. Guest memory is coherent and instructions are
+                    // fetched straight from it, so there is nothing to flush or order; none of
+                    // them can fault. (dcbz is not here: its block size is not verified.)
+                    54 | 86 | 246 | 278 | 982 | 854 => {
+                        self.state.pc = next_pc;
+                        return Ok(());
+                    }
                     855 | 887 | 983 => {
                         // Integer-word transfers use the low-order 32 bits of
                         // the FPR. lfiwax sign-fills the upper word; lfiwzx
@@ -7463,6 +7471,29 @@ mod tests {
 
         assert_eq!(cpu.state.gpr[5], 0x12FF);
         assert_eq!(cpu.state.pc, 0x1004);
+    }
+
+    #[test]
+    fn cache_hints_and_eieio_advance_without_touching_state_or_memory() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 64);
+        // dcbst, dcbf, dcbtst, dcbt, icbi (all "ra=0, rb=4") and eieio.
+        for (slot, xo) in [54_u32, 86, 246, 278, 982, 854].into_iter().enumerate() {
+            put_instruction(
+                &mut memory,
+                0x1000 + slot as u32 * 4,
+                (31 << 26) | (4 << 11) | (xo << 1),
+            );
+        }
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        // The hint's address is not even mapped: hints never fault.
+        cpu.state.gpr[4] = 0xFFFF_0000;
+        let before = cpu.state.gpr;
+        for _ in 0..6 {
+            cpu.step(&mut memory).unwrap();
+        }
+        assert_eq!(cpu.state.pc, 0x1018);
+        assert_eq!(cpu.state.gpr, before);
     }
 
     #[test]

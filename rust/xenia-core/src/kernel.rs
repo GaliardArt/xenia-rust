@@ -41,6 +41,15 @@ const EX_LOADED_COMMAND_LINE_ORDINAL: u16 = 0x01AE;
 const EX_LOADED_IMAGE_NAME_ORDINAL: u16 = 0x01AF;
 // Canary KernelVersion is four consecutive big-endian u16 fields.
 const XBOX_KRNL_VERSION_ORDINAL: u16 = 0x0158;
+const KE_DEBUG_MONITOR_DATA_ORDINAL: u16 = 0x0059;
+const KE_TIME_STAMP_BUNDLE_ORDINAL: u16 = 0x00AD;
+const XBOX_HARDWARE_INFO_ORDINAL: u16 = 0x0156;
+const XEX_EXECUTABLE_MODULE_HANDLE_ORDINAL: u16 = 0x0193;
+const VD_GLOBAL_DEVICE_ORDINAL: u16 = 0x01BE;
+const VD_GLOBAL_XAM_DEVICE_ORDINAL: u16 = 0x01BF;
+const VD_GPU_CLOCK_IN_MHZ_ORDINAL: u16 = 0x01C0;
+const VD_HSIO_CALIBRATION_LOCK_ORDINAL: u16 = 0x01C1;
+const KE_CERT_MONITOR_DATA_ORDINAL: u16 = 0x0266;
 const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.1888.0
 
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
@@ -4781,6 +4790,38 @@ impl KernelRuntime {
             XBOX_KRNL_VERSION_ORDINAL,
             kernel_version.0,
         )?;
+        // KeTimeStampBundle is the page the 1 ms clock worker already refreshes.
+        self.modules.register_variable_address(
+            "xboxkrnl.exe",
+            KE_TIME_STAMP_BUNDLE_ORDINAL,
+            KE_TIMESTAMP_BUNDLE_ADDRESS.0,
+        )?;
+        // Data exports a title may import and then only hold or pass along. Each gets its own
+        // zeroed, writable block; the third field sets the value where one is known.
+        // XboxHardwareInfo (flags, then the CPU count) and VdGpuClockInMHz are NOT verified
+        // against a console: the numbers are the ones a 6-thread Xenon at 500 MHz GPU implies.
+        let plain_variables: [(u16, usize, &[u8]); 8] = [
+            (KE_DEBUG_MONITOR_DATA_ORDINAL, 16, &[]),
+            (XBOX_HARDWARE_INFO_ORDINAL, 16, &[0, 0, 0, 0, 6]),
+            (XEX_EXECUTABLE_MODULE_HANDLE_ORDINAL, 4, &[]),
+            (VD_GLOBAL_DEVICE_ORDINAL, 4, &[]),
+            (VD_GLOBAL_XAM_DEVICE_ORDINAL, 4, &[]),
+            (VD_GPU_CLOCK_IN_MHZ_ORDINAL, 4, &500_u32.to_be_bytes()),
+            (VD_HSIO_CALIBRATION_LOCK_ORDINAL, 4, &[]),
+            (KE_CERT_MONITOR_DATA_ORDINAL, 16, &[]),
+        ];
+        for (ordinal, size, initial) in plain_variables {
+            let block = self.processes.allocate_shared_kernel_memory(
+                size,
+                16,
+                MemoryPermissions::READ_WRITE,
+            )?;
+            if !initial.is_empty() {
+                self.processes.write_shared_kernel_bytes(block, initial)?;
+            }
+            self.modules
+                .register_variable_address("xboxkrnl.exe", ordinal, block.0)?;
+        }
         self.set_loaded_title_identity("default.xex")?;
         Ok(())
     }
@@ -7707,6 +7748,9 @@ impl KernelRuntime {
         const MEM_RELEASE: u32 = 0x8000;
         const MEM_DECOMMIT: u32 = 0x4000;
         const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+        /// Xbox 360 `MEM_HEAP`: the C runtime marks its heap reservation with it; the allocation
+        /// itself is an ordinary one.
+        const MEM_HEAP: u32 = 0x4000_0000;
         const PAGE_NOACCESS: u32 = 0x01;
         const PAGE_READONLY: u32 = 0x02;
         const PAGE_READWRITE: u32 = 0x04;
@@ -7736,7 +7780,7 @@ impl KernelRuntime {
             if allocation_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let supported_flags = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES;
+            let supported_flags = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES | MEM_HEAP;
             if allocation_type & !supported_flags != 0 {
                 return Err(STATUS_NOT_SUPPORTED);
             }

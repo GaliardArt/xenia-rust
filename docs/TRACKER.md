@@ -22,7 +22,7 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | EM ANDAMENTO (modo determinístico opt-in medido com 1 thread de guest) |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | EM ANDAMENTO (AES/LZX, VFS, NT I/O, XAM, APU parciais) |
 | M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | **BLOQUEADO** — precisa de um Canary compilado para comparar; não há um nesta máquina |
-| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | **BLOQUEADO** — precisa de um homebrew real além do triangle do XSDK |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | **EM ANDAMENTO** — `anarch360.xex` (homebrew real) carrega e executa; 68 imports sem handler |
 | M9 — Primeiro jogo real | Um título simples e conhecido, escolhido por critério objetivo, de ISO real até o menu e um save persistente, com som e entrada de controle | P37–P45 | **BLOQUEADO** — depende de M7/M8, de uma ISO retail com chave verificada e da escolha do título (P43) |
 
 ## Decomposição fixa do M3 — M3.5 e M3.6
@@ -969,3 +969,16 @@ Três execuções de 100 M instruções (modo determinístico, display interrupt
 ### M6 — `XamContentCreateEnumerator`, `XamContentDelete` e `XamEnumerate` de conteúdo (2026-12-18)
 
 Protocolo copiado dos logs reais do console (`probe_xam*.log`, marco 51): o enumerador devolve `0` e `items*×0x134` bytes, o handle é um objeto fechável com `NtClose`; cada `XamEnumerate` entrega quantos `XCONTENT_DATA` (308 B: device, tipo, nome UTF-16 de 256 B, nome de arquivo de 42 B, 2 de padding) cabem no buffer, e a passada seguinte sem itens devolve `0x12` (`ERROR_NO_MORE_FILES`; o enumerador de dispositivos usa `0x103`); usuário 0 sem perfil devolve `0x525`. `XamContentDelete` retorna `0x3E5` com overlapped (já concluído ao retornar) ou o resultado direto sem ele. O nome de exibição e o nome de arquivo com a caixa original ficam num arquivo oculto `$xcontent` dentro do pacote (some da listagem de diretório e persiste com `--content-dir`). Prova: `xam_content_enumeration_and_delete_follow_the_console_protocol` (cria dois saves, lista, lista com buffer de 1 item, `0x12`, usuário 0 `0x525`, recusa de apagar pacote montado, apagar, apagar de novo, apagar por overlapped, lista vazia). **Não verificado contra o console:** o resultado de apagar um pacote inexistente (`0x65B`/`0x80070002`) e de apagar um pacote montado (`0x80070020`) — o log real só mostra apagar pacotes que existem. M6 segue EM ANDAMENTO.
+
+### M8 — primeiro homebrew real além do XSDK: `anarch360.xex` (2026-12-18)
+
+Arquivo fornecido pelo usuário: `anarch360.xex`, 3 252 224 bytes, sha256 `0652e4aa…c23e`, XEX2 de título, AES-128-CBC "normal" + compressão básica, imagem de 0x320000 bytes. **Chave:** a chave de criptografia tudo-zero (devkit) decifra o arquivo (a imagem começa com `MZ`); foi passada por `--xex-key`, nada foi embutido. **Avanço desta rodada (CONCLUÍDO no que toca ao carregamento):**
+- Seções do PE que começam depois do fim da imagem do XEX (`.idata`, `.XBLD`, `.reloc`: ferramentas de homebrew as removem) deixam de ser fatais; uma seção que começa dentro da imagem e passa do fim continua sendo recusada. Teste: `sections_stripped_from_the_loaded_image_are_left_out_not_fatal`.
+- 9 variáveis de kernel importadas passaram a ter memória de apoio (`KeDebugMonitorData`, `KeTimeStampBundle` apontando para a página do relógio, `XboxHardwareInfo`, `XexExecutableModuleHandle`, `VdGlobalDevice`, `VdGlobalXamDevice`, `VdGpuClockInMHz`, `VdHSIOCalibrationLock`, `KeCertMonitorData`). **Não verificados contra o console:** os valores de `XboxHardwareInfo` (6 CPUs) e `VdGpuClockInMHz` (500).
+- Instruções `dcbst`, `dcbf`, `dcbtst`, `dcbt`, `icbi` e `eieio` (dicas de cache e barreira; memória do guest é coerente): no-ops que nunca falham. `dcbz` **não** foi implementado (tamanho do bloco do Xenon não verificado). Teste: `cache_hints_and_eieio_advance_without_touching_state_or_memory`.
+- `NtAllocateVirtualMemory` aceita o bit `MEM_HEAP` (0x40000000) que o runtime C marca na reserva do heap.
+- O `probe-title` agora lista os imports de função sem handler (`imported functions without a handler`).
+
+**Estado medido:** o título carrega, resolve os 139 imports e executa 1245 instruções; para no primeiro import sem handler (`XexCheckExecutablePrivilege`). **68 imports de função ainda não têm handler** (lista na saída do probe); nenhum frame, nenhum som, nenhuma entrada foi demonstrado. M8 segue **EM ANDAMENTO** (era BLOQUEADO por falta de homebrew). Regressão: frame autêntico do `triangle.xex` idêntico (`d3bcf5ae…a4f30`), suíte 596/6/2/297 verde.
+
+**Canary (M7):** o usuário só tem um Canary de Windows; o projeto é somente Linux. Rodar o binário Windows sob Wine em Linux seria possível como referência local, mas não é critério do projeto nem foi tentado.
