@@ -4144,6 +4144,10 @@ struct KernelPoolAllocation {
 #[derive(Clone, Debug)]
 struct KernelClock {
     boot_instant: Instant,
+    /// When set, time is guest time: `virtual_ticks` (50 MHz time-base ticks of
+    /// retired instructions plus credited sleeps) instead of the host clock.
+    virtual_enabled: Arc<AtomicBool>,
+    virtual_ticks: Arc<AtomicU64>,
     system_time_base_100ns: u64,
     tick_frequency: u64,
     time_scale_numerator: u32,
@@ -4168,6 +4172,8 @@ impl KernelClock {
             .min(u64::MAX as u128) as u64;
         Ok(Self {
             boot_instant: Instant::now(),
+            virtual_enabled: Arc::new(AtomicBool::new(false)),
+            virtual_ticks: Arc::new(AtomicU64::new(0)),
             system_time_base_100ns,
             tick_frequency,
             time_scale_numerator,
@@ -4198,9 +4204,18 @@ impl KernelClock {
             .min(u32::MAX as u128) as u32
     }
 
+    /// Time since boot: the host's, or guest time in deterministic mode.
+    fn elapsed(&self) -> Duration {
+        if self.virtual_enabled.load(Ordering::Acquire) {
+            let nanos = self.virtual_ticks.load(Ordering::Acquire) as u128 * 1_000_000_000
+                / XENON_TIME_BASE_HZ as u128;
+            return Duration::from_nanos(nanos.min(u64::MAX as u128) as u64);
+        }
+        self.boot_instant.elapsed()
+    }
+
     fn interrupt_time_ticks(&self) -> u64 {
         (self
-            .boot_instant
             .elapsed()
             .as_nanos()
             .saturating_mul(self.tick_frequency as u128)
@@ -4210,7 +4225,6 @@ impl KernelClock {
 
     fn system_time_100ns(&self) -> u64 {
         let elapsed_100ns = self
-            .boot_instant
             .elapsed()
             .as_nanos()
             .saturating_mul(self.time_scale_numerator as u128)
@@ -4222,7 +4236,6 @@ impl KernelClock {
 
     fn uptime_millis(&self) -> u32 {
         let elapsed_millis = self
-            .boot_instant
             .elapsed()
             .as_nanos()
             .saturating_mul(self.time_scale_numerator as u128)
@@ -4311,6 +4324,12 @@ impl KernelClockWorker {
                     }
                     // Account for missed host wake-ups without pretending
                     // that the guest thread consumed CPU while paused.
+                    if clock.virtual_enabled.load(Ordering::Acquire) {
+                        // Guest time drives everything in deterministic mode; the
+                        // host-paced decay and timestamp refresh would reintroduce it.
+                        next_tick = now + tick_period;
+                        continue;
+                    }
                     let elapsed_ticks = now
                         .saturating_duration_since(next_tick)
                         .as_millis()
@@ -4630,6 +4649,8 @@ impl KernelRuntime {
             time_scale_numerator,
             time_scale_denominator,
         )?);
+        let virtual_ticks = clock.virtual_ticks.clone();
+        let virtual_enabled = clock.virtual_enabled.clone();
         let processes = ProcessTable::with_clock(clock.clone());
         let processes_gpu = processes.gpu_state();
         processes_gpu.initialize_xsdk_display_profile();
@@ -4657,8 +4678,8 @@ impl KernelRuntime {
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
-            guest_ticks: Arc::new(AtomicU64::new(0)),
-            deterministic_interrupts: Arc::new(AtomicBool::new(false)),
+            guest_ticks: virtual_ticks,
+            deterministic_interrupts: virtual_enabled,
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
             audio_callbacks_enabled: Arc::new(AtomicBool::new(false)),
@@ -4920,12 +4941,9 @@ impl KernelRuntime {
             .store(enabled, Ordering::Release);
     }
 
+    /// Interrupt time in the clock's tick units: host time, or guest time when deterministic.
     fn interrupt_clock_ticks(&self) -> u64 {
-        if self.deterministic_interrupts.load(Ordering::Acquire) {
-            self.guest_ticks.load(Ordering::Acquire)
-        } else {
-            self.clock.interrupt_time_ticks()
-        }
+        self.clock.interrupt_time_ticks()
     }
 
     /// Opt in to the timed audio frame requests (the registered client
@@ -8473,6 +8491,7 @@ impl KernelRuntime {
         let bindings = self.guest_objects.clone();
         let delay_clock = self.clock.clone();
         let delay_credit = self.time_base_credit.clone();
+        let delay_virtual = self.deterministic_interrupts.clone();
         let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -8489,6 +8508,11 @@ impl KernelRuntime {
             let sleep_ticks = (timeout.as_nanos() * XENON_TIME_BASE_HZ as u128 / 1_000_000_000)
                 .min(u64::MAX as u128) as u64;
             delay_credit.fetch_add(sleep_ticks, Ordering::AcqRel);
+            if delay_virtual.load(Ordering::Acquire) {
+                // Deterministic mode: guest time jumps forward by the credited ticks and the
+                // call returns at once, so no host-clock wait decides when the guest resumes.
+                return Ok(STATUS_SUCCESS as u32 as u64);
+            }
             match delay_guest_thread(
                 GuestWaitContext {
                     objects: &objects,
@@ -20524,7 +20548,7 @@ mod guest_apc_dpc_export_tests {
         kernel.raise_audio_callbacks(2).unwrap();
         assert_eq!(queued(), 0);
         // ...guest time does: one 256-sample frame is tick_frequency * 256 / 48000.
-        let period = kernel.clock.tick_frequency * 256 / 48_000;
+        let period = (XENON_TIME_BASE_HZ * 256).div_ceil(48_000);
         kernel.guest_ticks.fetch_add(period - 1, Ordering::AcqRel);
         kernel.raise_audio_callbacks(2).unwrap();
         assert_eq!(queued(), 0);
