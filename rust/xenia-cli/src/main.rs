@@ -1489,6 +1489,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                             .and_then(|bridge| bridge.last_edram_draw_report())
                         {
                             Some(report) => println!(
+                                "probe-title: M3.6.4 raster physical_device={} scissor={:?} pipeline=depth_off,blend_pass_through,mask_rgba",
+                                report.physical_device, report.scissor,
+                            ),
+                            None => println!("probe-title: M3.6.4 raster none"),
+                        }
+                        match bridge_handle
+                            .as_ref()
+                            .and_then(|bridge| bridge.last_edram_draw_report())
+                        {
+                            Some(report) => println!(
                                 "probe-title: M3.6.3 edram-draw device={:?} extent={}x{} edram_base_tile={} edram_pitch_tiles={} loaded_from_guest_edram={} generation={} inside_checked={} outside_checked={} max_channel_error={}",
                                 report.device,
                                 report.extent.0,

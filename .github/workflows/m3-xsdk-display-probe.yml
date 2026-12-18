@@ -104,6 +104,8 @@ jobs:
           # M3.6.3: the live dispatcher drew the triangle through persistent EDRAM using the guest render target and viewport.
           grep -Eq '^probe-title: M3.6.3 edram-draw device=.* extent=1280x720 edram_base_tile=720 edram_pitch_tiles=16 loaded_from_guest_edram=false generation=1 inside_checked=[1-9][0-9]* outside_checked=[1-9][0-9]* max_channel_error=[0-3]$' m3-window-probe.log
           grep -Fq 'probe-title: M3.6.3 edram generation=1' m3-window-probe.log
+          # M3.6.4: guest scissor/depth/blend mapping applied; the runner has no physical GPU, so physical_device may be false here (physical evidence is local).
+          grep -Eq '^probe-title: M3.6.4 raster physical_device=(true|false) scissor=\(0, 0, 1280, 720\) pipeline=depth_off,blend_pass_through,mask_rgba$' m3-window-probe.log
           # Next real gate (fail-closed): the guest's resolve (kConvert + color/depth clear) is not implemented yet (3.6.5).
           grep -Fq 'error: UnsupportedStateAt("ib-rect-list-copy-clear-decode")' m3-window-probe.log
           python3 - <<'PY'

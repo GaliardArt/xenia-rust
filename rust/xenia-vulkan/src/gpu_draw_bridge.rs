@@ -980,6 +980,9 @@ impl SynchronizedVulkanDrawBackend {
         };
         let label = |error: RtDrawError| match error {
             RtDrawError::Raster(_) => GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"),
+            RtDrawError::UnsupportedPipelineState { .. } => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-pipeline-state")
+            }
             RtDrawError::UnsupportedColorMask(_) => {
                 GpuDrawBackendError::UnsupportedStateAt("ib-draw-color-mask")
             }

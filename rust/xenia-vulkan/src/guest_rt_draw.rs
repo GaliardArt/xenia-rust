@@ -18,8 +18,8 @@ use crate::guest_draw_snapshot::GuestDrawSnapshot;
 use crate::guest_translated_draw::{TranslatedDraw, TranslationFailure};
 use crate::pm4_raster_state::{
     PA_CL_VPORT_XOFFSET, PA_CL_VPORT_XSCALE, PA_CL_VPORT_YOFFSET, PA_CL_VPORT_YSCALE,
-    RasterStateError, SupportedRasterSubset, decode_rt0_color_write_mask,
-    decode_supported_raster_subset,
+    RB_BLENDCONTROL0, RB_DEPTHCONTROL, RasterStateError, SupportedRasterSubset,
+    decode_rt0_color_write_mask, decode_supported_raster_subset,
 };
 
 /// Barycentric distance from an edge inside which a sample is not checked.
@@ -29,6 +29,37 @@ const CHANNEL_TOLERANCE: u8 = 3;
 /// undefined; this is a modelling choice, recorded in every report.
 const UNINITIALIZED_EDRAM_RGBA: [u8; 4] = [0, 0, 0, 0];
 
+/// Depth and blend state the guest registers select, mapped onto the host
+/// pipeline. Only the combination the trace needs is representable: no depth
+/// test/write (so the pipeline has no depth attachment) and the pass-through
+/// blend `ONE * src + ZERO * dst` for color and alpha (host blending off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestPipelineState {
+    pub depth_test: bool,
+    pub blend_src: u32,
+    pub blend_dst: u32,
+    pub blend_op: u32,
+}
+
+fn decode_pipeline_state(registers: &[u32]) -> Result<GuestPipelineState, RtDrawError> {
+    let depth = registers[RB_DEPTHCONTROL];
+    let blend = registers[RB_BLENDCONTROL0];
+    // Color and alpha halves must be identical: src bits 0-4, op 5-7, dst 8-12.
+    let (color, alpha) = (blend & 0x1FFF, (blend >> 16) & 0x1FFF);
+    let state = GuestPipelineState {
+        depth_test: depth & 1 != 0,
+        blend_src: color & 0x1F,
+        blend_dst: (color >> 8) & 0x1F,
+        blend_op: (color >> 5) & 7,
+    };
+    // Xenos blend factor 1 = ONE, 0 = ZERO, combine op 0 = ADD.
+    let pass_through = state.blend_src == 1 && state.blend_dst == 0 && state.blend_op == 0;
+    if depth != 0 || !pass_through || color != alpha || blend & !0x1F1F_1FFF != 0 {
+        return Err(RtDrawError::UnsupportedPipelineState { depth, blend });
+    }
+    Ok(state)
+}
+
 /// The render target and raster state the snapshot's registers describe.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GuestRtState {
@@ -36,6 +67,7 @@ pub struct GuestRtState {
     pub height: u32,
     pub target: EdramColorTarget,
     pub raster: SupportedRasterSubset,
+    pub pipeline: GuestPipelineState,
     /// Xenos viewport transform `screen = clip * scale + offset` (x, y).
     pub scale: (f32, f32),
     pub offset: (f32, f32),
@@ -45,6 +77,10 @@ pub struct GuestRtState {
 pub enum RtDrawError {
     Raster(RasterStateError),
     UnsupportedColorMask(u8),
+    UnsupportedPipelineState {
+        depth: u32,
+        blend: u32,
+    },
     Edram(EdramColorError),
     Translation(TranslationFailure),
     Vulkan(String),
@@ -72,6 +108,9 @@ pub enum RtDrawError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtDrawReport {
     pub device: String,
+    /// The Vulkan device is a physical GPU (not a CPU/software rasterizer).
+    pub physical_device: bool,
+    pub scissor: (u32, u32, u32, u32),
     pub extent: (u32, u32),
     pub edram_base_tile: u32,
     pub edram_pitch_tiles: u32,
@@ -101,6 +140,7 @@ pub fn decode_guest_rt_state(snapshot: &GuestDrawSnapshot) -> Result<GuestRtStat
         height,
         target,
         raster,
+        pipeline: decode_pipeline_state(&registers)?,
         scale: (float(PA_CL_VPORT_XSCALE), float(PA_CL_VPORT_YSCALE)),
         offset: (float(PA_CL_VPORT_XOFFSET), float(PA_CL_VPORT_YOFFSET)),
     })
@@ -221,7 +261,9 @@ pub fn draw_triangle_through_edram(
             let weights = [1.0 - w1 - w2, w1, w2];
             let at = ((y * width + x) * 4) as usize;
             let actual: [u8; 4] = readback[at..at + 4].try_into().expect("RGBA pixel");
-            if weights.iter().all(|w| *w > EDGE_MARGIN) {
+            let r = state.raster;
+            let in_scissor = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+            if in_scissor && weights.iter().all(|w| *w > EDGE_MARGIN) {
                 let mut expected = [0_u8, 0, 0, 255];
                 for (channel, slot) in expected.iter_mut().take(3).enumerate() {
                     let value: f32 = weights
@@ -246,8 +288,8 @@ pub fn draw_triangle_through_edram(
                 max_error = max_error.max(error);
                 inside += 1;
                 inside_proof.get_or_insert(PixelSample { x, y, rgba: actual });
-            } else if weights.iter().any(|w| *w < -EDGE_MARGIN) {
-                // Not covered: the previous EDRAM content must be untouched.
+            } else if !in_scissor || weights.iter().any(|w| *w < -EDGE_MARGIN) {
+                // Outside the scissor or not covered: the previous EDRAM content must be untouched.
                 let expected: [u8; 4] = previous[at..at + 4].try_into().expect("RGBA pixel");
                 if actual != expected {
                     return Err(RtDrawError::VerificationFailed {
@@ -281,6 +323,13 @@ pub fn draw_triangle_through_edram(
         .map_err(RtDrawError::Store)?;
     Ok(RtDrawReport {
         device: backend.device_info().name.clone(),
+        physical_device: backend.device_info().device_type != crate::vk::PhysicalDeviceType::CPU,
+        scissor: (
+            state.raster.x,
+            state.raster.y,
+            state.raster.width,
+            state.raster.height,
+        ),
         extent: (width, height),
         edram_base_tile: state.target.base_tile,
         edram_pitch_tiles: state.target.pitch_tiles,
@@ -481,5 +530,106 @@ mod tests {
             Err(RtDrawError::PartiallyInitialized { .. })
         ));
         assert_eq!(edram.generation(), generation);
+    }
+
+    fn run(snapshot: &GuestDrawSnapshot) -> Option<(RtDrawReport, Vec<u8>, GuestRtState)> {
+        let mut backend = device()?;
+        let (state, draw) = translated(snapshot);
+        let mut edram = PersistentEdramRgba8::default();
+        let report = draw_triangle_through_edram(&mut backend, &mut edram, snapshot, &draw)
+            .expect("draw through EDRAM");
+        println!("pipeline report: {report:?}");
+        let pixels = edram.read_visible_rgba8(state.target, 1280, 720).unwrap();
+        Some((report, pixels, state))
+    }
+
+    #[test]
+    fn authentic_pipeline_state_is_decoded_from_registers_and_reports_the_device() {
+        let snapshot = authentic_snapshot(&[]);
+        let (state, _) = translated(&snapshot);
+        assert_eq!(
+            state.pipeline,
+            GuestPipelineState {
+                depth_test: false,
+                blend_src: 1,
+                blend_dst: 0,
+                blend_op: 0
+            }
+        );
+        let Some((report, _, _)) = run(&snapshot) else {
+            return;
+        };
+        assert_eq!(report.scissor, (0, 0, 1280, 720));
+        assert!(report.physical_device, "needs a physical GPU: {report:?}");
+    }
+
+    #[test]
+    fn guest_depth_and_blend_state_outside_the_supported_mapping_is_rejected() {
+        let mut depth = authentic_snapshot(&[]);
+        depth.registers.insert(RB_DEPTHCONTROL, 0x701);
+        assert!(decode_guest_rt_state(&depth).is_err());
+        // SRC_ALPHA / INV_SRC_ALPHA blending.
+        let mut blend = authentic_snapshot(&[]);
+        blend.registers.insert(RB_BLENDCONTROL0, 0x0605_0405);
+        assert!(decode_guest_rt_state(&blend).is_err());
+        // Differing color and alpha halves.
+        let mut split = authentic_snapshot(&[]);
+        split.registers.insert(RB_BLENDCONTROL0, 0x0000_0001);
+        assert!(decode_guest_rt_state(&split).is_err());
+    }
+
+    #[test]
+    fn guest_scissor_restricts_the_real_vulkan_draw() {
+        let mut snapshot = authentic_snapshot(&[]);
+        // Scissor x 320..960, y 100..500.
+        snapshot.registers.insert(
+            crate::pm4_raster_state::PA_SC_WINDOW_SCISSOR_TL,
+            (100 << 16) | 320,
+        );
+        snapshot.registers.insert(
+            crate::pm4_raster_state::PA_SC_WINDOW_SCISSOR_BR,
+            (500 << 16) | 960,
+        );
+        let Some((report, pixels, _)) = run(&snapshot) else {
+            return;
+        };
+        assert_eq!(report.scissor, (320, 100, 640, 400));
+        // Verified in the draw: everything outside the scissor equals the zero
+        // EDRAM, everything covered inside it is the triangle.
+        let at = |x: usize, y: usize| (y * 1280 + x) * 4;
+        assert_eq!(pixels[at(100, 360)..at(100, 360) + 4], [0, 0, 0, 0]);
+        assert_eq!(pixels[at(640, 650)..at(640, 650) + 4], [0, 0, 0, 0]);
+        assert_eq!(pixels[at(640, 300) + 3], 255);
+        assert!(report.inside_checked > 10_000 && report.outside_checked > 100_000);
+    }
+
+    #[test]
+    fn guest_viewport_scale_and_offset_change_the_real_vulkan_geometry() {
+        let mut snapshot = authentic_snapshot(&[]);
+        // Quarter-area viewport in the upper-left: scale (320,-180) offset (320,180).
+        snapshot
+            .registers
+            .insert(PA_CL_VPORT_XSCALE, 320.0_f32.to_bits());
+        snapshot
+            .registers
+            .insert(PA_CL_VPORT_XOFFSET, 320.0_f32.to_bits());
+        snapshot
+            .registers
+            .insert(PA_CL_VPORT_YSCALE, (-180.0_f32).to_bits());
+        snapshot
+            .registers
+            .insert(PA_CL_VPORT_YOFFSET, 180.0_f32.to_bits());
+        let Some((report, pixels, state)) = run(&snapshot) else {
+            return;
+        };
+        assert_eq!(
+            (state.raster.viewport_width, state.raster.viewport_height),
+            (640, 360)
+        );
+        let at = |x: usize, y: usize| (y * 1280 + x) * 4;
+        // The triangle's lower-right half of the framebuffer stays untouched.
+        assert_eq!(pixels[at(900, 500)..at(900, 500) + 4], [0, 0, 0, 0]);
+        assert_eq!(pixels[at(320, 150) + 3], 255);
+        assert!(report.inside_checked > 20_000 && report.inside_checked < 80_000);
     }
 }
