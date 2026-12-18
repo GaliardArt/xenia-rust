@@ -511,3 +511,7 @@ A causa de `accepted=0` era a ausência do binding do frontbuffer resolvido (`sw
 ### M5 em andamento (2026-12-18)
 
 `KeDelayExecutionThread` credita o sleep ao time base (50 MHz); o `triangle.xex` termina com `exit: status 0` aos 142,3M instruções. Probe M3/M4 limitado a 142,2M (antes do teardown da memória guest). Próximo: interrupções de vblank (callback de `VdSetGraphicsInterruptCallback`, bit 0 de `0x1951`) para o `xsdk_present_begin` obter flips (STATUS_IO_TIMEOUT hoje).
+
+### M5: interrupções de display (2026-12-18)
+
+`--diagnostic-display-interrupts` (padrão desligado) entrega vblank ao callback do guest. Com ele o guest submete o frame 2 (IB em RPTR 965, destino `0x7E0000`), cujo draw lê vértices zerados (`ib-draw-verification`, fail-closed). Investigar o endereço/escrita do stream do frame 2 antes de modelar; `0x231C`/`0x231D` são estado só de resolve.
