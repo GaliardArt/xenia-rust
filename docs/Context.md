@@ -485,7 +485,7 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 - RX 580/RADV, 1280×720, tiles 720–1440: 228.828 pixels cobertos e 630.132 não cobertos conferidos, erro máx 1; segundo draw (triângulo espelhado) preserva os pixels não cobertos bit a bit. Dois testes antigos continuam falhando em GPU física (Backlog).
 - CI `4308bf2f`: llvmpipe 228.828/630.132, erro 0; `0d0de7be` falhou no Clippy (`identity_op`). Retomada: 3.6.4 (rasterização em GPU física com viewport/scissor/depth/blend do guest).
 
-### M3.6.4 — Rasterização Vulkan física (2026-12-18; EM ANDAMENTO até o CI)
+### M3.6.4 — Rasterização Vulkan física (2026-12-18; CONCLUÍDO, CI 50221888185)
 
 - `GuestPipelineState` (`guest_rt_draw.rs`) mapeia `RB_DEPTHCONTROL` (0 → sem depth) e `RB_BLENDCONTROL0` (ONE/ZERO/ADD, cor = alpha → blend desligado no host) dos registradores do snapshot; qualquer outra combinação é `ib-draw-pipeline-state` (fail-closed). Verificação agora respeita o scissor guest (fora do scissor = EDRAM anterior, exato).
 - RX 580/RADV (`physical_device=true`): trace autêntico 228.828/630.132; scissor (320,100,640,400) 133.360/761.450; viewport 640×360 (scale 320/-180) 57.462/849.018; erro máx 1. O runner do CI usa llvmpipe: `physical_device` lá pode ser false, então a prova física é local (RX 580).
