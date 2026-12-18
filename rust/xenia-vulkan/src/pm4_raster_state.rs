@@ -192,7 +192,8 @@ pub fn decode_supported_raster_subset(
     }
     let mode = registers[PA_SU_SC_MODE_CNTL];
     let vte = registers[PA_CL_VTE_CNTL];
-    if ((vte == 0x300 || vte == 0x43f) && mode != (1 << 16))
+    // `msaa_enable` (bit 15) is not read by the Canary pipeline.
+    if ((vte == 0x300 || vte == 0x43f) && mode & !(1 << 15) != (1 << 16))
         || (vte != 0x300 && vte != 0x43f && mode & !0x7 != 0)
     {
         return Err(RasterStateError::UnsupportedRegister {
@@ -362,6 +363,14 @@ fn profile_value_accepted(registers: &[u32], index: usize, expected: u32) -> boo
     match index {
         VGT_MAX_VTX_INDX => value >= 0x0000_FFFF,
         RB_STENCILREFMASK => registers[RB_DEPTHCONTROL] & 1 == 0,
+        // Canary writes depth only with `z_enable`, and stencil only with `stencil_enable`
+        // (`VulkanPipelineCache`): with both off the other fields cannot change a pixel.
+        RB_DEPTHCONTROL => value & 0b11 == 0,
+        // `sc_sample_cntl` only chooses between centroid and center interpolation, which differ
+        // only when the surface is multisampled (`xenos.h`, `SampleControl`).
+        SQ_CONTEXT_MISC => {
+            value == 0 && (registers[crate::edram_tiled::RB_SURFACE_INFO] >> 16) & 3 == 0
+        }
         PA_SU_POINT_MINMAX => value == 0x0400_0010,
         RB_COLORCONTROL => value & 0b1_1000 == 0,
         SQ_INTERPOLATOR => true,
@@ -430,7 +439,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         }
         if vte == 0x43f {
             for &(index, expected) in &XSDK_SHADER_DRAW_STATE {
-                if registers[index] != expected {
+                if !profile_value_accepted(registers, index, expected) {
                     return Err(RasterStateError::UnsupportedRegister {
                         index,
                         value: registers[index],
@@ -493,7 +502,12 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         // XSDK normal draws enable XY/Z viewport plus W0, D3D clip space,
         // and window offset with a zero offset. The supported shader subset
         // fixes z=0,w=1, so only the decoded XY transform affects pixels.
-        if clip != 0x0008_0000 || sc_mode != (1 << 16) || registers[PA_SC_WINDOW_OFFSET] != 0 {
+        // `msaa_enable` (bit 15) is not read by the Canary pipeline; the sample count comes from
+        // RB_SURFACE_INFO.
+        if clip != 0x0008_0000
+            || sc_mode & !(1 << 15) != (1 << 16)
+            || registers[PA_SC_WINDOW_OFFSET] != 0
+        {
             return Err(RasterStateError::UnsupportedRegister {
                 index: PA_CL_VTE_CNTL,
                 value: vte,
@@ -533,8 +547,10 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
             0x2316 => value == 0x0000_000E,
             0x2317 => value == 0x0000_0010,
             0x2285..=0x2288 => registers[0x2284] & 3 != 1,
-            0x2303 | 0x2305 => clip & (1 << 16) != 0 && value == 0x4000_0000,
-            0x2304 | 0x2306 => clip & (1 << 16) != 0 && value == 0x3F80_0000,
+            // The guard band adjusts (reset 2.0 clip, 1.0 discard) are never read by Canary's
+            // pipeline, so only a changed value could matter and is refused.
+            0x2303 | 0x2305 => value == 0x4000_0000,
+            0x2304 | 0x2306 => value == 0x3F80_0000,
             _ => false,
         };
         if !VERIFIED_COLOR_REGISTERS.contains(&index)
@@ -542,6 +558,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
             && !reset_index_unused
             && !blend_constant_unused
             && !rt_blend_unused
+            && !(index == RB_DEPTHCONTROL && value & 0b11 == 0)
             && value != 0
         {
             return Err(RasterStateError::UnsupportedRegister { index, value });
@@ -640,7 +657,7 @@ mod tests {
         refuse(&|r| r[RB_COLOR_MASK] = 0xFF);
         // Tessellation makes the HOS registers matter.
         refuse(&|r| r[0x2284] = 1);
-        // Clipping enabled makes the guard band matter; a non-default guard band never passes.
+        // A non-default guard band never passes.
         refuse(&|r| r[0x2303] = 0x3F80_0000);
         // Alpha test or alpha-to-mask enabled makes RB_COLORCONTROL matter.
         refuse(&|r| r[RB_COLORCONTROL] = 0x8);

@@ -142,6 +142,9 @@ pub struct SynchronizedVulkanDrawBackend {
     last_edram_draw_report: Mutex<Option<crate::guest_rt_draw::RtDrawReport>>,
     last_resolve_report: Mutex<Option<crate::guest_resolve::ResolveReport>>,
     depth_only_noop_draws: std::sync::atomic::AtomicU64,
+    /// Depth-only draws that may have written the depth/stencil surface, which this backend does
+    /// not model. While non-zero, any draw that would read depth or stencil is refused.
+    depth_unmodeled_writes: std::sync::atomic::AtomicU64,
     inert_point_draws: std::sync::atomic::AtomicU64,
     last_indirect_snapshot: Mutex<Option<crate::guest_draw_snapshot::GuestDrawSnapshot>>,
     #[cfg(target_os = "linux")]
@@ -722,14 +725,49 @@ impl SynchronizedVulkanDrawBackend {
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let expected =
-            crate::pm4_raster_proof::verify_guest_rectangle_list_full_overwrite_readback(
+        // The target was cleared to this color before the draw (see `clear_offscreen_target`
+        // above), so a pixel the draw does not cover still shows it.
+        const CLEAR_SENTINEL: [u8; 4] = [32, 64, 96, 128];
+        let next =
+            match crate::pm4_raster_proof::verify_guest_rectangle_list_full_overwrite_readback(
                 &prepared, raster, 0xf, width, height, &readback,
-            )
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-readback-proof"))?;
-        let next = edram
-            .staged_first_verified_overwrite(target, width, height, &readback, expected)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage"))?;
+            ) {
+                Ok(expected) => edram
+                    .staged_first_verified_overwrite(target, width, height, &readback, expected)
+                    .map_err(|_| {
+                        GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage")
+                    })?,
+                // The rectangles reach only part of the target: prove covered pixels against the
+                // guest pixel shader and every other pixel against the sentinel, and let EDRAM
+                // own only the pixels that were written.
+                Err(
+                    crate::pm4_raster_proof::RectangleListRasterProofError::InsufficientCoverage,
+                ) => {
+                    let covered =
+                        crate::pm4_raster_proof::verify_guest_rectangle_list_partial_readback(
+                            &prepared,
+                            raster,
+                            0xf,
+                            width,
+                            height,
+                            CLEAR_SENTINEL,
+                            &readback,
+                        )
+                        .map_err(|_| {
+                            GpuDrawBackendError::UnsupportedStateAt("rect-list-readback-proof")
+                        })?;
+                    edram
+                        .staged_first_verified_partial(target, width, height, &readback, &covered)
+                        .map_err(|_| {
+                            GpuDrawBackendError::UnsupportedStateAt("rect-list-edram-stage")
+                        })?
+                }
+                Err(_) => {
+                    return Err(GpuDrawBackendError::UnsupportedStateAt(
+                        "rect-list-readback-proof",
+                    ));
+                }
+            };
         // EDRAM persistence and optional direct-ring RPTR publication are
         // serialized. IB execution omits this write; its parent owns RPTR.
         // Guest physical memory is otherwise touched by later COPY/resolve.
@@ -891,6 +929,7 @@ impl SynchronizedVulkanDrawBackend {
             last_edram_draw_report: Mutex::new(None),
             last_resolve_report: Mutex::new(None),
             depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
+            depth_unmodeled_writes: std::sync::atomic::AtomicU64::new(0),
             inert_point_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -912,6 +951,7 @@ impl SynchronizedVulkanDrawBackend {
             last_edram_draw_report: Mutex::new(None),
             last_resolve_report: Mutex::new(None),
             depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
+            depth_unmodeled_writes: std::sync::atomic::AtomicU64::new(0),
             inert_point_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             presenter: Some(Arc::new(presenter)),
@@ -1070,10 +1110,36 @@ impl SynchronizedVulkanDrawBackend {
         let zfunc_never = (depth >> 4) & 7 == 0;
         // Backface stencil bits only matter with stencil enabled, which is off.
         if stencil_enable || !z_enable || z_write || !zfunc_never {
-            return Err(reject("depth-only-may-write"));
+            // The draw may write depth or stencil. Color is untouched in depth-only mode, and
+            // the depth surface is not modeled, so remember that its contents are unknown:
+            // nothing may read depth/stencil until it is modeled (see `refuse_depth_read`).
+            self.depth_unmodeled_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
         }
         self.depth_only_noop_draws
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Depth-only draws that may have written the unmodeled depth/stencil surface. Evidence only.
+    pub fn depth_unmodeled_writes(&self) -> u64 {
+        self.depth_unmodeled_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// After a depth-only draw that may have written depth or stencil, a draw that tests or
+    /// writes them would depend on contents this backend does not hold. Fail closed.
+    fn refuse_depth_read(&self, registers: &[u32]) -> Result<(), GpuDrawBackendError> {
+        let depth = registers
+            .get(crate::pm4_raster_state::RB_DEPTHCONTROL)
+            .copied()
+            .unwrap_or(0);
+        if depth & 0b11 != 0 && self.depth_unmodeled_writes() != 0 {
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
+                "depth-read-after-unmodeled-write",
+            ));
+        }
         Ok(())
     }
 
@@ -2246,6 +2312,9 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
             };
         }
+        if let Err(error) = self.refuse_depth_read(registers) {
+            return GpuDrawSubmissionOutcome::Rejected(error);
+        }
         // A point that can write nothing (see the function for the exact proof).
         if draw.primitive_type == 1
             && self
@@ -2850,6 +2919,44 @@ mod tests {
             ),
             Some(0x30004)
         );
+    }
+
+    #[test]
+    fn a_depth_clear_is_remembered_and_blocks_later_depth_reads() {
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0x0001_0088,
+            primitive_type: 8,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
+        };
+        let mut registers = vec![0_u32; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        // anarch360's depth clear: stencil + depth test and write, compare ALWAYS.
+        registers[crate::pm4_raster_state::RB_DEPTHCONTROL] = 0x8777;
+        assert_eq!(backend.refuse_depth_read(&registers), Ok(()));
+        backend
+            .execute_indirect_depth_only_noop(&draw, &[0, 1, 2], &registers)
+            .unwrap();
+        assert_eq!(backend.depth_unmodeled_writes(), 1);
+        assert_eq!(backend.depth_only_noop_draws(), 0, "it was not a no-op");
+        // A draw that tests depth now depends on contents nobody modeled.
+        assert_eq!(
+            backend.refuse_depth_read(&registers),
+            Err(GpuDrawBackendError::UnsupportedStateAt(
+                "depth-read-after-unmodeled-write"
+            ))
+        );
+        // A draw with depth and stencil off is unaffected.
+        registers[crate::pm4_raster_state::RB_DEPTHCONTROL] = 0x0070_0734 & !0b11;
+        assert_eq!(backend.refuse_depth_read(&registers), Ok(()));
     }
 
     #[test]

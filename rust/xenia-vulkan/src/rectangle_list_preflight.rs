@@ -25,6 +25,8 @@ pub enum RectangleListPreflightError {
     InvalidRectangleCount,
     InvalidRasterViewport,
     InvalidHostPosition,
+    /// Screen-space positions that depth testing, clipping or `w != 1` would make matter.
+    UnsupportedScreenSpacePosition,
     Resource(DrawPreparationError),
     PixelTranslation(PixelSpirvError),
     InvalidSpirv(SpirvStructureError),
@@ -194,6 +196,53 @@ pub fn max_y_to_target_rows(
     ((fixed.max(0) + rounding) >> 8) as u32
 }
 
+/// Convert vertex positions that the shader exports in window pixels (`PA_CL_VTE_CNTL = 0x300`:
+/// no viewport transform, XY and Z formats set) to the clip space the rest of the path uses.
+///
+/// Canary treats such positions as already being in the window: with the D3D-zero pixel center
+/// (`PA_SU_VTX_CNTL.pix_center == 0`) they are shifted by half a pixel before rasterization (the
+/// same `+0.5` `EstimateVertexMaxY` applies), so a rectangle from -0.5 to 1919.5 covers exactly
+/// the pixels 0..=1919. Z is dropped (set to 0): this is only accepted when no depth test or
+/// write exists and clipping is disabled, i.e. when Z cannot change a pixel.
+pub fn screen_space_positions_to_clip(
+    exports: &mut VertexExportFile,
+    registers: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<(), RectangleListPreflightError> {
+    use crate::pm4_raster_state::{
+        PA_CL_CLIP_CNTL, PA_CL_VTE_CNTL, PA_SU_VTX_CNTL, RB_DEPTHCONTROL,
+    };
+    let state = |index: usize| registers.get(index).copied();
+    if state(PA_CL_VTE_CNTL) != Some(0x300)
+        || state(RB_DEPTHCONTROL) != Some(0)
+        || state(PA_CL_CLIP_CNTL).is_none_or(|clip| clip & (1 << 16) == 0)
+        || width == 0
+        || height == 0
+    {
+        return Err(RectangleListPreflightError::UnsupportedScreenSpacePosition);
+    }
+    let shift = if state(PA_SU_VTX_CNTL).is_none_or(|vtx| vtx & 1 == 0) {
+        0.5
+    } else {
+        0.0
+    };
+    let position = exports.slots[62].ok_or(RectangleListPreflightError::MissingExpandedPosition)?;
+    if !position.iter().all(|value| value.is_finite())
+        || position[3] != 1.0
+        || !(0.0..=1.0).contains(&position[2])
+    {
+        return Err(RectangleListPreflightError::UnsupportedScreenSpacePosition);
+    }
+    exports.slots[62] = Some([
+        (position[0] + shift) * 2.0 / width as f32 - 1.0,
+        (position[1] + shift) * 2.0 / height as f32 - 1.0,
+        0.0,
+        1.0,
+    ]);
+    Ok(())
+}
+
 pub fn prepare_guest_rectangle_list_staged(
     draw: &GpuDrawCommand,
     vertex_microcode: &[u32],
@@ -256,8 +305,23 @@ pub fn prepare_guest_rectangle_list_staged(
     validate_spirv_structure(&pixel_spirv).map_err(RectangleListPreflightError::InvalidSpirv)?;
 
     // Each index is evaluated independently with a fresh guest register bank.
-    let guest_vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
-        .map_err(RectangleListPreflightError::VertexReference)?;
+    let mut guest_vertices =
+        evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical)
+            .map_err(RectangleListPreflightError::VertexReference)?;
+    if registers
+        .get(crate::pm4_raster_state::PA_CL_VTE_CNTL)
+        .copied()
+        == Some(0x300)
+    {
+        for vertex in &mut guest_vertices {
+            screen_space_positions_to_clip(
+                &mut vertex.exports,
+                registers,
+                raster.viewport_width,
+                raster.viewport_height,
+            )?;
+        }
+    }
     if guest_vertices.len() != indices.len() {
         return Err(RectangleListPreflightError::InvalidRectangleCount);
     }
@@ -313,6 +377,63 @@ pub fn prepare_guest_rectangle_list_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_state() -> Vec<u32> {
+        let mut r = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        r[crate::pm4_raster_state::PA_CL_VTE_CNTL] = 0x300;
+        r[crate::pm4_raster_state::PA_CL_CLIP_CNTL] = 1 << 16;
+        r
+    }
+
+    fn exports_at(position: [f32; 4]) -> VertexExportFile {
+        let mut exports = VertexExportFile::default();
+        exports.slots[62] = Some(position);
+        exports
+    }
+
+    #[test]
+    fn window_pixel_positions_become_clip_space_with_the_d3d_pixel_center() {
+        // anarch360's first RECTANGLE_LIST corners: x -0.5..1919.5, y 1071.5..1079.5 on 1920x1080.
+        let r = screen_state();
+        let clip = |position: [f32; 4]| {
+            let mut e = exports_at(position);
+            screen_space_positions_to_clip(&mut e, &r, 1920, 1080).unwrap();
+            e.slots[62].unwrap()
+        };
+        let a = clip([-0.5, 1071.5, 0.99998, 1.0]);
+        let b = clip([1919.5, 1079.5, 0.99998, 1.0]);
+        assert_eq!((a[0], a[2], a[3]), (-1.0, 0.0, 1.0));
+        assert_eq!(b[0], 1.0);
+        // The pixel centers of rows 1072..=1079 are covered; row 1071's is not.
+        let to_pixel_edge = |ndc: f32| (ndc + 1.0) * 0.5 * 1080.0;
+        assert_eq!((to_pixel_edge(a[1]), to_pixel_edge(b[1])), (1072.0, 1080.0));
+        // With the half-pixel (OpenGL-style) center nothing is shifted.
+        let mut gl = screen_state();
+        gl[crate::pm4_raster_state::PA_SU_VTX_CNTL] = 1;
+        let mut e = exports_at([0.0, 0.0, 0.0, 1.0]);
+        screen_space_positions_to_clip(&mut e, &gl, 1920, 1080).unwrap();
+        assert_eq!(e.slots[62].unwrap()[0], -1.0);
+    }
+
+    #[test]
+    fn window_pixel_positions_are_refused_when_depth_clip_or_w_could_matter() {
+        let refuse = |mutate: &dyn Fn(&mut Vec<u32>), position: [f32; 4]| {
+            let mut r = screen_state();
+            mutate(&mut r);
+            let mut e = exports_at(position);
+            assert_eq!(
+                screen_space_positions_to_clip(&mut e, &r, 1920, 1080),
+                Err(RectangleListPreflightError::UnsupportedScreenSpacePosition)
+            );
+        };
+        let ok = [10.0, 10.0, 0.5, 1.0];
+        refuse(&|r| r[crate::pm4_raster_state::RB_DEPTHCONTROL] = 1, ok);
+        refuse(&|r| r[crate::pm4_raster_state::PA_CL_CLIP_CNTL] = 0, ok);
+        refuse(&|r| r[crate::pm4_raster_state::PA_CL_VTE_CNTL] = 0x43f, ok);
+        refuse(&|_| {}, [10.0, 10.0, 0.5, 2.0]);
+        refuse(&|_| {}, [10.0, 10.0, 1.5, 1.0]);
+        refuse(&|_| {}, [10.0, 10.0, f32::NAN, 1.0]);
+    }
 
     #[test]
     fn target_rows_follow_canarys_estimate_vertex_max_y() {

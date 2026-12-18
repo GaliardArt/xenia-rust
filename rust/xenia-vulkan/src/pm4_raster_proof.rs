@@ -710,6 +710,64 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
     uniform_color.ok_or(RectangleListRasterProofError::InsufficientCoverage)
 }
 
+/// Prove a RECTANGLE_LIST draw onto a target that held `sentinel` everywhere beforehand (a color
+/// the draw could not otherwise be expected to produce): every pixel whose center the rectangles
+/// cover must show the guest pixel shader's output, every other pixel must still show the
+/// sentinel, and no center may sit on an edge. Returns, per pixel in row-major order, whether the
+/// draw wrote it. The covered set is derived from geometry, never from the readback.
+pub fn verify_guest_rectangle_list_partial_readback(
+    prepared: &crate::rectangle_list_preflight::StagedGuestRectangleList,
+    raster: SupportedRasterSubset,
+    mask: u8,
+    width: u32,
+    height: u32,
+    sentinel: [u8; 4],
+    pixels: &[u8],
+) -> Result<Vec<bool>, RectangleListRasterProofError> {
+    if mask != 0xf
+        || raster.x != 0
+        || raster.y != 0
+        || raster.width != width
+        || raster.height != height
+        || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
+        || (prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double
+            && !prepared.reference_interpolator0_passthrough)
+    {
+        return Err(RectangleListRasterProofError::UnsupportedRaster);
+    }
+    let quads = rectangle_quads(prepared, raster, width, height)?;
+    let mut covered = vec![false; width as usize * height as usize];
+    let mut inside = 0_u64;
+    for y in 0..height {
+        for x in 0..width {
+            let index = y as usize * width as usize + x as usize;
+            let actual = &pixels[index * 4..index * 4 + 4];
+            match reference_rectangle_pixel(prepared, &quads, (x as f32 + 0.5, y as f32 + 0.5))? {
+                RectanglePixelReference::Inside(color) => {
+                    if !readback_matches_reference(actual, color) {
+                        return Err(RectangleListRasterProofError::PixelMismatch);
+                    }
+                    covered[index] = true;
+                    inside += 1;
+                }
+                RectanglePixelReference::Outside => {
+                    if !readback_matches_reference(actual, sentinel) {
+                        return Err(RectangleListRasterProofError::PixelMismatch);
+                    }
+                }
+                RectanglePixelReference::Ambiguous => {
+                    return Err(RectangleListRasterProofError::InsufficientCoverage);
+                }
+            }
+        }
+    }
+    if inside == 0 {
+        return Err(RectangleListRasterProofError::InsufficientCoverage);
+    }
+    Ok(covered)
+}
+
 /// Prove a subsequent draw against authenticated EDRAM. All pixel centers
 /// must be unambiguous under the conservative edge margin; unchanged pixels
 /// must match the prior EDRAM snapshot and covered pixels the guest PS output.
@@ -881,6 +939,67 @@ mod rectangle_list_tests {
         assert_eq!(
             reference_rectangle_pixel(&gradient, &quads, (4.5, 4.5)).unwrap(),
             RectanglePixelReference::Inside([0, 255, 255, 255])
+        );
+    }
+
+    #[test]
+    fn a_partial_rectangle_is_proven_pixel_by_pixel_against_the_sentinel() {
+        // A band covering rows 6 and 7 of an 8x8 target (clip y from 0.5 to 1.0).
+        let band = prepared(&[[-1.0, 0.5, 1.0, 1.0]]);
+        let sentinel = [32, 64, 96, 128];
+        let paint = [200, 40, 20, 255];
+        let mut pixels = Vec::new();
+        for y in 0..8 {
+            for _ in 0..8 {
+                pixels.extend_from_slice(if y >= 6 { &paint } else { &sentinel });
+            }
+        }
+        let covered = verify_guest_rectangle_list_partial_readback(
+            &band,
+            raster(),
+            0xf,
+            8,
+            8,
+            sentinel,
+            &pixels,
+        )
+        .unwrap();
+        assert_eq!(covered.iter().filter(|c| **c).count(), 16);
+        assert!(covered[6 * 8..].iter().all(|c| *c));
+        assert!(covered[..6 * 8].iter().all(|c| !*c));
+        // A covered pixel that kept the sentinel, or an uncovered one that changed, is a mismatch.
+        let mut stale = pixels.clone();
+        stale[(7 * 8 + 3) * 4..(7 * 8 + 3) * 4 + 4].copy_from_slice(&sentinel);
+        let mut stray = pixels.clone();
+        stray[4..8].copy_from_slice(&paint);
+        for bad in [stale, stray] {
+            assert_eq!(
+                verify_guest_rectangle_list_partial_readback(
+                    &band,
+                    raster(),
+                    0xf,
+                    8,
+                    8,
+                    sentinel,
+                    &bad,
+                ),
+                Err(RectangleListRasterProofError::PixelMismatch)
+            );
+        }
+        // A rectangle that reaches no pixel center proves nothing.
+        let empty = prepared(&[[-1.0, -1.0, -0.99, -0.99]]); // 0.04 px: no pixel center
+        let untouched = sentinel.repeat(64);
+        assert_eq!(
+            verify_guest_rectangle_list_partial_readback(
+                &empty,
+                raster(),
+                0xf,
+                8,
+                8,
+                sentinel,
+                &untouched,
+            ),
+            Err(RectangleListRasterProofError::InsufficientCoverage)
         );
     }
 

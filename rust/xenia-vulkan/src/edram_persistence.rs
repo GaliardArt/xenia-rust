@@ -125,6 +125,48 @@ impl PersistentEdramRgba8 {
         Ok(next)
     }
 
+    /// Prepare the first draw onto empty EDRAM when it wrote only part of the target: just the
+    /// samples in `covered` (row-major, one flag per pixel, derived from geometry by the caller)
+    /// become guest-owned; the rest stay absent instead of inheriting host clear colors.
+    pub(crate) fn staged_first_verified_partial(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        covered: &[bool],
+    ) -> Result<Self, PersistentEdramError> {
+        let count = width as usize * height as usize;
+        if self.generation != 0
+            || pixels.len() != count * 4
+            || covered.len() != count
+            || !covered.iter().any(|written| *written)
+        {
+            return Err(PersistentEdramError::UnverifiedReadback);
+        }
+        let mut next = self.clone();
+        for y in 0..height {
+            for x in 0..width {
+                let index = y as usize * width as usize + x as usize;
+                if !covered[index] {
+                    continue;
+                }
+                let offset = target
+                    .sample_offset(x, y)
+                    .map_err(PersistentEdramError::Edram)?;
+                let sample: [u8; 4] = pixels[index * 4..index * 4 + 4]
+                    .try_into()
+                    .expect("RGBA8 pixel");
+                if next.samples.insert(offset, sample).is_some() {
+                    // Two covered pixels sharing an EDRAM sample would be ambiguous.
+                    return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
+                }
+            }
+        }
+        next.generation = 1;
+        Ok(next)
+    }
+
     /// How many of the render target's visible samples hold guest-written data:
     /// `(present, total)`. Read-only; used to tell untouched EDRAM from a
     /// partially written range.
@@ -557,6 +599,51 @@ mod tests {
         [
             0, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255, 50, 60, 70, 255,
         ]
+    }
+
+    #[test]
+    fn a_partial_first_draw_owns_only_the_samples_it_wrote() {
+        let registers = registers();
+        let target = decode_edram_color_target(&registers).unwrap();
+        // 2x2 target; only the bottom row (pixels 2 and 3) was written.
+        let pixels = [
+            32, 64, 96, 128, 32, 64, 96, 128, 10, 20, 30, 255, 50, 60, 70, 255,
+        ];
+        let covered = [false, false, true, true];
+        let empty = PersistentEdramRgba8::default();
+        let next = empty
+            .staged_first_verified_partial(target, 2, 2, &pixels, &covered)
+            .unwrap();
+        assert_eq!(next.generation(), 1);
+        assert_eq!(next.coverage(target, 2, 2), Ok((2, 4)));
+        let offset = |x, y| target.sample_offset(x, y).unwrap();
+        assert_eq!(next.sample_at_offset(offset(0, 1)), Some([10, 20, 30, 255]));
+        assert_eq!(next.sample_at_offset(offset(1, 1)), Some([50, 60, 70, 255]));
+        assert_eq!(
+            next.sample_at_offset(offset(0, 0)),
+            None,
+            "the sentinel is not guest data"
+        );
+        // An uncovered pixel is never readable as if it were guest data.
+        assert_eq!(
+            next.read_visible_rgba8(target, 2, 2),
+            Err(PersistentEdramError::Edram(EdramColorError::MissingSample))
+        );
+        // Nothing covered, a size mismatch, or non-empty EDRAM are refused.
+        assert!(
+            empty
+                .staged_first_verified_partial(target, 2, 2, &pixels, &[false; 4])
+                .is_err()
+        );
+        assert!(
+            empty
+                .staged_first_verified_partial(target, 2, 2, &pixels, &covered[..3])
+                .is_err()
+        );
+        assert!(
+            next.staged_first_verified_partial(target, 2, 2, &pixels, &covered)
+                .is_err()
+        );
     }
 
     #[test]
