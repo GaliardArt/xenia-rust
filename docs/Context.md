@@ -507,3 +507,7 @@ M3.5 e M3.6 aceitos; evidência física em `docs/evidence/m3.6.9-rx580.txt`. O f
 ### M4 CONCLUÍDO para o XEX autêntico (2026-12-18)
 
 A causa de `accepted=0` era a ausência do binding do frontbuffer resolvido (`swap-no-guest-render-target`); o resolve agora o instala após o commit. Retomada: M5 (runtime contínuo da CPU: o probe para em 143M instruções, `reason=instruction_limit`; P02–P09 não iniciados).
+
+### M5 em andamento (2026-12-18)
+
+`KeDelayExecutionThread` credita o sleep ao time base (50 MHz); o `triangle.xex` termina com `exit: status 0` aos 142,3M instruções. Probe M3/M4 limitado a 142,2M (antes do teardown da memória guest). Próximo: interrupções de vblank (callback de `VdSetGraphicsInterruptCallback`, bit 0 de `0x1951`) para o `xsdk_present_begin` obter flips (STATUS_IO_TIMEOUT hoje).
