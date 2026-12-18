@@ -159,6 +159,15 @@ jobs:
           grep -Fq 'guest log line "triangle: done"' m5-run-to-exit.log
           grep -Fq 'guest log line "exit: status 0"' m5-run-to-exit.log
           grep -Eq '^probe-title: bounded continuation; instructions=[0-9]+, .*reason=guest_process_terminated$' m5-run-to-exit.log
+      - name: M5 - the guest's own self-check passes on the emulated first frame
+        run: |
+          set -euxo pipefail
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
+          test -n "$lvp_icd"
+          VK_ICD_FILENAMES="$lvp_icd" timeout 1500 target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 400000000 --diagnostic-gpu-vulkan --diagnostic-display-interrupts > m5-self-check.log 2>&1
+          grep -Fq 'guest log line "PASS: triangle: the first frame shows red, green and blue corners"' m5-self-check.log
+          grep -Fq 'guest log line "checks: 1 passed, 0 failed"' m5-self-check.log
+          grep -Fq 'guest log line "exit: status 0"' m5-self-check.log
       - name: Seal reproducible raw evidence and hashes
         if: always()
         env:
@@ -183,7 +192,7 @@ jobs:
             printf 'hot_loop_trace_policy=%s\n' 'when two consecutive 100k progress checkpoints repeat PC and SP, print the PPC32 back-chain return addresses once per distinct chain (max 8) and capture one 128-instruction single-step window (max 4); no hard-coded guest PC'
             printf 'interpretation=%s\n' 'authentic XEX continuation with bounded guest CPU physical-write provenance; RT/rasterization require independent evidence'
           } > m3-evidence-manifest.txt
-          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-guest-frame.ppm m5-run-to-exit.log m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
+          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-guest-frame.ppm m5-run-to-exit.log m5-self-check.log m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
           existing=()
           for file in "${files[@]}"; do
             if test -s "$file"; then existing+=("$file"); fi
@@ -201,6 +210,7 @@ jobs:
             m3-guest-scanout.ppm
             m3-guest-frame.ppm
             m5-run-to-exit.log
+            m5-self-check.log
             m3-evidence-manifest.txt
             m3-evidence.sha256
             m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex

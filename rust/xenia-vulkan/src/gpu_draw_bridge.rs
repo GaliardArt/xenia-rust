@@ -2126,6 +2126,16 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // typed, sourced snapshot (M3.5). Every parameter the later stages use
         // is then read from that snapshot, never from host defaults. Other
         // primitives keep their existing path.
+        if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+            eprintln!(
+                "indirect draw: {draw:?} vs_dwords={} ps_dwords={} indices={} ib=0x{:08X}+{}",
+                vertex_microcode.len(),
+                pixel_microcode.len(),
+                indices.len(),
+                indirect_buffer.base,
+                indirect_buffer.dwords
+            );
+        }
         if draw.primitive_type == 4 {
             let typed = match self.snapshot_and_preflight_indirect_triangle(
                 draw,

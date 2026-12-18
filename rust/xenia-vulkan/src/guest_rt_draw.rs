@@ -169,11 +169,15 @@ struct Reference {
 fn reference_triangle(
     snapshot: &GuestDrawSnapshot,
     state: &GuestRtState,
+    vertex_slot: u32,
 ) -> Result<Reference, RtDrawError> {
+    // The buffer the vertex shader actually fetches from; other fetch constants
+    // may hold stale values from earlier draws.
     let base = snapshot
         .evidence
         .vertex_buffers
-        .first()
+        .iter()
+        .find(|buffer| buffer.slot == vertex_slot)
         .map(|buffer| buffer.address)
         .ok_or(RtDrawError::MissingVertexData)?;
     let word = |index: u32| {
@@ -207,7 +211,21 @@ pub fn draw_triangle_through_edram(
     translated: &TranslatedDraw,
 ) -> Result<RtDrawReport, RtDrawError> {
     let state = decode_guest_rt_state(snapshot)?;
-    let reference = reference_triangle(snapshot, &state)?;
+    let vertex_slot = translated
+        .vertex
+        .fetches
+        .first()
+        .map(|fetch| fetch.fetch_constant_slot)
+        .ok_or(RtDrawError::MissingVertexData)?;
+    if translated
+        .vertex
+        .fetches
+        .iter()
+        .any(|fetch| fetch.fetch_constant_slot != vertex_slot)
+    {
+        return Err(RtDrawError::MissingVertexData);
+    }
+    let reference = reference_triangle(snapshot, &state, vertex_slot)?;
     let (width, height) = (state.width, state.height);
 
     // LOAD: EDRAM -> host attachment.
@@ -411,7 +429,7 @@ mod tests {
             let tile = 720 + (y / 16) * 16 + x / 80;
             tile * 5120 + ((y % 16) * 80 + x % 80) * 4
         };
-        let reference = reference_triangle(&snapshot, &state).unwrap();
+        let reference = reference_triangle(&snapshot, &state, 95).unwrap();
         // The triangle's centroid is inside; the corner (0,0) is outside.
         let centroid = (
             (reference.screen[0].0 + reference.screen[1].0 + reference.screen[2].0) / 3.0,
@@ -461,7 +479,7 @@ mod tests {
         assert_eq!(report.generation, 2);
         let after = edram.read_visible_rgba8(state.target, 1280, 720).unwrap();
         // Pixels the second triangle does not cover are exactly the first draw's.
-        let reference = reference_triangle(&second, &state).unwrap();
+        let reference = reference_triangle(&second, &state, 95).unwrap();
         let area = (reference.screen[1].0 - reference.screen[0].0)
             * (reference.screen[2].1 - reference.screen[0].1)
             - (reference.screen[2].0 - reference.screen[0].0)
