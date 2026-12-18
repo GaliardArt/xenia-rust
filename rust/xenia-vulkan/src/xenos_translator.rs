@@ -833,7 +833,7 @@ mod tests {
         );
         // A scalar opcode other than retain_prev.
         let mut scalar = VS;
-        scalar[21] = scalar[21] & !(0x3F << 26);
+        scalar[21] &= !(0x3F << 26);
         assert_eq!(
             translate_vertex_shader(&scalar),
             Err(TranslateError::UnsupportedScalarOpcode(0))
