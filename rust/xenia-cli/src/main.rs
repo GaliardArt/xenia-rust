@@ -547,9 +547,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                             );
                             if trace_hot_loop && stall_windows < 4 && hot_trace_remaining == 0 {
                                 stall_windows += 1;
-                                hot_trace_remaining = 128;
+                                hot_trace_remaining = std::env::var("XENIA_HOTTRACE_WINDOW")
+                                    .ok()
+                                    .and_then(|value| value.parse().ok())
+                                    .unwrap_or(128);
                                 println!(
-                                    "probe-title: hottrace stall window pc=0x{:08X} instructions={quanta_completed}; next 128 guest instructions",
+                                    "probe-title: hottrace stall window pc=0x{:08X} instructions={quanta_completed}; next {hot_trace_remaining} guest instructions",
                                     checkpoint.0,
                                 );
                             }

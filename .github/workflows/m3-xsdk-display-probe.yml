@@ -81,7 +81,7 @@ jobs:
           XEX=m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
           VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
             target/release/xenia-rust probe-title "$XEX" \
-              --diagnostic-instruction-limit 143000000 \
+              --diagnostic-instruction-limit 142200000 \
               --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop \
               > m3-window-probe.log 2>&1 || {
                 cat m3-window-probe.log
@@ -152,6 +152,13 @@ jobs:
               f"{trace.group(1)} guest CPU physical writes with {len(samples)} bounded samples"
           )
           PY
+      - name: M5 - authentic XSDK triangle runs to its own exit (kernel sleep credits the time base)
+        run: |
+          set -euxo pipefail
+          timeout 900 target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 400000000 > m5-run-to-exit.log 2>&1
+          grep -Fq 'guest log line "triangle: done"' m5-run-to-exit.log
+          grep -Fq 'guest log line "exit: status 0"' m5-run-to-exit.log
+          grep -Eq '^probe-title: bounded continuation; instructions=[0-9]+, .*reason=guest_process_terminated$' m5-run-to-exit.log
       - name: Seal reproducible raw evidence and hashes
         if: always()
         env:
@@ -170,13 +177,13 @@ jobs:
             printf 'vulkan_icd=%s\n' "${VK_ICD_FILENAMES:-not-set}"
             printf 'inspect_command=%s\n' 'target/release/xenia-rust inspect-xex XEX'
             printf 'display_command=%s\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
-            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 143000000 --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop'
+            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 142200000 --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop'
             printf 'quantum_policy=%s\n' 'single-step first 100,000 instructions; then batches of at most 8,192 instructions, preserving per-instruction trap dispatch'
             printf 'cpu_write_trace_policy=%s\n' 'first 32 plus rolling latest 96 periodic samples, one sample per 4,096 successful stores'
             printf 'hot_loop_trace_policy=%s\n' 'when two consecutive 100k progress checkpoints repeat PC and SP, print the PPC32 back-chain return addresses once per distinct chain (max 8) and capture one 128-instruction single-step window (max 4); no hard-coded guest PC'
             printf 'interpretation=%s\n' 'authentic XEX continuation with bounded guest CPU physical-write provenance; RT/rasterization require independent evidence'
           } > m3-evidence-manifest.txt
-          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-guest-frame.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
+          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-guest-frame.ppm m5-run-to-exit.log m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
           existing=()
           for file in "${files[@]}"; do
             if test -s "$file"; then existing+=("$file"); fi
@@ -193,6 +200,7 @@ jobs:
             m3-window-probe.log
             m3-guest-scanout.ppm
             m3-guest-frame.ppm
+            m5-run-to-exit.log
             m3-evidence-manifest.txt
             m3-evidence.sha256
             m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex

@@ -875,6 +875,12 @@ impl PpcInterpreter {
         Ok(Some(exception))
     }
 
+    /// Advances the time base (TB/TBU) by elapsed guest time that was not
+    /// executed as instructions, such as a kernel sleep.
+    pub fn advance_time_base(&mut self, ticks: u64) {
+        self.time_base = self.time_base.wrapping_add(ticks);
+    }
+
     /// Advances DEC by Xenon time-base ticks. The caller supplies elapsed
     /// processor time; instruction count is deliberately not used as a clock.
     pub fn advance_decrementer(&mut self, ticks: u32) {
@@ -13076,6 +13082,16 @@ mod tests {
         assert_ne!(cpu.state.xer & (1 << 30), 0);
         assert_ne!(cpu.state.xer & (1 << 31), 0);
         assert_eq!(cpu.state.cr[0] & 0b1110, 0b0010);
+    }
+
+    #[test]
+    fn sleeping_advances_the_time_base_beyond_the_instruction_count() {
+        let mut cpu = PpcInterpreter::default();
+        cpu.time_base = 0x0000_0001_FFFF_FFF0;
+        cpu.advance_time_base(0x20);
+        assert_eq!(cpu.time_base, 0x0000_0002_0000_0010);
+        cpu.advance_time_base(u64::MAX);
+        assert_eq!(cpu.time_base, 0x0000_0002_0000_000F);
     }
 
     #[test]

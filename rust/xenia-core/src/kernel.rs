@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,8 @@ const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.
 
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
+/// Xenon time-base frequency (mftb), independent of the kernel tick frequency.
+const XENON_TIME_BASE_HZ: u64 = 50_000_000;
 #[cfg(target_os = "linux")]
 const DEFAULT_GUEST_TICK_FREQUENCY: u64 = 1_000_000_000;
 #[cfg(windows)]
@@ -4313,6 +4315,9 @@ pub struct KernelRuntime {
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
+    /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
+    /// that the executing interpreter has not yet been credited with.
+    time_base_credit: Arc<AtomicU64>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4454,6 +4459,7 @@ impl KernelRuntime {
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
+            time_base_credit: Arc::new(AtomicU64::new(0)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -7060,6 +7066,7 @@ impl KernelRuntime {
         let scheduler = self.scheduler.clone();
         let bindings = self.guest_objects.clone();
         let delay_clock = self.clock.clone();
+        let delay_credit = self.time_base_credit.clone();
         let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -7071,6 +7078,11 @@ impl KernelRuntime {
                 arguments[2] as u32,
             )?
             .ok_or(STATUS_INVALID_PARAMETER)?;
+            // Sleeping lets guest time pass: credit the time base (50 MHz) so
+            // code that busy-waits on mftb between sleeps sees the elapsed time.
+            let sleep_ticks = (timeout.as_nanos() * XENON_TIME_BASE_HZ as u128 / 1_000_000_000)
+                .min(u64::MAX as u128) as u64;
+            delay_credit.fetch_add(sleep_ticks, Ordering::AcqRel);
             match delay_guest_thread(
                 GuestWaitContext {
                     objects: &objects,
@@ -10943,6 +10955,7 @@ impl KernelRuntime {
                     syscall_id,
                 )
                 .map_err(KernelExecutionError::Status)?;
+                interpreter.advance_time_base(self.time_base_credit.swap(0, Ordering::AcqRel));
                 if self.scheduler.thread(thread_id).is_some() {
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
@@ -15509,6 +15522,9 @@ mod tests {
             kernel.scheduler.thread(915).unwrap().state,
             GuestThreadState::Ready
         );
+        // A 100 ms sleep is 5,000,000 ticks of the 50 MHz time base, handed
+        // to the interpreter on the next trap completion (and only once).
+        assert_eq!(kernel.time_base_credit.swap(0, Ordering::AcqRel), 5_000_000);
         let guest_thread = kernel
             .processes
             .read_guest_bytes(process, GuestAddress(0x9000), GUEST_KTHREAD_SIZE)
