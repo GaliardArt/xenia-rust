@@ -2056,6 +2056,9 @@ impl ProcessTable {
 pub const XENON_HARDWARE_THREADS: u8 = 6;
 const DPC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFF0;
 const APC_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFEC;
+/// A guest thread's entry function returns here; the kernel then ends the thread with the
+/// function's return value, as ExTerminateThread does.
+const THREAD_EXIT_TRAMPOLINE: u32 = 0xFFFF_FFE0;
 const APC_KERNEL_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE8;
 const APC_RUNDOWN_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFE4;
 const APC_DUMMY_KERNEL_ROUTINE: u32 = 0xF00D_FF00;
@@ -3590,6 +3593,61 @@ struct GuestWaitContext<'a> {
     bindings: &'a Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_id: u32,
     thread_id: ThreadId,
+    cooperative: Option<&'a CooperativeWaits>,
+}
+
+/// Waits that do not block the host. A guest thread that cannot proceed asks to retry its
+/// system call: the call is polled (zero timeout), and if it would block the thread's PC and
+/// registers are restored to the `sc` and the thread yields, so the other guest threads run.
+/// The deadline is kept in guest ticks (instructions plus credited time), not host time.
+#[derive(Clone, Default)]
+struct CooperativeWaits {
+    enabled: Arc<AtomicBool>,
+    deadlines: Arc<Mutex<HashMap<ThreadId, u64>>>,
+    retry: Arc<Mutex<std::collections::HashSet<ThreadId>>>,
+    ticks: Arc<AtomicU64>,
+}
+
+impl CooperativeWaits {
+    fn active(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// The tick at which a wait that began now with `timeout` ends; the first call for a
+    /// thread fixes it, retries reuse it. `None` for an infinite wait.
+    fn deadline(&self, thread: ThreadId, timeout: Option<Duration>) -> Option<u64> {
+        let timeout = timeout?;
+        let now = self.ticks.load(Ordering::Acquire);
+        let span = (timeout.as_nanos() * XENON_TIME_BASE_HZ as u128 / 1_000_000_000)
+            .min(u64::MAX as u128) as u64;
+        let mut deadlines = self.deadlines.lock().expect("wait deadlines poisoned");
+        Some(*deadlines.entry(thread).or_insert(now.saturating_add(span)))
+    }
+
+    fn expired(&self, deadline: Option<u64>) -> bool {
+        deadline.is_some_and(|deadline| self.ticks.load(Ordering::Acquire) >= deadline)
+    }
+
+    fn finish(&self, thread: ThreadId) {
+        self.deadlines
+            .lock()
+            .expect("wait deadlines poisoned")
+            .remove(&thread);
+    }
+
+    fn request_retry(&self, thread: ThreadId) {
+        self.retry
+            .lock()
+            .expect("wait retry set poisoned")
+            .insert(thread);
+    }
+
+    fn take_retry(&self, thread: ThreadId) -> bool {
+        self.retry
+            .lock()
+            .expect("wait retry set poisoned")
+            .remove(&thread)
+    }
 }
 
 fn guest_kernel_apcs_enabled(
@@ -3627,6 +3685,7 @@ fn apply_guest_wait_priority_boost(
         bindings,
         process_id,
         thread_id,
+        cooperative: _,
     } = context;
     if !matches!(
         result,
@@ -3764,6 +3823,7 @@ fn wait_guest_objects_at(
         bindings,
         process_id,
         thread_id,
+        cooperative,
     } = context;
     if addresses.is_empty() || addresses.len() > 64 {
         return Err(STATUS_INVALID_PARAMETER);
@@ -3850,6 +3910,14 @@ fn wait_guest_objects_at(
     } else {
         false
     };
+    // Cooperative mode polls (zero timeout) and leaves the real timeout to the retries.
+    let cooperative = cooperative.filter(|waits| waits.active());
+    let deadline = cooperative.and_then(|waits| waits.deadline(thread_id, timeout));
+    let timeout = if cooperative.is_some() {
+        Some(Duration::ZERO)
+    } else {
+        timeout
+    };
     let wait_result =
         objects.wait_many_interruptible_with_status(&handles, thread_id, wait_all, timeout, || {
             if scheduler
@@ -3870,6 +3938,13 @@ fn wait_guest_objects_at(
             }
         });
     let result = wait_result.map_err(kernel_error_status)?;
+    if let Some(waits) = cooperative {
+        if result == WaitResult::Timeout && !waits.expired(deadline) {
+            waits.request_retry(thread_id);
+        } else {
+            waits.finish(thread_id);
+        }
+    }
     apply_guest_wait_priority_boost(
         GuestWaitContext {
             objects,
@@ -3878,6 +3953,7 @@ fn wait_guest_objects_at(
             bindings,
             process_id,
             thread_id,
+            cooperative: None,
         },
         &handles,
         wait_all,
@@ -4061,8 +4137,19 @@ fn delay_guest_thread(
         bindings,
         process_id,
         thread_id,
-        ..
+        cooperative,
     } = context;
+    if let Some(waits) = cooperative.filter(|waits| waits.active()) {
+        // Sleeping is a deadline in guest ticks: until it passes the call is retried and the
+        // other guest threads run in the meantime.
+        let deadline = waits.deadline(thread_id, Some(timeout));
+        if waits.expired(deadline) {
+            waits.finish(thread_id);
+        } else {
+            waits.request_retry(thread_id);
+        }
+        return Ok(WaitResult::Timeout);
+    }
     let scheduled_thread = scheduler.thread(thread_id).is_some();
     if scheduled_thread {
         preflight_guest_thread_state_for(processes, bindings, thread_id)
@@ -4407,6 +4494,7 @@ pub struct KernelRuntime {
     content_enumerators: Arc<Mutex<HashMap<u32, std::collections::VecDeque<Vec<u8>>>>>,
     /// Keep a runnable thread on its hardware thread across quanta instead of yielding it.
     sticky_cpu: Arc<AtomicBool>,
+    cooperative: CooperativeWaits,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4667,6 +4755,7 @@ impl KernelRuntime {
             time_scale_denominator,
         )?);
         let virtual_ticks = clock.virtual_ticks.clone();
+        let virtual_ticks_for_waits = clock.virtual_ticks.clone();
         let virtual_enabled = clock.virtual_enabled.clone();
         let processes = ProcessTable::with_clock(clock.clone());
         let processes_gpu = processes.gpu_state();
@@ -4716,6 +4805,10 @@ impl KernelRuntime {
             device_enumerators: Arc::new(Mutex::new(HashMap::new())),
             content_enumerators: Arc::new(Mutex::new(HashMap::new())),
             sticky_cpu: Arc::new(AtomicBool::new(false)),
+            cooperative: CooperativeWaits {
+                ticks: virtual_ticks_for_waits,
+                ..CooperativeWaits::default()
+            },
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -5004,6 +5097,13 @@ impl KernelRuntime {
         self.sticky_cpu.store(enabled, Ordering::Release);
     }
 
+    /// Makes guest waits non-blocking for the host: a thread that would block asks to retry
+    /// its system call and yields, and timeouts count guest ticks. Off by default; the
+    /// host-blocking waits remain for callers that rely on them.
+    pub fn set_cooperative_waits(&self, enabled: bool) {
+        self.cooperative.enabled.store(enabled, Ordering::Release);
+    }
+
     pub fn set_deterministic_interrupts(&self, enabled: bool) {
         self.deterministic_interrupts
             .store(enabled, Ordering::Release);
@@ -5209,6 +5309,15 @@ impl KernelRuntime {
                     return Err(kernel_error_status(error));
                 }
             };
+            thread.context.lr = u64::from(THREAD_EXIT_TRAMPOLINE);
+            let startup = arguments[3] as u32;
+            if startup != 0 {
+                // With an XAPI startup routine the thread begins there and is handed the
+                // real entry point and its context.
+                thread.context.pc = startup;
+                thread.context.gpr[3] = u64::from(start_address);
+                thread.context.gpr[4] = u64::from(start_context);
+            }
             if flags & CREATE_SUSPENDED != 0 {
                 thread.state = GuestThreadState::Suspended;
                 thread.suspend_count = 1;
@@ -8497,11 +8606,83 @@ impl KernelRuntime {
             }),
         )?;
         bind("ObDereferenceObject", Arc::new(|_, _| Ok(0)))?;
+        // NtWaitForSingleObjectEx(handle, processor mode, alertable, timeout*): the handle form
+        // of KeWaitForSingleObject. With cooperative waits it polls and retries; otherwise it
+        // blocks the host thread like the other waits.
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        let wait_clock = self.clock.clone();
+        let coop = self.cooperative.clone();
+        bind(
+            "NtWaitForSingleObjectEx",
+            Arc::new(move |context, arguments| {
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                let timeout = nt_timeout_from_guest(
+                    &processes,
+                    &wait_clock,
+                    context.process_id,
+                    arguments.get(3).copied().unwrap_or(0) as u32,
+                )?;
+                let cooperative = coop.active().then_some(&coop);
+                let deadline =
+                    cooperative.and_then(|waits| waits.deadline(context.thread_id, timeout));
+                let effective = if cooperative.is_some() {
+                    Some(Duration::ZERO)
+                } else {
+                    timeout
+                };
+                let result = objects
+                    .wait_one(handle, context.thread_id, effective)
+                    .map_err(kernel_error_status)?;
+                if let Some(waits) = cooperative {
+                    if result == WaitResult::Timeout && !waits.expired(deadline) {
+                        waits.request_retry(context.thread_id);
+                    } else {
+                        waits.finish(context.thread_id);
+                    }
+                }
+                Ok(match result {
+                    WaitResult::Signaled(_) => STATUS_SUCCESS as u32 as u64,
+                    WaitResult::Abandoned(index) => {
+                        (STATUS_ABANDONED_WAIT_0 as u32 + index as u32) as u64
+                    }
+                    WaitResult::Timeout => STATUS_TIMEOUT as u32 as u64,
+                    WaitResult::KernelApc => STATUS_KERNEL_APC as u32 as u64,
+                    WaitResult::UserApc => STATUS_USER_APC as u32 as u64,
+                    WaitResult::Terminated => STATUS_THREAD_IS_TERMINATING as u32 as u64,
+                })
+            }),
+        )?;
         // VdQueryVideoFlags follows Canary's rule over the mode VdQueryVideoMode reports
         // (1920 wide, widescreen): bit 0 widescreen, bit 1 width >= 1024, bit 2 width >= 1920.
         // Not verified against a console.
         bind("VdQueryVideoFlags", Arc::new(|_, _| Ok(0b111)))?;
         bind("VdIsHSIOTrainingSucceeded", Arc::new(|_, _| Ok(1)))?;
+        // Display-mode programming has no hardware behind it here: the calls are accepted and
+        // report success (Canary does the same for these). NOT verified against a console;
+        // VdGetCurrentDisplayInformation fills its 0x58-byte block with zeros.
+        for name in [
+            "VdSetDisplayMode",
+            "VdSetDisplayModeOverride",
+            "VdPersistDisplay",
+            "VdInitializeScalerCommandBuffer",
+        ] {
+            bind(name, Arc::new(|_, _| Ok(0)))?;
+        }
+        let processes = self.processes.clone();
+        bind(
+            "VdGetCurrentDisplayInformation",
+            Arc::new(move |context, arguments| {
+                let output = arguments.first().copied().unwrap_or(0) as u32;
+                if output == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(output), &[0_u8; 0x58])
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
         // XAudioGetVoiceCategoryVolume(category, float*): full volume, as Canary answers.
         // Not verified against a console.
         let processes = self.processes.clone();
@@ -9151,6 +9332,7 @@ impl KernelRuntime {
         let bindings = self.guest_objects.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let wait_single_clock = self.clock.clone();
+        let coop = self.cooperative.clone();
         let wait_single: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 5 || arguments[2] > 1 || arguments[3] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -9170,6 +9352,7 @@ impl KernelRuntime {
                     bindings: &bindings,
                     process_id: context.process_id,
                     thread_id: context.thread_id,
+                    cooperative: Some(&coop),
                 },
                 GuestAddress(address),
                 timeout,
@@ -9206,6 +9389,7 @@ impl KernelRuntime {
         let bindings = self.guest_objects.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let wait_multiple_clock = self.clock.clone();
+        let coop = self.cooperative.clone();
         let wait_multiple: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 || arguments[0] == 0 || arguments[0] > 64 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -9251,6 +9435,7 @@ impl KernelRuntime {
                     bindings: &bindings,
                     process_id: context.process_id,
                     thread_id: context.thread_id,
+                    cooperative: Some(&coop),
                 },
                 &addresses,
                 wait_all,
@@ -9297,6 +9482,7 @@ impl KernelRuntime {
         let delay_clock = self.clock.clone();
         let delay_credit = self.time_base_credit.clone();
         let delay_virtual = self.deterministic_interrupts.clone();
+        let coop = self.cooperative.clone();
         let delay_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 3 || arguments[0] > 1 || arguments[1] > 1 {
                 return Err(STATUS_NOT_SUPPORTED);
@@ -9312,8 +9498,12 @@ impl KernelRuntime {
             // code that busy-waits on mftb between sleeps sees the elapsed time.
             let sleep_ticks = (timeout.as_nanos() * XENON_TIME_BASE_HZ as u128 / 1_000_000_000)
                 .min(u64::MAX as u128) as u64;
-            delay_credit.fetch_add(sleep_ticks, Ordering::AcqRel);
-            if delay_virtual.load(Ordering::Acquire) {
+            // Cooperative sleeps are deadlines in guest ticks; crediting the time base on
+            // every retry would count the sleep many times over.
+            if !coop.active() {
+                delay_credit.fetch_add(sleep_ticks, Ordering::AcqRel);
+            }
+            if delay_virtual.load(Ordering::Acquire) && !coop.active() {
                 // Deterministic mode: guest time jumps forward by the credited ticks and the
                 // call returns at once, so no host-clock wait decides when the guest resumes.
                 return Ok(STATUS_SUCCESS as u32 as u64);
@@ -9326,6 +9516,7 @@ impl KernelRuntime {
                     bindings: &bindings,
                     process_id: context.process_id,
                     thread_id: context.thread_id,
+                    cooperative: Some(&coop),
                 },
                 timeout,
                 arguments[1] != 0,
@@ -13145,6 +13336,17 @@ impl KernelRuntime {
         if state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
+        if interpreter.state.pc == THREAD_EXIT_TRAMPOLINE {
+            // The thread's entry function returned: its result is the exit status.
+            self.begin_guest_thread_termination(thread_id, interpreter.state.gpr[3] as u32 as i32)
+                .map_err(KernelExecutionError::Status)?;
+            interpreter.state.gpr[3] = 0;
+            interpreter.state.pc = THREAD_EXIT_TRAMPOLINE.wrapping_sub(4); // 0xFFFFFFDC, unused
+            self.scheduler
+                .save_interpreter_state(thread_id, interpreter)
+                .map_err(KernelExecutionError::Kernel)?;
+            return Ok(());
+        }
         if self.restore_callback_if_returned(interpreter, thread_id)? {
             return Ok(());
         }
@@ -13207,6 +13409,7 @@ impl KernelRuntime {
                     .map_err(KernelExecutionError::Kernel)
             }
             Err(PpcError::SystemCall { pc, level }) => {
+                let before = self.cooperative.active().then(|| interpreter.state.clone());
                 let syscall_id = match resolve_syscall(pc, level) {
                     Ok(syscall_id) => syscall_id,
                     Err(status) => {
@@ -13224,6 +13427,20 @@ impl KernelRuntime {
                     syscall_id,
                 )
                 .map_err(KernelExecutionError::Status)?;
+                if self.cooperative.take_retry(thread_id) {
+                    // The call would block: run it again from the `sc` once the thread is
+                    // scheduled next, and let the other guest threads have the CPU meanwhile.
+                    if let Some(before) = before {
+                        interpreter.state = before;
+                    }
+                    self.scheduler
+                        .save_interpreter_state(thread_id, interpreter)
+                        .map_err(KernelExecutionError::Kernel)?;
+                    self.scheduler
+                        .yield_thread(thread_id)
+                        .map_err(KernelExecutionError::Kernel)?;
+                    return Ok(());
+                }
                 let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
                 interpreter.advance_time_base(credit);
                 self.guest_ticks.fetch_add(credit, Ordering::AcqRel);
@@ -15147,6 +15364,79 @@ mod tests {
             Ok(0x3E4)
         );
         assert_eq!(word(0x2500), 0xA5A5_A5A5);
+    }
+
+    #[test]
+    fn cooperative_waits_retry_instead_of_blocking_the_host() {
+        let runtime = KernelRuntime::new().unwrap();
+        runtime.set_cooperative_waits(true);
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let word = |address: u32| {
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(address))
+                .unwrap()
+        };
+        // An auto-reset event, not signaled: (handle*, attributes*, type 1, initial 0).
+        assert_eq!(call("NtCreateEvent", &[0x2000, 0, 1, 0]), Ok(0));
+        let event = u64::from(word(0x2000));
+        // Wait forever: this returns at once, asking for the call to be retried.
+        assert_eq!(
+            call("NtWaitForSingleObjectEx", &[event, 1, 0, 0]),
+            Ok(0x102)
+        );
+        assert!(runtime.cooperative.take_retry(7));
+        // Signaled by another thread meanwhile: the retry now succeeds and consumes it.
+        assert_eq!(call("NtSetEvent", &[event, 0]), Ok(0));
+        assert_eq!(call("NtWaitForSingleObjectEx", &[event, 1, 0, 0]), Ok(0));
+        assert!(!runtime.cooperative.take_retry(7));
+        // A 100 ms relative timeout (-1_000_000 in 100 ns units) counts guest ticks.
+        runtime
+            .processes
+            .write_guest_bytes(
+                process_id,
+                GuestAddress(0x2100),
+                &(-1_000_000_i64).to_be_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            call("NtWaitForSingleObjectEx", &[event, 1, 0, 0x2100]),
+            Ok(0x102)
+        );
+        assert!(runtime.cooperative.take_retry(7), "before the deadline");
+        // 100 ms is 5 000 000 ticks of the 50 MHz time base.
+        runtime.guest_ticks.fetch_add(5_000_000, Ordering::AcqRel);
+        assert_eq!(
+            call("NtWaitForSingleObjectEx", &[event, 1, 0, 0x2100]),
+            Ok(0x102)
+        );
+        assert!(
+            !runtime.cooperative.take_retry(7),
+            "after the deadline the timeout is real"
+        );
     }
 
     #[test]

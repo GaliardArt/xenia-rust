@@ -363,6 +363,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
             runtime.set_deterministic_interrupts(diagnostic_deterministic);
             runtime.set_sticky_cpu_assignment(diagnostic_all_cpus);
+            runtime.set_cooperative_waits(diagnostic_all_cpus);
             let mut cpu_cursor: usize = 0;
             if let Some(directory) = &content_dir {
                 let snapshot = read_content_directory(std::path::Path::new(directory))?;
