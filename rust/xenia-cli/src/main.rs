@@ -1327,6 +1327,97 @@ fn run() -> Result<(), Box<dyn Error>> {
                             }
                         }
                     }
+                    // M3.5.4: derive the render target from the replayed
+                    // INDIRECT_BUFFER register writes and live guest memory.
+                    if let (Some(indirect_base), Some(indirect_dwords)) =
+                        (progress.indirect_base, progress.indirect_dwords)
+                    {
+                        let words = (0..indirect_dwords)
+                            .map(|i| indirect_base.checked_add(i * 4).and_then(read_phys_word))
+                            .collect::<Option<Vec<u32>>>();
+                        let mut region_of = |physical: u32| {
+                            let guest = GuestAddress(physical.checked_add(0xA000_0000)?);
+                            let info = runtime
+                                .processes
+                                .with_address_space_mut(boot.process_id, |space| {
+                                    space.query_region(guest)
+                                })
+                                .ok()?
+                                .ok()?;
+                            Some(xenia_vulkan::guest_rt_evidence::GuestRegion {
+                                base: info.base.0.checked_sub(0xA000_0000)?,
+                                size: u32::try_from(info.size).ok()?,
+                                writable: info.permissions.write,
+                            })
+                        };
+                        match words {
+                            None => println!(
+                                "probe-title: M3.5.4 rt-evidence unavailable: indirect buffer unreadable"
+                            ),
+                            Some(words) => {
+                                let outcome =
+                                    xenia_vulkan::guest_rt_evidence::derive_guest_rt_evidence(
+                                        &xenia_vulkan::guest_rt_evidence::RtEvidenceInput {
+                                            indirect_base,
+                                            indirect_words: &words,
+                                            draw_registers: &state.registers,
+                                            snapshot: &snapshot,
+                                        },
+                                        &mut region_of,
+                                    );
+                                match outcome {
+                                    Ok(e) => {
+                                        println!(
+                                            "probe-title: M3.5.4 rt-evidence VALID draw_dword={} resolve_dword={} extent={}x{} scissor_tl=0x{:08X} scissor_br=0x{:08X}",
+                                            e.draw_packet_dword,
+                                            e.resolve_packet_dword,
+                                            e.width,
+                                            e.height,
+                                            e.scissor_tl,
+                                            e.scissor_br,
+                                        );
+                                        println!(
+                                            "probe-title: M3.5.4 edram base_tile={} pitch_tiles={} cols={} rows={} end_tile={} depth={:?}",
+                                            e.edram_base_tile,
+                                            e.edram_pitch_tiles,
+                                            e.edram_cols,
+                                            e.edram_rows,
+                                            e.edram_end_tile,
+                                            e.depth,
+                                        );
+                                        println!(
+                                            "probe-title: M3.5.4 resolve copy_command={} color_clear={} depth_clear={} dest_base=0x{:08X} dest_pitch_px={} dest_height_px={} layout={:?} footprint_end=0x{:08X} coherency={:08X?}",
+                                            e.copy_command,
+                                            e.color_clear,
+                                            e.depth_clear,
+                                            e.dest_base,
+                                            e.dest_pitch_pixels,
+                                            e.dest_height_pixels,
+                                            e.dest_layout,
+                                            e.dest_footprint_end,
+                                            e.coherency,
+                                        );
+                                        println!(
+                                            "probe-title: M3.5.4 regions dest={:08X?} indirect={:08X?}",
+                                            e.dest_region, e.indirect_region,
+                                        );
+                                        for vertex in &e.vertex_buffers {
+                                            println!(
+                                                "probe-title: M3.5.4 vertex-buffer slot={} address=0x{:08X} bytes={} region={:08X?}",
+                                                vertex.slot,
+                                                vertex.address,
+                                                vertex.bytes,
+                                                vertex.region,
+                                            );
+                                        }
+                                    }
+                                    Err(error) => println!(
+                                        "probe-title: M3.5.4 rt-evidence REJECTED {error:?}"
+                                    ),
+                                }
+                            }
+                        }
+                    }
                     let start = progress.read_index.saturating_sub(8);
                     let end = progress
                         .read_index
@@ -1426,7 +1517,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if let (Some(indirect_base), Some(indirect_dwords)) =
                             (progress.indirect_base, progress.indirect_dwords)
                         {
-                            for offset in 0..indirect_dwords.min(128) {
+                            for offset in 0..indirect_dwords.min(512) {
                                 let physical = indirect_base.checked_add(offset * 4);
                                 let word = physical.and_then(read_phys_word);
                                 println!(

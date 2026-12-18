@@ -22,6 +22,7 @@ pub mod gpu_draw_bridge;
 pub mod guest_color_target;
 pub mod guest_draw_preflight;
 pub mod guest_pm4_target;
+pub mod guest_rt_evidence;
 pub mod guest_vertex_fetch;
 pub mod pixel_alu;
 pub mod pixel_spirv;

@@ -672,3 +672,8 @@ O artefato `c927779b` confirma um `TRIANGLE_LIST` de três índices e shaders VS
 ### Vertex fetch do primeiro TRIANGLE_LIST e shaders não traduzidos (2026-12-17)
 
 O dump `first-draw` agora inclui `vertex-fetch slot=N address size_dwords endian` e os dwords do vertex buffer lidos da memória física guest (slot 95, `0x430000`, 60 bytes: três vértices pos2+cor3). Os shaders VS/PS do triângulo (uploads seq 5/4) retornam `UnsupportedMicrocode` no tradutor atual (`translated_spirv_dwords=None`), diferentemente dos do M2; é requisito de M3.6.2. Ver [TRACKER.md](TRACKER.md).
+
+
+### M3.5.4 — RT do TRIANGLE_LIST derivado do guest (2026-12-17)
+
+`guest_rt_evidence::derive_guest_rt_evidence` replaya o IB e deriva: EDRAM `base_tile=720`, 16×45 tiles (`[720,1440)`), `k_8_8_8_8`, 1x; resolve tiled BGRA `0x440000`, pitch 1280, 1280×720, footprint `0x398000` (igual ao MakeCoherent do guest), dentro de uma alocação viva gravável e sem alias com ring, writeback, IB ou vertex buffer. O resolve real é `kConvert` + color/depth clear (`RB_COPY_CONTROL=0x00100300`; o valor antes chamado de `RB_COPY_DEST_PITCH` era este registrador), que o `decode_copy_destination` atual rejeitaria. Ver [TRACKER.md](TRACKER.md).

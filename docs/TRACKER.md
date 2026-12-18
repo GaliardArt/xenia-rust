@@ -736,3 +736,31 @@ Execução local, RX 580 (RADV POLARIS10), XEX SHA-256 `5c0f9c26…1e90`, códig
 **Achado novo (bloqueia M3.6.2, não M3.5.3):** o VS (upload seq 5) e o PS (seq 4) do triângulo são shaders distintos dos do M2 e **ambos `translated_spirv_dwords=None` / `UnsupportedMicrocode`** (`M2 shader-inventory uploads=6 unique=4 unsupported=2`). Mesmo com a rota in-IB, o triângulo não rasteriza sem ampliar o tradutor; ver `ib-draw-no-host-target` como o primeiro, não o único, bloqueio.
 
 **Limites:** captura ≠ RT validado. 3.5.4 (base/formato/pitch/faixa do RT a partir de registradores + memória) segue aberto; `RB_COLOR_INFO=0x2D0` e `RB_SURFACE_INFO` ainda não foram confrontados com o Canary. **Confirmação (CI):** artefato do run [50204835585](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835585) (`code_sha=7f7f57cc38497274599b41e7eb9015d3b82dd63b`, XEX SHA-256 idêntico, checksums OK) reproduz o mesmo estado, inclusive slot 95/`0x430000` e RPTR 873/WPTR 954. Checkbox 3.5.3 marcado. Rust CI [50204835593](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835593) e fixture probe [50204835607](https://github.com/GaliardArt/xenia-rust/actions/runs/50204835607) também success.
+
+
+### M3.5.4 — RT do primeiro TRIANGLE_LIST derivado de registradores e memória guest (2026-12-17; checkbox aguarda artefato do CI)
+
+**Método.** Novo módulo `rust/xenia-vulkan/src/guest_rt_evidence.rs` (`derive_guest_rt_evidence`): replaya as escritas de registrador (PM4 tipo 0) do `INDIRECT_BUFFER` de 234 dwords em `0x20000`, localiza o draw (dword 83) e o resolve (`RB_MODECONTROL=6` + draw RECTANGLE_LIST, dword 185), confere que o IB reproduz exatamente os registradores capturados quando o draw foi estacionado, e valida o RT. Não usa Vulkan, EDRAM, scanout nem estado default, e não altera memória, RPTR ou fence. Pacotes que alteram registradores por caminho não modelado (tipo 1, `REG_RMW 0x21`, `SET_CONSTANT 0x2D/0x55`, `LOAD_ALU_CONSTANT 0x2F`, `SET_SHADER_CONSTANTS 0x56`) antes do resolve falham fechado. Semântica dos campos conferida **estaticamente** contra o Canary (`registers.h`, `xenos.h`, `register_table.inc`, `canary_experimental`); não houve execução diferencial.
+
+**Resultado na RX 580** (RADV POLARIS10; XEX SHA-256 `5c0f9c26…1e90`; código `c2c9ae77`+esta entrega; log SHA-256 `10a8edd357a7196deaf39a2df12684e9460b30ac927def9839d8e7d148ead83a`): `M3.5.4 rt-evidence VALID`.
+
+| Aspecto | Valor derivado do guest | Origem |
+| --- | --- | --- |
+| Extensão | 1280×720 | `RB_SURFACE_INFO=0x14000500` (pitch 1280, MSAA 1x) + VTE `0x43F`, Y scale −360 / offset 360; scissor BR `0x02D00500` |
+| EDRAM | base tile 720, pitch 16 tiles, 16×45 tiles, faixa `[720,1440)` de 2048, sem wrap | `RB_COLOR_INFO=0x2D0` (`k_8_8_8_8`, exp_bias 0) |
+| Depth | desligado (`RB_DEPTHCONTROL=0`); se ligado, `RB_DEPTH_INFO` base 0 → `[0,720)` seria disjunto do color | `0x2200`, `0x2002` |
+| Resolve | `RB_COPY_CONTROL=0x00100300` → RT0, **`copy_command=1 (kConvert)`**, color_clear=1, depth_clear=1; `COPY_DEST_INFO=0x01000300` → `k_8_8_8_8`, unorm, swap=1 (**BGRA**); `COPY_DEST_PITCH=0x02D00500` → 1280×720; `COPY_DEST_BASE=0x00440000` | IB dword 117 |
+| Faixa de memória | tiled `[0x00440000, 0x007D8000)` = 1280 × align32(720)=736 × 4 B, dentro de **uma** região viva gravável `[0x440000, 0x7E0000)` | `query_region` do address space guest |
+| MakeCoherent do guest | `COHER_BASE_HOST=0x440000`, `COHER_SIZE_HOST=0x398000` — igual ao footprint calculado | IB dword 193 |
+| Vertex buffer | slot 95, `[0x430000, +60 B)`, região separada `[0x430000, 0x440000)` | fetch constant `0x48BE/0x48BF` |
+| Alias | destino disjunto de ring `[0,0x8000)`, writeback `0x10000`, IB `[0x20000,+0x3A8)` e vertex buffer | ranges do snapshot GPU, do IB e dos fetch constants |
+
+**Testes (11, `xenia-vulkan`, aprovados):** um positivo com IB e registradores **reais** capturados do XEX (valores acima afirmados individualmente) e negativos: sem draw / sem resolve / pacote truncado; estado do IB ≠ estado capturado; escrita de registrador não modelada; MSAA 2x, formato 16_16_16_16, EDRAM com wrap; depth ligado sobre o color (e a variante disjunta do XSDK aceita); RT alterado entre draw e resolve; `copy_command` 2, fonte de depth, formato, endian, pitch não múltiplo de 32, destino menor que o RT, base desalinhada; destino em região pequena/somente-leitura, vertex buffer ou IB não mapeados; destino sobre ring, writeback ou vertex buffer; MakeCoherent divergente. Suíte local: `xenia-core` 564, CLI 1, `xenia-vulkan` 248 ok + as mesmas 2 falhas pré-existentes do Backlog.
+
+**Correção de documentação anterior.** O valor `0x00100300` que este Tracker/Context chamam de `RB_COPY_DEST_PITCH` é, na verdade, `RB_COPY_CONTROL` (`0x2318`). O pitch de destino é `RB_COPY_DEST_PITCH=0x231A=0x02D00500` (1280×720). A conclusão da correção de extent (RT = surface+viewport, não o destino da cópia) continua válida; apenas o nome do registrador estava errado.
+
+**Divergência a classificar em 3.5.5 (não corrigida aqui).** `decode_copy_destination` (`edram_persistence.rs`) exige `RB_COPY_CONTROL == 0` e só aceita formato/swap em `COPY_DEST_INFO`. O resolve **real** do XSDK é `kConvert` com color+depth clear; esse validador o rejeitaria (`UnsupportedCopyCommand`). Para 8888→8888 o Canary usa o mesmo caminho de conversão, então é limitação do nosso subconjunto, não do guest.
+
+**Questão aberta (não é evidência de RT).** O scanout CRTC observado antes em `0x00420000`, 1280×720 (3,5 MiB), atravessaria as alocações vizinhas `[0x430000)` e `[0x440000)`; o layout vivo é IB `[0x20000,0x420000)`, `[0x430000,0x440000)` vertex, `[0x440000,0x7E0000)` destino. Não foi investigado: scanout continua evidência distinta do RT, e o destino do resolve não depende dele.
+
+**Limites.** Isto demonstra o RT do draw em estado **pré-execução**; não houve raster, EDRAM nem escrita no destino. Limitações do subconjunto: 1x MSAA, `k_8_8_8_8`, sem wrap de EDRAM, RT0 apenas, destino tiled de base 4 KiB. M3.5.5 (comparação com Canary e snapshot tipado consumido pela bridge) e M3.5.6 (gate automatizado) permanecem abertos.

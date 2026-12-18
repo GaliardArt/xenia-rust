@@ -431,3 +431,20 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 
 
 **2026-12-17 — M3.5.3 CONCLUÍDO** (evidência: run `50204835585`, commit `7f7f57cc`). Próximo: 3.5.4. Lembrar que os shaders VS/PS do triângulo ainda não são traduzíveis (ver acima) e que o gate in-IB `ib-draw-no-host-target` é o primeiro bloqueio de M3.6.1.
+
+
+### M3.5.4 — RT válido derivado de registradores e memória guest (2026-12-17)
+
+**Pergunta do critério:** base/formato/pitch/dimensões/alias/faixa válidos, sem inferir RT de scanout, superfície sintética ou estado default. **Abordagem escolhida:** a base do RT é EDRAM e só o *resolve* (posterior ao draw, no mesmo IB) nomeia memória guest. Em vez de olhar só o registrador capturado do draw, o IB inteiro (234 dwords) foi decodificado e as escritas de registrador replayadas. Alternativas descartadas: (a) validar `RB_COPY_*` do estado do draw — estão zerados nessa hora, pois o resolve vem depois; (b) inferir o destino do scanout CRTC — proibido pelo critério e inconsistente (scanout em `0x420000`); (c) reaproveitar `validate_guest_pm4_copy_target` como está — rejeita o resolve real (ver divergência abaixo).
+
+**IB decodificado (frame 0, dwords):** `[0]` MakeCoherent do vertex buffer (`COHER_SIZE_HOST=0x1000`, `COHER_BASE_HOST=0x430000`); `[20]` estado de depth/color/modecontrol (`RB_MODECONTROL=4`); `[34]` `RB_SURFACE_INFO/COLOR_INFO/DEPTH_INFO`; `[52]` viewport; `[62..67]` upload de PS/VS; `[72]` fetch constant do vertex buffer; `[83]` `DRAW_INDX_2 0x00030084` (o triângulo); `[89..]` MakeCoherent do resolve; `[100]` repete surface/color; `[117]` `RB_COPY_CONTROL..INFO`; `[125/127]` clear color `0xFF202020` (`CLEAR_ARGB` do `main.c`); `[129]` `RB_MODECONTROL=6`; `[185]` `DRAW_INDX_2 0x00030088` (RECTANGLE_LIST do resolve); `[193]` MakeCoherent `base=0x440000 size=0x398000`; `[230]` outro draw (estado do frame seguinte).
+
+**Fatos comprovados (RX 580, log SHA-256 `10a8edd3…ad83a`):** `M3.5.4 rt-evidence VALID`, com todos os campos da tabela do Tracker. O tamanho de MakeCoherent (`0x398000 = 1280×736×4`) é um dado **independente do nosso código** que coincide com o footprint tiled calculado por `GuestColorSurface::footprint_end`. A região do destino é uma alocação exclusiva `[0x440000,0x7E0000)` (o alocador do kernel é `map_first_fit`, logo regiões vivas não se sobrepõem por construção); o vertex buffer está em outra `[0x430000,0x440000)`.
+
+**Correção:** `0x00100300` é `RB_COPY_CONTROL`, não `RB_COPY_DEST_PITCH` (que é `0x02D00500`). Entradas anteriores deste arquivo e do Tracker que usam o nome errado devem ser lidas com essa correção; a lógica da correção de extent não muda.
+
+**Divergência de nosso subconjunto vs guest/Canary (classificar em 3.5.5):** nosso `decode_copy_destination` exige `control==0`; o guest usa `copy_command=kConvert` + `color_clear` + `depth_clear`. Canary (`registers.h`: `copy_command` bits 20–21; `color_clear_enable` bit 8; `depth_clear_enable` bit 9; `copy_dest_swap` bit 24) trata isso como resolve com conversão e clear. Não implementado; é parte de M3.6.5. **Não confundir:** o clear do resolve não prova nada sobre o draw do triângulo; apenas prepara o próximo frame.
+
+**Hipóteses/pontos em aberto:** (1) o scanout de `0x420000` 1280×720 não cabe na região `[0x420000,0x430000)` — causa não investigada, possivelmente o scanout usa outro pitch/tamanho no splash; (2) as `UnsupportedMicrocode` do VS/PS do triângulo (ver seção anterior) bloqueiam M3.6.2; (3) a comparação com o Canary foi só por leitura de fonte.
+
+**Ponto de retomada:** confirmar o artefato do CI (linha `M3.5.4 rt-evidence VALID`) e marcar 3.5.4; depois **3.5.5** — comparar campos relevantes com o Canary, classificar divergências (incluindo `kConvert`+clear) e produzir snapshot tipado consumido pela bridge preservando a proveniência de cada campo. O módulo `guest_rt_evidence` já separa os campos por origem e é o ponto de partida natural para esse snapshot.
