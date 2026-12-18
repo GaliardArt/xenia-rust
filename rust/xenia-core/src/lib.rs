@@ -6,6 +6,7 @@ pub mod cpu;
 pub mod gpu;
 pub mod gpu_framebuffer;
 pub mod imports;
+pub mod input;
 pub mod kernel;
 pub mod kernel_abi;
 pub mod kernel_exports;

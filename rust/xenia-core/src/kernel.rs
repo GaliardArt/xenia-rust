@@ -4323,7 +4323,7 @@ pub struct KernelRuntime {
     display_interrupt_half_frame: Arc<AtomicU64>,
     display_interrupts_enabled: Arc<AtomicBool>,
     /// Injected controller 0: (packet number, button mask). `None` = absent.
-    gamepad: Arc<Mutex<Option<(u32, u16)>>>,
+    gamepad: Arc<Mutex<crate::input::Gamepad>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4514,7 +4514,7 @@ impl KernelRuntime {
             time_base_credit: Arc::new(AtomicU64::new(0)),
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
-            gamepad: Arc::new(Mutex::new(None)),
+            gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4687,15 +4687,25 @@ impl KernelRuntime {
     }
 
     /// Connects controller 0 with the given button mask (`None` disconnects it).
-    /// The packet number advances whenever the mask changes, as on hardware.
     pub fn set_gamepad_buttons(&self, buttons: Option<u16>) {
-        let mut gamepad = self.gamepad.lock().expect("gamepad poisoned");
-        *gamepad = match (*gamepad, buttons) {
-            (_, None) => None,
-            (Some((packet, current)), Some(next)) if current == next => Some((packet, next)),
-            (Some((packet, _)), Some(next)) => Some((packet.wrapping_add(1), next)),
-            (None, Some(next)) => Some((1, next)),
-        };
+        match buttons {
+            None => self.gamepad.lock().expect("gamepad poisoned").disconnect(),
+            Some(buttons) => self.set_gamepad_input(crate::input::PadInput {
+                buttons,
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Connects controller 0 if needed and applies the full input. The packet
+    /// number advances whenever anything changes, as on hardware.
+    pub fn set_gamepad_input(&self, input: crate::input::PadInput) {
+        self.gamepad.lock().expect("gamepad poisoned").update(input);
+    }
+
+    /// The last vibration (left, right motor) the guest set on controller 0.
+    pub fn gamepad_vibration(&self) -> (u16, u16) {
+        self.gamepad.lock().expect("gamepad poisoned").vibration()
     }
 
     /// Opt in to the timed display (vblank) graphics interrupt. Off by default
@@ -5930,24 +5940,22 @@ impl KernelRuntime {
         let gamepad = self.gamepad.clone();
         let input_processes = self.processes.clone();
         let input_get_state: ContextualKernelCall = Arc::new(move |context, arguments| {
-            // ERROR_DEVICE_NOT_CONNECTED unless a controller was injected for user 0.
-            let Some((packet, buttons)) = *gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?
-            else {
-                return Ok(0x48F);
+            let pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let state = pad.state();
+            drop(pad);
+            let (Some((packet, input)), Some(0)) = (state, arguments.first().copied()) else {
+                return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));
             };
-            if arguments.first().copied() != Some(0) {
-                return Ok(0x48F);
-            }
             let state_pointer = arguments.get(2).copied().unwrap_or(0) as u32;
             if state_pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            // X_INPUT_STATE: packet number, then buttons, triggers and thumbs (big-endian).
-            let mut state = [0_u8; 16];
-            state[0..4].copy_from_slice(&packet.to_be_bytes());
-            state[4..6].copy_from_slice(&buttons.to_be_bytes());
             input_processes
-                .write_guest_bytes(context.process_id, GuestAddress(state_pointer), &state)
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(state_pointer),
+                    &crate::input::encode_state(packet, &input),
+                )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
         });
@@ -5956,6 +5964,96 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamInputGetState".to_owned()),
             input_get_state,
+        )?;
+
+        let gamepad = self.gamepad.clone();
+        let input_processes = self.processes.clone();
+        let input_get_capabilities: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let connected = gamepad
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .is_connected();
+            if !connected || arguments.first().copied() != Some(0) {
+                return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));
+            }
+            let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            input_processes
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(pointer),
+                    &crate::input::encode_capabilities(),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamInputGetCapabilities".to_owned()),
+            input_get_capabilities,
+        )?;
+
+        let gamepad = self.gamepad.clone();
+        let input_processes = self.processes.clone();
+        let input_set_state: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let mut pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !pad.is_connected() || arguments.first().copied() != Some(0) {
+                return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));
+            }
+            let pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let bytes = input_processes
+                .read_guest_bytes(context.process_id, GuestAddress(pointer), 4)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            pad.set_vibration(
+                u16::from_be_bytes([bytes[0], bytes[1]]),
+                u16::from_be_bytes([bytes[2], bytes[3]]),
+            );
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamInputSetState".to_owned()),
+            input_set_state,
+        )?;
+
+        let gamepad = self.gamepad.clone();
+        let input_processes = self.processes.clone();
+        let input_get_keystroke: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (dwUserIndex, dwFlags, pKeystroke); 0xFF means any user.
+            let user = arguments.first().copied().unwrap_or(0) as u32;
+            let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            let mut pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if !pad.is_connected() || !(user == 0 || user == 0xFF) {
+                return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));
+            }
+            if pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let Some(keystroke) = pad.next_keystroke() else {
+                return Ok(u64::from(crate::input::ERROR_EMPTY));
+            };
+            drop(pad);
+            input_processes
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(pointer),
+                    &crate::input::encode_keystroke(keystroke, 0),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamInputGetKeystroke".to_owned()),
+            input_get_keystroke,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -12760,6 +12858,83 @@ mod tests {
             Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(call("NtClose", &[handle]), Ok(0));
+    }
+
+    #[test]
+    fn xam_input_reports_state_capabilities_keystrokes_and_vibration() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let read = |address: u32, length: usize| {
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(address), length)
+                .unwrap()
+        };
+        // No controller: every entry point reports ERROR_DEVICE_NOT_CONNECTED.
+        for export in [
+            "XamInputGetState",
+            "XamInputGetCapabilities",
+            "XamInputGetKeystroke",
+        ] {
+            assert_eq!(call(export, &[0, 0, 0x2000]), Ok(0x48F), "{export}");
+        }
+        runtime.set_gamepad_input(crate::input::PadInput {
+            buttons: 0x0010,
+            right_trigger: 0x80,
+            thumb_ly: -1,
+            ..Default::default()
+        });
+        assert_eq!(call("XamInputGetState", &[0, 0, 0x2000]), Ok(0));
+        assert_eq!(read(0x2000, 8), [0, 0, 0, 1, 0, 0x10, 0, 0x80]);
+        assert_eq!(&read(0x2000, 12)[10..12], &[0xFF, 0xFF]);
+        assert_eq!(call("XamInputGetState", &[1, 0, 0x2000]), Ok(0x48F));
+        assert_eq!(call("XamInputGetCapabilities", &[0, 0, 0x2100]), Ok(0));
+        assert_eq!(read(0x2100, 2), [1, 1]);
+        // The connect itself queues nothing; a later press queues one key-down.
+        assert_eq!(call("XamInputGetKeystroke", &[0xFF, 0, 0x2200]), Ok(0x10D2));
+        runtime.set_gamepad_input(crate::input::PadInput {
+            buttons: 0x1010,
+            right_trigger: 0x80,
+            thumb_ly: -1,
+            ..Default::default()
+        });
+        assert_eq!(call("XamInputGetKeystroke", &[0xFF, 0, 0x2200]), Ok(0));
+        assert_eq!(read(0x2200, 8), [0x58, 0x00, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(call("XamInputGetKeystroke", &[0xFF, 0, 0x2200]), Ok(0x10D2));
+        assert_eq!(call("XamInputGetState", &[0, 0, 0x2000]), Ok(0));
+        assert_eq!(read(0x2000, 4), [0, 0, 0, 2]);
+        // Vibration is recorded, not invented.
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x2300), &[0x12, 0x34, 0xAB, 0xCD])
+            .unwrap();
+        assert_eq!(call("XamInputSetState", &[0, 0x2300]), Ok(0));
+        assert_eq!(runtime.gamepad_vibration(), (0x1234, 0xABCD));
+        runtime.set_gamepad_buttons(None);
+        assert_eq!(call("XamInputSetState", &[0, 0x2300]), Ok(0x48F));
     }
 
     #[test]
