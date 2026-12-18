@@ -4396,6 +4396,28 @@ fn read_guest_file_name(
     String::from_utf8(name).map_err(|_| 0xC000_0033u32 as i32)
 }
 
+/// NtReadFile/NtWriteFile ByteOffset: a null pointer or -1 means "use the
+/// handle position"; anything else is an explicit big-endian file offset.
+fn read_file_byte_offset(
+    processes: &ProcessTable,
+    process_id: u32,
+    pointer: u32,
+) -> Result<Option<u64>, NtStatus> {
+    if pointer == 0 {
+        return Ok(None);
+    }
+    let bytes = processes
+        .read_guest_bytes(process_id, GuestAddress(pointer), 8)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let value = i64::from_be_bytes(bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+    Ok(u64::try_from(value).ok())
+}
+
+const FILE_STANDARD_INFORMATION: u32 = 5;
+const FILE_POSITION_INFORMATION: u32 = 14;
+const FILE_END_OF_FILE_INFORMATION: u32 = 20;
+const FILE_NETWORK_OPEN_INFORMATION: u32 = 34;
+
 fn write_file_io_status(
     processes: &ProcessTable,
     process_id: u32,
@@ -4559,6 +4581,12 @@ impl KernelRuntime {
         )?;
         self.set_loaded_title_identity("default.xex")?;
         Ok(())
+    }
+
+    /// Installs a file at a virtual Xbox path such as `game:\\data.bin`.
+    /// The caller provides the bytes; the VFS never reads the host.
+    pub fn mount_guest_virtual_file(&self, guest_path: &str, bytes: Vec<u8>) -> Result<(), i32> {
+        self.vfs.mount_file(guest_path, bytes)
     }
 
     /// Returns a diagnostic copy of a guest-created virtual file. The VFS
@@ -6018,10 +6046,9 @@ impl KernelRuntime {
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if arguments[7] != 0 {
-                return Err(STATUS_NOT_SUPPORTED); // explicit offsets not modeled
-            }
-            match vfs.read(context.process_id, handle, length) {
+            let offset =
+                read_file_byte_offset(&processes, context.process_id, arguments[7] as u32)?;
+            match vfs.read_at(context.process_id, handle, offset, length) {
                 Ok(bytes) => {
                     processes
                         .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
@@ -6067,13 +6094,12 @@ impl KernelRuntime {
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            if arguments[7] != 0 {
-                return Err(STATUS_NOT_SUPPORTED); // explicit offsets not modeled
-            }
+            let offset =
+                read_file_byte_offset(&processes, context.process_id, arguments[7] as u32)?;
             let bytes = processes
                 .read_guest_bytes(context.process_id, GuestAddress(buffer), length)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let count = vfs.write(context.process_id, handle, &bytes)?;
+            let count = vfs.write_at(context.process_id, handle, offset, &bytes)?;
             write_file_io_status(
                 &processes,
                 context.process_id,
@@ -6088,6 +6114,154 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("NtWriteFile".to_owned()),
             write_file,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let query_information: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 5 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as u32;
+            let status_pointer = arguments[1] as u32;
+            let buffer = arguments[2] as u32;
+            let length = arguments[3] as usize;
+            let class = arguments[4] as u32;
+            if status_pointer == 0 || buffer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let (size, position) = match vfs.file_info(context.process_id, handle) {
+                Ok(info) => info,
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        status,
+                        0,
+                    )?;
+                    return Err(status);
+                }
+            };
+            let allocation = size.div_ceil(4096) * 4096;
+            let mut out = Vec::new();
+            match class {
+                FILE_STANDARD_INFORMATION => {
+                    out.extend_from_slice(&(allocation as i64).to_be_bytes());
+                    out.extend_from_slice(&(size as i64).to_be_bytes());
+                    out.extend_from_slice(&1_u32.to_be_bytes()); // links
+                    out.extend_from_slice(&[0, 0, 0, 0]); // delete pending, directory, pad
+                }
+                FILE_POSITION_INFORMATION => {
+                    out.extend_from_slice(&(position as i64).to_be_bytes())
+                }
+                FILE_NETWORK_OPEN_INFORMATION => {
+                    out.extend_from_slice(&[0; 32]); // creation/access/write/change times
+                    out.extend_from_slice(&(allocation as i64).to_be_bytes());
+                    out.extend_from_slice(&(size as i64).to_be_bytes());
+                    out.extend_from_slice(&0x80_u32.to_be_bytes()); // FILE_ATTRIBUTE_NORMAL
+                    out.extend_from_slice(&[0; 4]);
+                }
+                _ => {
+                    let status = STATUS_NOT_SUPPORTED;
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        status,
+                        0,
+                    )?;
+                    return Err(status);
+                }
+            }
+            if length < out.len() {
+                let status = 0xC000_0004_u32 as i32; // STATUS_INFO_LENGTH_MISMATCH
+                write_file_io_status(&processes, context.process_id, status_pointer, status, 0)?;
+                return Err(status);
+            }
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(buffer), &out)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            write_file_io_status(
+                &processes,
+                context.process_id,
+                status_pointer,
+                STATUS_SUCCESS,
+                out.len() as u32,
+            )?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtQueryInformationFile".to_owned()),
+            query_information,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let set_information: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 5 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as u32;
+            let status_pointer = arguments[1] as u32;
+            let buffer = arguments[2] as u32;
+            let length = arguments[3] as usize;
+            let class = arguments[4] as u32;
+            if status_pointer == 0 || buffer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let result = (|| {
+                if !matches!(
+                    class,
+                    FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION
+                ) {
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                if length < 8 {
+                    return Err(0xC000_0004_u32 as i32);
+                }
+                let bytes = processes
+                    .read_guest_bytes(context.process_id, GuestAddress(buffer), 8)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let value =
+                    i64::from_be_bytes(bytes.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+                let value = u64::try_from(value).map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if class == FILE_POSITION_INFORMATION {
+                    vfs.set_position(context.process_id, handle, value)
+                } else {
+                    vfs.set_end_of_file(context.process_id, handle, value)
+                }
+            })();
+            match result {
+                Ok(()) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        STATUS_SUCCESS,
+                        0,
+                    )?;
+                    Ok(0)
+                }
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        status,
+                        0,
+                    )?;
+                    Err(status)
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtSetInformationFile".to_owned()),
+            set_information,
         )?;
         Ok(())
     }
@@ -12231,6 +12405,141 @@ mod tests {
             .unwrap();
         assert_eq!(status, [0, 0, 0, 0, 0, 0, 0, 2]); // FILE_CREATED
         assert_eq!(runtime.vfs.close(process_id, handle), Ok(()));
+    }
+
+    #[test]
+    fn nt_file_io_honors_explicit_offsets_and_reports_information() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        runtime
+            .mount_guest_virtual_file("game:\\media\\data.bin", (0..100).collect())
+            .unwrap();
+        let name = b"game:\\media\\data.bin";
+        let mut attributes = [0_u8; 12];
+        attributes[4..8].copy_from_slice(&0x2120u32.to_be_bytes());
+        let mut ansi = [0_u8; 8];
+        ansi[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        ansi[2..4].copy_from_slice(&((name.len() + 1) as u16).to_be_bytes());
+        ansi[4..8].copy_from_slice(&0x2200u32.to_be_bytes());
+        for (address, bytes) in [
+            (0x2100, attributes.as_slice()),
+            (0x2120, ansi.as_slice()),
+            (0x2200, name.as_slice()),
+        ] {
+            runtime
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap();
+        }
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let id = |export: &str| {
+            runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id(export), arguments)
+        };
+        assert_eq!(
+            call(
+                "NtCreateFile",
+                &[0x2150, 0xC000_0000, 0x2100, 0x2140, 0, 0x80, 3, 1]
+            ),
+            Ok(0)
+        );
+        let handle = u64::from(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x2150))
+                .unwrap(),
+        );
+        // Read 4 bytes at explicit offset 40.
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x2300), &40_i64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            call("NtReadFile", &[handle, 0, 0, 0, 0x2140, 0x2400, 4, 0x2300]),
+            Ok(0)
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x2400), 4)
+                .unwrap(),
+            [40, 41, 42, 43]
+        );
+        // FileStandardInformation: end of file 100, allocation rounded to 4096.
+        assert_eq!(
+            call("NtQueryInformationFile", &[handle, 0x2140, 0x2500, 24, 5]),
+            Ok(0)
+        );
+        let standard = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2500), 24)
+            .unwrap();
+        assert_eq!(&standard[..8], &4096_i64.to_be_bytes());
+        assert_eq!(&standard[8..16], &100_i64.to_be_bytes());
+        // FilePositionInformation reflects the read; setting it moves the next read.
+        assert_eq!(
+            call("NtQueryInformationFile", &[handle, 0x2140, 0x2600, 8, 14]),
+            Ok(0)
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x2600), 8)
+                .unwrap(),
+            44_i64.to_be_bytes()
+        );
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x2610), &98_i64.to_be_bytes())
+            .unwrap();
+        assert_eq!(
+            call("NtSetInformationFile", &[handle, 0x2140, 0x2610, 8, 14]),
+            Ok(0)
+        );
+        assert_eq!(
+            call("NtReadFile", &[handle, 0, 0, 0, 0x2140, 0x2400, 16, 0]),
+            Ok(0)
+        );
+        let status = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2140), 8)
+            .unwrap();
+        assert_eq!(status, [0, 0, 0, 0, 0, 0, 0, 2]); // only bytes 98 and 99 remain
+        // Reading at end of file is STATUS_END_OF_FILE; unknown classes are refused.
+        assert_eq!(
+            call("NtReadFile", &[handle, 0, 0, 0, 0x2140, 0x2400, 16, 0]),
+            Err(0xC000_0011u32 as i32)
+        );
+        assert_eq!(
+            call("NtQueryInformationFile", &[handle, 0x2140, 0x2500, 64, 99]),
+            Err(STATUS_NOT_SUPPORTED)
+        );
+        // A buffer smaller than the structure is a length mismatch.
+        assert_eq!(
+            call("NtQueryInformationFile", &[handle, 0x2140, 0x2500, 4, 5]),
+            Err(0xC000_0004u32 as i32)
+        );
+        assert_eq!(call("NtClose", &[handle]), Ok(0));
     }
 
     #[test]

@@ -146,10 +146,23 @@ impl GuestVfs {
         handle & 0xFF00_0000 == 0xF100_0000
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         &self,
         process_id: u32,
         handle: u32,
+        count: usize,
+    ) -> Result<Vec<u8>, NtStatus> {
+        self.read_at(process_id, handle, None, count)
+    }
+
+    /// Reads at `offset` (or the handle position when `None`); the handle
+    /// position moves to the end of what was read, as NtReadFile does.
+    pub(crate) fn read_at(
+        &self,
+        process_id: u32,
+        handle: u32,
+        offset: Option<u64>,
         count: usize,
     ) -> Result<Vec<u8>, NtStatus> {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -160,7 +173,11 @@ impl GuestVfs {
         if open.access & GENERIC_READ == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
-        let (path, offset) = (open.path.clone(), open.offset);
+        let path = open.path.clone();
+        let offset = match offset {
+            Some(explicit) => usize::try_from(explicit).map_err(|_| STATUS_INVALID_PARAMETER)?,
+            None => open.offset,
+        };
         let data = state.files.get(&path).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         if offset >= data.len() {
             return Err(STATUS_END_OF_FILE);
@@ -170,14 +187,25 @@ impl GuestVfs {
             .handles
             .get_mut(&handle)
             .ok_or(STATUS_INVALID_HANDLE)?
-            .offset += bytes.len();
+            .offset = offset + bytes.len();
         Ok(bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn write(
         &self,
         process_id: u32,
         handle: u32,
+        bytes: &[u8],
+    ) -> Result<usize, NtStatus> {
+        self.write_at(process_id, handle, None, bytes)
+    }
+
+    pub(crate) fn write_at(
+        &self,
+        process_id: u32,
+        handle: u32,
+        offset: Option<u64>,
         bytes: &[u8],
     ) -> Result<usize, NtStatus> {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -188,7 +216,11 @@ impl GuestVfs {
         if open.access & GENERIC_WRITE == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
-        let (path, offset) = (open.path.clone(), open.offset);
+        let path = open.path.clone();
+        let offset = match offset {
+            Some(explicit) => usize::try_from(explicit).map_err(|_| STATUS_INVALID_PARAMETER)?,
+            None => open.offset,
+        };
         let end = offset
             .checked_add(bytes.len())
             .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -207,6 +239,82 @@ impl GuestVfs {
             .ok_or(STATUS_INVALID_HANDLE)?
             .offset = end;
         Ok(bytes.len())
+    }
+
+    /// Size and position of an open handle: (end of file, current offset).
+    pub(crate) fn file_info(&self, process_id: u32, handle: u32) -> Result<(u64, u64), NtStatus> {
+        let state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
+        if open.process_id != process_id {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let size = state
+            .files
+            .get(&open.path)
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
+            .len();
+        Ok((size as u64, open.offset as u64))
+    }
+
+    pub(crate) fn set_position(
+        &self,
+        process_id: u32,
+        handle: u32,
+        position: u64,
+    ) -> Result<(), NtStatus> {
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state
+            .handles
+            .get_mut(&handle)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        if open.process_id != process_id {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        open.offset = usize::try_from(position).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        Ok(())
+    }
+
+    /// Truncates or zero-extends the file (FileEndOfFileInformation).
+    pub(crate) fn set_end_of_file(
+        &self,
+        process_id: u32,
+        handle: u32,
+        length: u64,
+    ) -> Result<(), NtStatus> {
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
+        if open.process_id != process_id {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if open.access & GENERIC_WRITE == 0 {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        let length = usize::try_from(length).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if length > MAX_VFS_FILE_SIZE {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let path = open.path.clone();
+        state
+            .files
+            .get_mut(&path)
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
+            .resize(length, 0);
+        Ok(())
+    }
+
+    /// Installs a file at a virtual Xbox path (a title's content). The bytes
+    /// are supplied by the caller; the VFS never reads the host itself.
+    pub(crate) fn mount_file(&self, name: &str, bytes: Vec<u8>) -> Result<(), NtStatus> {
+        let path = Self::normalize(name)?;
+        if bytes.len() > MAX_VFS_FILE_SIZE {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        self.inner
+            .lock()
+            .map_err(|_| STATUS_INVALID_PARAMETER)?
+            .files
+            .insert(path, bytes);
+        Ok(())
     }
 
     /// Read-only diagnostic copy of the bytes written to a virtual Xbox file.
@@ -272,6 +380,36 @@ mod tests {
         assert_eq!(vfs.read(1, reopened.handle, 5), Ok(b"hello".to_vec()));
         assert_eq!(vfs.read(1, reopened.handle, 5), Err(STATUS_END_OF_FILE));
         assert_eq!(vfs.read(2, reopened.handle, 5), Err(STATUS_INVALID_HANDLE));
+    }
+
+    #[test]
+    fn explicit_offsets_position_size_and_truncation() {
+        let vfs = GuestVfs::default();
+        vfs.mount_file("game:\\data.bin", (0..=9).collect())
+            .unwrap();
+        let file = vfs
+            .open(
+                1,
+                "GAME:\\Data.bin",
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_OPEN,
+            )
+            .unwrap();
+        assert_eq!(vfs.file_info(1, file.handle), Ok((10, 0)));
+        assert_eq!(vfs.read_at(1, file.handle, Some(6), 3), Ok(vec![6, 7, 8]));
+        assert_eq!(vfs.file_info(1, file.handle), Ok((10, 9)));
+        assert_eq!(
+            vfs.read_at(1, file.handle, Some(10), 1),
+            Err(STATUS_END_OF_FILE)
+        );
+        vfs.set_position(1, file.handle, 2).unwrap();
+        assert_eq!(vfs.read(1, file.handle, 2), Ok(vec![2, 3]));
+        assert_eq!(vfs.write_at(1, file.handle, Some(8), &[0xAA; 4]), Ok(4));
+        assert_eq!(vfs.file_info(1, file.handle), Ok((12, 12)));
+        vfs.set_end_of_file(1, file.handle, 4).unwrap();
+        assert_eq!(vfs.file_info(1, file.handle).unwrap().0, 4);
+        assert_eq!(vfs.file_info(2, file.handle), Err(STATUS_INVALID_HANDLE));
+        assert!(vfs.mount_file("C:\\x", vec![]).is_err());
     }
 
     #[test]
