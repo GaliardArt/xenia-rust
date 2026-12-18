@@ -591,6 +591,36 @@ where
                 }
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x21,
+                predicated: false,
+            } if args.len() == 3 => {
+                // REG_RMW with the ring path's semantics (bits 31/30 take the AND/OR
+                // operand from a register); applied to the IB's local register view so
+                // later packets in the buffer see the result.
+                let destination = (args[0] & 0x1FFF) as usize;
+                let source = |flag: u32, value: u32| {
+                    if args[0] & flag != 0 {
+                        register_values.get((value & 0x1FFF) as usize).copied()
+                    } else {
+                        Some(value)
+                    }
+                };
+                let (Some(lhs), Some(rhs), true) = (
+                    source(0x8000_0000, args[1]),
+                    source(0x4000_0000, args[2]),
+                    destination < register_values.len(),
+                ) else {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                };
+                let value = (register_values[destination] & lhs) | rhs;
+                prepared.registers.push((destination, value));
+                register_values[destination] = value;
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x27,
                 predicated: false,
             } if args.len() == 2 => {
@@ -3326,6 +3356,43 @@ mod tests {
             [0xDEAD_BEEF, 0xABCD_0123, 0x1020_3040]
         );
         assert!(prepared.pending_draw.is_none());
+    }
+
+    #[test]
+    fn indirect_reg_rmw_applies_to_the_local_register_view() {
+        let base = 0x0002_0000;
+        // reg 0x81: (old & 0xFFFF_FFFF) | 0x8001_0000; then reg 0x82 takes its AND operand from
+        // register 0x81 (flag bit 31) and ORs 0x4.
+        let words = [
+            0xC002_2100,
+            0x81,
+            0xFFFF_FFFF,
+            0x8001_0000,
+            0xC002_2100,
+            0x8000_0082,
+            0x81,
+            0x4,
+        ];
+        let mut snapshot = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        snapshot[0x81] = 0x0000_00F0;
+        snapshot[0x82] = 0xFFFF_FFFF;
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &snapshot,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.registers,
+            [(0x81, 0x8001_00F0), (0x82, 0x8001_00F0 | 0x4)]
+        );
     }
 
     #[test]
