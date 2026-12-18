@@ -519,3 +519,7 @@ A causa de `accepted=0` era a ausência do binding do frontbuffer resolvido (`sw
 ### M5: frame loop contínuo (2026-12-18)
 
 Com `--diagnostic-display-interrupts` o `triangle.xex` autêntico anima indefinidamente (546 swaps em 146M instruções, ring drenado, auto-testes PASS). Causas corrigidas: aliasing por fetch constant velho; NOP tipo 3 em IB. Pendente para M5: input (Back para sair), temporização determinística, P02–P09.
+
+### M6: AES (2026-12-18)
+
+`load_xex2_image_with_keys` + `--xex-key`; AES-128 próprio validado por FIPS 197/openssl; cópia cifrada do triangle reproduz o frame idêntico. Falta: LZX (compressão normal), XEX1, chaves verificadas contra título real, VFS/NT I/O, HID, APU, XAM.
