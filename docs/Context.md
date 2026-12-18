@@ -459,3 +459,8 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 - Próximo gate real após 3.5: `VertexFetchTranslation(UnsupportedControlFlow)` (VS de 24 dwords) → 3.6.2.
 - Divergências abertas: `RB_COPY_CONTROL` kConvert+clear (3.6.5), tradução de shaders (3.6.2), conclusão de draw em IB (3.6.3).
 - Retomada: 3.5.6 (gate automatizado: aceita o trace autêntico; rejeita hash errado, sem draw, RT inválido, sem shader/geometria, valores não derivados do guest). M3.6 só após M3.5 completo.
+
+### M3.5.6 — Gate automatizado (2026-12-17; EM ANDAMENTO)
+
+- `guest_trace_gate.rs`: verificador + `sha256_hex`; negativos para hash, sem draw, RT, shader/geometria e não-derivado-do-guest. Probe imprime `M3.5.6 gate PASS`; o workflow o exige. Local PASS, fingerprint `0x697910F35A0C0E7D`.
+- Retomada: confirmar CI e artefato, marcar 3.5.6; então M3.5 está completo e M3.6 pode começar (3.6.1).

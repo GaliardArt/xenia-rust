@@ -404,7 +404,7 @@ impl GuestDrawSnapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guest_rt_evidence::tests::{
         AUTHENTIC_IB, AUTHENTIC_RESOLVE_WORDS, authentic_regions, draw_registers, lookup, snapshot,
@@ -475,6 +475,11 @@ mod tests {
             let offset = address.checked_sub(0x43_0000)?;
             (offset % 4 == 0 && offset / 4 < 15).then(|| VERTEX_WORDS[(offset / 4) as usize])
         }
+    }
+
+    /// The authentic snapshot, optionally with captured-register patches.
+    pub(crate) fn authentic_snapshot(patches: &[(usize, u32)]) -> GuestDrawSnapshot {
+        capture(&pending(patches), authentic_regions()).unwrap()
     }
 
     fn capture(

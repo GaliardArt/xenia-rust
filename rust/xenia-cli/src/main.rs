@@ -1476,6 +1476,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         println!("probe-title: M3.5.5 snapshot REJECTED {error:?}")
                                     }
                                 }
+                                let xex_sha256 = fs::read(&path)
+                                    .map(|bytes| xenia_vulkan::guest_trace_gate::sha256_hex(&bytes))
+                                    .unwrap_or_default();
+                                let typed =
+                                    xenia_vulkan::guest_draw_snapshot::GuestDrawSnapshot::capture(
+                                        &state,
+                                        indirect_base,
+                                        &words,
+                                        &snapshot,
+                                        &mut region_of,
+                                        &mut |physical| read_phys_word(physical),
+                                    )
+                                    .ok();
+                                match xenia_vulkan::guest_trace_gate::verify_authentic_triangle_trace(
+                                    &xex_sha256,
+                                    typed.as_ref(),
+                                ) {
+                                    Ok(report) => println!(
+                                        "probe-title: M3.5.6 gate PASS xex_sha256={xex_sha256} fingerprint=0x{:016X} fields={} rt={}x{} ib_derived_registers={}",
+                                        report.fingerprint,
+                                        report.fields,
+                                        report.render_target.0,
+                                        report.render_target.1,
+                                        report.ib_derived_registers,
+                                    ),
+                                    Err(error) => println!(
+                                        "probe-title: M3.5.6 gate FAIL xex_sha256={xex_sha256} {error:?}"
+                                    ),
+                                }
                             }
                         }
                     }
