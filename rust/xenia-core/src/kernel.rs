@@ -4318,6 +4318,10 @@ pub struct KernelRuntime {
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
+    /// Guest time: instructions retired by every guest thread plus the time-base
+    /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
+    guest_ticks: Arc<AtomicU64>,
+    deterministic_interrupts: Arc<AtomicBool>,
     /// Last half-frame (1/120 s) of the kernel clock for which a display
     /// interrupt was raised.
     display_interrupt_half_frame: Arc<AtomicU64>,
@@ -4612,6 +4616,8 @@ impl KernelRuntime {
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
+            guest_ticks: Arc::new(AtomicU64::new(0)),
+            deterministic_interrupts: Arc::new(AtomicBool::new(false)),
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
             audio_callbacks_enabled: Arc::new(AtomicBool::new(false)),
@@ -4780,8 +4786,8 @@ impl KernelRuntime {
         {
             return Ok(());
         }
-        let half_frame = (self.clock.interrupt_time_ticks() as u128 * 120
-            / self.clock.tick_frequency as u128) as u64;
+        let half_frame =
+            (self.interrupt_clock_ticks() as u128 * 120 / self.clock.tick_frequency as u128) as u64;
         if half_frame <= self.display_interrupt_half_frame.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -4865,6 +4871,22 @@ impl KernelRuntime {
         (audio.submitted_frames(), audio.dropped_frames())
     }
 
+    /// Makes the display and audio interrupts follow guest time (instructions
+    /// retired plus credited sleeps, in time-base ticks) instead of the host
+    /// clock, so they land at the same guest points on any machine.
+    pub fn set_deterministic_interrupts(&self, enabled: bool) {
+        self.deterministic_interrupts
+            .store(enabled, Ordering::Release);
+    }
+
+    fn interrupt_clock_ticks(&self) -> u64 {
+        if self.deterministic_interrupts.load(Ordering::Acquire) {
+            self.guest_ticks.load(Ordering::Acquire)
+        } else {
+            self.clock.interrupt_time_ticks()
+        }
+    }
+
     /// Opt in to the timed audio frame requests (the registered client
     /// callbacks, 187.5 times a second each, delivered like the display interrupt).
     pub fn set_audio_callbacks_enabled(&self, enabled: bool) {
@@ -4891,7 +4913,7 @@ impl KernelRuntime {
             .audio
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
-            .due_clients(self.clock.interrupt_time_ticks(), self.clock.tick_frequency);
+            .due_clients(self.interrupt_clock_ticks(), self.clock.tick_frequency);
         let mut pending = self
             .pending_graphics_interrupts
             .lock()
@@ -12119,10 +12141,16 @@ impl KernelRuntime {
                 break;
             }
             executed += 1;
-            if quantum_started.elapsed() >= quantum_duration {
+            // A host-time cutoff would make the quantum boundaries (and so the
+            // interrupt points) depend on the machine; skip it in deterministic mode.
+            if !self.deterministic_interrupts.load(Ordering::Acquire)
+                && quantum_started.elapsed() >= quantum_duration
+            {
                 break;
             }
         }
+        self.guest_ticks
+            .fetch_add(executed as u64, Ordering::AcqRel);
         if self
             .scheduler
             .thread(thread_id)
@@ -12301,7 +12329,9 @@ impl KernelRuntime {
                     syscall_id,
                 )
                 .map_err(KernelExecutionError::Status)?;
-                interpreter.advance_time_base(self.time_base_credit.swap(0, Ordering::AcqRel));
+                let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
+                interpreter.advance_time_base(credit);
+                self.guest_ticks.fetch_add(credit, Ordering::AcqRel);
                 if self.scheduler.thread(thread_id).is_some() {
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
@@ -20363,6 +20393,56 @@ mod guest_apc_dpc_export_tests {
             0xC0DE_F00D_u32.to_be_bytes()
         );
         assert_eq!(kernel.current_irql(thread_id), 2);
+    }
+
+    #[test]
+    fn deterministic_interrupts_follow_guest_ticks_not_the_host_clock() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        for (base, permissions) in [
+            (0x31_0000, MemoryPermissions::READ_WRITE),
+            (0x32_0000, MemoryPermissions::READ_EXECUTE),
+        ] {
+            kernel
+                .processes
+                .map_memory(process_id, GuestAddress(base), 0x1000, permissions)
+                .unwrap();
+        }
+        let mut registration = Vec::new();
+        registration.extend_from_slice(&0x32_0000_u32.to_be_bytes());
+        registration.extend_from_slice(&1_u32.to_be_bytes());
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x31_0000), &registration)
+            .unwrap();
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "XAudioRegisterRenderDriverClient",
+                &[0x31_0000, 0x31_0100],
+            ),
+            Ok(0)
+        );
+        kernel.set_audio_callbacks_enabled(true);
+        kernel.set_deterministic_interrupts(true);
+        let queued = || kernel.pending_graphics_interrupts.lock().unwrap().len();
+        let drain = || kernel.pending_graphics_interrupts.lock().unwrap().clear();
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(queued(), 1);
+        drain();
+        // Wall-clock time passing changes nothing...
+        std::thread::sleep(Duration::from_millis(20));
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(queued(), 0);
+        // ...guest time does: one 256-sample frame is tick_frequency * 256 / 48000.
+        let period = kernel.clock.tick_frequency * 256 / 48_000;
+        kernel.guest_ticks.fetch_add(period - 1, Ordering::AcqRel);
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(queued(), 0);
+        kernel.guest_ticks.fetch_add(1, Ordering::AcqRel);
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(queued(), 1);
     }
 
     #[test]
