@@ -79,8 +79,10 @@ impl Aes128 {
                 temp[0] ^= rcon;
                 rcon = xtime(rcon);
             }
-            for lane in 0..4 {
-                words[index][lane] = words[index - 4][lane] ^ temp[lane];
+            let earlier = words[index - 4];
+            for ((word, earlier_byte), temp_byte) in words[index].iter_mut().zip(earlier).zip(temp)
+            {
+                *word = earlier_byte ^ temp_byte;
             }
         }
         let mut round_keys = [[0_u8; 16]; 11];
@@ -94,10 +96,10 @@ impl Aes128 {
 
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[10]);
-        for round in (1..10).rev() {
+        for round_key in self.round_keys[1..10].iter().rev() {
             inv_shift_rows(block);
             inv_sub_bytes(block);
-            add_round_key(block, &self.round_keys[round]);
+            add_round_key(block, round_key);
             inv_mix_columns(block);
         }
         inv_shift_rows(block);
@@ -107,11 +109,11 @@ impl Aes128 {
 
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[0]);
-        for round in 1..10 {
+        for round_key in &self.round_keys[1..10] {
             sub_bytes(block);
             shift_rows(block);
             mix_columns(block);
-            add_round_key(block, &self.round_keys[round]);
+            add_round_key(block, round_key);
         }
         sub_bytes(block);
         shift_rows(block);
