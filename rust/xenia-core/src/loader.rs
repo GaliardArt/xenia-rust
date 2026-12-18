@@ -1017,7 +1017,7 @@ mod tests {
     #[test]
     fn loads_a_normal_lzx_compressed_xex2() {
         let plain = load_xex2_image(&valid_xex()).unwrap();
-        let mut xex = valid_xex();
+        let xex = valid_xex();
         let header = parse_xex2_header(&xex).unwrap();
         let image = xex[header.header_size as usize..header.header_size as usize + 0x2000].to_vec();
         let frame = lzx_raw_frame(&image);
