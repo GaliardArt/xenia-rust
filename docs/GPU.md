@@ -658,3 +658,12 @@ O caminho `execute_guest_first_full_overwrite` usava indevidamente `RB_COPY_DEST
 A primeira ocorrência de PC `0x82048640` aos 30,7 M passos era o caminho de espera do splash, não o loop de desenho. A sequência PPC é um epílogo/retorno e o caller em `0x82043A08` pertence ao caminho `xsdk_splash_show`/`xsdk_thread_sleep` antes do GPU open. O trace foi alterado para capturar esse PC somente depois de 100 M instruções, com uma única janela de 128 passos, para observar a ocorrência pós-startup. Não rearmar o trace em cada volta.
 
 O artefato `c927779b` confirma um `TRIANGLE_LIST` de três índices e shaders VS/PS carregados, mas o command processor continua parado em parent `INDIRECT_BUFFER` RPTR 873. CRTC scanout com pixels não pretos e hashes variáveis não é evidência de rasterização: o PPM final é preto e `gpu presentation accepted=0`. O trace de preflight agora preserva as categorias exatas em vez de colapsá-las em `UnsupportedState`, permitindo identificar shader decode, translation, SPIR-V validation, fetch ou outra etapa.
+
+
+### Caminho real do primeiro TRIANGLE_LIST e gate de rejeição (2026-12-17)
+
+- Draws dentro de `INDIRECT_BUFFER` usam `GpuDrawBackend::execute_draw_with_physical_memory_only` → `SynchronizedVulkanDrawBackend::execute_draw_with_physical_memory` (sem RPTR). Para `primitive_type=4`, esse caminho é diagnóstico: exige `offscreen_target_extent()` (alvo host-only), valida raster/máscara/EDRAM/superfície/fetch e **sempre** termina rejeitando. Só o RECTANGLE_LIST tem variante in-IB com conclusão (`execute_guest_rectangle_list_without_rptr`); `execute_guest_first_full_overwrite` só existe para draws diretos no ring.
+- Todos os retornos desse caminho agora têm rótulo `ib-draw-*` (`no-host-target`, `raster`, `color-mask`, `edram-target`, `surface`, `surface-address`, `no-completion-route`).
+- XEX autêntico na RX 580: rejeição em `UnsupportedStateAt("ib-draw-no-host-target")`, RPTR 873. Nenhum alvo host existe, porque nenhum RECTANGLE_LIST/first-overwrite foi executado antes. O stall do guest em `xsdk_present_begin` (`present.flipped=0`) é consequência dessa rejeição (fence 0 nunca conclui). Detalhes e provas em [TRACKER.md](TRACKER.md) e [Context.md](Context.md).
+- Implicação para M3.6.1: a integração real precisa de uma rota in-IB para TRIANGLE_LIST que derive a extensão do RT dos registradores guest (`decode_guest_render_target_extent`), não de um alvo host. Não iniciar isso antes do aceite de M3.5.
+

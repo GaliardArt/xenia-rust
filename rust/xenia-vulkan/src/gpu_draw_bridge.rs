@@ -1825,27 +1825,29 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .offscreen_target_extent()
-            .ok_or(GpuDrawBackendError::UnsupportedState)?;
+            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-draw-no-host-target",
+            ))?;
         // Reject nonzero render-state values not yet translated into the
         // fixed Vulkan triangle pipeline. This is necessary but not sufficient
         // to demonstrate Xenos raster-state equivalence.
         decode_supported_raster_subset(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"))?;
         // Decode RT0 write enables even though the full PM4 state is not
         // yet eligible for completion. RT1-RT3 masks reject in the guard.
         let _write_mask = decode_rt0_color_write_mask(registers)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-color-mask"))?;
         validate_edram_target_extent(registers, width, height)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-target"))?;
         let surface = validate_guest_pm4_copy_target(registers, width, height, snapshot)
-            .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-surface"))?;
         let mut destinations = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height {
             for x in 0..width {
                 let address = surface.pixel_address(x, y);
-                destinations.push(
-                    u32::try_from(address).map_err(|_| GpuDrawBackendError::UnsupportedState)?,
-                );
+                destinations.push(u32::try_from(address).map_err(|_| {
+                    GpuDrawBackendError::UnsupportedStateAt("ib-draw-surface-address")
+                })?);
             }
         }
         memory
@@ -1859,7 +1861,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         if edram.generation() != 0 {
             let target = validate_edram_target_extent(registers, width, height)
-                .map_err(|_| GpuDrawBackendError::UnsupportedState)?;
+                .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-target"))?;
             let previous = edram
                 .read_visible_rgba8(target, width, height)
                 .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
@@ -1898,7 +1900,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         prepared.map_err(map_preflight_error)?;
         // There is no independent guest RT proof nor complete Xenos state:
         // do not submit, commit samples or grant RPTR/fence progression.
-        Err(GpuDrawBackendError::UnsupportedState)
+        // This label means every gate above passed and the draw was still
+        // refused because no INDIRECT_BUFFER completion route exists yet.
+        Err(GpuDrawBackendError::UnsupportedStateAt(
+            "ib-draw-no-completion-route",
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3206,7 +3212,7 @@ mod tests {
                 &mut memory,
                 &snapshot,
             ),
-            Err(GpuDrawBackendError::UnsupportedState)
+            Err(GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"))
         );
         assert_eq!(memory.read_u32_be(0x30000), Ok(0));
         assert_eq!(backend.edram.lock().unwrap().generation(), 0);
@@ -3223,7 +3229,9 @@ mod tests {
                 &snapshot,
                 2,
             ),
-            Err(GpuDrawBackendError::UnsupportedState)
+            Err(GpuDrawBackendError::UnsupportedStateAt(
+                "draw-rb-modecontrol"
+            ))
         );
         // A malformed next RPTR fails even before resource preparation.
         assert_eq!(
@@ -3240,6 +3248,87 @@ mod tests {
             Err(GpuDrawBackendError::ResourceUnavailable)
         );
         assert_eq!(memory.read_u32_be(0x30000), Ok(0));
+        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
+        assert!(backend.guest_render_target.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn indirect_triangle_without_host_target_reports_first_gate_and_writes_nothing() {
+        use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::{
+            GpuDrawIndexSource, GpuRingConfig, GpuWritebackConfig, XENON_GPU_REGISTER_COUNT,
+        };
+
+        // Authentic XSDK triangle state: TRIANGLE_LIST inside an
+        // INDIRECT_BUFFER, with no host offscreen target ever created.
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0,
+            primitive_type: 4,
+            index_count: 3,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: GpuDrawIndexSource::AutoIndex,
+        };
+        let mut regs = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        regs[crate::edram_tiled::RB_SURFACE_INFO] = 0x1400_0500;
+        regs[crate::edram_tiled::RB_COLOR_INFO] = 0x2D0;
+        regs[RB_MODECONTROL] = 4;
+        let snapshot = GuestGpuSnapshot {
+            ring: Some(GpuRingConfig {
+                physical_base: 0x10000,
+                size_bytes: 0x8000,
+                size_log2: 12,
+            }),
+            writeback: Some(GpuWritebackConfig {
+                physical_address: 0x20000,
+                block_size_log2: 6,
+                update_frequency_dwords: 16,
+            }),
+            interrupt: None,
+            command_processor_owner: Default::default(),
+        };
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(GuestAddress(0xA002_0000), 4, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            backend.execute_draw_with_physical_memory(
+                &draw,
+                &[],
+                &[],
+                &[0, 1, 2],
+                &regs,
+                &mut memory,
+                &snapshot,
+            ),
+            Err(GpuDrawBackendError::UnsupportedStateAt(
+                "ib-draw-no-host-target"
+            ))
+        );
+        // The core adapter used for INDIRECT_BUFFER draws keeps the label.
+        assert_eq!(
+            backend.execute_draw_with_physical_memory_only(
+                &draw,
+                &[],
+                &[],
+                &[0, 1, 2],
+                &regs,
+                &mut memory,
+                &snapshot,
+            ),
+            xenia_core::gpu::GpuDrawSubmissionOutcome::Rejected(
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-no-host-target")
+            )
+        );
+        assert_eq!(memory.read_u32_be(0x20000), Ok(0));
         assert_eq!(backend.edram.lock().unwrap().generation(), 0);
         assert!(backend.guest_render_target.lock().unwrap().is_none());
     }

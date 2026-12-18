@@ -470,7 +470,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             // guest control flow on Windows and Linux. Two fixed checkpoints
             // avoid a trace biased by wall-clock or random guest behavior.
             let mut hot_trace_remaining = 0_usize;
-            let mut guest_loop_trace_captured = false;
+            // Stall diagnostics: when two consecutive progress checkpoints
+            // report the same PC and SP, print the guest back-chain once per
+            // distinct return-address chain and, with the hot-loop trace,
+            // capture one bounded single-step window. No guest PC is
+            // hard-coded, so title-specific waits are identified by evidence.
+            let mut last_checkpoint: Option<(u32, u64)> = None;
+            let mut stall_keys = BTreeSet::<Vec<u32>>::new();
+            let mut stall_windows = 0_usize;
             let mut hot_pc_pages = BTreeMap::<u32, u32>::new();
             // Trace specific, observed guest control-flow entries. Sampling is
             // logarithmic so a runaway recursion does not flood CI logs.
@@ -483,17 +490,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             ];
             let mut reentry_hits = [0_usize; 5];
             while quanta_completed < instruction_limit {
-                let quantum_budget = if quanta_completed < 100_000
-                    || (trace_hot_loop
-                        && ((quanta_completed >= 100_000_000
-                            && interpreter.state.pc == 0x8204_8640
-                            && !guest_loop_trace_captured)
-                            || hot_trace_remaining > 0))
-                {
-                    1
-                } else {
-                    8192.min(instruction_limit - quanta_completed)
-                };
+                let quantum_budget =
+                    if quanta_completed < 100_000 || (trace_hot_loop && hot_trace_remaining > 0) {
+                        1
+                    } else {
+                        8192.min(instruction_limit - quanta_completed)
+                    };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if quanta_completed >= next_progress {
                     println!(
@@ -504,28 +506,58 @@ fn run() -> Result<(), Box<dyn Error>> {
                         lowest_stack_pointer,
                     );
                     next_progress = (quanta_completed / 100_000 + 1) * 100_000;
+                    let checkpoint = (interpreter.state.pc, interpreter.state.gpr[1]);
+                    if last_checkpoint == Some(checkpoint) && stall_keys.len() < 8 {
+                        // PPC32 SysV back-chain: [sp] is the caller frame and
+                        // the callee's saved LR lives at [caller frame + 4].
+                        let mut returns = Vec::new();
+                        let mut frame = checkpoint.1 as u32;
+                        for _ in 0..6 {
+                            let Ok(next) = runtime
+                                .processes
+                                .read_memory(boot.process_id, GuestAddress(frame))
+                            else {
+                                break;
+                            };
+                            if next <= frame {
+                                break;
+                            }
+                            let Ok(ret) = runtime
+                                .processes
+                                .read_memory(boot.process_id, GuestAddress(next.wrapping_add(4)))
+                            else {
+                                break;
+                            };
+                            returns.push(ret);
+                            frame = next;
+                        }
+                        if stall_keys.insert(returns.clone()) {
+                            let returns = returns
+                                .iter()
+                                .map(|ret| format!("0x{ret:08X}"))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            println!(
+                                "probe-title: stall backtrace instructions={quanta_completed} pc=0x{:08X} sp=0x{:08X} lr=0x{:08X} returns=[{returns}]",
+                                checkpoint.0, checkpoint.1, interpreter.state.lr,
+                            );
+                            if trace_hot_loop && stall_windows < 4 && hot_trace_remaining == 0 {
+                                stall_windows += 1;
+                                hot_trace_remaining = 128;
+                                println!(
+                                    "probe-title: hottrace stall window pc=0x{:08X} instructions={quanta_completed}; next 128 guest instructions",
+                                    checkpoint.0,
+                                );
+                            }
+                        }
+                    }
+                    last_checkpoint = Some(checkpoint);
                 }
                 if trace_hot_loop && quantum_budget == 1 {
                     if quanta_completed >= 250_000 && quanta_completed % 32 == 0 {
                         *hot_pc_pages
                             .entry(interpreter.state.pc & !0xFF)
                             .or_default() += 1;
-                    }
-                    if quanta_completed >= 100_000_000
-                        && interpreter.state.pc == 0x8204_8640
-                        && !guest_loop_trace_captured
-                        && hot_trace_remaining == 0
-                    {
-                        guest_loop_trace_captured = true;
-                        hot_trace_remaining = 128;
-                        println!(
-                            "probe-title: hottrace post-submit guest-loop entry pc=0x82048640 instructions={quanta_completed}; next 128 guest instructions",
-                        );
-                        for (pc, sp, lr) in &recent_steps {
-                            println!(
-                                "probe-title: hottrace lead-in pc=0x{pc:08X} sp=0x{sp:016X} lr=0x{lr:016X}",
-                            );
-                        }
                     }
                     if matches!(
                         quanta_completed,

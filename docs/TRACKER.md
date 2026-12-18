@@ -199,6 +199,9 @@ Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais per
 
 EDRAM avançada, texturas/formats não usados, JIT, refatoração grande de `cpu.rs`/`kernel.rs`, apresentação gráfica não pertinente ao bloqueio atual. Windows está suspenso por decisão de escopo, sem acompanhamento ativo.
 
+- Testes `xenia-vulkan` que falham em GPU física e são pulados no CI sem ICD (pré-existentes no HEAD `5dc0e78f`, fora do caminho do triângulo): `physical_pm4_target_guard_rejects_rptr_alias_before_shader_or_read` (`InvalidCopyDestination` antes de `ReadPointerOverlap`) e `two_physical_guest_draws_preserve_edram_and_commit_real_pixels` (`MismatchedTargetExtent` em vez de `MissingSample`). O CI verde não exercita esses testes.
+- Caminho pós-binding de `execute_draw_with_physical_memory_and_rptr` ainda retorna `UnsupportedState` sem rótulo (não é o caminho do triângulo in-IB).
+
 [CPU](CPU.md) · [GPU](GPU.md) · [KERNEL](KERNEL.md)
 
 ## Continuidade observada após M1 (objetivo fechado)
@@ -703,3 +706,17 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 - `map_preflight_error` não deve colapsar erros distintos em `UnsupportedState`; o mapeamento agora conserva rótulos específicos por classe de falha.
 - O probe `c927779b` alcança `TRIANGLE_LIST` com 3 índices, mas o CP permanece em RPTR 873 no parent `INDIRECT_BUFFER`. Frames CRTC variáveis não provam draw; PM4 presentation continua 0 e o PPM final é preto.
 - Última correção de sintaxe do mapeamento: `76cfb63f`; CI e probe M3 desse commit pendentes.
+
+
+### M3.5.3 — ponto de espera do guest e gate que rejeita o primeiro TRIANGLE_LIST identificados (2026-12-17)
+
+**Execução local Linux, GPU física:** AMD Radeon RX 580 2048SP (RADV POLARIS10, vendor `0x1002`, device `0x6FDF`); XEX upstream SHA-256 `5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90` (extraído do artifact do run [50179547010](https://github.com/GaliardArt/xenia-rust/actions/runs/50179547010), commit `5dc0e78f`); código = `5dc0e78f` + alterações desta entrega; comando `probe-title XEX --diagnostic-instruction-limit 143000000 --diagnostic-gpu-vulkan --diagnostic-trace-hot-loop` (sem janela de present); 2 min 05 s; log SHA-256 `20410a5d65e552a4355201069f78580cb104b4e5b465180486a992d76cb53490`.
+
+1. **Gate do preflight:** o TRIANGLE_LIST está dentro do `INDIRECT_BUFFER` (parent RPTR 873), logo o CP chama `execute_draw_with_physical_memory_only` → `execute_draw_with_physical_memory`, e **não** `execute_draw_with_physical_memory_and_rptr`/`execute_guest_first_full_overwrite` (onde os rótulos anteriores foram colocados). Com os rótulos aplicados ao caminho in-IB, o log mostra `stalled=Some(DrawBackendRejected { read_index: 873, header: 0xC0013F00, error: UnsupportedStateAt("ib-draw-no-host-target") })`: o primeiro gate exige `renderer.offscreen_target_extent()`, um alvo **host-only** que só é criado pelos caminhos RECTANGLE_LIST/first-overwrite, nunca executados antes desse draw. Mesmo que todos os gates passassem, o caminho termina incondicionalmente em `ib-draw-no-completion-route`: **não existe rota de conclusão para TRIANGLE_LIST dentro de INDIRECT_BUFFER**. Shaders, fetch e RT do draw nem chegam a ser avaliados.
+2. **`0x82048640` não é um ponto de espera específico pós-inicialização:** é o retorno do `bl` ao thunk `0x82030020` = `xboxkrnl` ordinal `0x5A` `KeDelayExecutionThread` dentro de `xsdk_thread_sleep` (`0x82048618`, 19 chamadores). Por isso aparece tanto no splash quanto no loop. O novo backtrace de stall (back-chain PPC32) em 142,1 M dá `returns=[0x820432A0, 0x82030CCC, 0x820311FC]`; `0x820432A0` é o retorno do `sleep(1)` em `xsdk_present_begin` (`0x820431DC`, identificado por desmontagem: `assert(present.open)`, `release_splash`, `clock_gettime(CLOCK_MONOTONIC)`, `timeout_ms*1000`). A janela single-step mostra `lwz r9,0x180(r30)` com `r30=0x8207F578` → **`present.flipped=0`**, condição `flipped-needed=-1` → continua esperando. Relógio guest via `mftb` ≈ 2 s, então o timeout de 5000 ms ainda não disparou.
+3. **Cadeia causal (fonte `samples/triangle/main.c` + `src/present.c` do XSDK fixado):** frame 0 enfileira o triângulo no IB → CP rejeita em RPTR 873 → fence 0 nunca conclui → `on_interrupt` nunca incrementa `present.flipped` → `xsdk_present_begin` do frame 1 (BUFFERS=2, `needed=1`) faz polling com `sleep(1)`. O stall do guest é **consequência** da rejeição do draw, não uma causa independente.
+
+**Instrumentação alterada:** rótulos `ib-draw-*` em todos os retornos do caminho in-IB (`gpu_draw_bridge.rs`); gatilho fixo "PC `0x82048640` após 100 M" (que capturava o splash) substituído por detecção de stall genérica: dois checkpoints de 100 k com mesmo PC/SP → backtrace uma vez por cadeia distinta (máx. 8) + janela de 128 passos (máx. 4). Testes: novo `indirect_triangle_without_host_target_reports_first_gate_and_writes_nothing` e corrigido `physical_pm4_rejects_unhandled_raster_state_without_guest_writeback` (estava falhando em GPU física no HEAD). Ambos aprovados na RX 580.
+
+**Limite:** isto **não** é rasterização nem RT validado; nenhum RPTR/fence foi alterado. M3.5.3 continua aberto: o draw está identificado, mas falta o snapshot completo do estado consumido (vertex fetch + memória, constantes, viewport/scissor, RB). M3.6 continua bloqueada pela ordem fixa; a ausência de rota in-IB para TRIANGLE_LIST é um insumo de 3.6.1.
+
