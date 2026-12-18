@@ -39,3 +39,11 @@ SHA `7f81322f44c9691e76a58421afcc4ab89910a9b4`. Informações anteriores são hi
 - **Fechamento do escopo real:** instrumentação de `IM_LOAD_IMMEDIATE` registra só uploads PM4 com RPTR concluído. [Prova XEX Linux 49602828368](https://github.com/GaliardArt/xenia-rust/actions/runs/49602828368): **4 uploads, 2 microcódigos únicos (VS/PS já traduzidos), 0 não suportados, sem truncamento**.
 - [CI Linux 49603119804](https://github.com/GaliardArt/xenia-rust/actions/runs/49603119804) verde no SHA de código `965421cc` (format, Clippy, workspace, SPIR-V). Logs do XEX preservados no Actions, workflow temporário retirado.
 - **Limite de aceitação:** marco concluído **para esse percurso do homebrew**, não para todas as possibilidades Xenos; não implica frame guest, EDRAM ou diferencial binário Canary. P01–P36 permanece 2/36. Próximo marco M3 só começa com comando guest real de render target e efeito rastreável, sem desenhar um frame artificial para melhorar métricas.
+
+## 2026-12-18 — M3: pixels guest do XEX autêntico — CONCLUÍDO
+
+M3.5 (trace e snapshot tipado com proveniência, gate automatizado) e M3.6 (dispatcher PM4→snapshot, tradução e execução de shaders, RT/EDRAM persistentes, raster físico, resolve kConvert+clears, writeback atômico, causalidade RPTR/fence, diferencial, prova final). Evidência: `docs/evidence/m3.6.9-rx580.txt` (código `5d327cc1`, RX 580/RADV, duas execuções idênticas, CI verde).
+
+## 2026-12-18 — M4: frame guest do XEX autêntico apresentado — CONCLUÍDO
+
+`XE_SWAP` do `triangle.xex` apresentado (`accepted=1`) na RX 580 e no CI (lavapipe), frame idêntico ao da memória guest. Evidência: `docs/evidence/m4-authentic-rx580.txt` (código `b3ab3784`).

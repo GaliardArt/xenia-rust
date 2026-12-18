@@ -1,0 +1,12 @@
+# M4 — primeiro frame guest do XEX autêntico apresentado na GPU física (2026-12-18)
+code_sha=b3ab3784690208f18af51ffb94e60d3ed6aaf1d9
+xex_sha256=5c0f9c2623e8fbf37e0989661282731fea4ac028d11b6390be3dc1584e4f9e90
+ambiente=xvfb-run 1280x720x24 + RX 580/RADV (Vulkan WSI Xlib), --diagnostic-gpu-present
+frame_ppm_sha256=a93259aee85a76f2fa9e28e1d6fe431c244a8e77b8b5aeda400dde792e92dc3c (idêntico ao M3.6.9)
+runs=2 (idênticas)
+
+probe-title: gpu Vulkan backend attached device="AMD Radeon RX 580 2048SP (RADV POLARIS10)" vendor=0x1002 device=0x6FDF
+Vulkan XE_SWAP guest frame stats base=0x00440000 extent=1280x720 non_black_pixels=259200/921600 hash=0xE480DCAADD8064C9 top_left=00000000 top_right=00000000 bottom_left=00000000 bottom_right=00000000
+probe-title: gpu XE_SWAP consumed ring=0x00000000 rptr=883 frontbuffer=0x00440000 extent=1280x720
+probe-title: M3.6.9 framebuffer sha256=d3bcf5ae68413b9ea006daa61b8d2d8abf0b441d512d547d21aade6cc09a4f30 bytes=3768320 base=0x00440000
+probe-title: gpu presentation accepted=1 failures=0 observed=1 last_error=None

@@ -503,3 +503,7 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 ### M3 CONCLUÍDO (2026-12-18)
 
 M3.5 e M3.6 aceitos; evidência física em `docs/evidence/m3.6.9-rx580.txt`. O frame do triângulo autêntico existe na memória guest (`0x440000`) e o ring executa inteiro. Próximo bloqueio global: `gpu presentation accepted=0 failures=0 observed=1` (apresentação do XE_SWAP; M4/M8), e o runtime da CPU para além do limite de 143M instruções (M5); `docs/Context.md` anterior descreve P05–P16 como não iniciados.
+
+### M4 CONCLUÍDO para o XEX autêntico (2026-12-18)
+
+A causa de `accepted=0` era a ausência do binding do frontbuffer resolvido (`swap-no-guest-render-target`); o resolve agora o instala após o commit. Retomada: M5 (runtime contínuo da CPU: o probe para em 143M instruções, `reason=instruction_limit`; P02–P09 não iniciados).
