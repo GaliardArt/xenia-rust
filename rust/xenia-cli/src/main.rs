@@ -220,6 +220,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_gpu_vulkan = false;
             let mut diagnostic_gpu_present = false;
             let mut diagnostic_display_interrupts = false;
+            let mut press_back_at: Option<usize> = None;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -238,6 +239,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--diagnostic-press-back-at" if press_back_at.is_none() => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing instruction count")
+                        })?;
+                        press_back_at = Some(value.parse::<usize>().map_err(|_| {
+                            io::Error::new(ErrorKind::InvalidInput, "invalid instruction count")
+                        })?);
                     }
                     "--diagnostic-display-interrupts" if !diagnostic_display_interrupts => {
                         diagnostic_display_interrupts = true;
@@ -309,6 +318,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .guest_gpu_state()
                 .enable_guest_physical_cpu_write_trace();
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
+            if press_back_at.is_some() {
+                // Controller 0 present with no buttons until the scripted press.
+                runtime.set_gamepad_buttons(Some(0));
+            }
             if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -506,6 +519,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                         8192.min(instruction_limit - quanta_completed)
                     };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
+                if press_back_at.is_some_and(|at| quanta_completed >= at) {
+                    // XINPUT_GAMEPAD_BACK, injected once at a fixed instruction count.
+                    runtime.set_gamepad_buttons(Some(0x0020));
+                    println!(
+                        "probe-title: injected gamepad BACK at instructions={quanta_completed}"
+                    );
+                    press_back_at = None;
+                }
                 if quanta_completed >= next_progress {
                     println!(
                         "probe-title: progress instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}",

@@ -4322,6 +4322,8 @@ pub struct KernelRuntime {
     /// interrupt was raised.
     display_interrupt_half_frame: Arc<AtomicU64>,
     display_interrupts_enabled: Arc<AtomicBool>,
+    /// Injected controller 0: (packet number, button mask). `None` = absent.
+    gamepad: Arc<Mutex<Option<(u32, u16)>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4466,6 +4468,7 @@ impl KernelRuntime {
             time_base_credit: Arc::new(AtomicU64::new(0)),
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
+            gamepad: Arc::new(Mutex::new(None)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4629,6 +4632,18 @@ impl KernelRuntime {
                 .store(half_frame, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Connects controller 0 with the given button mask (`None` disconnects it).
+    /// The packet number advances whenever the mask changes, as on hardware.
+    pub fn set_gamepad_buttons(&self, buttons: Option<u16>) {
+        let mut gamepad = self.gamepad.lock().expect("gamepad poisoned");
+        *gamepad = match (*gamepad, buttons) {
+            (_, None) => None,
+            (Some((packet, current)), Some(next)) if current == next => Some((packet, next)),
+            (Some((packet, _)), Some(next)) => Some((packet.wrapping_add(1), next)),
+            (None, Some(next)) => Some((1, next)),
+        };
     }
 
     /// Opt in to the timed display (vblank) graphics interrupt. Off by default
@@ -5860,7 +5875,30 @@ impl KernelRuntime {
         // No host controller provider is connected to this runtime. Match Xenia's
         // XamInputGetState behavior for an absent controller instead of inventing
         // neutral input as a successful controller state.
-        let input_get_state: ContextualKernelCall = Arc::new(|_context, _arguments| Ok(0x48F));
+        let gamepad = self.gamepad.clone();
+        let input_processes = self.processes.clone();
+        let input_get_state: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // ERROR_DEVICE_NOT_CONNECTED unless a controller was injected for user 0.
+            let Some((packet, buttons)) = *gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?
+            else {
+                return Ok(0x48F);
+            };
+            if arguments.first().copied() != Some(0) {
+                return Ok(0x48F);
+            }
+            let state_pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            if state_pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            // X_INPUT_STATE: packet number, then buttons, triggers and thumbs (big-endian).
+            let mut state = [0_u8; 16];
+            state[0..4].copy_from_slice(&packet.to_be_bytes());
+            state[4..6].copy_from_slice(&buttons.to_be_bytes());
+            input_processes
+                .write_guest_bytes(context.process_id, GuestAddress(state_pointer), &state)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
         self.exports.bind_contextual_export(
             &self.modules,
             "xam.xex",
