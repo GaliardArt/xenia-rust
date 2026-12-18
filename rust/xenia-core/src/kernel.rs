@@ -4325,6 +4325,7 @@ pub struct KernelRuntime {
     /// Injected controller 0: (packet number, button mask). `None` = absent.
     gamepad: Arc<Mutex<crate::input::Gamepad>>,
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
+    user_profile: Arc<Mutex<Option<UserProfile>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4436,6 +4437,15 @@ fn read_file_byte_offset(
     Ok(u64::try_from(value).ok())
 }
 
+/// A signed-in local profile for user 0.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UserProfile {
+    pub gamertag: String,
+    pub xuid: u64,
+}
+
+const X_E_NO_SUCH_USER: u64 = 0x8007_0525;
+const X_E_INVALIDARG: u64 = 0x8007_0057;
 const FILE_DIRECTORY_INFORMATION: u32 = 1;
 const FILE_DIRECTORY_INFORMATION_HEADER: usize = 64;
 const FILE_STANDARD_INFORMATION: u32 = 5;
@@ -4517,6 +4527,7 @@ impl KernelRuntime {
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
             gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
+            user_profile: Arc::new(Mutex::new(None)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4708,6 +4719,12 @@ impl KernelRuntime {
     /// The last vibration (left, right motor) the guest set on controller 0.
     pub fn gamepad_vibration(&self) -> (u16, u16) {
         self.gamepad.lock().expect("gamepad poisoned").vibration()
+    }
+
+    /// Signs user 0 in with a local profile (`None` signs out). Without a
+    /// profile the guest sees an unsigned user, as on a console with no profile.
+    pub fn set_user_profile(&self, profile: Option<UserProfile>) {
+        *self.user_profile.lock().expect("profile poisoned") = profile;
     }
 
     /// Drains the audio frames the guest submitted (256 samples x 6 channels,
@@ -6150,6 +6167,109 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("XAudioSubmitRenderDriverFrame".to_owned()),
             submit_frame,
+        )?;
+
+        let profile = self.user_profile.clone();
+        let signin_state: ContextualKernelCall = Arc::new(move |_, arguments| {
+            let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let signed_in = user == 0
+                && profile
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .is_some();
+            // 1 = signed in locally, 0 = not signed in.
+            Ok(u64::from(signed_in))
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserGetSigninState".to_owned()),
+            signin_state,
+        )?;
+
+        let profile = self.user_profile.clone();
+        let user_processes = self.processes.clone();
+        let get_xuid: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let xuid = match &*profile.lock().map_err(|_| STATUS_INVALID_PARAMETER)? {
+                Some(profile) if user == 0 => profile.xuid,
+                _ => return Ok(X_E_NO_SUCH_USER),
+            };
+            user_processes
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(pointer),
+                    &xuid.to_be_bytes(),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserGetXUID".to_owned()),
+            get_xuid,
+        )?;
+
+        let profile = self.user_profile.clone();
+        let user_processes = self.processes.clone();
+        let get_name: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+            let capacity = arguments.get(2).copied().unwrap_or(0) as usize;
+            if pointer == 0 || capacity == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let name = match &*profile.lock().map_err(|_| STATUS_INVALID_PARAMETER)? {
+                Some(profile) if user == 0 => profile.gamertag.clone(),
+                _ => return Ok(X_E_NO_SUCH_USER),
+            };
+            // ASCII, truncated to leave room for the terminating NUL.
+            let mut bytes: Vec<u8> = name.bytes().take(capacity - 1).collect();
+            bytes.push(0);
+            user_processes
+                .write_guest_bytes(context.process_id, GuestAddress(pointer), &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserGetName".to_owned()),
+            get_name,
+        )?;
+
+        let profile = self.user_profile.clone();
+        let user_processes = self.processes.clone();
+        let check_privilege: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            if user != 0
+                || profile
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .is_none()
+            {
+                return Ok(X_E_NO_SUCH_USER);
+            }
+            // A local profile holds every privilege; there is no Live account to restrict it.
+            user_processes
+                .write_guest_bytes(context.process_id, GuestAddress(pointer), &[1])
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserCheckPrivilege".to_owned()),
+            check_privilege,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -13106,6 +13226,66 @@ mod tests {
         assert_eq!(
             call("XAudioRegisterRenderDriverClient", &[0, 0x10100]),
             Ok(0x8007_0057)
+        );
+    }
+
+    #[test]
+    fn xam_user_exports_report_a_signed_out_user_until_a_profile_is_set() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let read = |address: u32, length: usize| {
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(address), length)
+                .unwrap()
+        };
+        assert_eq!(call("XamUserGetSigninState", &[0]), Ok(0));
+        assert_eq!(call("XamUserGetXUID", &[0, 1, 0x2000]), Ok(0x8007_0525));
+        assert_eq!(call("XamUserGetName", &[0, 0x2100, 16]), Ok(0x8007_0525));
+        runtime.set_user_profile(Some(UserProfile {
+            gamertag: "Galiard".to_owned(),
+            xuid: 0xE000_1234_5678_9ABC,
+        }));
+        assert_eq!(call("XamUserGetSigninState", &[0]), Ok(1));
+        assert_eq!(call("XamUserGetSigninState", &[1]), Ok(0));
+        assert_eq!(call("XamUserGetXUID", &[0, 1, 0x2000]), Ok(0));
+        assert_eq!(read(0x2000, 8), 0xE000_1234_5678_9ABC_u64.to_be_bytes());
+        assert_eq!(call("XamUserGetXUID", &[2, 1, 0x2000]), Ok(0x8007_0525));
+        assert_eq!(call("XamUserGetName", &[0, 0x2100, 16]), Ok(0));
+        assert_eq!(read(0x2100, 8), *b"Galiard\0");
+        // A short buffer truncates but stays NUL-terminated.
+        assert_eq!(call("XamUserGetName", &[0, 0x2200, 4]), Ok(0));
+        assert_eq!(read(0x2200, 4), *b"Gal\0");
+        assert_eq!(call("XamUserCheckPrivilege", &[0, 0xFB, 0x2300]), Ok(0));
+        assert_eq!(read(0x2300, 1), [1]);
+        runtime.set_user_profile(None);
+        assert_eq!(call("XamUserGetSigninState", &[0]), Ok(0));
+        assert_eq!(
+            call("XamUserCheckPrivilege", &[0, 0xFB, 0x2300]),
+            Ok(0x8007_0525)
         );
     }
 
