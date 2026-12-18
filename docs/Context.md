@@ -293,7 +293,7 @@ Variáveis relevantes: `PREFIX=$GITHUB_WORKSPACE/xsdk-gcc`, `WORK=$GITHUB_WORKSP
 1. Ler `Rules.md`, `CONTRATO_EXECUCAO.md`, `TRACKER.md` (M3.5/M3.6 e histórico recente) e `GPU.md`.
 2. Confirmar branch `rust-rewrite`, HEAD e working tree antes de alterar. Nunca usar `master`.
 3. Confirmar Actions do SHA que será validado; não confiar em run antigo ou memória.
-4. Objetivo ativo: **M3.5.3 — capturar o primeiro draw PM4 elegível e o estado guest consumido**.
+4. Objetivo ativo: **M3.5.4 — demonstrar RT válido a partir dos registradores e da memória guest** (3.5.3 concluído em 2026-12-17, run `50204835585`).
 5. M3.5.1 e M3.5.2 foram concluídos: proveniência imutável e execução autêntica com captura PM4 reproduzível estão registradas nas seções 9.1 e no histórico de 2026-12-17. Não reabrir sem evidência de divergência.
 6. Continuar M3.5 pela sequência fixa a partir de 3.5.3. Não iniciar M3.6 antes do aceite integral de M3.5.
 7. Executar testes Linux, revisar diff, integrar unidade funcional coesa sem microcommits, acompanhar Actions e atualizar Tracker.
@@ -428,3 +428,6 @@ Foi localizado outro motivo para a mensagem genérica: `map_preflight_error` col
 Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Resposta corrigida: o dump já existente (`first-draw reg[...]`, shaders, ring) cobria a maior parte do estado; faltavam apenas os **bytes do vertex buffer**. Foi adicionado em `rust/xenia-cli/src/main.rs` a decodificação dos fetch constants de vértice (32 grupos × 3 slots em `0x4800`, tipo 3 em dword0 bits 0..1, endereço = `dword0 & !3`, tamanho = `(dword1>>2) & 0x3FFFFFF` dwords, até 64 dwords) e leitura da memória física guest via `read_phys_word`. Nenhum valor é sintetizado. Resultado local: slot 95, `0x430000`, 15 dwords, vértices do `main.c` frame 0 (ver TRACKER). WPTR (954) e RPTR (873) já saíam no log.
 
 **Descoberta relevante e fácil de perder:** `M2 first-vertex/first-pixel rejected reason=UnsupportedMicrocode` e o inventário (`uploads=6 unique=4 unsupported=2`) significam que o VS e o PS do **triângulo** (uploads seq 5 e 4, RPTR 873) não são traduzidos pelo tradutor Xenos→SPIR-V atual, ao contrário dos shaders de M2 (uploads 0–3, RPTR 61/88, RECTANGLE_LIST/ponto). O PS do triângulo (9 dwords) começa `0x00000000 0x2001C400 0x22000000 0xC8888000 …`. Isto é pré-requisito do M3.6.2 e independe do gate `ib-draw-no-host-target`. Hipótese não testada: o tradutor não cobre o formato de instrução ALU/fetch usado para interpolar a cor do vértice. Próximo ponto de retomada: confirmar o aceite de 3.5.3 no artefato do CI; depois 3.5.4 (RT válido a partir de registradores/memória e comparação com Canary).
+
+
+**2026-12-17 — M3.5.3 CONCLUÍDO** (evidência: run `50204835585`, commit `7f7f57cc`). Próximo: 3.5.4. Lembrar que os shaders VS/PS do triângulo ainda não são traduzíveis (ver acima) e que o gate in-IB `ib-draw-no-host-target` é o primeiro bloqueio de M3.6.1.
