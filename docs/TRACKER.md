@@ -21,9 +21,9 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | **CONCLUÍDO — XE_SWAP guest frame 1280×720 validado na RX 580 (fixture, 2026-12-17) e do XEX autêntico `triangle.xex` apresentado (`accepted=1`), capturado e reproduzido (2026-12-18, `docs/evidence/m4-authentic-rx580.txt`)** |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | EM ANDAMENTO (modo determinístico opt-in medido com 1 thread de guest) |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | EM ANDAMENTO (AES/LZX, VFS, NT I/O, XAM, APU parciais) |
-| M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | NÃO INICIADO |
-| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | NÃO INICIADO |
-| M9 — Primeiro jogo real | Um título simples e conhecido, escolhido por critério objetivo, de ISO real até o menu e um save persistente, com som e entrada de controle | P37–P45 | NÃO INICIADO (depois do M8) |
+| M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | **BLOQUEADO** — precisa de um Canary compilado para comparar; não há um nesta máquina |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | **BLOQUEADO** — precisa de um homebrew real além do triangle do XSDK |
+| M9 — Primeiro jogo real | Um título simples e conhecido, escolhido por critério objetivo, de ISO real até o menu e um save persistente, com som e entrada de controle | P37–P45 | **BLOQUEADO** — depende de M7/M8, de uma ISO retail com chave verificada e da escolha do título (P43) |
 
 ## Decomposição fixa do M3 — M3.5 e M3.6
 
