@@ -469,6 +469,8 @@ struct PreparedIndirectSegment {
     requires_coherence: bool,
     /// A nested INDIRECT_BUFFER (base, dwords) ends the segment; the caller descends into it.
     nested: Option<(u32, u32)>,
+    /// (word index: mask lo, mask hi, select lo, select hi; value), in packet order.
+    bin_writes: Vec<(u8, u32)>,
 }
 
 #[derive(Debug)]
@@ -486,6 +488,7 @@ enum IndirectDecodeFailure {
     },
 }
 
+#[cfg(test)]
 fn prepare_indirect_list<R>(
     base: u32,
     count: u32,
@@ -494,6 +497,34 @@ fn prepare_indirect_list<R>(
     register_snapshot: &[u32],
     active_vertex_shader: &[u32],
     active_pixel_shader: &[u32],
+) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
+where
+    R: FnMut(u32) -> Option<u32>,
+{
+    prepare_indirect_list_with_bins(
+        base,
+        count,
+        cursor,
+        read_physical,
+        register_snapshot,
+        active_vertex_shader,
+        active_pixel_shader,
+        [None; 4],
+    )
+}
+
+/// `bin_words` are the guest's last bin mask/select words (lo/hi each); `None` means every bin
+/// selected. A predicated packet runs only when `(mask & select) != 0` over 64 bits.
+#[allow(clippy::too_many_arguments)]
+fn prepare_indirect_list_with_bins<R>(
+    base: u32,
+    count: u32,
+    cursor: u32,
+    read_physical: &mut R,
+    register_snapshot: &[u32],
+    active_vertex_shader: &[u32],
+    active_pixel_shader: &[u32],
+    mut bin_words: [Option<u32>; 4],
 ) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
 where
     R: FnMut(u32) -> Option<u32>,
@@ -542,6 +573,7 @@ where
         swap_requests: Vec::new(),
         requires_coherence: false,
         nested: None,
+        bin_writes: Vec::new(),
     };
     let mut register_values = register_snapshot.to_vec();
     register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
@@ -572,7 +604,29 @@ where
         prepared.next_offset = cursor + packet_end as u32;
         let start = packet_offset + 1;
         let args = &words[start..start + packet.payload_dwords];
-        match packet.kind {
+        let kind = match packet.kind {
+            GpuPm4PacketKind::Command {
+                opcode,
+                predicated: true,
+            } => {
+                let bin = |i: usize| bin_words[i].unwrap_or(0xFFFF_FFFF);
+                if bin(0) & bin(2) != 0 || bin(1) & bin(3) != 0 {
+                    GpuPm4PacketKind::Command {
+                        opcode,
+                        predicated: false,
+                    }
+                } else {
+                    // Skipping a predicated packet is not modelled: stop, never drop it.
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                }
+            }
+            other => other,
+        };
+        match kind {
             GpuPm4PacketKind::RegisterWrite {
                 base_index,
                 repeated,
@@ -848,6 +902,15 @@ where
                 opcode: 0x10,
                 predicated: false,
             } => {}
+            GpuPm4PacketKind::Command {
+                opcode: opcode @ 0x60..=0x63,
+                predicated: false,
+            } if args.len() == 1 => {
+                // SET_BIN_MASK_LO/HI, SET_BIN_SELECT_LO/HI. The engine keeps the four words
+                // and refuses a draw whose (mask & select) is empty rather than skipping it.
+                prepared.bin_writes.push((opcode - 0x60, args[0]));
+                bin_words[usize::from(opcode - 0x60)] = Some(args[0]);
+            }
             _ => {
                 return Err(IndirectDecodeFailure::Unsupported {
                     offset_dwords: Some(cursor + packet.offset_dwords as u32),
@@ -1211,6 +1274,8 @@ struct GpuCommandEngine {
     active_pixel_shader: Vec<u32>,
     pending_draw_diagnostic: Option<GpuPendingDrawDiagnostic>,
     indirect_resume: Option<IndirectResume>,
+    /// Bin mask/select words last written by the guest; unwritten means every bin selected.
+    bin_words: [Option<u32>; 4],
 }
 
 impl GpuPm4Packet {
@@ -2677,7 +2742,7 @@ impl GuestGpuState {
                             .lock()
                             .expect("GPU registers poisoned")
                             .clone();
-                        let mut prepared = match prepare_indirect_list(
+                        let mut prepared = match prepare_indirect_list_with_bins(
                             resume.base,
                             resume.dwords,
                             resume.cursor,
@@ -2685,6 +2750,7 @@ impl GuestGpuState {
                             &register_snapshot,
                             &engine.active_vertex_shader,
                             &engine.active_pixel_shader,
+                            engine.bin_words,
                         ) {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
@@ -2789,6 +2855,9 @@ impl GuestGpuState {
                             }
                         }
 
+                        for (word, value) in prepared.bin_writes.drain(..) {
+                            engine.bin_words[word as usize] = Some(value);
+                        }
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
                         resume.last_invalidation_mask = prepared
@@ -3469,6 +3538,67 @@ mod tests {
         assert_eq!(prepared.registers, [(0xD02, 0x0001_0800)]);
         // The cursor sits just after the nested packet, where the parent resumes.
         assert_eq!(prepared.next_offset, 5);
+    }
+
+    #[test]
+    fn indirect_bin_words_are_reported_in_packet_order() {
+        let base = 0x0002_0000;
+        let words = [
+            0xC000_6000,
+            0xFFFF_FFFF,
+            0xC000_6100,
+            0,
+            0xC000_6200,
+            0xFFFF_FFFF,
+            0xC000_6300,
+            0,
+        ];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                words
+                    .get((address.checked_sub(base)? / 4) as usize)
+                    .copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.bin_writes,
+            [(0, 0xFFFF_FFFF), (1, 0), (2, 0xFFFF_FFFF), (3, 0)]
+        );
+    }
+
+    #[test]
+    fn indirect_predicated_packet_runs_only_when_its_bin_is_selected() {
+        let base = 0x0002_0000;
+        // A predicated register write (type-0 cannot be predicated, so use REG_RMW, opcode
+        // 0x21, whose predicated header carries bit 0).
+        let rmw = [0xC002_2101, 0x81, 0xFFFF_FFFF, 0x4];
+        let run = |bins: [Option<u32>; 4]| {
+            prepare_indirect_list_with_bins(
+                base,
+                rmw.len() as u32,
+                0,
+                &mut |address| rmw.get((address.checked_sub(base)? / 4) as usize).copied(),
+                &[],
+                &[],
+                &[],
+                bins,
+            )
+        };
+        // Default: every bin selected, so the packet runs.
+        assert_eq!(run([None; 4]).unwrap().registers, [(0x81, 0x4)]);
+        // Mask and select that do not overlap: refused, not silently dropped.
+        let disjoint = [Some(0xFFFF_FFFF), Some(0), Some(0), Some(0xFFFF_FFFF)];
+        assert!(run(disjoint).is_err());
+        // Overlap only in the high words still selects the bin.
+        let high = [Some(0), Some(1), Some(0), Some(1)];
+        assert!(run(high).is_ok());
     }
 
     #[test]

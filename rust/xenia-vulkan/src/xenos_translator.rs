@@ -775,6 +775,7 @@ fn string_words(text: &str) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::guest_draw_snapshot::tests::{PS, VS};
 

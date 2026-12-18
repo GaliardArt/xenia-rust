@@ -140,6 +140,7 @@ pub struct SynchronizedVulkanDrawBackend {
     last_edram_draw_report: Mutex<Option<crate::guest_rt_draw::RtDrawReport>>,
     last_resolve_report: Mutex<Option<crate::guest_resolve::ResolveReport>>,
     depth_only_noop_draws: std::sync::atomic::AtomicU64,
+    inert_point_draws: std::sync::atomic::AtomicU64,
     last_indirect_snapshot: Mutex<Option<crate::guest_draw_snapshot::GuestDrawSnapshot>>,
     #[cfg(target_os = "linux")]
     presenter: Option<Arc<XlibVulkanPresenterService>>,
@@ -854,6 +855,7 @@ impl SynchronizedVulkanDrawBackend {
             last_edram_draw_report: Mutex::new(None),
             last_resolve_report: Mutex::new(None),
             depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
+            inert_point_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             #[cfg(target_os = "linux")]
             presenter: None,
@@ -874,6 +876,7 @@ impl SynchronizedVulkanDrawBackend {
             last_edram_draw_report: Mutex::new(None),
             last_resolve_report: Mutex::new(None),
             depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
+            inert_point_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             presenter: Some(Arc::new(presenter)),
         }
@@ -960,6 +963,47 @@ impl SynchronizedVulkanDrawBackend {
             .lock()
             .expect("indirect snapshot poisoned")
             .clone()
+    }
+
+    /// Point-list draws retired because nothing they could write is enabled.
+    pub fn inert_point_draws(&self) -> u64 {
+        self.inert_point_draws
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A single-point draw in color/depth mode that can write nothing: no color channel
+    /// enabled (`RB_COLOR_MASK`), no depth or stencil test/write (`RB_DEPTHCONTROL` zero),
+    /// and shaders that the translator accepts, which limits their exports to position,
+    /// interpolators and color 0, so there is no memory export. It is retired without any
+    /// GPU work. It is NOT a rasterized point and NOT an initial EDRAM overwrite: any state
+    /// that could make it write rejects it as `UnsupportedPrimitive`, as before.
+    fn execute_indirect_inert_point_noop(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+    ) -> Result<(), GpuDrawBackendError> {
+        let unsupported = GpuDrawBackendError::UnsupportedPrimitive;
+        if draw.primitive_type != 1 || draw.index_count != 1 || indices != [0] {
+            return Err(unsupported);
+        }
+        let register = |index: usize| registers.get(index).copied();
+        if register(RB_MODECONTROL) != Some(4)
+            || register(crate::pm4_raster_state::RB_COLOR_MASK) != Some(0)
+            || register(crate::pm4_raster_state::RB_DEPTHCONTROL) != Some(0)
+        {
+            return Err(unsupported);
+        }
+        if crate::xenos_translator::translate_vertex_shader(vertex_microcode).is_err()
+            || crate::xenos_translator::translate_pixel_shader(pixel_microcode).is_err()
+        {
+            return Err(unsupported);
+        }
+        self.inert_point_draws
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// Number of depth-only draws proven to have no framebuffer effect.
@@ -2163,6 +2207,20 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
             };
         }
+        // A point that can write nothing (see the function for the exact proof).
+        if draw.primitive_type == 1
+            && self
+                .execute_indirect_inert_point_noop(
+                    draw,
+                    vertex_microcode,
+                    pixel_microcode,
+                    indices,
+                    registers,
+                )
+                .is_ok()
+        {
+            return GpuDrawSubmissionOutcome::Completed;
+        }
         // The guest's resolve of that triangle: COPY mode, kConvert + clears.
         if draw.primitive_type == 8
             && registers.get(RB_MODECONTROL).copied() == Some(6)
@@ -2752,6 +2810,78 @@ mod tests {
                 |address| Some(words[((address - 0x30000) / 4) as usize]),
             ),
             Some(0x30004)
+        );
+    }
+
+    #[test]
+    fn inert_point_draw_is_retired_only_when_it_can_write_nothing() {
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        // The shaders of the first draw a real homebrew issues: a point, no color mask,
+        // no depth or stencil state.
+        let vs = [
+            0x00001003, 0x00001200, 0xC4000000, 0x00001004, 0x00001200, 0xC2000000, 0x00001005,
+            0x10061200, 0x22000000, 0xC8000000, 0x00000000, 0xE2000000, 0xC800C000, 0x00000000,
+            0xE2000000, 0xC888C03E, 0x00000000, 0xE2010100, 0xC8000000, 0x00000000, 0xE2000000, 0,
+            0, 0,
+        ];
+        let ps = [
+            0, 0x1001C400, 0x22000000, 0xC80F8000, 0, 0xE2000000, 0, 0, 0,
+        ];
+        let draw = GpuDrawCommand {
+            header_opcode: 0x36,
+            raw_initiator: 0x0001_0081,
+            primitive_type: 1,
+            index_count: 1,
+            index_size_bytes: 2,
+            major_mode_explicit: false,
+            not_end_of_packet: false,
+            viz_query_condition: None,
+            index_source: xenia_core::gpu::GpuDrawIndexSource::AutoIndex,
+        };
+        let mut registers = vec![0_u32; 0x5000];
+        registers[RB_MODECONTROL] = 4;
+        let run = |registers: &[u32], draw: &GpuDrawCommand, indices: &[u32]| {
+            backend.execute_indirect_inert_point_noop(draw, &vs, &ps, indices, registers)
+        };
+        assert_eq!(run(&registers, &draw, &[0]), Ok(()));
+        assert_eq!(backend.inert_point_draws(), 1);
+        // Any channel that could be written keeps the fail-closed rejection.
+        let mut color = registers.clone();
+        color[crate::pm4_raster_state::RB_COLOR_MASK] = 0xF;
+        let mut depth = registers.clone();
+        depth[crate::pm4_raster_state::RB_DEPTHCONTROL] = 0x4;
+        let mut copy = registers.clone();
+        copy[RB_MODECONTROL] = 6;
+        for state in [&color, &depth, &copy] {
+            assert_eq!(
+                run(state, &draw, &[0]),
+                Err(GpuDrawBackendError::UnsupportedPrimitive)
+            );
+        }
+        let mut two = draw.clone();
+        two.index_count = 2;
+        assert_eq!(
+            run(&registers, &two, &[0, 1]),
+            Err(GpuDrawBackendError::UnsupportedPrimitive)
+        );
+        // A shader the translator rejects (so it could export elsewhere) is not inert.
+        assert_eq!(
+            backend.execute_indirect_inert_point_noop(
+                &draw,
+                &[0xFFFF_FFFF; 3],
+                &ps,
+                &[0],
+                &registers
+            ),
+            Err(GpuDrawBackendError::UnsupportedPrimitive)
+        );
+        assert_eq!(
+            backend.inert_point_draws(),
+            1,
+            "only the proven case counted"
         );
     }
 
