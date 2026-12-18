@@ -23,6 +23,7 @@ const XEX_ENCRYPTION_NONE: u16 = 0;
 const XEX_ENCRYPTION_NORMAL: u16 = 1;
 const XEX_COMPRESSION_NONE: u16 = 0;
 const XEX_COMPRESSION_BASIC: u16 = 1;
+const XEX_COMPRESSION_NORMAL: u16 = 2;
 const BASIC_BLOCK_ENTRY_SIZE: usize = 8;
 const MAX_IMAGE_SIZE: usize = 256 * 1024 * 1024;
 
@@ -58,6 +59,8 @@ pub enum XexLoadError {
     /// The image is encrypted but none of the supplied key-encryption keys
     /// produced a PE image (`MZ`) when decrypting it.
     NoMatchingEncryptionKey,
+    /// The "normal" (LZX) compressed payload is malformed.
+    InvalidLzxPayload,
     UnsupportedCompression(u16),
     ImagePayloadOutOfBounds,
     ImageSmallerThanDeclared,
@@ -95,6 +98,7 @@ impl fmt::Display for XexLoadError {
             Self::InvalidFileFormatHeaderSize => {
                 f.write_str("XEX file-format header size is invalid")
             }
+            Self::InvalidLzxPayload => write!(f, "invalid XEX LZX compressed payload"),
             Self::NoMatchingEncryptionKey => {
                 write!(f, "no supplied XEX key decrypts the image")
             }
@@ -405,7 +409,10 @@ pub fn load_xex2_image_with_keys(
     if encryption_type == XEX_ENCRYPTION_NORMAL && key_encryption_keys.is_empty() {
         return Err(XexLoadError::UnsupportedEncryption(encryption_type));
     }
-    if compression_type != XEX_COMPRESSION_NONE && compression_type != XEX_COMPRESSION_BASIC {
+    if compression_type != XEX_COMPRESSION_NONE
+        && compression_type != XEX_COMPRESSION_BASIC
+        && compression_type != XEX_COMPRESSION_NORMAL
+    {
         return Err(XexLoadError::UnsupportedCompression(compression_type));
     }
 
@@ -428,6 +435,8 @@ pub fn load_xex2_image_with_keys(
                 .map_err(|_| XexLoadError::AllocationFailed)?;
             image.extend_from_slice(payload);
             Ok(image)
+        } else if compression_type == XEX_COMPRESSION_NORMAL {
+            decode_normal_compression(payload, file_format, &security)
         } else {
             decode_basic_compression(payload, file_format, &security)
         }
@@ -470,6 +479,81 @@ pub fn load_xex2_image_with_keys(
         image,
         imports,
     })
+}
+
+/// "Normal" compression: the payload is a chain of blocks. Each block starts
+/// with the size and SHA-1 of the *next* block (24 bytes), followed by chunks
+/// `{u16 size, LZX data}` ending at a zero size; every chunk is one LZX frame
+/// of up to 32 KiB. The LZX window persists across chunks and blocks.
+fn decode_normal_compression(
+    payload: &[u8],
+    file_format: &[u8],
+    security: &XexSecurityInfo,
+) -> Result<Vec<u8>, XexLoadError> {
+    const BLOCK_HEADER: usize = 24;
+    if file_format.len() < FILE_FORMAT_FIXED_SIZE + 4 + BLOCK_HEADER {
+        return Err(XexLoadError::InvalidFileFormatHeaderSize);
+    }
+    let window_size = read_u32_be(file_format, FILE_FORMAT_FIXED_SIZE);
+    if !window_size.is_power_of_two() {
+        return Err(XexLoadError::InvalidLzxPayload);
+    }
+    let mut decoder = crate::lzx::LzxDecoder::new(window_size.trailing_zeros())
+        .map_err(|_| XexLoadError::InvalidLzxPayload)?;
+    let output_size = security.image_size as usize;
+    if output_size > MAX_IMAGE_SIZE {
+        return Err(XexLoadError::ImageTooLarge);
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(output_size)
+        .map_err(|_| XexLoadError::AllocationFailed)?;
+    let mut block_size = read_u32_be(file_format, FILE_FORMAT_FIXED_SIZE + 4) as usize;
+    let mut cursor = 0_usize;
+    while block_size != 0 {
+        let block = payload
+            .get(
+                cursor
+                    ..cursor
+                        .checked_add(block_size)
+                        .ok_or(XexLoadError::InvalidLzxPayload)?,
+            )
+            .ok_or(XexLoadError::ImagePayloadOutOfBounds)?;
+        if block.len() < BLOCK_HEADER {
+            return Err(XexLoadError::InvalidLzxPayload);
+        }
+        let next_block_size = read_u32_be(block, 0) as usize;
+        let mut at = BLOCK_HEADER;
+        loop {
+            let size_bytes = block
+                .get(at..at + 2)
+                .ok_or(XexLoadError::InvalidLzxPayload)?;
+            let chunk_size = u16::from_be_bytes([size_bytes[0], size_bytes[1]]) as usize;
+            at += 2;
+            if chunk_size == 0 {
+                break;
+            }
+            let chunk = block
+                .get(at..at + chunk_size)
+                .ok_or(XexLoadError::InvalidLzxPayload)?;
+            at += chunk_size;
+            let wanted = (output_size - output.len()).min(crate::lzx::FRAME_SIZE);
+            if wanted == 0 {
+                return Err(XexLoadError::InvalidLzxPayload);
+            }
+            output.extend(
+                decoder
+                    .decode_frame(chunk, wanted)
+                    .map_err(|_| XexLoadError::InvalidLzxPayload)?,
+            );
+        }
+        cursor += block_size;
+        block_size = next_block_size;
+    }
+    if output.len() < output_size {
+        return Err(XexLoadError::ImageSmallerThanDeclared);
+    }
+    Ok(output)
 }
 
 fn decode_basic_compression(
@@ -860,10 +944,10 @@ mod tests {
         );
 
         let mut compressed = valid_xex();
-        put_u16_be(&mut compressed, format_offset + 6, 2);
+        put_u16_be(&mut compressed, format_offset + 6, 3);
         assert_eq!(
             load_xex2_image(&compressed),
-            Err(XexLoadError::UnsupportedCompression(2))
+            Err(XexLoadError::UnsupportedCompression(3))
         );
     }
 
@@ -909,6 +993,59 @@ mod tests {
         let loaded = load_xex2_image_with_keys(&encrypted, &[other, kek]).unwrap();
         assert_eq!(loaded.image, plain.image);
         assert_eq!(loaded.layout, plain.layout);
+    }
+
+    /// One LZX frame holding `data` as a single raw (type 3) block, the first
+    /// frame of a stream (E8 header bit = 0). Data must have even length.
+    fn lzx_raw_frame(data: &[u8]) -> Vec<u8> {
+        assert_eq!(data.len() % 2, 0);
+        // 1 bit E8 header (0), 3 bits block type (3), 24 bits size: 28 bits,
+        // MSB first, then 4 bits of padding to reach a 16-bit word boundary.
+        let bits = (3_u32 << 24) | data.len() as u32;
+        let padded = bits << 4;
+        let mut frame = Vec::new();
+        for word in [(padded >> 16) as u16, padded as u16] {
+            frame.extend_from_slice(&word.to_le_bytes());
+        }
+        for repeat in [1_u32, 1, 1] {
+            frame.extend_from_slice(&repeat.to_le_bytes());
+        }
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    #[test]
+    fn loads_a_normal_lzx_compressed_xex2() {
+        let plain = load_xex2_image(&valid_xex()).unwrap();
+        let mut xex = valid_xex();
+        let header = parse_xex2_header(&xex).unwrap();
+        let image = xex[header.header_size as usize..header.header_size as usize + 0x2000].to_vec();
+        let frame = lzx_raw_frame(&image);
+        // Block: 24-byte "next block" header (size 0), chunk size, chunk, end marker.
+        let mut block = vec![0_u8; 24];
+        block.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+        block.extend_from_slice(&frame);
+        block.extend_from_slice(&0_u16.to_be_bytes());
+        // Rebuild the header with a 36-byte file-format info (normal compression).
+        let format_offset = 0x40 + 0x184 + 0x18;
+        let mut rebuilt = xex[..format_offset].to_vec();
+        let mut info = vec![0_u8; 36];
+        info[0..4].copy_from_slice(&36_u32.to_be_bytes());
+        info[6..8].copy_from_slice(&2_u16.to_be_bytes());
+        info[8..12].copy_from_slice(&0x8000_u32.to_be_bytes()); // window size
+        info[12..16].copy_from_slice(&(block.len() as u32).to_be_bytes());
+        rebuilt.extend_from_slice(&info);
+        let new_header_size = rebuilt.len();
+        put_u32_be(&mut rebuilt, 8, new_header_size as u32);
+        rebuilt.extend_from_slice(&block);
+        let loaded = load_xex2_image(&rebuilt).unwrap();
+        assert_eq!(loaded.image, plain.image);
+        // A corrupted chunk is rejected, not silently accepted.
+        let mut broken = rebuilt.clone();
+        let at = new_header_size + 24 + 2;
+        broken[at] = 0xFF;
+        broken[at + 1] = 0xFF;
+        assert!(load_xex2_image(&broken).is_err());
     }
 
     #[test]

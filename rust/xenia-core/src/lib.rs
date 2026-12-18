@@ -11,6 +11,7 @@ pub mod kernel_abi;
 pub mod kernel_exports;
 pub mod layout;
 pub mod loader;
+pub mod lzx;
 pub mod memory;
 pub mod pe;
 pub mod physical_memory;
