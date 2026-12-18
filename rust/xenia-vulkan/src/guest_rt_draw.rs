@@ -632,4 +632,48 @@ mod tests {
         assert_eq!(pixels[at(320, 150) + 3], 255);
         assert!(report.inside_checked > 20_000 && report.inside_checked < 80_000);
     }
+
+    #[test]
+    fn next_frame_loads_the_resolve_time_clear_and_resolves_again() {
+        let Some(mut backend) = device() else { return };
+        let snapshot = authentic_snapshot(&[]);
+        let (state, draw) = translated(&snapshot);
+        let mut edram = PersistentEdramRgba8::default();
+        draw_triangle_through_edram(&mut backend, &mut edram, &snapshot, &draw).unwrap();
+        let plan = crate::guest_resolve::decode_resolve_plan(
+            &crate::guest_resolve::tests::resolve_registers(),
+            1280,
+            720,
+        )
+        .unwrap();
+        let frame1 = plan.stage(&edram, state.target).unwrap();
+        // Frame 2 starts from the cleared EDRAM the first resolve left behind.
+        edram = frame1.next_edram;
+        let report = draw_triangle_through_edram(&mut backend, &mut edram, &snapshot, &draw)
+            .expect("second frame");
+        assert!(report.loaded_from_guest_edram);
+        let pixels = edram.read_visible_rgba8(state.target, 1280, 720).unwrap();
+        let at = |x: usize, y: usize| (y * 1280 + x) * 4;
+        // Uncovered pixels now hold the guest's clear color, not zero.
+        assert_eq!(pixels[at(5, 5)..at(5, 5) + 4], [0x20, 0x20, 0x20, 0xFF]);
+        assert_eq!(
+            pixels[at(1270, 700)..at(1270, 700) + 4],
+            [0x20, 0x20, 0x20, 0xFF]
+        );
+        // Covered pixels are the triangle again.
+        assert_ne!(pixels[at(640, 300)..at(640, 300) + 3], [0x20, 0x20, 0x20]);
+        let frame2 = plan.stage(&edram, state.target).unwrap();
+        assert_ne!(
+            frame1.destination_hash, frame2.destination_hash,
+            "frame 2 differs from frame 1 only where the background was cleared"
+        );
+        // Frame 2's covered pixels equal frame 1's (same triangle).
+        let first: std::collections::BTreeMap<u32, u32> = frame1.writes.iter().copied().collect();
+        let second: std::collections::BTreeMap<u32, u32> = frame2.writes.iter().copied().collect();
+        let tiled = |x: u32, y: u32| {
+            0x440000 + crate::guest_resolve::tests::reference_tiled_offset(x, y, 1280)
+        };
+        assert_eq!(first[&tiled(640, 300)], second[&tiled(640, 300)]);
+        assert_ne!(first[&tiled(5, 5)], second[&tiled(5, 5)]);
+    }
 }

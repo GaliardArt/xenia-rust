@@ -1461,6 +1461,59 @@ fn run() -> Result<(), Box<dyn Error>> {
                         ),
                         None => println!("probe-title: M3.6.5 resolve none"),
                     }
+                    // M3.6.9: hash of what is actually in guest memory after the
+                    // run (the resolve footprint), read back through the guest's
+                    // physical aperture, plus an optional viewable dump.
+                    if let Some(report) = bridge_handle
+                        .as_ref()
+                        .and_then(|bridge| bridge.last_resolve_report())
+                    {
+                        let mut bytes = Vec::new();
+                        let mut readable = true;
+                        let mut address = report.destination_base;
+                        while u64::from(address) < report.footprint_end {
+                            match read_phys_word(address) {
+                                Some(word) => bytes.extend_from_slice(&word.to_be_bytes()),
+                                None => {
+                                    readable = false;
+                                    break;
+                                }
+                            }
+                            address += 4;
+                        }
+                        if readable {
+                            println!(
+                                "probe-title: M3.6.9 framebuffer sha256={} bytes={} base=0x{:08X}",
+                                xenia_vulkan::guest_trace_gate::sha256_hex(&bytes),
+                                bytes.len(),
+                                report.destination_base,
+                            );
+                            if let Ok(path) = std::env::var("XENIA_PROBE_FRAME_PPM") {
+                                // Viewing aid only: untile with the production
+                                // surface addressing; correctness is proven by tests.
+                                let surface = xenia_vulkan::guest_color_target::GuestColorSurface {
+                                    physical_base: report.destination_base,
+                                    width: 1280,
+                                    height: 720,
+                                    pitch_bytes: 1280 * 4,
+                                    layout: xenia_vulkan::guest_color_target::GuestColorLayout::TiledBgra8,
+                                };
+                                let mut ppm = b"P6\n1280 720\n255\n".to_vec();
+                                for y in 0..720_u32 {
+                                    for x in 0..1280_u32 {
+                                        let word =
+                                            read_phys_word(surface.pixel_address(x, y) as u32)
+                                                .unwrap_or(0);
+                                        let [b, g, r, _a] = word.to_be_bytes();
+                                        ppm.extend_from_slice(&[r, g, b]);
+                                    }
+                                }
+                                let _ = fs::write(&path, ppm);
+                            }
+                        } else {
+                            println!("probe-title: M3.6.9 framebuffer unreadable");
+                        }
+                    }
                     println!(
                         "probe-title: M3.6.3 edram generation={}",
                         bridge_handle

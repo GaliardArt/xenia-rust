@@ -56,6 +56,9 @@ pub enum DivergenceClass {
     /// Behaviour chosen without a Canary or hardware reference; the
     /// differential item must confirm or replace it.
     Unverified,
+    /// Canary models it, Rust does not, and it has no observable effect on the
+    /// authentic trace (proven in the named field, not assumed).
+    NotModelledNoEffect,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,9 +84,9 @@ pub const CANARY_DIVERGENCES: &[CanaryDivergence] = &[
     CanaryDivergence {
         field: "RB_COPY_CONTROL",
         canary: "copy_command kRaw/kConvert/kConvertTo1111 with color/depth clear",
-        rust: "evidence accepts kConvert and records the clears; decode_copy_destination still requires control == 0",
-        class: DivergenceClass::MissingInRust,
-        resolved_by: "3.6.5",
+        rust: "decode_resolve_plan accepts exactly RT0, sample 0, kConvert + color clear (+ optional depth clear); every other combination is rejected",
+        class: DivergenceClass::Equivalent,
+        resolved_by: "",
     },
     CanaryDivergence {
         field: "EDRAM addressing",
@@ -116,16 +119,16 @@ pub const CANARY_DIVERGENCES: &[CanaryDivergence] = &[
     CanaryDivergence {
         field: "triangle shaders",
         canary: "full ucode to SPIR-V translation",
-        rust: "translator does not cover the triangle's vertex/pixel microcode (UnsupportedMicrocode)",
-        class: DivergenceClass::MissingInRust,
-        resolved_by: "3.6.2",
+        rust: "the closed-subset translator covers the triangle's vertex and pixel microcode and rejects the rest by name",
+        class: DivergenceClass::Equivalent,
+        resolved_by: "",
     },
     CanaryDivergence {
         field: "never-written EDRAM",
-        canary: "EDRAM content is a host buffer whose power-on value is not part of guest state",
+        canary: "d3d12_render_target_cache.cc creates the EDRAM buffer zeroed for a stable initial value (the Vulkan path does not promise it); real hardware content is undefined",
         rust: "samples the guest never wrote read as zero (RGBA 0,0,0,0); a partly written range is rejected",
-        class: DivergenceClass::Unverified,
-        resolved_by: "3.6.8",
+        class: DivergenceClass::Equivalent,
+        resolved_by: "",
     },
     CanaryDivergence {
         field: "viewport transform",
@@ -137,9 +140,37 @@ pub const CANARY_DIVERGENCES: &[CanaryDivergence] = &[
     CanaryDivergence {
         field: "draw completion in an INDIRECT_BUFFER",
         canary: "draw, resolve and fence are one command stream",
-        rust: "the triangle draw retires with its effect confined to EDRAM; publishing to memory, RPTR and fence causality are still missing",
-        class: DivergenceClass::MissingInRust,
-        resolved_by: "3.6.7",
+        rust: "triangle draw, resolve and the guest's fence write retire together: RPTR/writeback/fence move only after the atomic physical commit",
+        class: DivergenceClass::Equivalent,
+        resolved_by: "",
+    },
+    CanaryDivergence {
+        field: "resolve-time clear range",
+        canary: "render_target_cache.cc clears whole EDRAM tiles covering the resolve rectangle, color and depth ranges clipped against each other",
+        rust: "only a resolve whose rectangle covers the whole render target is accepted, so the cleared tiles [720,1440) are identical",
+        class: DivergenceClass::StricterThanCanary,
+        resolved_by: "",
+    },
+    CanaryDivergence {
+        field: "RB_COLOR_CLEAR value",
+        canary: "32bpp: RB_COLOR_CLEAR is the packed EDRAM dword written to every cleared sample (vulkan_render_target_cache.cc)",
+        rust: "dword interpreted R=low byte, A=high byte; the authentic 0xFF202020 is symmetric in R/G/B, so only alpha order is exercised",
+        class: DivergenceClass::Equivalent,
+        resolved_by: "",
+    },
+    CanaryDivergence {
+        field: "depth clear and depth EDRAM",
+        canary: "clears the depth tiles at RB_DEPTH_INFO base (0..720) with RB_DEPTH_CLEAR",
+        rust: "depth EDRAM is not modelled; the depth range does not overlap the color range and depth is never enabled by the trace",
+        class: DivergenceClass::NotModelledNoEffect,
+        resolved_by: "",
+    },
+    CanaryDivergence {
+        field: "depth-only RECTANGLE_LIST (RB_MODECONTROL=5)",
+        canary: "draws into the depth render target",
+        rust: "retires as a no-op only when zfunc is NEVER with no depth/stencil write; any other depth state is rejected",
+        class: DivergenceClass::NotModelledNoEffect,
+        resolved_by: "",
     },
 ];
 
@@ -628,17 +659,20 @@ pub(crate) mod tests {
     fn canary_divergence_table_names_the_item_that_closes_each_gap() {
         for entry in CANARY_DIVERGENCES {
             assert_eq!(
-                entry.class == DivergenceClass::MissingInRust
-                    || entry.class == DivergenceClass::Unverified,
+                matches!(
+                    entry.class,
+                    DivergenceClass::MissingInRust | DivergenceClass::Unverified
+                ),
                 !entry.resolved_by.is_empty(),
                 "{}",
                 entry.field
             );
         }
-        assert!(
-            CANARY_DIVERGENCES
-                .iter()
-                .any(|entry| entry.class == DivergenceClass::MissingInRust)
-        );
+        // M3.6.8: every blocking gap is closed and nothing rests on an unverified
+        // choice; the remaining differences are stricter-than-Canary or have no effect.
+        assert!(CANARY_DIVERGENCES.iter().all(|entry| !matches!(
+            entry.class,
+            DivergenceClass::MissingInRust | DivergenceClass::Unverified
+        )));
     }
 }
