@@ -9,8 +9,8 @@ use std::time::Duration;
 use xenia_core::{
     GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
     KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
-    decode_pm4_packets, load_xex2_image, parse_xbox_pe32, parse_xex2_header,
-    parse_xex2_security_info,
+    decode_pm4_packets, load_xex2_image, load_xex2_image_with_keys, parse_xbox_pe32,
+    parse_xex2_header, parse_xex2_security_info,
 };
 
 fn ash_api_major(version: u32) -> u32 {
@@ -221,6 +221,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_gpu_present = false;
             let mut diagnostic_display_interrupts = false;
             let mut press_back_at: Option<usize> = None;
+            let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -239,6 +240,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--xex-key" => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing --xex-key value")
+                        })?;
+                        let bad = || {
+                            io::Error::new(ErrorKind::InvalidInput, "--xex-key needs 32 hex digits")
+                        };
+                        if value.len() != 32 || !value.is_ascii() {
+                            return Err(bad().into());
+                        }
+                        let mut key = [0_u8; 16];
+                        for (index, byte) in key.iter_mut().enumerate() {
+                            *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+                                .map_err(|_| bad())?;
+                        }
+                        xex_keys.push(key);
                     }
                     "--diagnostic-press-back-at" if press_back_at.is_none() => {
                         let value = args.next().ok_or_else(|| {
@@ -285,7 +303,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 )
                 .into());
             }
-            let mut image = load_xex2_image(&bytes)?;
+            let mut image = load_xex2_image_with_keys(&bytes, &xex_keys)?;
             if skip_xsdk_sbrk_log {
                 // Diagnostic experiment only. The public xsdk sbrk.c logs
                 // after reserve but before initializing heap_base; vsnprintf

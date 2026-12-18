@@ -17,6 +17,7 @@ pub mod physical_memory;
 pub mod security;
 pub mod vfs;
 pub mod xex;
+pub mod xex_crypto;
 
 pub use address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 pub use cpu::{
@@ -89,7 +90,7 @@ pub use kernel_exports::{KernelExportInfo, KernelExportKind, XAM_EXPORTS, XBOXKR
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
     XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
-    XexResolvedImport, load_xex2_image,
+    XexResolvedImport, load_xex2_image, load_xex2_image_with_keys,
 };
 pub use memory::{GuestAddress, GuestMemory, GuestMemoryAccess, MemoryError};
 pub use pe::{PeError, PeSection, XboxPeImage, parse_xbox_pe32};

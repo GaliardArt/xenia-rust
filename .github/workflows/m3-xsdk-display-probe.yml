@@ -176,6 +176,42 @@ jobs:
           grep -Fq 'guest log line "checks: 2 passed, 0 failed"' m5-self-check.log
           grep -Fq 'guest log line "exit: status 0"' m5-self-check.log
           grep -Eq '^probe-title: bounded continuation; instructions=[0-9]+, .*reason=guest_process_terminated$' m5-self-check.log
+      - name: M6 - an AES-128-CBC encrypted copy of the XEX loads and renders the identical frame
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import struct, subprocess
+          src = "m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex"
+          x = bytearray(open(src, "rb").read())
+          header_size = struct.unpack(">I", x[8:12])[0]
+          security = struct.unpack(">I", x[16:20])[0]
+          count = struct.unpack(">I", x[20:24])[0]
+          fmt = next(v for k, v in (struct.unpack(">II", x[24 + i * 8:32 + i * 8]) for i in range(count)) if k == 0x3FF)
+          kek = bytes.fromhex("00112233445566778899aabbccddeeff")
+          file_key = bytes.fromhex("a1a2a3a4a5a6a7a8a9aaabacadaeafb0")
+          # Independent AES: the openssl command line, not this project's code.
+          wrapped = subprocess.run(["openssl", "enc", "-aes-128-ecb", "-nopad", "-K", kek.hex()], input=file_key, capture_output=True, check=True).stdout
+          payload = bytes(x[header_size:])
+          whole = len(payload) // 16 * 16
+          cipher = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-nopad", "-K", file_key.hex(), "-iv", "0" * 32], input=payload[:whole], capture_output=True, check=True).stdout
+          x[security + 0x150:security + 0x160] = wrapped
+          x[fmt + 4:fmt + 6] = struct.pack(">H", 1)
+          x[header_size:] = cipher + payload[whole:]
+          open("triangle-encrypted.xex", "wb").write(x)
+          PY
+          if target/release/xenia-rust probe-title triangle-encrypted.xex --diagnostic-instruction-limit 1000 > m6-nokey.log 2>&1; then exit 1; fi
+          grep -Fq 'unsupported XEX encryption type 1' m6-nokey.log
+          if target/release/xenia-rust probe-title triangle-encrypted.xex --xex-key ffeeddccbbaa99887766554433221100 --diagnostic-instruction-limit 1000 > m6-wrongkey.log 2>&1; then exit 1; fi
+          grep -Fq 'no supplied XEX key decrypts the image' m6-wrongkey.log
+          lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
+          VK_ICD_FILENAMES="$lvp_icd" target/release/xenia-rust probe-title triangle-encrypted.xex --xex-key 00112233445566778899aabbccddeeff --diagnostic-instruction-limit 142200000 --diagnostic-gpu-vulkan > m6-encrypted.log 2>&1
+          # Same runner, same rasterizer: the encrypted copy must reproduce the plain run's frame and resolve.
+          plain_frame="$(grep -a 'M3.6.9 framebuffer sha256=' m3-window-probe.log)"
+          enc_frame="$(grep -a 'M3.6.9 framebuffer sha256=' m6-encrypted.log)"
+          test -n "$plain_frame"
+          test "$plain_frame" = "$enc_frame"
+          plain_resolve="$(grep -a 'M3.6.5 resolve ' m3-window-probe.log)"
+          test "$plain_resolve" = "$(grep -a 'M3.6.5 resolve ' m6-encrypted.log)"
       - name: Seal reproducible raw evidence and hashes
         if: always()
         env:

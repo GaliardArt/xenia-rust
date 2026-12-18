@@ -14,11 +14,13 @@ use crate::memory::GuestAddress;
 use crate::pe::{PeError, XboxPeImage, parse_xbox_pe32};
 use crate::security::{SecurityInfoError, XexSecurityInfo, parse_xex2_security_info};
 use crate::xex::{XexError, XexHeader, parse_xex2_header};
+use crate::xex_crypto::Aes128;
 
 pub const XEX_HEADER_FILE_FORMAT_INFO: u32 = 0x0000_03FF;
 pub const XEX_HEADER_IMAGE_BASE_ADDRESS: u32 = 0x0001_0201;
 const FILE_FORMAT_FIXED_SIZE: usize = 8;
 const XEX_ENCRYPTION_NONE: u16 = 0;
+const XEX_ENCRYPTION_NORMAL: u16 = 1;
 const XEX_COMPRESSION_NONE: u16 = 0;
 const XEX_COMPRESSION_BASIC: u16 = 1;
 const BASIC_BLOCK_ENTRY_SIZE: usize = 8;
@@ -53,6 +55,9 @@ pub enum XexLoadError {
     FileFormatHeaderOutOfBounds,
     InvalidFileFormatHeaderSize,
     UnsupportedEncryption(u16),
+    /// The image is encrypted but none of the supplied key-encryption keys
+    /// produced a PE image (`MZ`) when decrypting it.
+    NoMatchingEncryptionKey,
     UnsupportedCompression(u16),
     ImagePayloadOutOfBounds,
     ImageSmallerThanDeclared,
@@ -89,6 +94,9 @@ impl fmt::Display for XexLoadError {
             }
             Self::InvalidFileFormatHeaderSize => {
                 f.write_str("XEX file-format header size is invalid")
+            }
+            Self::NoMatchingEncryptionKey => {
+                write!(f, "no supplied XEX key decrypts the image")
             }
             Self::UnsupportedEncryption(value) => {
                 write!(f, "unsupported XEX encryption type {value}")
@@ -347,6 +355,17 @@ impl XexLoadedImage {
 /// Encrypted, compressed, patched, and non-XEX2 formats are rejected explicitly.
 /// The returned image is not mapped into guest memory.
 pub fn load_xex2_image(bytes: &[u8]) -> Result<XexLoadedImage, XexLoadError> {
+    load_xex2_image_with_keys(bytes, &[])
+}
+
+/// Like [`load_xex2_image`], but also loads "normal" (AES-128-CBC) encrypted
+/// images. `key_encryption_keys` are the 16-byte keys that unwrap the file key
+/// in the security info (AES-128-ECB); each is tried in order and accepted
+/// only if the decrypted image begins with the PE `MZ` signature.
+pub fn load_xex2_image_with_keys(
+    bytes: &[u8],
+    key_encryption_keys: &[[u8; 16]],
+) -> Result<XexLoadedImage, XexLoadError> {
     let header = parse_xex2_header(bytes)?;
     let security = parse_xex2_security_info(bytes, &header)?;
     let imports = parse_xex_import_table(bytes, &header)?;
@@ -380,7 +399,10 @@ pub fn load_xex2_image(bytes: &[u8]) -> Result<XexLoadedImage, XexLoadError> {
 
     let encryption_type = read_u16_be(file_format, 4);
     let compression_type = read_u16_be(file_format, 6);
-    if encryption_type != XEX_ENCRYPTION_NONE {
+    if encryption_type != XEX_ENCRYPTION_NONE && encryption_type != XEX_ENCRYPTION_NORMAL {
+        return Err(XexLoadError::UnsupportedEncryption(encryption_type));
+    }
+    if encryption_type == XEX_ENCRYPTION_NORMAL && key_encryption_keys.is_empty() {
         return Err(XexLoadError::UnsupportedEncryption(encryption_type));
     }
     if compression_type != XEX_COMPRESSION_NONE && compression_type != XEX_COMPRESSION_BASIC {
@@ -391,22 +413,44 @@ pub fn load_xex2_image(bytes: &[u8]) -> Result<XexLoadedImage, XexLoadError> {
     if payload_start > bytes.len() {
         return Err(XexLoadError::ImagePayloadOutOfBounds);
     }
-    let payload = &bytes[payload_start..];
-    let image = if compression_type == XEX_COMPRESSION_NONE {
-        if payload.len() < security.image_size as usize {
-            return Err(XexLoadError::ImageSmallerThanDeclared);
+    let raw_payload = &bytes[payload_start..];
+    let build_image = |payload: &[u8]| -> Result<Vec<u8>, XexLoadError> {
+        if compression_type == XEX_COMPRESSION_NONE {
+            if payload.len() < security.image_size as usize {
+                return Err(XexLoadError::ImageSmallerThanDeclared);
+            }
+            if payload.len() > MAX_IMAGE_SIZE {
+                return Err(XexLoadError::ImageTooLarge);
+            }
+            let mut image = Vec::new();
+            image
+                .try_reserve_exact(payload.len())
+                .map_err(|_| XexLoadError::AllocationFailed)?;
+            image.extend_from_slice(payload);
+            Ok(image)
+        } else {
+            decode_basic_compression(payload, file_format, &security)
         }
-        if payload.len() > MAX_IMAGE_SIZE {
-            return Err(XexLoadError::ImageTooLarge);
+    };
+    let image = if encryption_type == XEX_ENCRYPTION_NORMAL {
+        let mut decrypted = None;
+        for key in key_encryption_keys {
+            let mut file_key = security.aes_key;
+            Aes128::new(key).decrypt_block(&mut file_key);
+            let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(raw_payload.len())
+                .map_err(|_| XexLoadError::AllocationFailed)?;
+            payload.extend_from_slice(raw_payload);
+            Aes128::new(&file_key).decrypt_cbc_zero_iv(&mut payload);
+            if payload.starts_with(b"MZ") {
+                decrypted = Some(build_image(&payload)?);
+                break;
+            }
         }
-        let mut image = Vec::new();
-        image
-            .try_reserve_exact(payload.len())
-            .map_err(|_| XexLoadError::AllocationFailed)?;
-        image.extend_from_slice(payload);
-        image
+        decrypted.ok_or(XexLoadError::NoMatchingEncryptionKey)?
     } else {
-        decode_basic_compression(payload, file_format, &security)?
+        build_image(raw_payload)?
     };
 
     let pe = parse_xbox_pe32(&image)?;
@@ -523,11 +567,15 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image};
+    use super::{
+        XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image, load_xex2_image_with_keys,
+    };
     use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
     use crate::imports::{XexImportLibrary, XexImportTable};
     use crate::kernel::KernelRuntime;
     use crate::memory::GuestAddress;
+    use crate::xex::parse_xex2_header;
+    use crate::xex_crypto::Aes128;
 
     fn put_u16_le(bytes: &mut [u8], offset: usize, value: u16) {
         bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -817,6 +865,50 @@ mod tests {
             load_xex2_image(&compressed),
             Err(XexLoadError::UnsupportedCompression(2))
         );
+    }
+
+    /// Encrypts `valid_xex()` the way a packer does: a random file key wrapped
+    /// with `kek` (AES-ECB) in the security info, the payload AES-CBC (zero IV).
+    fn encrypted_xex(kek: &[u8; 16], file_key: &[u8; 16]) -> Vec<u8> {
+        let mut xex = valid_xex();
+        let header = parse_xex2_header(&xex).unwrap();
+        let format_offset = 0x40 + 0x184 + 0x18;
+        put_u16_be(&mut xex, format_offset + 4, 1);
+        let mut wrapped = *file_key;
+        Aes128::new(kek).encrypt_block(&mut wrapped);
+        xex[0x40 + 0x150..0x40 + 0x160].copy_from_slice(&wrapped);
+        let cipher = Aes128::new(file_key);
+        let mut previous = [0_u8; 16];
+        for chunk in xex[header.header_size as usize..].chunks_exact_mut(16) {
+            let mut block: [u8; 16] = chunk.try_into().unwrap();
+            for (byte, mask) in block.iter_mut().zip(previous) {
+                *byte ^= mask;
+            }
+            cipher.encrypt_block(&mut block);
+            chunk.copy_from_slice(&block);
+            previous = block;
+        }
+        xex
+    }
+
+    #[test]
+    fn loads_an_aes_cbc_encrypted_image_with_the_matching_key() {
+        let plain = load_xex2_image(&valid_xex()).unwrap();
+        let (kek, other) = ([0x11_u8; 16], [0x22_u8; 16]);
+        let encrypted = encrypted_xex(&kek, &[0x5A; 16]);
+        // Without keys, or with only wrong keys, the image is rejected.
+        assert_eq!(
+            load_xex2_image(&encrypted),
+            Err(XexLoadError::UnsupportedEncryption(1))
+        );
+        assert_eq!(
+            load_xex2_image_with_keys(&encrypted, &[other]),
+            Err(XexLoadError::NoMatchingEncryptionKey)
+        );
+        // The right key is found among several and yields the identical image.
+        let loaded = load_xex2_image_with_keys(&encrypted, &[other, kek]).unwrap();
+        assert_eq!(loaded.image, plain.image);
+        assert_eq!(loaded.layout, plain.layout);
     }
 
     #[test]
