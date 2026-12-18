@@ -137,6 +137,8 @@ pub struct SynchronizedVulkanDrawBackend {
     // therefore the first DRAW_INDX_2 must continue failing closed.
     guest_render_target: Mutex<Option<GuestRenderTargetBinding>>,
     last_indirect_snapshot_fingerprint: Mutex<Option<u64>>,
+    last_edram_draw_report: Mutex<Option<crate::guest_rt_draw::RtDrawReport>>,
+    last_indirect_snapshot: Mutex<Option<crate::guest_draw_snapshot::GuestDrawSnapshot>>,
     #[cfg(target_os = "linux")]
     presenter: Option<Arc<XlibVulkanPresenterService>>,
 }
@@ -847,6 +849,8 @@ impl SynchronizedVulkanDrawBackend {
             edram: Mutex::new(PersistentEdramRgba8::default()),
             guest_render_target: Mutex::new(None),
             last_indirect_snapshot_fingerprint: Mutex::new(None),
+            last_edram_draw_report: Mutex::new(None),
+            last_indirect_snapshot: Mutex::new(None),
             #[cfg(target_os = "linux")]
             presenter: None,
         }
@@ -863,6 +867,8 @@ impl SynchronizedVulkanDrawBackend {
             edram: Mutex::new(PersistentEdramRgba8::default()),
             guest_render_target: Mutex::new(None),
             last_indirect_snapshot_fingerprint: Mutex::new(None),
+            last_edram_draw_report: Mutex::new(None),
+            last_indirect_snapshot: Mutex::new(None),
             presenter: Some(Arc::new(presenter)),
         }
     }
@@ -890,7 +896,7 @@ impl SynchronizedVulkanDrawBackend {
         memory: &GuestPhysicalMemory<'_>,
         snapshot: &GuestGpuSnapshot,
         indirect_buffer: GpuIndirectBufferSource,
-    ) -> Result<(), GpuDrawBackendError> {
+    ) -> Result<crate::guest_draw_snapshot::GuestDrawSnapshot, GpuDrawBackendError> {
         use crate::guest_draw_snapshot::GuestDrawSnapshot;
         use crate::guest_rt_evidence::GuestRegion;
 
@@ -930,7 +936,92 @@ impl SynchronizedVulkanDrawBackend {
             .last_indirect_snapshot_fingerprint
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(typed.fingerprint());
-        preflight_guest_draw_snapshot(&typed)
+        *self
+            .last_indirect_snapshot
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(typed.clone());
+        preflight_guest_draw_snapshot(&typed)?;
+        Ok(typed)
+    }
+
+    /// The typed snapshot of the last in-IB triangle the dispatcher derived,
+    /// kept even when a later stage rejected it. Evidence only.
+    pub fn last_indirect_snapshot(&self) -> Option<crate::guest_draw_snapshot::GuestDrawSnapshot> {
+        self.last_indirect_snapshot
+            .lock()
+            .expect("indirect snapshot poisoned")
+            .clone()
+    }
+
+    /// Report of the last in-IB triangle drawn through EDRAM. Evidence only.
+    pub fn last_edram_draw_report(&self) -> Option<crate::guest_rt_draw::RtDrawReport> {
+        self.last_edram_draw_report
+            .lock()
+            .expect("EDRAM draw report poisoned")
+            .clone()
+    }
+
+    /// Generation of the persistent EDRAM (number of verified STOREs).
+    pub fn edram_generation(&self) -> u64 {
+        self.edram.lock().expect("EDRAM poisoned").generation()
+    }
+
+    /// LOAD the guest render target from EDRAM, draw the snapshot's translated
+    /// triangle with the guest raster state, verify the readback and STORE it
+    /// back (M3.6.3). Effects are confined to the persistent EDRAM: guest
+    /// memory, RPTR and fences are untouched, and the resolve that publishes
+    /// pixels to memory is a separate guest draw.
+    fn draw_indirect_triangle_through_edram(
+        &self,
+        typed: &crate::guest_draw_snapshot::GuestDrawSnapshot,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::guest_rt_draw::{
+            RtDrawError, decode_guest_rt_state, draw_triangle_through_edram,
+        };
+        let label = |error: RtDrawError| match error {
+            RtDrawError::Raster(_) => GpuDrawBackendError::UnsupportedStateAt("ib-draw-raster"),
+            RtDrawError::UnsupportedColorMask(_) => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-color-mask")
+            }
+            RtDrawError::Edram(_) => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-target")
+            }
+            RtDrawError::Translation(failure) => {
+                GpuDrawBackendError::UnsupportedStateAt(failure.label())
+            }
+            RtDrawError::PartiallyInitialized { .. } => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-ownership")
+            }
+            RtDrawError::VerificationFailed { .. } | RtDrawError::NotEnoughSamples { .. } => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-verification")
+            }
+            RtDrawError::Store(_) => GpuDrawBackendError::UnsupportedStateAt("ib-draw-edram-store"),
+            RtDrawError::MissingVertexData => {
+                GpuDrawBackendError::UnsupportedStateAt("ib-draw-vertex-data")
+            }
+            RtDrawError::Vulkan(_) => GpuDrawBackendError::ResourceUnavailable,
+        };
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let state = decode_guest_rt_state(typed).map_err(label)?;
+        let translated = typed.translate_for_render_target(&state).map_err(label)?;
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let report = draw_triangle_through_edram(&mut renderer, &mut edram, typed, &translated)
+            .map_err(label)?;
+        *self
+            .last_edram_draw_report
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(report);
+        Ok(())
     }
 
     /// Synchronous HOST-ONLY Vulkan diagnostic. This cannot be used as
@@ -1850,7 +1941,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // is then read from that snapshot, never from host defaults. Other
         // primitives keep their existing path.
         if draw.primitive_type == 4 {
-            if let Err(error) = self.snapshot_and_preflight_indirect_triangle(
+            let typed = match self.snapshot_and_preflight_indirect_triangle(
                 draw,
                 vertex_microcode,
                 pixel_microcode,
@@ -1859,8 +1950,15 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 snapshot,
                 indirect_buffer,
             ) {
-                return GpuDrawSubmissionOutcome::Rejected(error);
-            }
+                Ok(typed) => typed,
+                Err(error) => return GpuDrawSubmissionOutcome::Rejected(error),
+            };
+            // The draw's effect is the persistent EDRAM only; publishing pixels
+            // to guest memory is the later resolve, which stays fail-closed.
+            return match self.draw_indirect_triangle_through_edram(&typed) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
         }
         match self.execute_draw_with_physical_memory(
             draw,
@@ -3586,7 +3684,7 @@ mod tests {
     }
 
     #[test]
-    fn indirect_triangle_dispatch_consumes_the_guest_snapshot_before_any_gpu_work() {
+    fn indirect_triangle_dispatch_draws_the_guest_snapshot_through_edram() {
         use crate::guest_draw_snapshot::tests::{PS, VS, authentic_snapshot, pending};
         use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource};
         let Ok(vulkan) = VulkanBackend::new() else {
@@ -3611,20 +3709,23 @@ mod tests {
                 dwords: 234,
             },
         );
-        // The guest shaders now translate, so the dispatcher gets past the
-        // snapshot preflight and stops at the host render-target gate, which
-        // 3.6.3/3.6.4 replace. The snapshot it built is the M3.5 one.
+        // The guest shaders translate and the triangle is drawn through the
+        // persistent EDRAM: the draw completes with its effect confined to
+        // EDRAM. The resolve that publishes it to memory is a later guest draw.
+        assert_eq!(outcome, GpuDrawSubmissionOutcome::Completed);
+        let report = backend.last_edram_draw_report().expect("EDRAM draw report");
+        assert_eq!(report.extent, (1280, 720));
+        assert_eq!((report.edram_base_tile, report.generation), (720, 1));
+        assert_eq!(backend.edram_generation(), 1);
         assert_eq!(
-            outcome,
-            GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
-                "ib-draw-no-host-target"
-            ))
+            memory.read_u32_be(0x440000),
+            Ok(0),
+            "guest memory untouched"
         );
         assert_eq!(
             backend.last_indirect_snapshot_fingerprint(),
             Some(authentic_snapshot(&[]).fingerprint())
         );
-        assert_eq!(backend.edram.lock().unwrap().generation(), 0);
         assert!(backend.guest_render_target.lock().unwrap().is_none());
     }
 

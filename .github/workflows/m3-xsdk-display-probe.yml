@@ -101,8 +101,11 @@ jobs:
           grep -Eq '^probe-title: M3.6.2 translated vs_fetches=2 vs_interpolators=\[0\] ps_interpolators=\[0\] ' m3-window-probe.log
           grep -Eq '^probe-title: M3.6.2 shader-execution PASS device=.* extent=64 inside_samples=[1-9][0-9]* outside_samples=[1-9][0-9]* max_channel_error=[0-3]$' m3-window-probe.log
           if grep -Eq 'M3.6.2 (translation REJECTED|shader-execution FAIL)' m3-window-probe.log; then exit 1; fi
-          # Next real gate of the live dispatcher (fail-closed): no guest-derived host render target yet.
-          grep -Fq 'error: UnsupportedStateAt("ib-draw-no-host-target")' m3-window-probe.log
+          # M3.6.3: the live dispatcher drew the triangle through persistent EDRAM using the guest render target and viewport.
+          grep -Eq '^probe-title: M3.6.3 edram-draw device=.* extent=1280x720 edram_base_tile=720 edram_pitch_tiles=16 loaded_from_guest_edram=false generation=1 inside_checked=[1-9][0-9]* outside_checked=[1-9][0-9]* max_channel_error=[0-3]$' m3-window-probe.log
+          grep -Fq 'probe-title: M3.6.3 edram generation=1' m3-window-probe.log
+          # Next real gate (fail-closed): the guest's resolve (kConvert + color/depth clear) is not implemented yet (3.6.5).
+          grep -Fq 'error: UnsupportedStateAt("ib-rect-list-copy-clear-decode")' m3-window-probe.log
           python3 - <<'PY'
           import re
           from pathlib import Path

@@ -5,7 +5,7 @@
 use crate::guest_draw_snapshot::GuestDrawSnapshot;
 use crate::xenos_translator::{
     TranslateError, TranslatedPixelShader, TranslatedVertexShader, VertexFetchBinding,
-    translate_pixel_shader, translate_vertex_shader,
+    translate_pixel_shader, translate_vertex_shader_with,
 };
 use xenia_core::gpu::GpuDrawIndexSource;
 
@@ -103,6 +103,12 @@ impl GuestDrawSnapshot {
     /// Translates the snapshot's shaders and decodes its vertex stream.
     /// Validation only: no GPU work, no guest writes, no RPTR or fence change.
     pub fn translate(&self) -> Result<TranslatedDraw, TranslationFailure> {
+        self.translate_with(false)
+    }
+
+    /// Like [`Self::translate`], optionally flipping the exported Y for a guest
+    /// viewport with a negative Y scale.
+    pub fn translate_with(&self, flip_y: bool) -> Result<TranslatedDraw, TranslationFailure> {
         if self.draw.index_source != GpuDrawIndexSource::AutoIndex
             || self.draw.index_count as u32 != TRIANGLE_VERTICES
         {
@@ -110,8 +116,8 @@ impl GuestDrawSnapshot {
                 StreamError::UnsupportedIndexSource,
             ));
         }
-        let vertex =
-            translate_vertex_shader(&self.vertex_microcode).map_err(TranslationFailure::Vertex)?;
+        let vertex = translate_vertex_shader_with(&self.vertex_microcode, flip_y)
+            .map_err(TranslationFailure::Vertex)?;
         let pixel =
             translate_pixel_shader(&self.pixel_microcode).map_err(TranslationFailure::Pixel)?;
         for interpolator in &pixel.interpolators {
@@ -193,6 +199,8 @@ pub fn verify_translated_draw_on_device(
             &draw.pixel.spirv,
             &draw.stream,
             draw.stride_bytes,
+            false,
+            None,
         )
         .map_err(|error| ShaderExecutionError::Vulkan(format!("{error:?}")))?;
     let pixels = backend
@@ -344,7 +352,8 @@ mod tests {
     #[test]
     fn stream_decoding_fails_closed() {
         let snapshot = authentic_snapshot(&[]);
-        let vertex = translate_vertex_shader(&snapshot.vertex_microcode).unwrap();
+        let vertex =
+            crate::xenos_translator::translate_vertex_shader(&snapshot.vertex_microcode).unwrap();
         let registers = |register: usize| snapshot.registers.get(&register).copied().unwrap_or(0);
         let memory = |address: u32| snapshot.memory.get(&address).copied();
         // Fetch constant that is not a vertex constant.

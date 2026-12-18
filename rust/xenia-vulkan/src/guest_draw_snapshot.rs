@@ -53,6 +53,9 @@ pub enum DivergenceClass {
     StricterThanCanary,
     /// Canary handles this and the Rust code does not yet; blocks later items.
     MissingInRust,
+    /// Behaviour chosen without a Canary or hardware reference; the
+    /// differential item must confirm or replace it.
+    Unverified,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,11 +121,25 @@ pub const CANARY_DIVERGENCES: &[CanaryDivergence] = &[
         resolved_by: "3.6.2",
     },
     CanaryDivergence {
+        field: "never-written EDRAM",
+        canary: "EDRAM content is a host buffer whose power-on value is not part of guest state",
+        rust: "samples the guest never wrote read as zero (RGBA 0,0,0,0); a partly written range is rejected",
+        class: DivergenceClass::Unverified,
+        resolved_by: "3.6.8",
+    },
+    CanaryDivergence {
+        field: "viewport transform",
+        canary: "full PA_CL_VTE_CNTL handling including Z scale/offset and W format",
+        rust: "XY scale/offset only (VTE 0x43F or 0x300); the exported Y is negated for a negative Y scale",
+        class: DivergenceClass::StricterThanCanary,
+        resolved_by: "",
+    },
+    CanaryDivergence {
         field: "draw completion in an INDIRECT_BUFFER",
         canary: "draw, resolve and fence are one command stream",
-        rust: "in-IB draw path has no completion route (ib-draw-no-completion-route)",
+        rust: "the triangle draw retires with its effect confined to EDRAM; publishing to memory, RPTR and fence causality are still missing",
         class: DivergenceClass::MissingInRust,
-        resolved_by: "3.6.3",
+        resolved_by: "3.6.7",
     },
 ];
 
@@ -241,6 +258,15 @@ impl GuestDrawSnapshot {
             dense[*register] = *value;
         }
         dense
+    }
+
+    /// The register file as the full-size vector the raster/EDRAM decoders index.
+    pub fn full_registers(&self) -> Vec<u32> {
+        let mut full = vec![0; xenia_core::gpu::XENON_GPU_REGISTER_COUNT];
+        for (register, value) in &self.registers {
+            full[*register] = *value;
+        }
+        full
     }
 
     fn register_source(&self, register: usize) -> FieldSource {
@@ -602,7 +628,8 @@ pub(crate) mod tests {
     fn canary_divergence_table_names_the_item_that_closes_each_gap() {
         for entry in CANARY_DIVERGENCES {
             assert_eq!(
-                entry.class == DivergenceClass::MissingInRust,
+                entry.class == DivergenceClass::MissingInRust
+                    || entry.class == DivergenceClass::Unverified,
                 !entry.resolved_by.is_empty(),
                 "{}",
                 entry.field

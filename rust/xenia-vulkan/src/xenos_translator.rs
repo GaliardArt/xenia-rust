@@ -87,7 +87,18 @@ pub struct TranslatedPixelShader {
 pub fn translate_vertex_shader(
     microcode: &[u32],
 ) -> Result<TranslatedVertexShader, TranslateError> {
+    translate_vertex_shader_with(microcode, false)
+}
+
+/// `flip_y` negates the exported position's Y so a Xenos viewport with a
+/// negative Y scale (origin at the top) maps onto Vulkan's positive-height
+/// viewport. It is a host adaptation, applied after the guest's own export.
+pub fn translate_vertex_shader_with(
+    microcode: &[u32],
+    flip_y: bool,
+) -> Result<TranslatedVertexShader, TranslateError> {
     let mut t = Translator::new(ShaderStage::Vertex);
+    t.flip_y = flip_y;
     t.run(microcode)?;
     let position = t
         .exports
@@ -171,6 +182,7 @@ struct Translator {
     fetches: Vec<VertexFetchBinding>,
     /// r0.x still holds the hardware vertex index.
     index_valid: bool,
+    flip_y: bool,
 }
 
 fn op(out: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
@@ -207,6 +219,7 @@ impl Translator {
             inputs: BTreeMap::new(),
             fetches: Vec::new(),
             index_valid: true,
+            flip_y: false,
         };
         t.t_void = t.id();
         t.t_fn = t.id();
@@ -674,7 +687,16 @@ impl Translator {
         op(&mut self.decorations, 71, &[position_var, 11, 0]); // BuiltIn Position
         let mut interface: Vec<u32> = self.inputs.values().copied().collect();
         interface.push(position_var);
-        let position = self.exports[&EXPORT_POSITION].0;
+        let mut position = self.exports[&EXPORT_POSITION].0;
+        if self.flip_y {
+            let y = self.extract(position, 1);
+            let ty = self.t_f32;
+            let flipped = self.emit(127, ty, &[y]);
+            let x = self.extract(position, 0);
+            let z = self.extract(position, 2);
+            let w = self.extract(position, 3);
+            position = self.construct([x, flipped, z, w]);
+        }
         op(&mut self.body, 62, &[position_var, position]);
         for &interpolator in interpolators {
             let variable = self.id();

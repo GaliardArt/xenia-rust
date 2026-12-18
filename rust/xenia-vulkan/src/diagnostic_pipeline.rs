@@ -491,6 +491,8 @@ impl VulkanBackend {
         pixel_words: &[u32],
         stream: &[u8],
         stride_bytes: usize,
+        preserve: bool,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
     ) -> Result<(), DiagnosticDrawError> {
         if stride_bytes == 0 || stride_bytes % 16 != 0 {
             return Err(DiagnosticDrawError::InvalidPreparation);
@@ -501,9 +503,9 @@ impl VulkanBackend {
         self.draw_uploaded_with_vertex_layout(
             vertex_words,
             pixel_words,
-            false,
+            preserve,
             vk::ColorComponentFlags::RGBA,
-            None,
+            guest_raster,
             vk::PrimitiveTopology::TRIANGLE_LIST,
             stride_bytes,
             stride_bytes / 16,

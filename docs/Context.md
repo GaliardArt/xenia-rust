@@ -475,3 +475,12 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 - `xenos_translator.rs` (decodificação real, subset fechado, rejeições nomeadas), `guest_translated_draw.rs` (stream de vértices do snapshot + `verify_translated_draw_on_device` com referência CPU), `VulkanBackend::draw_translated_guest_triangle_diagnostic`. Snapshot `preflight` = tradução; dispatcher agora para em `ib-draw-no-host-target`.
 - VS: fetch cor(57)@off2 → r1, posição(37)@off0 → r0; pos=(r0.x,r0.y,0,1); o0=r1. PS: color0=(r0.xyz,1). RX 580: 760/2472 amostras, erro máx 1.
 - Falta (3.6.3/3.6.4): viewport/VTE do guest, RT/EDRAM derivados do snapshot em vez do alvo host. Retomada: 3.6.3 (RT/EDRAM persistentes aplicados a partir do snapshot).
+
+### M3.6.3 — RT e EDRAM persistentes (2026-12-18; EM ANDAMENTO até o CI)
+
+- `guest_rt_draw.rs`: `decode_guest_rt_state` deriva extent, base/pitch de tiles EDRAM, viewport (scale/offset de `PA_CL_VPORT_*`, VTE `0x43F`, Y negativo → `flip_y`), scissor e máscara de cor dos registradores do snapshot. `draw_triangle_through_edram`: LOAD (EDRAM → anexo host) → draw com o viewport guest → verificação contra referência CPU independente (vértices do guest × viewport guest) → STORE (readback → EDRAM nos endereços de tile guest, `store_verified`). Se qualquer passo falha, a EDRAM fica intacta.
+- Tradutor: `translate_vertex_shader_with(flip_y)` nega o Y exportado (adaptação do host ao Y negativo do Xenos).
+- EDRAM nunca escrita pelo guest lê como zero (decisão **não verificada**, registrada em `CANARY_DIVERGENCES` como `Unverified`, fecha em 3.6.8); intervalo parcialmente escrito é rejeitado (`ib-draw-edram-ownership`).
+- Dispatcher: o TRIANGLE_LIST in-IB agora completa com efeito só na EDRAM (memória guest, RPTR e fence intocados); o bloqueio passou a ser `ib-rect-list-copy-clear-decode` (resolve kConvert + clears, 3.6.5). O gate `ib-draw-no-host-target` deixou de existir nesse caminho.
+- RX 580/RADV, 1280×720, tiles 720–1440: 228.828 pixels cobertos e 630.132 não cobertos conferidos, erro máx 1; segundo draw (triângulo espelhado) preserva os pixels não cobertos bit a bit. Dois testes antigos continuam falhando em GPU física (Backlog).
+- Retomada: confirmar o CI do SHA e marcar 3.6.3; depois 3.6.4.

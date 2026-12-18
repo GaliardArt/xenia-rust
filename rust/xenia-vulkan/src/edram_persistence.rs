@@ -112,6 +112,29 @@ impl PersistentEdramRgba8 {
         Ok(next)
     }
 
+    /// How many of the render target's visible samples hold guest-written data:
+    /// `(present, total)`. Read-only; used to tell untouched EDRAM from a
+    /// partially written range.
+    pub fn coverage(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<(u64, u64), PersistentEdramError> {
+        let mut present = 0_u64;
+        for y in 0..height {
+            for x in 0..width {
+                let offset = target
+                    .sample_offset(x, y)
+                    .map_err(PersistentEdramError::Edram)?;
+                if self.samples.contains_key(&offset) {
+                    present += 1;
+                }
+            }
+        }
+        Ok((present, u64::from(width) * u64::from(height)))
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
