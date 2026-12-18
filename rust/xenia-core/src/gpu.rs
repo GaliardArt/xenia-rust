@@ -609,19 +609,19 @@ where
                 opcode,
                 predicated: true,
             } => {
-                let bin = |i: usize| bin_words[i].unwrap_or(0xFFFF_FFFF);
-                if bin(0) & bin(2) != 0 || bin(1) & bin(3) != 0 {
-                    GpuPm4PacketKind::Command {
-                        opcode,
-                        predicated: false,
-                    }
-                } else {
-                    // Skipping a predicated packet is not modelled: stop, never drop it.
-                    return Err(IndirectDecodeFailure::Unsupported {
-                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
-                        header: Some(packet.header),
-                        words,
-                    });
+                // Canary (pm4_command_processor_implement.h): a predicated type-3 packet runs
+                // only when (bin_select & bin_mask) != 0 over 64 bits, and a predicated
+                // XE_SWAP (0x64) is always skipped. Both words start as 0x0000_0000_FFFF_FFFF.
+                let bin =
+                    |i: usize| bin_words[i].unwrap_or(if i % 2 == 0 { 0xFFFF_FFFF } else { 0 });
+                let any_pass = bin(0) & bin(2) != 0 || bin(1) & bin(3) != 0;
+                if !any_pass || opcode == 0x64 {
+                    packet_cursor = packet_end as u32;
+                    continue;
+                }
+                GpuPm4PacketKind::Command {
+                    opcode,
+                    predicated: false,
                 }
             }
             other => other,
@@ -906,10 +906,22 @@ where
                 opcode: opcode @ 0x60..=0x63,
                 predicated: false,
             } if args.len() == 1 => {
-                // SET_BIN_MASK_LO/HI, SET_BIN_SELECT_LO/HI. The engine keeps the four words
-                // and refuses a draw whose (mask & select) is empty rather than skipping it.
+                // SET_BIN_MASK_LO/HI, SET_BIN_SELECT_LO/HI: words 0/1 are the mask's low/high
+                // halves, 2/3 the select's.
                 prepared.bin_writes.push((opcode - 0x60, args[0]));
                 bin_words[usize::from(opcode - 0x60)] = Some(args[0]);
+            }
+            GpuPm4PacketKind::Command {
+                opcode: opcode @ (0x50 | 0x51),
+                predicated: false,
+            } if args.len() == 2 => {
+                // SET_BIN_MASK / SET_BIN_SELECT: 64-bit value, high dword first (Canary reads
+                // val_hi then val_lo).
+                let first = if opcode == 0x50 { 0 } else { 2 };
+                for (word, value) in [(first, args[1]), (first + 1, args[0])] {
+                    prepared.bin_writes.push((word, value));
+                    bin_words[usize::from(word)] = Some(value);
+                }
             }
             _ => {
                 return Err(IndirectDecodeFailure::Unsupported {
@@ -3541,6 +3553,28 @@ mod tests {
     }
 
     #[test]
+    fn indirect_64_bit_bin_packets_put_the_high_dword_first() {
+        let base = 0x0002_0000;
+        // SET_BIN_MASK (0x50) hi=1 lo=2, SET_BIN_SELECT (0x51) hi=3 lo=4.
+        let words = [0xC001_5000, 1, 2, 0xC001_5100, 3, 4];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                words
+                    .get((address.checked_sub(base)? / 4) as usize)
+                    .copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.bin_writes, [(0, 2), (1, 1), (2, 4), (3, 3)]);
+    }
+
+    #[test]
     fn indirect_bin_words_are_reported_in_packet_order() {
         let base = 0x0002_0000;
         let words = [
@@ -3593,12 +3627,18 @@ mod tests {
         };
         // Default: every bin selected, so the packet runs.
         assert_eq!(run([None; 4]).unwrap().registers, [(0x81, 0x4)]);
-        // Mask and select that do not overlap: refused, not silently dropped.
+        // Mask and select that do not overlap: Canary skips the packet, with no effect.
         let disjoint = [Some(0xFFFF_FFFF), Some(0), Some(0), Some(0xFFFF_FFFF)];
-        assert!(run(disjoint).is_err());
+        let skipped = run(disjoint).unwrap();
+        assert!(skipped.registers.is_empty());
+        assert_eq!(skipped.next_offset, 4, "the packet is consumed");
         // Overlap only in the high words still selects the bin.
         let high = [Some(0), Some(1), Some(0), Some(1)];
-        assert!(run(high).is_ok());
+        assert_eq!(run(high).unwrap().registers, [(0x81, 0x4)]);
+        // The unwritten state is mask = select = 0x0000_0000_FFFF_FFFF, so a lone select of
+        // the high half does not overlap it.
+        let select_high_only = [None, None, Some(0), Some(0xFFFF_FFFF)];
+        assert!(run(select_high_only).unwrap().registers.is_empty());
     }
 
     #[test]
