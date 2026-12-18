@@ -467,6 +467,8 @@ struct PreparedIndirectSegment {
     /// XE_SWAP requests are held until the complete indirect list retires.
     swap_requests: Vec<(u32, u32, u32, Option<[u32; 6]>)>,
     requires_coherence: bool,
+    /// A nested INDIRECT_BUFFER (base, dwords) ends the segment; the caller descends into it.
+    nested: Option<(u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -539,6 +541,7 @@ where
         last_invalidation_mask: None,
         swap_requests: Vec::new(),
         requires_coherence: false,
+        nested: None,
     };
     let mut register_values = register_snapshot.to_vec();
     register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
@@ -589,6 +592,15 @@ where
                     prepared.registers.push((target, value));
                     register_values[target] = value;
                 }
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x3F,
+                predicated: false,
+            } if args.len() == 2 && args[1] & !0x000F_FFFF == 0 => {
+                // Nested INDIRECT_BUFFER: stop here (everything before it is already in
+                // `prepared`) and let the caller run the child before returning to us.
+                prepared.nested = Some((args[0], args[1]));
+                return Ok(prepared);
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x21,
@@ -1172,9 +1184,15 @@ enum IndirectDrawState {
 /// withheld until the entire indirect list has completed.
 #[derive(Clone, Debug)]
 struct IndirectResume {
+    /// The outermost buffer named by the ring packet.
+    root_base: u32,
+    root_dwords: u32,
+    /// The buffer being executed now (the root, or a nested child).
     base: u32,
     dwords: u32,
     cursor: u32,
+    /// Parent segments (base, dwords, cursor after the nested packet), innermost last.
+    stack: Vec<(u32, u32, u32)>,
     parent_next_rptr: u32,
     pending_draw: Option<GpuPendingDrawDiagnostic>,
     draw_state: IndirectDrawState,
@@ -2389,9 +2407,12 @@ impl GuestGpuState {
                             .indirect_resume
                             .take()
                             .unwrap_or_else(|| IndirectResume {
+                                root_base: arguments[0],
+                                root_dwords: arguments[1],
                                 base: arguments[0],
                                 dwords: arguments[1],
                                 cursor: 0,
+                                stack: Vec::new(),
                                 parent_next_rptr: (index + total_packet_dwords) % total_dwords,
                                 pending_draw: None,
                                 draw_state: IndirectDrawState::NotSubmitted,
@@ -2400,7 +2421,7 @@ impl GuestGpuState {
                                 last_invalidation_mask: None,
                                 swap_requests: Vec::new(),
                             });
-                    if resume.base != arguments[0] || resume.dwords != arguments[1] {
+                    if resume.root_base != arguments[0] || resume.root_dwords != arguments[1] {
                         engine.indirect_resume = Some(resume);
                         engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
                             read_index: index,
@@ -2558,6 +2579,13 @@ impl GuestGpuState {
                         }
 
                         if resume.cursor == resume.dwords {
+                            if let Some((base, dwords, cursor)) = resume.stack.pop() {
+                                // A nested buffer finished: carry on with its parent.
+                                resume.base = base;
+                                resume.dwords = dwords;
+                                resume.cursor = cursor;
+                                continue;
+                            }
                             let mut final_writes = Vec::new();
                             if let Some(writeback) = snapshot.writeback {
                                 final_writes
@@ -2579,8 +2607,8 @@ impl GuestGpuState {
                             }
 
                             let completed_indirect = GpuIndirectCommit {
-                                base: resume.base,
-                                dwords: resume.dwords,
+                                base: resume.root_base,
+                                dwords: resume.root_dwords,
                                 parent_rptr: resume.parent_next_rptr,
                                 event_words: std::mem::take(&mut resume.event_words),
                             };
@@ -2775,6 +2803,22 @@ impl GuestGpuState {
                             resume.pending_draw = Some(diagnostic);
                             resume.draw_state = IndirectDrawState::NotSubmitted;
                         }
+                        if let Some((nested_base, nested_dwords)) = prepared.nested.take() {
+                            if resume.stack.len() >= 8 || nested_dwords == 0 {
+                                indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
+                                    read_index: index,
+                                    header,
+                                });
+                                break;
+                            }
+                            resume
+                                .stack
+                                .push((resume.base, resume.dwords, resume.cursor));
+                            resume.base = nested_base;
+                            resume.dwords = nested_dwords;
+                            resume.cursor = 0;
+                            continue;
+                        }
                         if resume.cursor == 0 && resume.dwords != 0 {
                             indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
                                 read_index: index,
@@ -2790,6 +2834,7 @@ impl GuestGpuState {
                             engine.pending_draw_diagnostic = Some(diagnostic);
                         }
                         if resume.cursor != 0
+                            || !resume.stack.is_empty()
                             || resume.pending_draw.is_some()
                             || !resume.event_words.is_empty()
                         {
@@ -3393,6 +3438,37 @@ mod tests {
             prepared.registers,
             [(0x81, 0x8001_00F0), (0x82, 0x8001_00F0 | 0x4)]
         );
+    }
+
+    #[test]
+    fn indirect_list_stops_at_a_nested_indirect_buffer_and_reports_it() {
+        let base = 0x0002_0000;
+        // reg write, then INDIRECT_BUFFER(0x0004_0000, 7), then a packet that must not be read.
+        let words = [
+            0x0000_0D02,
+            0x0001_0800,
+            0xC001_3F00,
+            0x0004_0000,
+            7,
+            0xDEAD_BEEF,
+        ];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                let offset = address.checked_sub(base)? / 4;
+                words.get(offset as usize).copied()
+            },
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.nested, Some((0x0004_0000, 7)));
+        assert_eq!(prepared.registers, [(0xD02, 0x0001_0800)]);
+        // The cursor sits just after the nested packet, where the parent resumes.
+        assert_eq!(prepared.next_offset, 5);
     }
 
     #[test]
