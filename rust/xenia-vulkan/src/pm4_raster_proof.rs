@@ -536,6 +536,7 @@ fn interpolated_pixel_color(
     strip: &crate::rectangle_list::RectangleListStrip,
     quad: &[(f32, f32); 4],
     point: (f32, f32),
+    passthrough: bool,
 ) -> Result<[u8; 4], RectangleListRasterProofError> {
     let first =
         strip.vertices[0].slots[0].ok_or(RectangleListRasterProofError::InvalidVertexReference)?;
@@ -577,17 +578,22 @@ fn interpolated_pixel_color(
         return Err(RectangleListRasterProofError::InvalidVertexReference);
     }
     let mut output = [0_u8; 4];
-    for component in 0..3 {
+    // The XSDK shader doubles RGB and writes alpha 1; the passthrough shader writes all four
+    // interpolated lanes unchanged.
+    let (scale, lanes) = if passthrough { (1.0, 4) } else { (2.0, 3) };
+    for component in 0..lanes {
         let interpolated = first[component]
             + u * (second[component] - first[component])
             + v * (third[component] - first[component]);
-        let guest_output = (interpolated * 2.0).clamp(0.0, 1.0);
+        let guest_output = (interpolated * scale).clamp(0.0, 1.0);
         if !guest_output.is_finite() {
             return Err(RectangleListRasterProofError::InvalidVertexReference);
         }
         output[component] = (guest_output * 255.0).round() as u8;
     }
-    output[3] = 255;
+    if !passthrough {
+        output[3] = 255;
+    }
     Ok(output)
 }
 
@@ -610,7 +616,9 @@ fn reference_rectangle_pixel(
             RectanglePixelCoverage::Ambiguous => RectanglePixelReference::Ambiguous,
         });
     }
-    if !prepared.reference_interpolator0_double || prepared.strips.len() != quads.len() {
+    if !(prepared.reference_interpolator0_double || prepared.reference_interpolator0_passthrough)
+        || prepared.strips.len() != quads.len()
+    {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
     let mut result = None;
@@ -618,7 +626,12 @@ fn reference_rectangle_pixel(
     for (strip, quad) in prepared.strips.iter().zip(quads) {
         match classify_rectangle_quad(quad, point) {
             RectanglePixelCoverage::Inside => {
-                result = Some(interpolated_pixel_color(strip, quad, point)?);
+                result = Some(interpolated_pixel_color(
+                    strip,
+                    quad,
+                    point,
+                    prepared.reference_interpolator0_passthrough,
+                )?);
                 // Later strips overwrite earlier ones, including any
                 // uncertain edge pixels from an earlier strip.
                 uncertain = false;
@@ -664,7 +677,9 @@ pub fn verify_guest_rectangle_list_full_overwrite_readback(
         || raster.viewport_width != width
         || raster.viewport_height != height
         || u64::from(width) * u64::from(height) * 4 != pixels.len() as u64
-        || (prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double)
+        || (prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double
+            && !prepared.reference_interpolator0_passthrough)
     {
         return Err(RectangleListRasterProofError::UnsupportedRaster);
     }
@@ -711,7 +726,9 @@ pub fn verify_guest_rectangle_list_update_readback(
     if mask != 0xf
         || byte_count != previous.len() as u64
         || byte_count != pixels.len() as u64
-        || (prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double)
+        || (prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double
+            && !prepared.reference_interpolator0_passthrough)
     {
         return Err(RectangleListRasterProofError::InvalidReadback);
     }
@@ -809,6 +826,7 @@ mod rectangle_list_tests {
             pixel_spirv: Vec::new(),
             reference_pixel_rgba8: Some([200, 40, 20, 255]),
             reference_interpolator0_double: false,
+            reference_interpolator0_passthrough: false,
         }
     }
 

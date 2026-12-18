@@ -49,6 +49,9 @@ pub struct StagedGuestRectangleList {
     pub reference_pixel_rgba8: Option<[u8; 4]>,
     /// Exact XSDK PS subset: output is 2*interpolator0.rgb and alpha=1.
     pub reference_interpolator0_double: bool,
+    /// The pixel shader writes interpolator 0 to color 0 unchanged (see
+    /// `is_interpolator0_passthrough_ps`); the proof's reference is `output = input`.
+    pub reference_interpolator0_passthrough: bool,
 }
 
 /// Convert an accepted guest clip position to host pixel-space XY.
@@ -93,6 +96,104 @@ pub fn guest_clip_position_to_host_xy(
 /// raster viewport; callers cannot inject strip-selection geometry. Three
 /// guest indices form one rectangle. Unsupported shaders, exports, positions,
 /// raster viewports and partial groups fail before GPU/PM4 side effects.
+/// Canary's `DrawExtentEstimator::EstimateVertexMaxY` for a draw whose scissor does not bound
+/// the target (`draw_extent_estimator.cc`): run the vertex shader for every index, take the
+/// largest exported Y (no divide by W when `vtx_xy_fmt` is set; viewport scale/offset only when
+/// enabled), add 0.5 px for the D3D-zero pixel center, add the window offset when enabled, and
+/// round up to a whole row (`+127` without MSAA, `+255` with it; then `>> 8`, in 24.8 fixed
+/// point). Returns `None` when the estimate cannot be made, never a guess.
+pub fn estimate_vertex_max_y_rows(
+    draw: &GpuDrawCommand,
+    vertex_microcode: &[u32],
+    pixel_microcode: &[u32],
+    indices: &[u32],
+    registers: &[u32],
+    read_physical: &mut dyn FnMut(u32) -> Option<u32>,
+) -> Option<u32> {
+    use crate::pm4_raster_state::{
+        PA_CL_VPORT_YOFFSET, PA_CL_VPORT_YSCALE, PA_CL_VTE_CNTL, PA_SC_WINDOW_OFFSET,
+        PA_SU_SC_MODE_CNTL, PA_SU_VTX_CNTL,
+    };
+    if indices.is_empty() {
+        return Some(0);
+    }
+    let plan =
+        prepare_draw_resources(draw, vertex_microcode, pixel_microcode, indices, registers).ok()?;
+    let vertices = evaluate_vertex_shader_reference(vertex_microcode, &plan, read_physical).ok()?;
+    let vte = *registers.get(PA_CL_VTE_CNTL)?;
+    let scale = if vte & 0b100 != 0 {
+        f32::from_bits(*registers.get(PA_CL_VPORT_YSCALE)?)
+    } else {
+        1.0
+    };
+    let offset = if vte & 0b1000 != 0 {
+        f32::from_bits(*registers.get(PA_CL_VPORT_YOFFSET)?)
+    } else {
+        0.0
+    };
+    let xy_already_divided = vte & (1 << 8) != 0;
+    let mut max_y = f32::MIN;
+    for vertex in &vertices {
+        let position = vertex.exports.slots[62]?;
+        let mut y = position[1];
+        if !xy_already_divided {
+            y /= position[3];
+        }
+        y = y * scale + offset;
+        if y.is_finite() && y > max_y {
+            max_y = y;
+        }
+    }
+    if max_y == f32::MIN {
+        return None;
+    }
+    let window_offset = if *registers.get(PA_SU_SC_MODE_CNTL)? & (1 << 16) != 0 {
+        // The signed window Y offset occupies bits 16..30 of PA_SC_WINDOW_OFFSET.
+        let raw = (*registers.get(PA_SC_WINDOW_OFFSET)? >> 16) & 0x7FFF;
+        Some(if raw & 0x4000 != 0 {
+            i64::from(raw) - 0x8000
+        } else {
+            i64::from(raw)
+        })
+    } else {
+        None
+    };
+    let msaa_1x = (*registers.get(crate::edram_tiled::RB_SURFACE_INFO)? >> 16) & 3 == 0;
+    Some(max_y_to_target_rows(
+        max_y,
+        *registers.get(PA_SU_VTX_CNTL)? & 1 == 0,
+        window_offset,
+        msaa_1x,
+    ))
+}
+
+/// The arithmetic tail of Canary's `EstimateVertexMaxY`, in 24.8 fixed point: round the largest
+/// vertex Y to nearest-even 1/256 (`FloatToD3D11Fixed16p8`), add half a pixel for the D3D-zero
+/// pixel center, add the window offset when `vtx_window_offset_enable` is set, then round up to
+/// a whole row (`+127` without MSAA, `+255` with it) and drop the fraction.
+pub fn max_y_to_target_rows(
+    max_y: f32,
+    pixel_center_d3d_zero: bool,
+    window_y_offset: Option<i64>,
+    msaa_1x: bool,
+) -> u32 {
+    let mut fixed = if max_y.abs() < 1.0 / 512.0 {
+        0
+    } else {
+        (f64::from(max_y) * 256.0)
+            .round_ties_even()
+            .clamp(-8_388_608.0, 8_388_607.0) as i64
+    };
+    if pixel_center_d3d_zero {
+        fixed += 128;
+    }
+    if let Some(offset) = window_y_offset {
+        fixed += offset * 256;
+    }
+    let rounding = if msaa_1x { 127 } else { 255 };
+    ((fixed.max(0) + rounding) >> 8) as u32
+}
+
 pub fn prepare_guest_rectangle_list_staged(
     draw: &GpuDrawCommand,
     vertex_microcode: &[u32],
@@ -127,9 +228,25 @@ pub fn prepare_guest_rectangle_list_staged(
     let constants: [[f32; 4]; 256] = std::array::from_fn(|reg| {
         std::array::from_fn(|lane| f32::from_bits(plan.vertex_constant_bits[reg][lane]))
     });
+    let mut reference_interpolator0_passthrough = false;
     let (pixel_spirv, reference_interpolator0_double) =
         match translate_pixel_add_export(pixel_microcode, &constants) {
             Ok(spirv) => (spirv, false),
+            Err(_) if crate::pixel_spirv::is_interpolator0_passthrough_ps(pixel_microcode) => {
+                // The SPIR-V comes from the general Xenos translator (derived from the
+                // microcode); the proof's reference is the independent closed form.
+                reference_interpolator0_passthrough = true;
+                (
+                    crate::xenos_translator::translate_pixel_shader(pixel_microcode)
+                        .map_err(|_| {
+                            RectangleListPreflightError::PixelTranslation(
+                                PixelSpirvError::UnsupportedInstruction,
+                            )
+                        })?
+                        .spirv,
+                    false,
+                )
+            }
             Err(_) => (
                 translate_pixel_interpolator0_double_export(pixel_microcode)
                     .map_err(RectangleListPreflightError::PixelTranslation)?,
@@ -181,18 +298,38 @@ pub fn prepare_guest_rectangle_list_staged(
         expanded_exports,
         position_bytes,
         pixel_spirv,
-        reference_pixel_rgba8: if reference_interpolator0_double {
+        reference_pixel_rgba8: if reference_interpolator0_double
+            || reference_interpolator0_passthrough
+        {
             None
         } else {
             crate::pixel_spirv::reference_pixel_add_export_rgba8(pixel_microcode, &constants)
         },
         reference_interpolator0_double,
+        reference_interpolator0_passthrough,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_rows_follow_canarys_estimate_vertex_max_y() {
+        // anarch360's first RECTANGLE_LIST: largest vertex Y 1079.5, D3D-zero pixel center.
+        assert_eq!(max_y_to_target_rows(1079.5, true, None, true), 1080);
+        // Half a pixel less is one row less; with MSAA the rounding is stricter.
+        assert_eq!(max_y_to_target_rows(1079.0, true, None, true), 1079);
+        assert_eq!(max_y_to_target_rows(1079.0, true, None, false), 1080);
+        // Pixel center at .5 adds nothing, and an edge at 719.5 is exclusive (top-left rule):
+        // the center of row 719 is not covered, so 719 rows (719.5*256+127)>>8. A window
+        // offset moves the bottom.
+        assert_eq!(max_y_to_target_rows(719.5, false, None, true), 719);
+        assert_eq!(max_y_to_target_rows(720.0, false, None, true), 720);
+        assert_eq!(max_y_to_target_rows(100.0, true, Some(8), true), 108);
+        // Negative extents clamp to zero rows.
+        assert_eq!(max_y_to_target_rows(-50.0, true, None, true), 0);
+    }
     use xenia_core::gpu::{GpuDrawIndexSource, XENON_GPU_REGISTER_COUNT};
 
     fn pack(a: u64, b: u64) -> [u32; 3] {

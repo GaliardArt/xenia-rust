@@ -171,6 +171,25 @@ pub fn translate_pixel_interpolator0_double_export(
     Ok(words)
 }
 
+/// The pixel shader of a homebrew RECTANGLE_LIST clear: one ALU instruction that writes
+/// interpolator 0 (`r0`) unchanged to color 0, all four lanes. Matching the whole microcode is
+/// intentional, as for the XSDK shader above: it lets the raster proof use a closed-form
+/// reference (`output = input`) without claiming general pixel-shader support.
+pub fn is_interpolator0_passthrough_ps(microcode: &[u32]) -> bool {
+    const PASSTHROUGH_PS: [u32; 9] = [
+        0x0000_0000,
+        0x1001_C400,
+        0x2200_0000,
+        0xC80F_8000,
+        0x0000_0000,
+        0xE200_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    microcode == PASSTHROUGH_PS.as_slice()
+}
+
 /// CPU reference for the *already accepted* one-ADD guest PS subset.
 /// This does not read Vulkan pixels, and never accepts host-supplied samples.
 /// Restrict the reference to exactly representable UNORM8 endpoints to avoid
@@ -200,6 +219,28 @@ pub fn reference_pixel_add_export_rgba8(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_homebrew_passthrough_shader_is_recognized_exactly_and_translates() {
+        let ps = [
+            0,
+            0x1001_C400,
+            0x2200_0000,
+            0xC80F_8000,
+            0,
+            0xE200_0000,
+            0,
+            0,
+            0,
+        ];
+        assert!(is_interpolator0_passthrough_ps(&ps));
+        assert!(crate::xenos_translator::translate_pixel_shader(&ps).is_ok());
+        // Any change to the microcode (here the export mask) is not that shader.
+        let mut other = ps;
+        other[3] = 0xC807_8000;
+        assert!(!is_interpolator0_passthrough_ps(&other));
+        assert!(!is_interpolator0_passthrough_ps(&ps[..8]));
+    }
+
     use super::*;
 
     fn pack(a: u64, b: u64) -> [u32; 3] {

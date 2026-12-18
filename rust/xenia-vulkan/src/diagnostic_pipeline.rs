@@ -1113,6 +1113,7 @@ mod tests {
             pixel_spirv: crate::rectangle_list_spirv::rectangle_list_fragment_spirv(),
             reference_pixel_rgba8: Some([255, 0, 0, 255]),
             reference_interpolator0_double: false,
+            reference_interpolator0_passthrough: false,
         };
         let guest_raster = crate::pm4_raster_state::SupportedRasterSubset {
             x: 0,

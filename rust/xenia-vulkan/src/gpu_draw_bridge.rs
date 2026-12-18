@@ -10,6 +10,7 @@ use crate::edram_persistence::{
 use crate::edram_persistence::{
     PersistentEdramError, PersistentEdramRgba8, decode_copy_destination,
 };
+use crate::edram_tiled::RB_COLOR_INFO;
 use crate::edram_tiled::{
     EdramColorError, EdramColorTarget, stage_verified_edram_color_resolve,
     validate_edram_target_extent,
@@ -28,7 +29,8 @@ use crate::pm4_raster_proof::{
     verify_guest_first_triangle_readback, verify_guest_full_overwrite_readback,
 };
 use crate::pm4_raster_state::{
-    decode_guest_render_target_extent, decode_rt0_color_write_mask, decode_supported_raster_subset,
+    RB_COLOR_MASK, decode_guest_render_target_extent, decode_guest_render_target_extent_estimated,
+    decode_rt0_color_write_mask, decode_supported_raster_subset, extent_needs_vertex_estimate,
 };
 #[cfg(target_os = "linux")]
 use crate::present_xlib::XlibVulkanPresenterService;
@@ -617,8 +619,39 @@ impl SynchronizedVulkanDrawBackend {
                 "rect-list-existing-binding",
             ));
         }
-        let (width, height) = decode_guest_render_target_extent(registers)
-            .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-extent"))?;
+        // Canary excludes render targets the pixel shader does not write
+        // (`GetNormalizedColorMask`); the translator only accepts color 0, so the other
+        // three targets' mask bits cannot take effect. Only for the common 4-component
+        // format (RB_COLOR_INFO format 0, k_8_8_8_8).
+        let normalized;
+        let registers = if registers.get(RB_COLOR_MASK).copied().unwrap_or(0) & !0xF != 0
+            && registers.get(RB_COLOR_INFO).copied().unwrap_or(1) >> 16 & 0xF == 0
+            && crate::xenos_translator::translate_pixel_shader(pixel_microcode).is_ok()
+        {
+            let mut copy = registers.to_vec();
+            copy[RB_COLOR_MASK] &= 0xF;
+            normalized = copy;
+            normalized.as_slice()
+        } else {
+            registers
+        };
+        // With no viewport and no scissor the target height comes from the vertices.
+        let estimated_height = if extent_needs_vertex_estimate(registers) {
+            let mut physical = |address| memory.read_u32_be(address).ok();
+            crate::rectangle_list_preflight::estimate_vertex_max_y_rows(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                &mut physical,
+            )
+        } else {
+            None
+        };
+        let (width, height) =
+            decode_guest_render_target_extent_estimated(registers, estimated_height)
+                .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-extent"))?;
         if width < 3 || height < 3 {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "rect-list-small-target",
@@ -801,7 +834,10 @@ impl SynchronizedVulkanDrawBackend {
         }
         let prepared = prepared
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-preflight"))?;
-        if prepared.reference_pixel_rgba8.is_none() && !prepared.reference_interpolator0_double {
+        if prepared.reference_pixel_rgba8.is_none()
+            && !prepared.reference_interpolator0_double
+            && !prepared.reference_interpolator0_passthrough
+        {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "rect-list-update-pixel-reference",
             ));
@@ -1783,6 +1819,9 @@ fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
         }
         GuestDrawPreflightError::UnsupportedCount => {
             GpuDrawBackendError::UnsupportedStateAt("preflight-unsupported-count")
+        }
+        GuestDrawPreflightError::Resource(DrawPreparationError::MiniFetchWithoutFullFetch) => {
+            GpuDrawBackendError::UnsupportedStateAt("preflight-mini-fetch-without-full")
         }
         GuestDrawPreflightError::Resource(DrawPreparationError::VertexShaderDecode(_)) => {
             GpuDrawBackendError::UnsupportedStateAt("preflight-vertex-shader-decode")

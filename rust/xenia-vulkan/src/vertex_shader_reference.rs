@@ -115,6 +115,9 @@ pub fn evaluate_vertex_shader_reference(
                         .find(|fetch| fetch.instruction_address == clause.address)
                         .ok_or(VertexReferenceError::MissingBoundFetch(clause.address))?;
                     let mut header = fetch.header;
+                    // A vfetch_mini was bound to its vfetch_full's address when the draw was
+                    // prepared; from here it is an ordinary fetch with its own offset/format.
+                    header.mini_fetch = false;
                     if header.predicated {
                         let p0 = alu_state
                             .predicate
@@ -156,7 +159,7 @@ pub fn evaluate_vertex_shader_reference(
                     if !input.is_finite() || input < 0.0 {
                         return Err(VertexReferenceError::InvalidFetchIndex);
                     }
-                    let (_, _, rounded) = fetch_format(fetch.instruction);
+                    let (_, _, rounded) = fetch_format(fetch.index_instruction);
                     let index_value = (f64::from(input) + if rounded { 0.5 } else { 0.0 }).floor();
                     if index_value > f64::from(u32::MAX) {
                         return Err(VertexReferenceError::InvalidFetchIndex);

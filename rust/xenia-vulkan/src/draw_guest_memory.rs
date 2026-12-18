@@ -177,6 +177,7 @@ mod tests {
             vertex_fetches: vec![BoundVertexFetch {
                 instruction_address: 1,
                 instruction: [0, 38 << 16, 0],
+                index_instruction: [0, 38 << 16, 0],
                 header,
                 constant: GuestVertexFetchConstant {
                     base_address: 0x1000,
