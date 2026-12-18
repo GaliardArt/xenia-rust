@@ -450,3 +450,12 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 **Ponto de retomada:** confirmar o artefato do CI (linha `M3.5.4 rt-evidence VALID`) e marcar 3.5.4; depois **3.5.5** — comparar campos relevantes com o Canary, classificar divergências (incluindo `kConvert`+clear) e produzir snapshot tipado consumido pela bridge preservando a proveniência de cada campo. O módulo `guest_rt_evidence` já separa os campos por origem e é o ponto de partida natural para esse snapshot.
 
 **2026-12-17 — M3.5.4 CONCLUÍDO** (commit `81e8fbf6`, run `50206971416`: o CI reproduz o `VALID` da RX 580). Próximo: 3.5.5.
+
+### M3.5.5 — Canary + snapshot tipado do primeiro TRIANGLE_LIST (2026-12-17; EM ANDAMENTO)
+
+- Região do resolve vem dos 3 vértices do RECTANGLE_LIST em fetch constant 0 (physical `0x10400`, 6 dwords), não do pitch/altura de destino. `canary_resolve_rect` reproduz `GetResolveInfo`; resultado `0,0→1280×720`, igual ao assumido em 3.5.4. Comparação com o Canary é só estática.
+- Vértices lidos com `read_phys_word` (big-endian); com endian 2 a palavra lida já é o float (`0xBF000000` = -0.5).
+- `GuestDrawSnapshot` (`guest_draw_snapshot.rs`): campos com proveniência, `fingerprint()` FNV-1a64 (`0x697910F35A0C0E7D`, reproduzido em 2 execuções), `preflight()` só com palavras do snapshot; bridge: `preflight_guest_draw_snapshot`.
+- Próximo gate real após 3.5: `VertexFetchTranslation(UnsupportedControlFlow)` (VS de 24 dwords) → 3.6.2.
+- Divergências abertas: `RB_COPY_CONTROL` kConvert+clear (3.6.5), tradução de shaders (3.6.2), conclusão de draw em IB (3.6.3).
+- Retomada: confirmar CI do SHA da entrega, marcar 3.5.5, depois 3.5.6 (gate automatizado). M3.6 só após M3.5 completo.

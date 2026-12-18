@@ -677,3 +677,9 @@ O dump `first-draw` agora inclui `vertex-fetch slot=N address size_dwords endian
 ### M3.5.4 — RT do TRIANGLE_LIST derivado do guest (2026-12-17)
 
 `guest_rt_evidence::derive_guest_rt_evidence` replaya o IB e deriva: EDRAM `base_tile=720`, 16×45 tiles (`[720,1440)`), `k_8_8_8_8`, 1x; resolve tiled BGRA `0x440000`, pitch 1280, 1280×720, footprint `0x398000` (igual ao MakeCoherent do guest), dentro de uma alocação viva gravável e sem alias com ring, writeback, IB ou vertex buffer. O resolve real é `kConvert` + color/depth clear (`RB_COPY_CONTROL=0x00100300`; o valor antes chamado de `RB_COPY_DEST_PITCH` era este registrador), que o `decode_copy_destination` atual rejeitaria. Ver [TRACKER.md](TRACKER.md).
+
+## M3.5.5 — Semântica do resolve segundo o Canary e snapshot tipado (2026-12-17)
+
+- Extent do resolve = vértices do RECTANGLE_LIST (fetch constant 0, 6 dwords), não `RB_COPY_DEST_PITCH`; `canary_resolve_rect` replica meio-pixel, ponto fixo 16.8, window offset, scissor, alinhamento de 8 px e limite de pitch.
+- `GuestDrawSnapshot` + `CANARY_DIVERGENCES` (equivalente / mais estrito / ausente no Rust). Validação apenas; nenhum raster, RPTR ou fence.
+- Próximo gate após o RT: `UnsupportedControlFlow` na tradução do VS do triângulo.

@@ -1365,6 +1365,16 @@ impl AtomicGuestColorMemory for GuestPhysicalMemory<'_> {
     }
 }
 
+/// Runs the real draw preflight on a typed guest snapshot (M3.5.5). The
+/// snapshot is the only input: vertex data comes from the words it captured.
+/// Validation only; it never rasterizes, writes guest memory or touches
+/// RPTR/fence, so a success is not draw completion.
+pub fn preflight_guest_draw_snapshot(
+    snapshot: &crate::guest_draw_snapshot::GuestDrawSnapshot,
+) -> Result<(), GpuDrawBackendError> {
+    snapshot.preflight().map_err(map_preflight_error)
+}
+
 fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
     use crate::draw_resources::DrawPreparationError;
     match error {

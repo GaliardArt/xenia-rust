@@ -1364,6 +1364,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                             snapshot: &snapshot,
                                         },
                                         &mut region_of,
+                                        &mut |physical| read_phys_word(physical),
                                     );
                                 match outcome {
                                     Ok(e) => {
@@ -1401,6 +1402,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                                             "probe-title: M3.5.4 regions dest={:08X?} indirect={:08X?}",
                                             e.dest_region, e.indirect_region,
                                         );
+                                        println!(
+                                            "probe-title: M3.5.5 resolve-rect={:?} vertices={:?} vertex_address=0x{:08X} covers_render_target={} copy_command={} color_clear={} depth_clear={}",
+                                            e.resolve_rect,
+                                            e.resolve_vertices,
+                                            e.resolve_vertex_address,
+                                            e.covers_render_target,
+                                            e.copy_command,
+                                            e.color_clear,
+                                            e.depth_clear,
+                                        );
+                                        println!(
+                                            "probe-title: M3.5.5 provenance draw_writers={} resolve_writers={}",
+                                            e.draw_register_writers.len(),
+                                            e.resolve_register_writers.len(),
+                                        );
                                         for vertex in &e.vertex_buffers {
                                             println!(
                                                 "probe-title: M3.5.4 vertex-buffer slot={} address=0x{:08X} bytes={} region={:08X?}",
@@ -1414,6 +1430,51 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     Err(error) => println!(
                                         "probe-title: M3.5.4 rt-evidence REJECTED {error:?}"
                                     ),
+                                }
+                                match xenia_vulkan::guest_draw_snapshot::GuestDrawSnapshot::capture(
+                                    &state,
+                                    indirect_base,
+                                    &words,
+                                    &snapshot,
+                                    &mut region_of,
+                                    &mut |physical| read_phys_word(physical),
+                                ) {
+                                    Ok(typed) => {
+                                        let fields = typed.fields();
+                                        println!(
+                                            "probe-title: M3.5.5 snapshot fingerprint=0x{:016X} fields={} registers={} memory_words={} vs_dwords={} ps_dwords={}",
+                                            typed.fingerprint(),
+                                            fields.len(),
+                                            typed.registers.len(),
+                                            typed.memory.len(),
+                                            typed.vertex_microcode.len(),
+                                            typed.pixel_microcode.len(),
+                                        );
+                                        for field in &fields {
+                                            println!(
+                                                "probe-title: M3.5.5 field {} = {} <- {:?}",
+                                                field.name, field.value, field.source
+                                            );
+                                        }
+                                        println!(
+                                            "probe-title: M3.5.5 bridge-preflight {:?} raw={:?}",
+                                            xenia_vulkan::gpu_draw_bridge::preflight_guest_draw_snapshot(&typed),
+                                            typed.preflight().err(),
+                                        );
+                                        for divergence in
+                                            xenia_vulkan::guest_draw_snapshot::CANARY_DIVERGENCES
+                                        {
+                                            println!(
+                                                "probe-title: M3.5.5 canary-divergence {:?} field={:?} resolved_by={:?}",
+                                                divergence.class,
+                                                divergence.field,
+                                                divergence.resolved_by
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        println!("probe-title: M3.5.5 snapshot REJECTED {error:?}")
+                                    }
                                 }
                             }
                         }

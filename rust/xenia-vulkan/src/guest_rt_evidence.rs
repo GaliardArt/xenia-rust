@@ -29,9 +29,10 @@ use crate::guest_color_target::{
 };
 use crate::pm4_color_clear::RB_MODECONTROL;
 use crate::pm4_raster_state::{
-    PA_CL_VPORT_YOFFSET, PA_CL_VPORT_YSCALE, PA_CL_VTE_CNTL, PA_SC_WINDOW_SCISSOR_BR,
-    PA_SC_WINDOW_SCISSOR_TL, RB_DEPTHCONTROL, RasterStateError, decode_guest_render_target_extent,
+    PA_SC_WINDOW_SCISSOR_BR, PA_SC_WINDOW_SCISSOR_TL, RB_DEPTHCONTROL, RasterStateError,
+    decode_guest_render_target_extent,
 };
+use std::collections::BTreeMap;
 use xenia_core::gpu::{GuestGpuSnapshot, XENON_GPU_REGISTER_COUNT};
 
 const RB_DEPTH_INFO: usize = 0x2002;
@@ -49,23 +50,17 @@ const PM4_DRAW_INDX_2: u32 = 0x36;
 const UNMODELLED_REGISTER_OPS: [u32; 5] = [0x21, 0x2D, 0x2F, 0x55, 0x56];
 /// Guest physical aperture reachable by the GPU.
 const PHYSICAL_APERTURE: u64 = 0x2000_0000;
-/// Registers whose replayed value at the draw must equal the captured state.
-const CONSISTENCY_REGISTERS: [usize; 14] = [
-    RB_SURFACE_INFO,
-    RB_COLOR_INFO,
-    RB_DEPTH_INFO,
-    RB_DEPTHCONTROL,
-    RB_MODECONTROL,
-    PA_SC_WINDOW_SCISSOR_TL,
-    PA_SC_WINDOW_SCISSOR_BR,
-    PA_CL_VTE_CNTL,
-    PA_CL_VPORT_YSCALE,
-    PA_CL_VPORT_YOFFSET,
-    0x210F,
-    0x2110,
-    0x48BE,
-    0x48BF,
-];
+const PA_SU_SC_MODE_CNTL: usize = 0x2205;
+const PA_SU_VTX_CNTL: usize = 0x2302;
+const PA_SC_WINDOW_OFFSET: usize = 0x2080;
+const PA_SC_SCREEN_SCISSOR_TL: usize = 0x200E;
+const PA_SC_SCREEN_SCISSOR_BR: usize = 0x200F;
+/// D3D9 resolve alignment in pixels (Canary `kResolveAlignmentPixels`).
+const RESOLVE_ALIGNMENT: i32 = 8;
+/// COHER_* registers are a handshake: the command processor clears the status
+/// bits a WAIT_REG_MEM polls, so the captured value legitimately differs from
+/// the last IB write. They are excluded from the replay/capture equality.
+const COHERENCY_REGISTERS: std::ops::RangeInclusive<usize> = 0x0A29..=0x0A31;
 
 /// A live guest allocation containing a queried physical address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +98,7 @@ pub struct VertexBufferEvidence {
     pub region: GuestRegion,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GuestRtEvidence {
     pub draw_packet_dword: usize,
     pub resolve_packet_dword: usize,
@@ -125,6 +120,15 @@ pub struct GuestRtEvidence {
     pub dest_pitch_pixels: u32,
     pub dest_height_pixels: u32,
     pub dest_layout: GuestColorLayout,
+    /// Region the guest resolves, from the RECTANGLE_LIST vertices (Canary rule).
+    pub resolve_rect: ResolveRect,
+    pub resolve_vertices: [f32; 6],
+    pub resolve_vertex_address: u32,
+    pub covers_render_target: bool,
+    /// Register -> INDIRECT_BUFFER dword that last wrote it before the draw /
+    /// the resolve. Registers absent here come from the captured register file.
+    pub draw_register_writers: BTreeMap<usize, usize>,
+    pub resolve_register_writers: BTreeMap<usize, usize>,
     pub dest_footprint_end: u64,
     pub dest_region: GuestRegion,
     pub indirect_region: GuestRegion,
@@ -172,6 +176,9 @@ pub enum RtEvidenceError {
         base: u32,
         size: u32,
     },
+    ResolveVerticesUnreadable,
+    ResolveVerticesNotMapped,
+    EmptyResolveRegion,
 }
 
 fn type3_op(header: u32) -> u32 {
@@ -179,19 +186,27 @@ fn type3_op(header: u32) -> u32 {
 }
 
 struct Replay {
-    registers: Vec<u32>,
-    draw_at: Option<(usize, Vec<u32>)>,
+    /// Registers the IB wrote before the draw: register -> (value, IB dword).
+    pre_draw_writes: BTreeMap<usize, (u32, usize)>,
+    draw_at: Option<usize>,
+    /// Captured register file plus the IB writes between the draw and its resolve.
     resolve_at: Option<(usize, Vec<u32>)>,
-    coher_after_resolve: bool,
+    resolve_writers: BTreeMap<usize, usize>,
+    coher_after_resolve: BTreeMap<usize, u32>,
 }
 
-fn replay_register_writes(words: &[u32]) -> Result<Replay, RtEvidenceError> {
+fn replay_register_writes(words: &[u32], captured: &[u32]) -> Result<Replay, RtEvidenceError> {
     let mut replay = Replay {
-        registers: vec![0; XENON_GPU_REGISTER_COUNT],
+        pre_draw_writes: BTreeMap::new(),
         draw_at: None,
         resolve_at: None,
-        coher_after_resolve: false,
+        resolve_writers: BTreeMap::new(),
+        coher_after_resolve: BTreeMap::new(),
     };
+    // From the draw on, the register file is the captured one: that is the
+    // state the command processor actually held, including registers the IB
+    // never touches.
+    let mut state: Option<Vec<u32>> = None;
     let mut cursor = 0_usize;
     while cursor < words.len() {
         let header = words[cursor];
@@ -209,11 +224,16 @@ fn replay_register_writes(words: &[u32]) -> Result<Replay, RtEvidenceError> {
                     if register >= XENON_GPU_REGISTER_COUNT {
                         return Err(malformed);
                     }
-                    replay.registers[register] = *value;
-                    if replay.resolve_at.is_some()
-                        && (register == COHER_SIZE_HOST || register == COHER_BASE_HOST)
-                    {
-                        replay.coher_after_resolve = true;
+                    let dword = cursor + 1 + k;
+                    if replay.resolve_at.is_some() {
+                        if COHERENCY_REGISTERS.contains(&register) {
+                            replay.coher_after_resolve.insert(register, *value);
+                        }
+                    } else if let Some(state) = state.as_mut() {
+                        state[register] = *value;
+                        replay.resolve_writers.insert(register, dword);
+                    } else {
+                        replay.pre_draw_writes.insert(register, (*value, dword));
                     }
                 }
                 cursor += 1 + count;
@@ -238,10 +258,15 @@ fn replay_register_writes(words: &[u32]) -> Result<Replay, RtEvidenceError> {
                     });
                 }
                 if (op == PM4_DRAW_INDX || op == PM4_DRAW_INDX_2) && replay.resolve_at.is_none() {
-                    if replay.draw_at.is_none() {
-                        replay.draw_at = Some((cursor, replay.registers.clone()));
-                    } else if replay.registers[RB_MODECONTROL] == RB_MODECONTROL_COPY {
-                        replay.resolve_at = Some((cursor, replay.registers.clone()));
+                    match state.as_ref() {
+                        None => {
+                            replay.draw_at = Some(cursor);
+                            state = Some(captured.to_vec());
+                        }
+                        Some(current) if current[RB_MODECONTROL] == RB_MODECONTROL_COPY => {
+                            replay.resolve_at = Some((cursor, current.clone()));
+                        }
+                        Some(_) => {}
                     }
                 }
                 cursor += 1 + count;
@@ -249,6 +274,108 @@ fn replay_register_writes(words: &[u32]) -> Result<Replay, RtEvidenceError> {
         }
     }
     Ok(replay)
+}
+
+/// Pixel rectangle covered by a resolve, `x0..x1` by `y0..y1`, end exclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+/// Port of Canary `ui::FloatToD3D11Fixed16p8` (D3D11 float -> 16.8 fixed).
+fn float_to_fixed_16p8(value: f32) -> i32 {
+    if !(value.abs() >= 1.0 / 512.0) {
+        return 0;
+    }
+    if value >= 32768.0 - 1.0 / 256.0 {
+        return (1 << 23) - 1;
+    }
+    if value <= -32768.0 {
+        return -32768 * 256;
+    }
+    let bits = value.to_bits();
+    let mut result = ((bits & ((1 << 23) - 1)) | (1 << 23)) as i32;
+    if bits >> 31 != 0 {
+        result = -result;
+    }
+    let exponent = ((bits >> 23) & 255) as i32 - 127;
+    let extra_bits = (15 - exponent) as u32;
+    if extra_bits != 0 {
+        let rounding = (1_u32 << (extra_bits - 1)) - 1 + (((result as u32) >> extra_bits) & 1);
+        result = (result as u32).wrapping_add(rounding) as i32;
+        result >>= extra_bits;
+    }
+    result
+}
+
+fn signed15(value: u32) -> i32 {
+    ((value & 0x7FFF) << 17) as i32 >> 17
+}
+
+/// The pixel rectangle a Xenos resolve covers, computed as Xenia Canary
+/// `draw_util::GetResolveInfo` does: from the three vertices of the
+/// RECTANGLE_LIST (top-left rule, half-pixel reversal, window offset,
+/// scissor, 8-pixel alignment, surface-pitch clamp).
+pub fn canary_resolve_rect(
+    regs: &[u32],
+    vertices: [f32; 6],
+) -> Result<ResolveRect, RtEvidenceError> {
+    let half = if regs[PA_SU_VTX_CNTL] & 1 == 0 {
+        0.5
+    } else {
+        0.0
+    };
+    let fixed = vertices.map(|v| float_to_fixed_16p8(v + half));
+    let round = |v: i32| (v + 127) >> 8;
+    let mut x0 = round(fixed[0].min(fixed[2]).min(fixed[4]));
+    let mut y0 = round(fixed[1].min(fixed[3]).min(fixed[5]));
+    let mut x1 = round(fixed[0].max(fixed[2]).max(fixed[4]));
+    let mut y1 = round(fixed[1].max(fixed[3]).max(fixed[5]));
+    let offset = regs[PA_SC_WINDOW_OFFSET];
+    let (off_x, off_y) = (signed15(offset), signed15(offset >> 16));
+    if regs[PA_SU_SC_MODE_CNTL] & (1 << 16) != 0 {
+        x0 += off_x;
+        y0 += off_y;
+        x1 += off_x;
+        y1 += off_y;
+    }
+    // GetScissor: window scissor (+ window offset unless disabled) clipped by
+    // the screen scissor, never negative.
+    let (tl, br) = (regs[PA_SC_WINDOW_SCISSOR_TL], regs[PA_SC_WINDOW_SCISSOR_BR]);
+    let add = if tl >> 31 != 0 {
+        (0, 0)
+    } else {
+        (off_x, off_y)
+    };
+    let (stl, sbr) = (regs[PA_SC_SCREEN_SCISSOR_TL], regs[PA_SC_SCREEN_SCISSOR_BR]);
+    let field = |value: u32, shift: u32| ((value >> shift) & 0x3FFF) as i32;
+    let left = (field(tl, 0) + add.0).max(field(stl, 0)).max(0);
+    let top = (field(tl, 16) + add.1).max(field(stl, 16)).max(0);
+    let right = (field(br, 0) + add.0).min(field(sbr, 0)).max(0).max(left);
+    let bottom = (field(br, 16) + add.1).min(field(sbr, 16)).max(0).max(top);
+    x0 = x0.clamp(left, right);
+    y0 = y0.clamp(top, bottom);
+    x1 = x1.clamp(left, right);
+    y1 = y1.clamp(top, bottom);
+    x0 &= !(RESOLVE_ALIGNMENT - 1);
+    y0 &= !(RESOLVE_ALIGNMENT - 1);
+    x1 = (x1 + RESOLVE_ALIGNMENT - 1) & !(RESOLVE_ALIGNMENT - 1);
+    y1 = (y1 + RESOLVE_ALIGNMENT - 1) & !(RESOLVE_ALIGNMENT - 1);
+    let pitch_aligned = (regs[RB_SURFACE_INFO] & 0x3FFF & !(RESOLVE_ALIGNMENT as u32 - 1)) as i32;
+    if x1 > pitch_aligned {
+        x0 = x0.min(pitch_aligned);
+        x1 = x1.min(pitch_aligned);
+    }
+    if y1 - y0 > 8192 {
+        y1 = y0 + 8192;
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return Err(RtEvidenceError::EmptyResolveRegion);
+    }
+    Ok(ResolveRect { x0, y0, x1, y1 })
 }
 
 fn edram_range(
@@ -280,29 +407,33 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 pub fn derive_guest_rt_evidence(
     input: &RtEvidenceInput<'_>,
     region_of: &mut dyn FnMut(u32) -> Option<GuestRegion>,
+    read_word: &mut dyn FnMut(u32) -> Option<u32>,
 ) -> Result<GuestRtEvidence, RtEvidenceError> {
-    let replay = replay_register_writes(input.indirect_words)?;
-    let (draw_packet_dword, at_draw) = replay
-        .draw_at
-        .clone()
-        .ok_or(RtEvidenceError::NoDrawPacket)?;
+    let replay = replay_register_writes(input.indirect_words, input.draw_registers)?;
+    let draw_packet_dword = replay.draw_at.ok_or(RtEvidenceError::NoDrawPacket)?;
     let (resolve_packet_dword, at_resolve) = replay
         .resolve_at
         .clone()
         .ok_or(RtEvidenceError::NoResolveAfterDraw)?;
+    let regs = input.draw_registers;
 
-    // The IB must describe the very state the command processor captured.
-    for register in CONSISTENCY_REGISTERS {
-        let captured = input.draw_registers.get(register).copied().unwrap_or(0);
-        if at_draw[register] != captured {
+    // Every register the IB wrote before the draw must hold, in the captured
+    // file, the value the IB wrote: the IB describes the captured state.
+    let mut draw_register_writers = BTreeMap::new();
+    for (&register, &(value, dword)) in &replay.pre_draw_writes {
+        draw_register_writers.insert(register, dword);
+        if COHERENCY_REGISTERS.contains(&register) {
+            continue;
+        }
+        let captured = regs.get(register).copied().unwrap_or(0);
+        if captured != value {
             return Err(RtEvidenceError::DrawStateMismatch {
                 register,
-                replayed: at_draw[register],
+                replayed: value,
                 captured,
             });
         }
     }
-    let regs = input.draw_registers;
 
     // --- EDRAM binding -----------------------------------------------------
     let (width, height) =
@@ -311,8 +442,7 @@ pub fn derive_guest_rt_evidence(
     validate_edram_target_extent(regs, width, height).map_err(RtEvidenceError::Edram)?;
     let (cols, rows, edram_end_tile) =
         edram_range(target.base_tile, target.pitch_tiles, width, height)?;
-    let depth_control = regs[RB_DEPTHCONTROL];
-    let depth = if depth_control & 0b11 != 0 {
+    let depth = if regs[RB_DEPTHCONTROL] & 0b11 != 0 {
         let base_tile = regs[RB_DEPTH_INFO] & 0x7FF;
         let (_, _, end_tile) = edram_range(base_tile, target.pitch_tiles, width, height)?;
         if overlaps(
@@ -331,7 +461,7 @@ pub fn derive_guest_rt_evidence(
 
     // --- Resolve destination ----------------------------------------------
     for register in [RB_SURFACE_INFO, RB_COLOR_INFO, RB_DEPTH_INFO] {
-        if at_resolve[register] != at_draw[register] {
+        if at_resolve[register] != regs[register] {
             return Err(RtEvidenceError::RtChangedBeforeResolve { register });
         }
     }
@@ -374,6 +504,8 @@ pub fn derive_guest_rt_evidence(
     {
         return Err(RtEvidenceError::UnsupportedResolve("copy-extent"));
     }
+    // Stricter than Canary, which tolerates unaligned bases via a macro-tile
+    // phase: a 4 KiB-aligned base keeps the tiled footprint exact.
     if dest_base & 0xFFF != 0 {
         return Err(RtEvidenceError::UnsupportedResolve("copy-base-alignment"));
     }
@@ -402,6 +534,57 @@ pub fn derive_guest_rt_evidence(
             }
         }
     }
+
+    // --- Region the guest actually resolves (Canary GetResolveInfo) ----------
+    // The extent comes from the three vertices of the resolve RECTANGLE_LIST in
+    // vertex fetch slot 0, not from RB_COPY_DEST_PITCH.
+    let (fetch0, fetch1) = (
+        at_resolve[FETCH_CONSTANT_BASE],
+        at_resolve[FETCH_CONSTANT_BASE + 1],
+    );
+    if fetch0 & 3 != 3 || (fetch1 >> 2) & 0x03FF_FFFF != 6 {
+        return Err(RtEvidenceError::UnsupportedResolve("resolve-vertex-fetch"));
+    }
+    let resolve_vertex_address = fetch0 & !3;
+    let endian = fetch1 & 3;
+    if endian != 0 && endian != 2 {
+        return Err(RtEvidenceError::UnsupportedResolve("resolve-vertex-endian"));
+    }
+    let mut resolve_vertices = [0.0_f32; 6];
+    for (index, vertex) in resolve_vertices.iter_mut().enumerate() {
+        let address = resolve_vertex_address
+            .checked_add(index as u32 * 4)
+            .ok_or(RtEvidenceError::ResolveVerticesUnreadable)?;
+        let word = read_word(address).ok_or(RtEvidenceError::ResolveVerticesUnreadable)?;
+        // Words are read big-endian; the GPU loads them little-endian and k_8in32
+        // (2) swaps the bytes back, so endian 2 is the word as read and endian 0
+        // is its byte-swapped value.
+        *vertex = f32::from_bits(if endian == 2 { word } else { word.swap_bytes() });
+    }
+    region_of(resolve_vertex_address)
+        .filter(|region| {
+            region.contains(
+                resolve_vertex_address,
+                u64::from(resolve_vertex_address) + 24,
+            )
+        })
+        .ok_or(RtEvidenceError::ResolveVerticesNotMapped)?;
+    let resolve_rect = canary_resolve_rect(&at_resolve, resolve_vertices)?;
+    if resolve_rect.x1 as u32 > dest_pitch_pixels || resolve_rect.y1 as u32 > dest_height_pixels {
+        return Err(RtEvidenceError::UnsupportedResolve(
+            "resolve-rect-outside-destination",
+        ));
+    }
+    let align8 = |value: u32| value.next_multiple_of(RESOLVE_ALIGNMENT as u32) as i32;
+    if resolve_rect.x1 > align8(width) || resolve_rect.y1 > align8(height) {
+        return Err(RtEvidenceError::UnsupportedResolve(
+            "resolve-rect-outside-render-target",
+        ));
+    }
+    let covers_render_target = resolve_rect.x0 == 0
+        && resolve_rect.y0 == 0
+        && resolve_rect.x1 >= width as i32
+        && resolve_rect.y1 >= height as i32;
 
     // --- Live guest memory -------------------------------------------------
     let dest_region = region_of(dest_base)
@@ -460,19 +643,23 @@ pub fn derive_guest_rt_evidence(
             return Err(RtEvidenceError::DestinationAliases("vertex-buffer"));
         }
     }
+    let rv = u64::from(resolve_vertex_address);
+    if overlaps(dest, (rv, rv + 24)) {
+        return Err(RtEvidenceError::DestinationAliases("resolve-vertex-buffer"));
+    }
 
     // --- Guest's own MakeCoherent range -------------------------------------
-    let coherency = if replay.coher_after_resolve {
-        let (base, size) = (
-            replay.registers[COHER_BASE_HOST],
-            replay.registers[COHER_SIZE_HOST],
-        );
-        if base != dest_base || u64::from(size) != footprint_end - u64::from(dest_base) {
-            return Err(RtEvidenceError::CoherencyMismatch { base, size });
+    let coherency = match (
+        replay.coher_after_resolve.get(&COHER_BASE_HOST),
+        replay.coher_after_resolve.get(&COHER_SIZE_HOST),
+    ) {
+        (Some(&base), Some(&size)) => {
+            if base != dest_base || u64::from(size) != footprint_end - u64::from(dest_base) {
+                return Err(RtEvidenceError::CoherencyMismatch { base, size });
+            }
+            Some((base, size))
         }
-        Some((base, size))
-    } else {
-        None
+        _ => None,
     };
 
     Ok(GuestRtEvidence {
@@ -495,6 +682,12 @@ pub fn derive_guest_rt_evidence(
         dest_pitch_pixels,
         dest_height_pixels,
         dest_layout,
+        resolve_rect,
+        resolve_vertices,
+        resolve_vertex_address,
+        covers_render_target,
+        draw_register_writers,
+        resolve_register_writers: replay.resolve_writers.clone(),
         dest_footprint_end: footprint_end,
         dest_region,
         indirect_region,
@@ -504,13 +697,13 @@ pub fn derive_guest_rt_evidence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use xenia_core::gpu::{GpuRingConfig, GpuWritebackConfig};
 
     // Captured from the authentic XSDK triangle.xex (SHA-256 5c0f9c26...1e90) on
     // 2026-12-17: probe-title run on the RX 580, IB dump of 234 dwords at physical 0x20000.
-    const AUTHENTIC_IB: [u32; 234] = [
+    pub(crate) const AUTHENTIC_IB: [u32; 234] = [
         0x00000A31, 0x03000000, 0x00010A2F, 0x00001000, 0x00430000, 0xC0043C00, 0x00000003,
         0x00000A31, 0x00000000, 0x80000000, 0x00000008, 0x00072380, 0x00000000, 0x00000000,
         0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00082200,
@@ -582,7 +775,7 @@ mod tests {
         (0x48BF, 0x1000003E),
     ];
 
-    fn snapshot() -> GuestGpuSnapshot {
+    pub(crate) fn snapshot() -> GuestGpuSnapshot {
         GuestGpuSnapshot {
             ring: Some(GpuRingConfig {
                 physical_base: 0,
@@ -599,7 +792,7 @@ mod tests {
         }
     }
 
-    fn draw_registers(patches: &[(usize, u32)]) -> Vec<u32> {
+    pub(crate) fn draw_registers(patches: &[(usize, u32)]) -> Vec<u32> {
         let mut regs = vec![0; XENON_GPU_REGISTER_COUNT];
         for (index, value) in AUTHENTIC_DRAW_REGISTERS.iter().chain(patches) {
             regs[*index] = *value;
@@ -609,7 +802,7 @@ mod tests {
 
     // Region table standing in for the guest address space: the IB, the vertex
     // buffer page and the destination allocation are separate live regions.
-    fn authentic_regions() -> Vec<GuestRegion> {
+    pub(crate) fn authentic_regions() -> Vec<GuestRegion> {
         let region = |base, size| GuestRegion {
             base,
             size,
@@ -619,10 +812,12 @@ mod tests {
             region(0x20000, 0x1000),
             region(0x430000, 0x1000),
             region(0x440000, 0x400000),
+            // Resolve-rectangle vertices (physical 0x10400).
+            region(0x10000, 0x1000),
         ]
     }
 
-    fn lookup(regions: Vec<GuestRegion>) -> impl FnMut(u32) -> Option<GuestRegion> {
+    pub(crate) fn lookup(regions: Vec<GuestRegion>) -> impl FnMut(u32) -> Option<GuestRegion> {
         move |address| {
             regions.iter().copied().find(|r| {
                 address >= r.base && u64::from(address) < u64::from(r.base) + u64::from(r.size)
@@ -630,10 +825,30 @@ mod tests {
         }
     }
 
+    /// Words of the authentic resolve rectangle at 0x10400 (captured from the
+    /// guest by the M3.5.5 probe): (-0.5,-0.5) (1279.5,0) (1279.5,719.5).
+    pub(crate) const AUTHENTIC_RESOLVE_WORDS: [u32; 6] = [
+        0xBF00_0000,
+        0xBF00_0000,
+        0x449F_F000,
+        0x0000_0000,
+        0x449F_F000,
+        0x4433_E000,
+    ];
+
     fn derive(
         ib: &[u32],
         regs: &[u32],
         regions: Vec<GuestRegion>,
+    ) -> Result<GuestRtEvidence, RtEvidenceError> {
+        derive_with_words(ib, regs, regions, AUTHENTIC_RESOLVE_WORDS)
+    }
+
+    fn derive_with_words(
+        ib: &[u32],
+        regs: &[u32],
+        regions: Vec<GuestRegion>,
+        words: [u32; 6],
     ) -> Result<GuestRtEvidence, RtEvidenceError> {
         derive_guest_rt_evidence(
             &RtEvidenceInput {
@@ -643,6 +858,12 @@ mod tests {
                 snapshot: &snapshot(),
             },
             &mut lookup(regions),
+            &mut |address| {
+                address
+                    .checked_sub(0x10400)
+                    .filter(|offset| offset % 4 == 0 && offset / 4 < 6)
+                    .map(|offset| words[(offset / 4) as usize])
+            },
         )
     }
 
@@ -887,7 +1108,8 @@ mod tests {
         );
         // Destination on the RPTR writeback block.
         let mut on_writeback = authentic_regions();
-        on_writeback.push(region(0x10000, 0x40_0000));
+        // Replaces the small resolve-vertex region, which sits at the same base.
+        *on_writeback.last_mut().unwrap() = region(0x10000, 0x40_0000);
         assert_eq!(
             derive(&patched_ib(&[(119, 0x1_0000)]), &regs, on_writeback),
             Err(RtEvidenceError::DestinationAliases("rptr-writeback"))
@@ -907,5 +1129,86 @@ mod tests {
                 size: 0x39_8100
             })
         );
+    }
+
+    #[test]
+    fn resolve_rect_is_derived_from_guest_vertices_with_canary_rules() {
+        let evidence = derive(&AUTHENTIC_IB, &draw_registers(&[]), authentic_regions()).unwrap();
+        assert_eq!(
+            evidence.resolve_rect,
+            ResolveRect {
+                x0: 0,
+                y0: 0,
+                x1: 1280,
+                y1: 720
+            }
+        );
+        assert_eq!(
+            evidence.resolve_vertices,
+            [-0.5, -0.5, 1279.5, 0.0, 1279.5, 719.5]
+        );
+        assert_eq!(evidence.resolve_vertex_address, 0x10400);
+        assert!(evidence.covers_render_target);
+        // Provenance: the destination base was written by the IB, not defaulted.
+        assert!(
+            evidence
+                .resolve_register_writers
+                .contains_key(&RB_COPY_DEST_BASE)
+        );
+        assert!(
+            evidence
+                .draw_register_writers
+                .contains_key(&RB_SURFACE_INFO)
+        );
+    }
+
+    #[test]
+    fn partial_resolve_vertices_do_not_claim_full_target() {
+        // Half-width rectangle: (-0.5,-0.5) (639.5,0) (639.5,719.5).
+        let words = [
+            0xBF00_0000,
+            0xBF00_0000,
+            0x441F_F000,
+            0x0000_0000,
+            0x441F_F000,
+            0x4433_E000,
+        ];
+        let evidence = derive_with_words(
+            &AUTHENTIC_IB,
+            &draw_registers(&[]),
+            authentic_regions(),
+            words,
+        )
+        .unwrap();
+        assert_eq!(evidence.resolve_rect.x1, 640);
+        assert!(!evidence.covers_render_target);
+    }
+
+    #[test]
+    fn degenerate_or_unmapped_resolve_vertices_fail_closed() {
+        let zero = derive_with_words(
+            &AUTHENTIC_IB,
+            &draw_registers(&[]),
+            authentic_regions(),
+            [0; 6],
+        );
+        assert_eq!(zero, Err(RtEvidenceError::EmptyResolveRegion));
+        let mut regions = authentic_regions();
+        regions.pop();
+        assert_eq!(
+            derive(&AUTHENTIC_IB, &draw_registers(&[]), regions),
+            Err(RtEvidenceError::ResolveVerticesNotMapped)
+        );
+    }
+
+    #[test]
+    fn fixed_point_conversion_matches_d3d11_reference_values() {
+        assert_eq!(float_to_fixed_16p8(0.0), 0);
+        assert_eq!(float_to_fixed_16p8(1.0), 256);
+        assert_eq!(float_to_fixed_16p8(-1.0), -256);
+        assert_eq!(float_to_fixed_16p8(1280.0), 1280 * 256);
+        assert_eq!(float_to_fixed_16p8(0.001), 0);
+        assert_eq!(float_to_fixed_16p8(f32::NAN), 0);
+        assert_eq!(float_to_fixed_16p8(40000.0), (1 << 23) - 1);
     }
 }
