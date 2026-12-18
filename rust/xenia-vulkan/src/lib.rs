@@ -50,6 +50,7 @@ mod vertex_buffer;
 pub mod vertex_fetch;
 pub mod vertex_fetch_spirv;
 pub mod vertex_position_stream;
+pub mod xenos_texture;
 pub mod xenos_translator;
 pub use vertex_buffer::VertexBufferUploadError;
 pub mod vertex_shader_reference;
