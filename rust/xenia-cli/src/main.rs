@@ -222,6 +222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_display_interrupts = false;
             let mut press_back_at: Option<usize> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
+            let mut game_dir: Option<String> = None;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -240,6 +241,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--game-dir" if game_dir.is_none() => {
+                        game_dir = Some(args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing --game-dir value")
+                        })?);
                     }
                     "--xex-key" => {
                         let value = args.next().ok_or_else(|| {
@@ -336,6 +342,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .guest_gpu_state()
                 .enable_guest_physical_cpu_write_trace();
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
+            if let Some(directory) = &game_dir {
+                let mounted = mount_game_directory(&runtime, std::path::Path::new(directory))?;
+                println!(
+                    "probe-title: mounted {mounted} file(s) from the host directory at game:\\ (read-only copy)"
+                );
+            }
             if press_back_at.is_some() {
                 // Controller 0 present with no buttons until the scripted press.
                 runtime.set_gamepad_buttons(Some(0));
@@ -1929,4 +1941,44 @@ mod guest_draw_probe_tests {
             "unsupported-index-count"
         );
     }
+}
+
+/// Copies the regular files below `root` into the guest VFS under `game:\`.
+/// The guest only ever sees the copies; symlinks are not followed and nothing
+/// is written back to the host.
+fn mount_game_directory(
+    runtime: &KernelRuntime,
+    root: &std::path::Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    fn walk(
+        runtime: &KernelRuntime,
+        directory: &std::path::Path,
+        guest_prefix: &str,
+        count: &mut usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = entry.file_type()?;
+            let guest_path = format!("{guest_prefix}{name}");
+            if kind.is_dir() {
+                walk(runtime, &entry.path(), &format!("{guest_path}\\"), count)?;
+            } else if kind.is_file() {
+                runtime
+                    .mount_guest_virtual_file(&guest_path, std::fs::read(entry.path())?)
+                    .map_err(|status| {
+                        io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("cannot mount {guest_path}: status 0x{status:08X}"),
+                        )
+                    })?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0;
+    walk(runtime, root, "game:\\", &mut count)?;
+    Ok(count)
 }

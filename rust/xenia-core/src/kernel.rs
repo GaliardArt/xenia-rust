@@ -4396,6 +4396,28 @@ fn read_guest_file_name(
     String::from_utf8(name).map_err(|_| 0xC000_0033u32 as i32)
 }
 
+/// Reads a guest ANSI_STRING (`{u16 length, u16 capacity, u32 buffer}`).
+fn read_guest_ansi_string(
+    processes: &ProcessTable,
+    process_id: u32,
+    address: u32,
+) -> Result<Option<String>, NtStatus> {
+    let header = processes
+        .read_guest_bytes(process_id, GuestAddress(address), 8)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let length = u16::from_be_bytes([header[0], header[1]]) as usize;
+    let buffer = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if length == 0 || buffer == 0 || length > 260 {
+        return Ok(None);
+    }
+    let bytes = processes
+        .read_guest_bytes(process_id, GuestAddress(buffer), length)
+        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| 0xC000_0033_u32 as i32)
+}
+
 /// NtReadFile/NtWriteFile ByteOffset: a null pointer or -1 means "use the
 /// handle position"; anything else is an explicit big-endian file offset.
 fn read_file_byte_offset(
@@ -4413,6 +4435,8 @@ fn read_file_byte_offset(
     Ok(u64::try_from(value).ok())
 }
 
+const FILE_DIRECTORY_INFORMATION: u32 = 1;
+const FILE_DIRECTORY_INFORMATION_HEADER: usize = 64;
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const FILE_POSITION_INFORMATION: u32 = 14;
 const FILE_END_OF_FILE_INFORMATION: u32 = 20;
@@ -6262,6 +6286,88 @@ impl KernelRuntime {
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("NtSetInformationFile".to_owned()),
             set_information,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let query_directory: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 10 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle = arguments[0] as u32;
+            let status_pointer = arguments[4] as u32;
+            let buffer = arguments[5] as u32;
+            let length = arguments[6] as usize;
+            let class = arguments[7] as u32;
+            let pattern_pointer = arguments[8] as u32;
+            let restart = arguments[9] as u8 != 0;
+            if status_pointer == 0 || buffer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let result = (|| {
+                if class != FILE_DIRECTORY_INFORMATION {
+                    return Err(STATUS_NOT_SUPPORTED);
+                }
+                let pattern = if pattern_pointer == 0 {
+                    None
+                } else {
+                    read_guest_ansi_string(&processes, context.process_id, pattern_pointer)?
+                };
+                let entry = vfs.next_directory_entry(
+                    context.process_id,
+                    handle,
+                    pattern.as_deref(),
+                    restart,
+                )?;
+                let name = entry.name.as_bytes();
+                let size = FILE_DIRECTORY_INFORMATION_HEADER + name.len();
+                if length < size {
+                    return Err(0xC000_0004_u32 as i32); // STATUS_INFO_LENGTH_MISMATCH
+                }
+                let allocation = entry.size.div_ceil(4096) * 4096;
+                let mut out = Vec::with_capacity(size);
+                out.extend_from_slice(&0_u32.to_be_bytes()); // NextEntryOffset: one entry per call
+                out.extend_from_slice(&0_u32.to_be_bytes()); // FileIndex
+                out.extend_from_slice(&[0; 32]); // creation/access/write/change times
+                out.extend_from_slice(&(entry.size as i64).to_be_bytes());
+                out.extend_from_slice(&(allocation as i64).to_be_bytes());
+                let attributes: u32 = if entry.is_directory { 0x10 } else { 0x80 };
+                out.extend_from_slice(&attributes.to_be_bytes());
+                out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+                out.extend_from_slice(name);
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(buffer), &out)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(out.len() as u32)
+            })();
+            match result {
+                Ok(written) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        STATUS_SUCCESS,
+                        written,
+                    )?;
+                    Ok(0)
+                }
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        status_pointer,
+                        status,
+                        0,
+                    )?;
+                    Err(status)
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtQueryDirectoryFile".to_owned()),
+            query_directory,
         )?;
         Ok(())
     }
@@ -12538,6 +12644,120 @@ mod tests {
         assert_eq!(
             call("NtQueryInformationFile", &[handle, 0x2140, 0x2500, 4, 5]),
             Err(0xC000_0004u32 as i32)
+        );
+        assert_eq!(call("NtClose", &[handle]), Ok(0));
+    }
+
+    #[test]
+    fn nt_query_directory_file_enumerates_one_entry_per_call() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        for (name, size) in [("game:\\data\\a.bin", 7), ("game:\\data\\b.txt", 9)] {
+            runtime
+                .mount_guest_virtual_file(name, vec![1; size])
+                .unwrap();
+        }
+        let name = b"game:\\data\\";
+        let mut attributes = [0_u8; 12];
+        attributes[4..8].copy_from_slice(&0x2120u32.to_be_bytes());
+        let mut ansi = [0_u8; 8];
+        ansi[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        ansi[2..4].copy_from_slice(&((name.len() + 1) as u16).to_be_bytes());
+        ansi[4..8].copy_from_slice(&0x2200u32.to_be_bytes());
+        let pattern = b"*.txt";
+        let mut pattern_header = [0_u8; 8];
+        pattern_header[..2].copy_from_slice(&(pattern.len() as u16).to_be_bytes());
+        pattern_header[2..4].copy_from_slice(&(pattern.len() as u16).to_be_bytes());
+        pattern_header[4..8].copy_from_slice(&0x2280u32.to_be_bytes());
+        for (address, bytes) in [
+            (0x2100, attributes.as_slice()),
+            (0x2120, ansi.as_slice()),
+            (0x2200, name.as_slice()),
+            (0x2270, pattern_header.as_slice()),
+            (0x2280, pattern.as_slice()),
+        ] {
+            runtime
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap();
+        }
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let id = |export: &str| {
+            runtime
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id(export), arguments)
+        };
+        assert_eq!(
+            call(
+                "NtCreateFile",
+                &[0x2150, 0x8000_0000, 0x2100, 0x2140, 0, 0x80, 3, 1]
+            ),
+            Ok(0)
+        );
+        let handle = u64::from(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x2150))
+                .unwrap(),
+        );
+        let query = |pattern: u64, restart: u64| {
+            call(
+                "NtQueryDirectoryFile",
+                &[handle, 0, 0, 0, 0x2140, 0x2400, 256, 1, pattern, restart],
+            )
+        };
+        // Unfiltered: a.bin then b.txt then no more files.
+        assert_eq!(query(0, 1), Ok(0));
+        let entry = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2400), 64 + 5)
+            .unwrap();
+        assert_eq!(&entry[40..48], &7_i64.to_be_bytes());
+        assert_eq!(&entry[56..60], &0x80_u32.to_be_bytes());
+        assert_eq!(&entry[60..64], &5_u32.to_be_bytes());
+        assert_eq!(&entry[64..], b"a.bin");
+        assert_eq!(query(0, 0), Ok(0));
+        assert_eq!(query(0, 0), Err(0x8000_0006u32 as i32));
+        // Pattern filter with restart skips a.bin.
+        assert_eq!(query(0x2270, 1), Ok(0));
+        let entry = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2400), 64 + 5)
+            .unwrap();
+        assert_eq!(&entry[64..], b"b.txt");
+        // Too-small buffer and unknown class are real errors.
+        assert_eq!(
+            call(
+                "NtQueryDirectoryFile",
+                &[handle, 0, 0, 0, 0x2140, 0x2400, 16, 1, 0, 1]
+            ),
+            Err(0xC000_0004u32 as i32)
+        );
+        assert_eq!(
+            call(
+                "NtQueryDirectoryFile",
+                &[handle, 0, 0, 0, 0x2140, 0x2400, 256, 3, 0, 1]
+            ),
+            Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(call("NtClose", &[handle]), Ok(0));
     }

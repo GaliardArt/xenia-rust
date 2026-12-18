@@ -13,6 +13,10 @@ const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
+pub(crate) const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
+const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
+const ROOTS: [&str; 4] = ["game:", "cache:", "hdd:", "mass:"];
 
 pub(crate) const FILE_OPEN: u32 = 1;
 pub(crate) const FILE_CREATE: u32 = 2;
@@ -36,6 +40,18 @@ struct OpenHandle {
     process_id: u32,
     access: u32,
     offset: usize,
+    directory: bool,
+    /// Enumeration cursor of a directory handle.
+    cursor: usize,
+}
+
+/// One directory entry as returned to NtQueryDirectoryFile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectoryEntry {
+    /// Lower-cased: the VFS folds case when it stores paths.
+    pub name: String,
+    pub is_directory: bool,
+    pub size: u64,
 }
 
 #[derive(Default)]
@@ -74,9 +90,6 @@ impl GuestVfs {
         {
             return Err(STATUS_OBJECT_NAME_INVALID);
         }
-        if canonical.ends_with('\\') {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
         Ok(canonical)
     }
 
@@ -92,6 +105,17 @@ impl GuestVfs {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let directory_path = path.trim_end_matches('\\').to_owned();
+        if is_directory(&state.files, &directory_path) {
+            if disposition != FILE_OPEN {
+                return Err(STATUS_FILE_IS_A_DIRECTORY);
+            }
+            return Self::new_handle(&mut state, directory_path, process_id, access, true);
+        }
+        if path.ends_with('\\') {
+            // A trailing separator names a directory, which does not exist.
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
         let existed = state.files.contains_key(&path);
         match disposition {
             FILE_OPEN | FILE_OVERWRITE if !existed => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
@@ -107,6 +131,18 @@ impl GuestVfs {
             }
             state.files.insert(path.clone(), Vec::new());
         }
+        let mut opened = Self::new_handle(&mut state, path, process_id, access, false)?;
+        opened.information = if existed { 1 } else { 2 };
+        Ok(opened)
+    }
+
+    fn new_handle(
+        state: &mut VfsState,
+        path: String,
+        process_id: u32,
+        access: u32,
+        directory: bool,
+    ) -> Result<OpenedFile, NtStatus> {
         let handle = 0xF100_0000u32
             .checked_add(state.next_handle)
             .ok_or(STATUS_INVALID_PARAMETER)?;
@@ -121,12 +157,56 @@ impl GuestVfs {
                 process_id,
                 access,
                 offset: 0,
+                directory,
+                cursor: 0,
             },
         );
         Ok(OpenedFile {
             handle,
-            information: if existed { 1 } else { 2 },
+            information: 1,
         })
+    }
+
+    /// Next entry of a directory handle that matches `pattern` (`*`/`?`
+    /// wildcards, case-insensitive; `None` matches everything). `restart`
+    /// rewinds first. `STATUS_NO_MORE_FILES` ends the enumeration.
+    pub(crate) fn next_directory_entry(
+        &self,
+        process_id: u32,
+        handle: u32,
+        pattern: Option<&str>,
+        restart: bool,
+    ) -> Result<DirectoryEntry, NtStatus> {
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
+        if open.process_id != process_id {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if !open.directory {
+            return Err(STATUS_NOT_A_DIRECTORY);
+        }
+        let cursor = if restart { 0 } else { open.cursor };
+        let entries = list_directory(&state.files, &open.path);
+        let pattern = pattern.map(str::to_ascii_lowercase);
+        let found = entries
+            .into_iter()
+            .enumerate()
+            .skip(cursor)
+            .find(|(_, entry)| {
+                pattern
+                    .as_deref()
+                    .is_none_or(|pattern| wildcard_matches(pattern, &entry.name))
+            });
+        let Some((index, entry)) = found else {
+            if let Some(open) = state.handles.get_mut(&handle) {
+                open.cursor = usize::MAX;
+            }
+            return Err(STATUS_NO_MORE_FILES);
+        };
+        if let Some(open) = state.handles.get_mut(&handle) {
+            open.cursor = index + 1;
+        }
+        Ok(entry)
     }
 
     pub(crate) fn close(&self, process_id: u32, handle: u32) -> Result<(), NtStatus> {
@@ -169,6 +249,9 @@ impl GuestVfs {
         let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
         if open.process_id != process_id {
             return Err(STATUS_INVALID_HANDLE);
+        }
+        if open.directory {
+            return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
         if open.access & GENERIC_READ == 0 {
             return Err(STATUS_ACCESS_DENIED);
@@ -213,6 +296,9 @@ impl GuestVfs {
         if open.process_id != process_id {
             return Err(STATUS_INVALID_HANDLE);
         }
+        if open.directory {
+            return Err(STATUS_FILE_IS_A_DIRECTORY);
+        }
         if open.access & GENERIC_WRITE == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
@@ -247,6 +333,9 @@ impl GuestVfs {
         let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
         if open.process_id != process_id {
             return Err(STATUS_INVALID_HANDLE);
+        }
+        if open.directory {
+            return Ok((0, 0));
         }
         let size = state
             .files
@@ -324,6 +413,53 @@ impl GuestVfs {
         let state = self.inner.lock().ok()?;
         state.files.get(&path).cloned()
     }
+}
+
+fn is_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> bool {
+    if ROOTS.contains(&path) {
+        return true;
+    }
+    let prefix = format!("{path}\\");
+    files.keys().any(|key| key.starts_with(&prefix))
+}
+
+/// Immediate children of `path`, files and implied subdirectories, sorted by name.
+fn list_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> Vec<DirectoryEntry> {
+    let prefix = format!("{path}\\");
+    let mut entries: std::collections::BTreeMap<String, DirectoryEntry> = Default::default();
+    for (key, data) in files {
+        let Some(rest) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let (name, is_directory) = match rest.split_once('\\') {
+            Some((first, _)) => (first, true),
+            None => (rest, false),
+        };
+        entries.insert(
+            name.to_owned(),
+            DirectoryEntry {
+                name: name.to_owned(),
+                is_directory,
+                size: if is_directory { 0 } else { data.len() as u64 },
+            },
+        );
+    }
+    entries.into_values().collect()
+}
+
+/// Case-insensitive `*` / `?` match; both inputs are already lower-case.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    fn go(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len()).any(|skip| go(rest, &name[skip..])),
+            Some((b'?', rest)) => name.split_first().is_some_and(|(_, tail)| go(rest, tail)),
+            Some((byte, rest)) => name
+                .split_first()
+                .is_some_and(|(first, tail)| first == byte && go(rest, tail)),
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
 }
 
 #[cfg(test)]
@@ -410,6 +546,62 @@ mod tests {
         assert_eq!(vfs.file_info(1, file.handle).unwrap().0, 4);
         assert_eq!(vfs.file_info(2, file.handle), Err(STATUS_INVALID_HANDLE));
         assert!(vfs.mount_file("C:\\x", vec![]).is_err());
+    }
+
+    #[test]
+    fn directories_are_implied_by_files_and_enumerate_sorted_with_patterns() {
+        let vfs = GuestVfs::default();
+        for (name, size) in [
+            ("game:\\media\\b.txt", 3),
+            ("game:\\media\\a.bin", 5),
+            ("game:\\media\\sub\\deep.dat", 1),
+            ("game:\\root.xex", 2),
+        ] {
+            vfs.mount_file(name, vec![0; size]).unwrap();
+        }
+        let root = vfs.open(1, "game:\\", GENERIC_READ, FILE_OPEN).unwrap();
+        let first = vfs
+            .next_directory_entry(1, root.handle, None, false)
+            .unwrap();
+        assert_eq!((first.name.as_str(), first.is_directory), ("media", true));
+        let second = vfs
+            .next_directory_entry(1, root.handle, None, false)
+            .unwrap();
+        assert_eq!((second.name.as_str(), second.size), ("root.xex", 2));
+        assert_eq!(
+            vfs.next_directory_entry(1, root.handle, None, false),
+            Err(STATUS_NO_MORE_FILES)
+        );
+        let media = vfs
+            .open(1, "GAME:\\Media\\", GENERIC_READ, FILE_OPEN)
+            .unwrap();
+        let names: Vec<_> =
+            std::iter::from_fn(|| vfs.next_directory_entry(1, media.handle, None, false).ok())
+                .map(|entry| entry.name)
+                .collect();
+        assert_eq!(names, ["a.bin", "b.txt", "sub"]);
+        let only_txt = vfs
+            .next_directory_entry(1, media.handle, Some("*.TXT"), true)
+            .unwrap();
+        assert_eq!(only_txt.name, "b.txt");
+        // Files and directories keep to their own operations.
+        assert_eq!(
+            vfs.read_at(1, media.handle, None, 1),
+            Err(STATUS_FILE_IS_A_DIRECTORY)
+        );
+        let file = vfs
+            .open(1, "game:\\root.xex", GENERIC_READ, FILE_OPEN)
+            .unwrap();
+        assert_eq!(
+            vfs.next_directory_entry(1, file.handle, None, true),
+            Err(STATUS_NOT_A_DIRECTORY)
+        );
+        assert_eq!(
+            vfs.open(1, "game:\\missing\\", GENERIC_READ, FILE_OPEN),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        assert!(wildcard_matches("a?c*", "abcdef"));
+        assert!(!wildcard_matches("a?c", "abcd"));
     }
 
     #[test]
