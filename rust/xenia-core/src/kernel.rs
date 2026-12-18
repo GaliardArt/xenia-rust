@@ -7970,6 +7970,10 @@ impl KernelRuntime {
         /// Xbox 360 `MEM_HEAP`: the C runtime marks its heap reservation with it; the allocation
         /// itself is an ordinary one.
         const MEM_HEAP: u32 = 0x4000_0000;
+        // Placement and zeroing hints Canary honors (`X_MEM_TOP_DOWN`, `X_MEM_NOZERO`): fresh
+        // pages here are always zero and placement is first fit, which both satisfy them.
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
+        const MEM_NOZERO: u32 = 0x0080_0000;
         const PAGE_NOACCESS: u32 = 0x01;
         const PAGE_READONLY: u32 = 0x02;
         const PAGE_READWRITE: u32 = 0x04;
@@ -7999,7 +8003,8 @@ impl KernelRuntime {
             if allocation_type & (MEM_COMMIT | MEM_RESERVE) == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let supported_flags = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES | MEM_HEAP;
+            let supported_flags =
+                MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES | MEM_HEAP | MEM_TOP_DOWN | MEM_NOZERO;
             if allocation_type & !supported_flags != 0 {
                 return Err(STATUS_NOT_SUPPORTED);
             }
@@ -8037,7 +8042,11 @@ impl KernelRuntime {
                 .map(|value| value & !(rounding - 1))
                 .ok_or(STATUS_INVALID_PARAMETER)?;
             let reserved_only = allocation_type & MEM_COMMIT == 0;
-            let (address, prior_permissions) = if allocation_type & MEM_RESERVE != 0 {
+            // Without a base address Canary allocates a fresh range whether or not RESERVE is
+            // set (`AllocRange` with the commit flag), so COMMIT alone is not an error there.
+            let (address, prior_permissions) = if allocation_type & MEM_RESERVE != 0
+                || base.is_none()
+            {
                 let new_permissions = if reserved_only {
                     MemoryPermissions {
                         read: false,
@@ -18190,6 +18199,82 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut context, 922, descriptor.syscall_id);
             assert_eq!(context.gpr[3] as u32, STATUS_INVALID_PARAMETER as u32);
         }
+    }
+
+    #[test]
+    fn nt_virtual_memory_allocates_without_a_base_for_commit_alone_with_nozero() {
+        // The D3D runtime of a real title calls NtAllocateVirtualMemory(base 0, 0x100030,
+        // 0x60801000 = COMMIT | NOZERO | LARGE_PAGES | HEAP, READWRITE): Canary allocates a fresh
+        // range, and the title skips its whole initialization step when this fails.
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let thread_id = 918;
+        kernel
+            .create_thread(process_id, scheduler_thread(thread_id, 8, 0x3F))
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let (pointer_base, pointer_size) = (GuestAddress(0xC000), GuestAddress(0xC004));
+        kernel
+            .processes
+            .write_memory(process_id, pointer_base, 0)
+            .unwrap();
+        kernel
+            .processes
+            .write_memory(process_id, pointer_size, 0x0010_0030)
+            .unwrap();
+        let allocate = kernel
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
+            )
+            .unwrap();
+        let result = kernel.exports.dispatch_syscall_with_context(
+            KernelCallContext {
+                process_id,
+                thread_id,
+            },
+            allocate.syscall_id,
+            &[0xC000, 0xC004, 0x6080_1000, 4, 0],
+        );
+        assert_eq!(result, Ok(0));
+        let base = kernel
+            .processes
+            .read_memory(process_id, pointer_base)
+            .unwrap();
+        assert_ne!(base, 0);
+        assert!(
+            kernel
+                .processes
+                .query_memory(process_id, GuestAddress(base))
+                .unwrap()
+                .permissions
+                .write
+        );
+        // COMMIT alone at a base that was never reserved is still refused.
+        kernel
+            .processes
+            .write_memory(process_id, pointer_base, 0x7000_0000)
+            .unwrap();
+        let committed_unreserved = kernel.exports.dispatch_syscall_with_context(
+            KernelCallContext {
+                process_id,
+                thread_id,
+            },
+            allocate.syscall_id,
+            &[0xC000, 0xC004, 0x1000, 4, 0],
+        );
+        assert!(committed_unreserved.is_err());
     }
 
     #[test]

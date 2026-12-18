@@ -10,6 +10,7 @@ use crate::kernel::{NtStatus, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER};
 
 const STATUS_OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
+const STATUS_OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
 const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
@@ -327,7 +328,18 @@ impl GuestVfs {
     /// Whether `name` exists, and its size, without opening or creating it:
     /// `(is_directory, size_in_bytes)`.
     pub(crate) fn query_attributes(&self, name: &str) -> Result<(bool, u64), NtStatus> {
-        let path = self.canonical(name)?;
+        // Canary (`NtQueryFullAttributesFile`): a missing folder or device on the way fails with
+        // PATH_NOT_FOUND, only a missing last name with NAME_NOT_FOUND.
+        let has_parent = name
+            .replace('/', "\\")
+            .split_once(":\\")
+            .is_some_and(|(_, rest)| !rest.is_empty());
+        let path = match self.canonical(name) {
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) if has_parent => {
+                return Err(STATUS_OBJECT_PATH_NOT_FOUND);
+            }
+            other => other?,
+        };
         let state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         let directory_path = path.trim_end_matches('\\').to_owned();
         if is_directory(&state.files, &directory_path) || state.packages.contains(&directory_path) {
@@ -336,11 +348,19 @@ impl GuestVfs {
         if path.ends_with('\\') {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
-        state
-            .files
-            .get(&path)
-            .map(|bytes| (false, bytes.len() as u64))
-            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+        if let Some(entry) = state.files.get(&path) {
+            return Ok((false, entry.len() as u64));
+        }
+        // A device root (`game:`) always exists; a missing intermediate folder does not.
+        let parent = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
+        if !parent.is_empty()
+            && !parent.ends_with(':')
+            && !is_directory(&state.files, parent)
+            && !state.packages.contains(parent)
+        {
+            return Err(STATUS_OBJECT_PATH_NOT_FOUND);
+        }
+        Err(STATUS_OBJECT_NAME_NOT_FOUND)
     }
 
     fn new_handle(
@@ -697,6 +717,34 @@ mod tests {
         );
         assert!(vfs.snapshot_file("game:\\..\\private.log").is_none());
         assert!(vfs.snapshot_file("/tmp/host.log").is_none());
+    }
+
+    #[test]
+    fn a_missing_device_or_folder_is_path_not_found_and_a_missing_name_is_name_not_found() {
+        // Canary's `NtQueryFullAttributesFile`: the D3D runtime of a real title probes
+        // "ShaderDumpxe:\\CompareBackEnds" and takes a different path on a different status.
+        let vfs = GuestVfs::default();
+        assert_eq!(
+            vfs.query_attributes("ShaderDumpxe:\\CompareBackEnds"),
+            Err(STATUS_OBJECT_PATH_NOT_FOUND)
+        );
+        assert_eq!(
+            vfs.query_attributes("game:\\missing\\file.bin"),
+            Err(STATUS_OBJECT_PATH_NOT_FOUND)
+        );
+        assert_eq!(
+            vfs.query_attributes("game:\\missing.bin"),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
+        let file = vfs
+            .open(1, "game:\\dir\\a.bin", GENERIC_WRITE, FILE_OVERWRITE_IF)
+            .unwrap();
+        vfs.write(1, file.handle, b"abc").unwrap();
+        assert_eq!(vfs.query_attributes("game:\\dir\\a.bin"), Ok((false, 3)));
+        assert_eq!(
+            vfs.query_attributes("game:\\dir\\b.bin"),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
     }
 
     #[test]
