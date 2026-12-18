@@ -3039,7 +3039,7 @@ mod tests {
             regs[0x4000 + 3 * 4 + c] = 0.25_f32.to_bits();
             regs[0x4000 + 7 * 4 + c] = 0.75_f32.to_bits();
         }
-        regs[RB_SURFACE_INFO] = 80;
+        regs[RB_SURFACE_INFO] = 32;
         regs[RB_COLOR_INFO] = 17;
         regs[RB_COPY_DEST_BASE] = 0x30000;
         regs[RB_COPY_DEST_PITCH] = 32 | (32 << 16);
@@ -3052,7 +3052,7 @@ mod tests {
             width: 32,
             height: 32,
             pitch_bytes: 128,
-            layout: GuestColorLayout::LinearRgba8,
+            layout: GuestColorLayout::TiledRgba8,
         };
         let snapshot = GuestGpuSnapshot {
             ring: Some(GpuRingConfig {
@@ -3181,7 +3181,7 @@ mod tests {
         assert_eq!(first, Ok(1));
         assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
         assert_eq!(
-            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            physical.read_u32_be(surface.pixel_address(16, 16) as u32),
             Ok(0xffff_ffff)
         );
 
@@ -3247,7 +3247,7 @@ mod tests {
         // The second triangle is completely clipped. A CLEAR render pass
         // would discard the white first-frame center; LOAD preserves it.
         assert_eq!(
-            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            physical.read_u32_be(surface.pixel_address(16, 16) as u32),
             Ok(0xffff_ffff)
         );
         assert_eq!(backend.edram.lock().unwrap().generation(), 2);
@@ -3295,7 +3295,7 @@ mod tests {
         assert_eq!(physical.read_u32_be(0x20000), Ok(2));
         assert_eq!(physical.read_u32_be(0x30000), Ok(0x0000_00ff));
         assert_eq!(
-            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            physical.read_u32_be(surface.pixel_address(16, 16) as u32),
             Ok(0xffff_ffff)
         );
         assert_eq!(
@@ -3329,8 +3329,8 @@ mod tests {
         regs[crate::pm4_color_clear::RB_MODECONTROL] = crate::pm4_color_clear::EDRAM_MODE_COPY;
         regs[crate::pm4_color_clear::RB_COPY_CONTROL] = crate::pm4_color_clear::COLOR_CLEAR_ENABLE
             | crate::pm4_color_clear::COPY_CONTROL_CONVERT;
-        regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0x0000_00ff;
-        regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0x0000_00ff;
+        regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0xff00_0000;
+        regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0xff00_0000;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
                 &draw,
@@ -3342,11 +3342,13 @@ mod tests {
                 &snapshot,
                 3,
             ),
-            Err(GpuDrawBackendError::UnsupportedState)
+            Err(GpuDrawBackendError::UnsupportedStateAt(
+                "copy-clear-resolve-vs"
+            ))
         );
         assert_eq!(physical.read_u32_be(0x20000), Ok(2));
         assert_eq!(
-            physical.read_u32_be(0x30000 + (16 * 32 + 16) * 4),
+            physical.read_u32_be(surface.pixel_address(16, 16) as u32),
             Ok(0xffff_ffff)
         );
         assert_eq!(
@@ -3367,10 +3369,12 @@ mod tests {
         physical.write_u32_be_batch_atomic(&clear_words).unwrap();
         regs[0x4800] = 0x1003;
         regs[0x4801] = (6 << 2) | 2;
+        let mut copy_draw = draw.clone();
+        copy_draw.primitive_type = 8;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
-                &draw,
-                &vs,
+                &copy_draw,
+                &crate::pm4_color_clear::XSDK_RESOLVE_VERTEX_SHADER,
                 &ps,
                 &[0, 1, 2],
                 &regs,
@@ -3380,7 +3384,7 @@ mod tests {
             ),
             Ok(())
         );
-        let center = 0x30000 + (16 * 32 + 16) * 4;
+        let center = surface.pixel_address(16, 16) as u32;
         assert_eq!(physical.read_u32_be(center), Ok(0xffff_ffff));
         assert_eq!(physical.read_u32_be(0x20000), Ok(3));
         assert_eq!(
@@ -3465,10 +3469,12 @@ mod tests {
             return;
         };
         let fresh = SynchronizedVulkanDrawBackend::new(fresh_vk);
+        // The test VS scales the fetched position by 4 (w 0.25 -> 1.0), so
+        // these raw vertices export (-4,-4), (8,-4), (-4,8): full coverage.
         let triangle = [
-            [-4.0_f32, -4.0, 0.0, 1.0],
-            [8.0, -4.0, 0.0, 1.0],
-            [-4.0, 8.0, 0.0, 1.0],
+            [-1.0_f32, -1.0, 0.0, 0.25],
+            [2.0, -1.0, 0.0, 0.25],
+            [-1.0, 2.0, 0.0, 0.25],
         ];
         for (vertex, values) in triangle.iter().enumerate() {
             let words: Vec<_> = values
@@ -3478,6 +3484,10 @@ mod tests {
                 .collect();
             physical.write_u32_be_batch_atomic(&words).unwrap();
         }
+        // The earlier COPY-mode clear state does not carry into a color draw.
+        regs[crate::pm4_color_clear::RB_COPY_CONTROL] = 0;
+        regs[crate::pm4_color_clear::RB_COLOR_CLEAR] = 0;
+        regs[crate::pm4_color_clear::RB_COLOR_CLEAR_LO] = 0;
         // Mode 0 is no operation, not a valid full-screen guest draw.
         regs[crate::pm4_color_clear::RB_MODECONTROL] = 0;
         assert_eq!(
@@ -3491,7 +3501,9 @@ mod tests {
                 &snapshot,
                 5,
             ),
-            Err(GpuDrawBackendError::UnsupportedState)
+            Err(GpuDrawBackendError::UnsupportedStateAt(
+                "draw-rb-modecontrol"
+            ))
         );
         assert_eq!(physical.read_u32_be(0x20000), Ok(4));
         assert_eq!(fresh.edram.lock().unwrap().generation(), 0);
@@ -3769,7 +3781,7 @@ mod tests {
         };
         let mut regs = vec![0; crate::edram_persistence::RB_COPY_DEST_INFO + 1];
         regs[crate::edram_persistence::RB_COPY_DEST_BASE] = 0x20000;
-        regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 80 | (16 << 16);
+        regs[crate::edram_persistence::RB_COPY_DEST_PITCH] = 96 | (16 << 16);
         regs[crate::edram_persistence::RB_COPY_DEST_INFO] = 6 << 7;
         let snapshot = GuestGpuSnapshot {
             ring: Some(GpuRingConfig {
@@ -4141,9 +4153,9 @@ mod tests {
     fn indirect_resolve_writeback_is_all_or_nothing_for_a_bad_destination() {
         use xenia_core::MemoryPermissions;
         use xenia_core::gpu::GpuDrawSubmissionOutcome;
-        let Ok(vulkan) = VulkanBackend::new() else {
+        if VulkanBackend::new().is_err() {
             return;
-        };
+        }
         // Half-mapped destination, then a read-only one: the footprint is
         // [0x440000, 0x7D8000), so the first words WOULD be writable.
         for (size, permissions, label) in [
@@ -4178,7 +4190,6 @@ mod tests {
                 assert_eq!(memory.read_u32_be(address), Ok(0), "{label} {address:#x}");
             }
         }
-        drop(vulkan);
     }
 
     #[test]
