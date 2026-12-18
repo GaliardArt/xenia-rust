@@ -45,6 +45,16 @@ struct OpenHandle {
     cursor: usize,
 }
 
+const CONTENT_ROOT: &str = "hdd:\\content\\";
+
+/// Everything under the content root: package directories and their files,
+/// as canonical lower-case guest paths. Used to keep saves between runs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ContentSnapshot {
+    pub packages: Vec<String>,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
 /// One directory entry as returned to NtQueryDirectoryFile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DirectoryEntry {
@@ -117,6 +127,44 @@ impl GuestVfs {
             return Self::normalize(prefix);
         }
         Self::normalize(name)
+    }
+
+    pub(crate) fn content_snapshot(&self) -> ContentSnapshot {
+        let Ok(state) = self.inner.lock() else {
+            return ContentSnapshot::default();
+        };
+        let mut packages: Vec<String> = state
+            .packages
+            .iter()
+            .filter(|package| package.starts_with(CONTENT_ROOT))
+            .cloned()
+            .collect();
+        packages.sort();
+        let mut files: Vec<(String, Vec<u8>)> = state
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with(CONTENT_ROOT))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect();
+        files.sort();
+        ContentSnapshot { packages, files }
+    }
+
+    /// Adds a snapshot's packages and files; paths outside the content root are refused.
+    pub(crate) fn restore_content(&self, snapshot: &ContentSnapshot) -> Result<(), NtStatus> {
+        for package in &snapshot.packages {
+            if !package.starts_with(CONTENT_ROOT) {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            self.create_package(package, false)?;
+        }
+        for (path, bytes) in &snapshot.files {
+            if !path.starts_with(CONTENT_ROOT) {
+                return Err(STATUS_OBJECT_NAME_INVALID);
+            }
+            self.mount_file(path, bytes.clone())?;
+        }
+        Ok(())
     }
 
     /// Whether the package at `prefix` (a canonical `hdd:\content\...` path) exists.
@@ -717,6 +765,28 @@ mod tests {
             vfs.open(1, "again:\\a.dat", GENERIC_READ, FILE_OPEN),
             Err(STATUS_OBJECT_NAME_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn content_snapshots_round_trip_and_stay_inside_the_content_root() {
+        let vfs = GuestVfs::default();
+        let package = "hdd:\\content\\0000000000000000\\5853444b\\00000001\\slot1";
+        vfs.create_package(package, false).unwrap();
+        vfs.mount_root("save", package).unwrap();
+        vfs.mount_file("save:\\a.dat", b"one".to_vec()).unwrap();
+        vfs.mount_file("game:\\not-content.bin", vec![9]).unwrap();
+        let snapshot = vfs.content_snapshot();
+        assert_eq!(snapshot.packages, [package]);
+        assert_eq!(snapshot.files.len(), 1, "game: files are not content");
+        let fresh = GuestVfs::default();
+        fresh.restore_content(&snapshot).unwrap();
+        assert!(fresh.package_exists(package));
+        assert_eq!(fresh.content_snapshot(), snapshot);
+        let outside = ContentSnapshot {
+            packages: vec!["game:\\x".to_owned()],
+            files: Vec::new(),
+        };
+        assert!(fresh.restore_content(&outside).is_err());
     }
 
     #[test]

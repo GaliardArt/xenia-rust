@@ -4715,6 +4715,16 @@ impl KernelRuntime {
         self.vfs.mount_file(guest_path, bytes)
     }
 
+    /// The packages and files below the content root, for the host to keep.
+    pub fn guest_content_snapshot(&self) -> crate::vfs::ContentSnapshot {
+        self.vfs.content_snapshot()
+    }
+
+    /// Loads packages and files saved by an earlier run into the guest VFS.
+    pub fn restore_guest_content(&self, snapshot: &crate::vfs::ContentSnapshot) -> Result<(), i32> {
+        self.vfs.restore_content(snapshot)
+    }
+
     /// Returns a diagnostic copy of a guest-created virtual file. The VFS
     /// rejects host paths and never accesses a host filesystem.
     pub fn snapshot_guest_virtual_file(&self, guest_path: &str) -> Option<Vec<u8>> {

@@ -223,6 +223,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut press_back_at: Option<usize> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
+            let mut content_dir: Option<String> = None;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             while let Some(argument) = args.next() {
@@ -241,6 +242,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--content-dir" if content_dir.is_none() => {
+                        content_dir = Some(args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing --content-dir value")
+                        })?);
                     }
                     "--game-dir" if game_dir.is_none() => {
                         game_dir = Some(args.next().ok_or_else(|| {
@@ -342,6 +348,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .guest_gpu_state()
                 .enable_guest_physical_cpu_write_trace();
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
+            if let Some(directory) = &content_dir {
+                let snapshot = read_content_directory(std::path::Path::new(directory))?;
+                runtime.restore_guest_content(&snapshot).map_err(|status| {
+                    io::Error::other(format!("content restore: 0x{status:08X}"))
+                })?;
+                println!(
+                    "probe-title: restored {} content package(s), {} file(s) from the content directory",
+                    snapshot.packages.len(),
+                    snapshot.files.len()
+                );
+            }
             if let Some(directory) = &game_dir {
                 let mounted = mount_game_directory(&runtime, std::path::Path::new(directory))?;
                 println!(
@@ -1002,6 +1019,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                         "probe-title: hottrace pc_page=0x{pc_page:08X} sampled_hits={count} sample_every=32",
                     );
                 }
+            }
+            if let Some(directory) = &content_dir {
+                let snapshot = runtime.guest_content_snapshot();
+                write_content_directory(std::path::Path::new(directory), &snapshot)?;
+                println!(
+                    "probe-title: saved {} content package(s), {} file(s) to the content directory",
+                    snapshot.packages.len(),
+                    snapshot.files.len()
+                );
             }
             // XSDK logs to <title>.log inside a virtual Xbox volume.
             // Inspect only the in-memory VFS; never resolve a guest path
@@ -1930,6 +1956,75 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
+/// Reads a content directory written by [`write_content_directory`]:
+/// `<scope>/<title>/<type>/<package>/...`. Symlinks are not followed.
+fn read_content_directory(
+    root: &std::path::Path,
+) -> Result<xenia_core::vfs::ContentSnapshot, Box<dyn std::error::Error>> {
+    let mut snapshot = xenia_core::vfs::ContentSnapshot::default();
+    if !root.exists() {
+        return Ok(snapshot);
+    }
+    fn walk(
+        directory: &std::path::Path,
+        guest_prefix: &str,
+        depth: usize,
+        snapshot: &mut xenia_core::vfs::ContentSnapshot,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let kind = entry.file_type()?;
+            let guest = format!("{guest_prefix}{name}");
+            if kind.is_dir() {
+                if depth == 3 {
+                    snapshot.packages.push(guest.clone());
+                }
+                walk(&entry.path(), &format!("{guest}\\"), depth + 1, snapshot)?;
+            } else if kind.is_file() && depth >= 4 {
+                snapshot.files.push((guest, std::fs::read(entry.path())?));
+            }
+        }
+        Ok(())
+    }
+    walk(root, "hdd:\\content\\", 0, &mut snapshot)?;
+    Ok(snapshot)
+}
+
+/// Writes the guest content below `root`, one host directory per package.
+fn write_content_directory(
+    root: &std::path::Path,
+    snapshot: &xenia_core::vfs::ContentSnapshot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let relative = |guest: &str| -> Result<std::path::PathBuf, io::Error> {
+        let tail = guest.strip_prefix("hdd:\\content\\").ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidInput, "path outside the content root")
+        })?;
+        let mut path = root.to_path_buf();
+        for part in tail.split('\\') {
+            if part.is_empty() || part == ".." || part == "." {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "bad content path"));
+            }
+            path.push(part);
+        }
+        Ok(path)
+    };
+    for package in &snapshot.packages {
+        std::fs::create_dir_all(relative(package)?)?;
+    }
+    for (path, bytes) in &snapshot.files {
+        let target = relative(path)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temporary = target.with_extension("xenia-tmp");
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(&temporary, &target)?;
+    }
+    Ok(())
+}
+
 /// Copies the regular files below `root` into the guest VFS under `game:\`.
 /// The guest only ever sees the copies; symlinks are not followed and nothing
 /// is written back to the host.
@@ -1972,6 +2067,38 @@ fn mount_game_directory(
 
 #[cfg(test)]
 mod guest_draw_probe_tests {
+    #[test]
+    fn content_directories_round_trip_through_the_host() {
+        let root = std::env::temp_dir().join(format!("xenia-content-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let package = "hdd:\\content\\0000000000000000\\5853444b\\00000001\\slot1";
+        let snapshot = xenia_core::vfs::ContentSnapshot {
+            packages: vec![package.to_owned(), format!("{package}2")],
+            files: vec![(format!("{package}\\sub\\a.dat"), b"payload".to_vec())],
+        };
+        write_content_directory(&root, &snapshot).unwrap();
+        assert!(
+            root.join("0000000000000000/5853444b/00000001/slot12")
+                .is_dir()
+        );
+        assert_eq!(
+            std::fs::read(root.join("0000000000000000/5853444b/00000001/slot1/sub/a.dat")).unwrap(),
+            b"payload"
+        );
+        let loaded = read_content_directory(&root).unwrap();
+        assert_eq!(loaded.packages, snapshot.packages);
+        assert_eq!(loaded.files, snapshot.files);
+        // A path that tries to leave the content root is refused.
+        let escaping = xenia_core::vfs::ContentSnapshot {
+            packages: vec!["hdd:\\content\\..\\escape".to_owned()],
+            files: Vec::new(),
+        };
+        assert!(write_content_directory(&root, &escaping).is_err());
+        assert!(!root.join("../escape").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read_content_directory(&root).unwrap().packages.is_empty());
+    }
+
     use super::*;
     use xenia_core::gpu::decode_gpu_draw_packet;
 
