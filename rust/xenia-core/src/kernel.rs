@@ -6217,12 +6217,15 @@ impl KernelRuntime {
         let user_processes = self.processes.clone();
         let get_xuid: ContextualKernelCall = Arc::new(move |context, arguments| {
             let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let type_mask = arguments.get(1).copied().unwrap_or(0) as u32;
             let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
             if pointer == 0 {
                 return Ok(X_E_INVALIDARG);
             }
+            // On hardware a local profile answers masks that include bit 0
+            // (1 and 7) and refuses 2 and 4 (online / guest only).
             let xuid = match &*profile.lock().map_err(|_| STATUS_INVALID_PARAMETER)? {
-                Some(profile) if user == 0 => profile.xuid,
+                Some(profile) if user == 0 && type_mask & 1 != 0 => profile.xuid,
                 _ => return Ok(X_E_NO_SUCH_USER),
             };
             user_processes
@@ -6252,7 +6255,8 @@ impl KernelRuntime {
             }
             let name = match &*profile.lock().map_err(|_| STATUS_INVALID_PARAMETER)? {
                 Some(profile) if user == 0 => profile.gamertag.clone(),
-                _ => return Ok(X_E_NO_SUCH_USER),
+                // Hardware answers a plain ERROR_NO_SUCH_USER here, not the HRESULT.
+                _ => return Ok(0x525),
             };
             // ASCII, truncated to leave room for the terminating NUL.
             let mut bytes: Vec<u8> = name.bytes().take(capacity - 1).collect();
@@ -6267,6 +6271,68 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamUserGetName".to_owned()),
             get_name,
+        )?;
+
+        let profile = self.user_profile.clone();
+        let user_processes = self.processes.clone();
+        let get_signin_info: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (user_index, flags, X_USER_SIGNIN_INFO*), 0x28 bytes, as the console wrote them.
+            let user = arguments.first().copied().unwrap_or(0xFF) as u32;
+            let flags = arguments.get(1).copied().unwrap_or(0) as u32;
+            let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let profile = profile
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .clone()
+                .filter(|_| user == 0);
+            let mut info = [0_u8; 0x28];
+            info[0x14..0x18].copy_from_slice(&0xFE_u32.to_be_bytes());
+            if let Some(profile) = &profile {
+                // Flag 1 asks for the online XUID only; a local profile has none.
+                if flags != 1 {
+                    info[0..8].copy_from_slice(&profile.xuid.to_be_bytes());
+                }
+                info[0x0C..0x10].copy_from_slice(&1_u32.to_be_bytes());
+                for (slot, byte) in info[0x18..0x27].iter_mut().zip(profile.gamertag.bytes()) {
+                    *slot = byte;
+                }
+            }
+            user_processes
+                .write_guest_bytes(context.process_id, GuestAddress(pointer), &info)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(if profile.is_some() {
+                0
+            } else {
+                X_E_NO_SUCH_USER
+            })
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserGetSigninInfo".to_owned()),
+            get_signin_info,
+        )?;
+
+        let speaker_processes = self.processes.clone();
+        let get_speaker_config: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = arguments.first().copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Ok(crate::apu::X_E_INVALIDARG);
+            }
+            // The console reports 0x00010001 for its default configuration.
+            speaker_processes
+                .write_memory(context.process_id, GuestAddress(pointer), 0x0001_0001)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XAudioGetSpeakerConfig".to_owned()),
+            get_speaker_config,
         )?;
 
         let profile = self.user_profile.clone();
@@ -13278,6 +13344,16 @@ mod tests {
             call("XAudioRegisterRenderDriverClient", &[0, 0x10100]),
             Ok(0x8007_0057)
         );
+        // The console writes 0x00010001 for the default speaker configuration.
+        assert_eq!(call("XAudioGetSpeakerConfig", &[0x10200]), Ok(0));
+        assert_eq!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x10200))
+                .unwrap(),
+            0x0001_0001
+        );
+        assert_eq!(call("XAudioGetSpeakerConfig", &[0]), Ok(0x8007_0057));
     }
 
     #[test]
@@ -13315,7 +13391,7 @@ mod tests {
         };
         assert_eq!(call("XamUserGetSigninState", &[0]), Ok(0));
         assert_eq!(call("XamUserGetXUID", &[0, 1, 0x2000]), Ok(0x8007_0525));
-        assert_eq!(call("XamUserGetName", &[0, 0x2100, 16]), Ok(0x8007_0525));
+        assert_eq!(call("XamUserGetName", &[0, 0x2100, 16]), Ok(0x525));
         runtime.set_user_profile(Some(UserProfile {
             gamertag: "Galiard".to_owned(),
             xuid: 0xE000_1234_5678_9ABC,
@@ -13325,6 +13401,19 @@ mod tests {
         assert_eq!(call("XamUserGetXUID", &[0, 1, 0x2000]), Ok(0));
         assert_eq!(read(0x2000, 8), 0xE000_1234_5678_9ABC_u64.to_be_bytes());
         assert_eq!(call("XamUserGetXUID", &[2, 1, 0x2000]), Ok(0x8007_0525));
+        // Console-observed masks: 1 and 7 answer, 2 and 4 are refused.
+        assert_eq!(call("XamUserGetXUID", &[0, 7, 0x2000]), Ok(0));
+        assert_eq!(call("XamUserGetXUID", &[0, 2, 0x2000]), Ok(0x8007_0525));
+        assert_eq!(call("XamUserGetXUID", &[0, 4, 0x2000]), Ok(0x8007_0525));
+        assert_eq!(call("XamUserGetSigninInfo", &[0, 0, 0x2400]), Ok(0));
+        let info = read(0x2400, 0x28);
+        assert_eq!(&info[..8], &0xE000_1234_5678_9ABC_u64.to_be_bytes());
+        assert_eq!(&info[0x0C..0x10], &1_u32.to_be_bytes());
+        assert_eq!(&info[0x14..0x18], &0xFE_u32.to_be_bytes());
+        assert_eq!(&info[0x18..0x20], b"Galiard\0");
+        assert_eq!(call("XamUserGetSigninInfo", &[0, 1, 0x2400]), Ok(0));
+        assert_eq!(read(0x2400, 8), [0; 8]);
+
         assert_eq!(call("XamUserGetName", &[0, 0x2100, 16]), Ok(0));
         assert_eq!(read(0x2100, 8), *b"Galiard\0");
         // A short buffer truncates but stays NUL-terminated.
@@ -13333,6 +13422,12 @@ mod tests {
         assert_eq!(call("XamUserCheckPrivilege", &[0, 0xFB, 0x2300]), Ok(0));
         assert_eq!(read(0x2300, 1), [1]);
         runtime.set_user_profile(None);
+        // Signed out: the console still fills 0xFE at +0x14 and fails the call.
+        assert_eq!(
+            call("XamUserGetSigninInfo", &[0, 0, 0x2400]),
+            Ok(0x8007_0525)
+        );
+        assert_eq!(read(0x2414, 4), [0, 0, 0, 0xFE]);
         assert_eq!(call("XamUserGetSigninState", &[0]), Ok(0));
         assert_eq!(
             call("XamUserCheckPrivilege", &[0, 0xFB, 0x2300]),
