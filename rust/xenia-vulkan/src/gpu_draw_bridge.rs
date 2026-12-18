@@ -3369,7 +3369,7 @@ mod tests {
         physical.write_u32_be_batch_atomic(&clear_words).unwrap();
         regs[0x4800] = 0x1003;
         regs[0x4801] = (6 << 2) | 2;
-        let mut copy_draw = draw.clone();
+        let mut copy_draw = draw;
         copy_draw.primitive_type = 8;
         assert_eq!(
             backend.execute_draw_with_physical_memory_and_rptr(
@@ -4225,7 +4225,6 @@ mod tests {
             assert_eq!(memory.read_u32_be(address), Ok(0), "{address:#x}");
         }
         // Restoring the permission lets the very same resolve complete.
-        drop(memory);
         space
             .protect(GuestAddress(0xA044_0000), MemoryPermissions::READ_WRITE)
             .unwrap();
