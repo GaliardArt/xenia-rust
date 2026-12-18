@@ -112,14 +112,16 @@ pub fn translate_vertex_shader_with(
         });
     }
     let mut interpolators = Vec::new();
-    for (&export, &(_, defined)) in &t.exports {
+    for &export in t.exports.keys() {
         if export == EXPORT_POSITION {
             continue;
         }
-        if defined != 0xF {
-            return Err(TranslateError::UnwrittenExport { export, defined });
-        }
         interpolators.push(export);
+    }
+    // Canary zeroes every interpolator at the start of `main` (`spirv_shader_translator.cc`,
+    // "Zero the interpolators"), so lanes the shader never writes are 0.0.
+    for &export in &interpolators {
+        t.zero_fill_export(export);
     }
     let spirv = t.finish_vertex(&interpolators);
     Ok(TranslatedVertexShader {
@@ -157,6 +159,12 @@ struct Register {
     defined: u8,
 }
 
+#[derive(Clone, Copy)]
+struct FullFetch {
+    slot: u32,
+    stride: u32,
+}
+
 struct Translator {
     stage: ShaderStage,
     next_id: u32,
@@ -182,6 +190,8 @@ struct Translator {
     fetches: Vec<VertexFetchBinding>,
     /// r0.x still holds the hardware vertex index.
     index_valid: bool,
+    /// Constant slot and stride of the latest `vfetch_full`, reused by a following mini fetch.
+    last_full_fetch: Option<FullFetch>,
     flip_y: bool,
 }
 
@@ -219,6 +229,7 @@ impl Translator {
             inputs: BTreeMap::new(),
             fetches: Vec::new(),
             index_valid: true,
+            last_full_fetch: None,
             flip_y: false,
         };
         t.t_void = t.id();
@@ -364,30 +375,48 @@ impl Translator {
             return Err(TranslateError::UnsupportedFetch("fetch-in-pixel-shader"));
         }
         let [d0, d1, d2] = words;
-        let src_reg = (d0 >> 5) & 0x3F;
-        let src_relative = (d0 >> 11) & 1;
         let dst_reg = (d0 >> 12) & 0x3F;
         let dst_relative = (d0 >> 18) & 1;
-        let slot = ((d0 >> 20) & 0x1F) * 3 + ((d0 >> 25) & 3);
-        let src_swizzle = (d0 >> 30) & 3;
         if d0 & 0x1F != 0 {
             return Err(TranslateError::UnsupportedFetch("opcode"));
         }
-        if src_relative != 0 || dst_relative != 0 {
+        let mini = (d1 >> 30) & 1;
+        // Canary (`ucode.h`): the constant index, source register and stride belong to
+        // `vfetch_full`; a `vfetch_mini` reuses those of the full fetch before it and keeps only
+        // its own offset, format, destination and swizzles.
+        let (slot, stride) = if mini != 0 {
+            let full = self
+                .last_full_fetch
+                .ok_or(TranslateError::UnsupportedFetch("mini-without-full"))?;
+            // The mini fetch reads the same index register again; if the full fetch
+            // overwrote it, the address would depend on a value this subset does not model.
+            if !self.index_valid {
+                return Err(TranslateError::UnsupportedFetch("mini-index-overwritten"));
+            }
+            (full.slot, full.stride)
+        } else {
+            let src_reg = (d0 >> 5) & 0x3F;
+            let src_relative = (d0 >> 11) & 1;
+            let src_swizzle = (d0 >> 30) & 3;
+            if src_relative != 0 {
+                return Err(TranslateError::UnsupportedFetch("relative-register"));
+            }
+            // The hardware vertex index lives in r0.x until something overwrites it.
+            if src_reg != 0 || src_swizzle != 0 || !self.index_valid {
+                return Err(TranslateError::UnsupportedFetch("index-source"));
+            }
+            (((d0 >> 20) & 0x1F) * 3 + ((d0 >> 25) & 3), d2 & 0xFF)
+        };
+        if dst_relative != 0 {
             return Err(TranslateError::UnsupportedFetch("relative-register"));
-        }
-        // The hardware vertex index lives in r0.x until something overwrites it.
-        if src_reg != 0 || src_swizzle != 0 || !self.index_valid {
-            return Err(TranslateError::UnsupportedFetch("index-source"));
         }
         let dst_swizzle = d1 & 0xFFF;
         let format = (d1 >> 16) & 0x3F;
         let exp_adjust = (d1 >> 24) & 0x3F;
-        let mini = (d1 >> 30) & 1;
         let predicated = (d1 >> 31) & 1;
         let index_rounded = (d1 >> 15) & 1;
         let signed_rf = (d1 >> 14) & 1;
-        if mini != 0 || predicated != 0 || exp_adjust != 0 || index_rounded != 0 || signed_rf != 0 {
+        if predicated != 0 || exp_adjust != 0 || index_rounded != 0 || signed_rf != 0 {
             return Err(TranslateError::UnsupportedFetch("fetch-modifier"));
         }
         let components = match format {
@@ -400,7 +429,6 @@ impl Translator {
         if (d2 >> 31) & 1 != 0 {
             return Err(TranslateError::UnsupportedFetch("predicate-condition"));
         }
-        let stride = d2 & 0xFF;
         let offset = (d2 >> 8) & 0x7F_FFFF;
         if stride == 0 {
             return Err(TranslateError::UnsupportedFetch("stride"));
@@ -447,6 +475,9 @@ impl Translator {
         if dst_reg == 0 {
             self.index_valid = false;
         }
+        if mini == 0 {
+            self.last_full_fetch = Some(FullFetch { slot, stride });
+        }
         self.fetches.push(VertexFetchBinding {
             location,
             fetch_constant_slot: slot,
@@ -456,6 +487,26 @@ impl Translator {
             components,
         });
         Ok(())
+    }
+
+    /// Replace the lanes of an export that the shader never wrote with 0.0.
+    fn zero_fill_export(&mut self, export: u32) {
+        let Some(&(value, defined)) = self.exports.get(&export) else {
+            return;
+        };
+        if defined == 0xF {
+            return;
+        }
+        let mut lanes = [0_u32; 4];
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            *slot = if defined & (1 << lane) != 0 {
+                self.extract(value, lane as u32)
+            } else {
+                self.float_const(0.0)
+            };
+        }
+        let filled = self.construct(lanes);
+        self.exports.insert(export, (filled, 0xF));
     }
 
     fn old_lane(&mut self, old: Register, lane: u32) -> u32 {
@@ -893,6 +944,38 @@ mod tests {
         );
     }
 
+    /// The vertex shader of anarch360's textured quad, as Canary submits it (draw 3 of every
+    /// frame): a `vfetch_full` of the position and a `vfetch_mini` of the texture coordinates.
+    const ANARCH_QUAD_VS: [u32; 24] = [
+        0x30052003, 0x00001200, 0xC2000000, 0x00001005, 0x00001200, 0xC4000000, 0x00001006,
+        0x00002200, 0x00000000, 0x2DF81000, 0x00263688, 0x00000006, 0x05F80000, 0x40253FC8,
+        0x00000406, 0xC80F803E, 0x00000000, 0xE2010100, 0xC8038000, 0x00B0B000, 0xE2000000, 0, 0,
+        0,
+    ];
+
+    #[test]
+    fn a_mini_fetch_inherits_the_slot_and_stride_of_the_full_fetch_before_it() {
+        let shader = translate_vertex_shader(&ANARCH_QUAD_VS).unwrap();
+        assert_eq!(shader.fetches.len(), 2);
+        let (full, mini) = (&shader.fetches[0], &shader.fetches[1]);
+        assert_eq!(mini.fetch_constant_slot, full.fetch_constant_slot);
+        assert_eq!(mini.stride_dwords, full.stride_dwords);
+        assert_ne!(
+            mini.offset_dwords, full.offset_dwords,
+            "the mini fetch keeps its own offset"
+        );
+        assert_eq!((full.offset_dwords, mini.offset_dwords), (0, 4));
+        assert_eq!(full.stride_dwords, 6);
+        assert_eq!((full.components, mini.components), (4, 2));
+        // A mini fetch is not allowed to read an index register the full fetch overwrote.
+        let mut clobbered = ANARCH_QUAD_VS;
+        clobbered[9] &= !(0x3F << 12); // full fetch now writes r0
+        assert_eq!(
+            translate_vertex_shader(&clobbered),
+            Err(TranslateError::UnsupportedFetch("mini-index-overwritten"))
+        );
+    }
+
     #[test]
     fn unsupported_fetches_and_missing_exports_are_rejected() {
         // Integer vertex format.
@@ -902,12 +985,12 @@ mod tests {
             translate_vertex_shader(&format),
             Err(TranslateError::UnsupportedFetch("format"))
         );
-        // Mini fetch.
+        // A mini fetch with no full fetch before it has nothing to inherit.
         let mut mini = VS;
         mini[10] |= 1 << 30;
         assert_eq!(
             translate_vertex_shader(&mini),
-            Err(TranslateError::UnsupportedFetch("fetch-modifier"))
+            Err(TranslateError::UnsupportedFetch("mini-without-full"))
         );
         // A pixel shader cannot contain a vertex fetch.
         assert!(matches!(
