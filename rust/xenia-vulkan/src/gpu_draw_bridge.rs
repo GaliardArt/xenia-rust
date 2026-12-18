@@ -1091,6 +1091,12 @@ impl SynchronizedVulkanDrawBackend {
         let staged = plan
             .stage(&edram, target)
             .map_err(|_| reject("resolve-stage"))?;
+        // Preflight the WHOLE batch (mapping, permission, alignment) before the
+        // single atomic write, so a bad destination is rejected with no effect.
+        let addresses: Vec<u32> = staged.writes.iter().map(|(address, _)| *address).collect();
+        memory
+            .validate_u32_be_batch_writable(&addresses)
+            .map_err(|_| reject("resolve-destination-not-writable"))?;
         memory
             .write_u32_be_batch_atomic(&staged.writes)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
@@ -3828,24 +3834,34 @@ mod tests {
     /// Maps the authentic triangle's guest memory (IB, vertex buffers, resolve
     /// vertices, destination) at its physical addresses.
     fn map_authentic_triangle_memory(space: &mut GuestAddressSpace, with_vertex_buffer: bool) {
+        map_authentic_triangle_memory_with_destination(
+            space,
+            with_vertex_buffer,
+            0x40_0000,
+            xenia_core::MemoryPermissions::READ_WRITE,
+        );
+    }
+
+    fn map_authentic_triangle_memory_with_destination(
+        space: &mut GuestAddressSpace,
+        with_vertex_buffer: bool,
+        destination_size: u32,
+        destination_permissions: xenia_core::MemoryPermissions,
+    ) {
         use crate::guest_draw_snapshot::tests::VERTEX_WORDS;
         use crate::guest_rt_evidence::tests::{AUTHENTIC_IB, AUTHENTIC_RESOLVE_WORDS};
         use xenia_core::MemoryPermissions;
         let mut regions = vec![
-            (0x20000_u32, 0x1000_u32),
-            (0x10000, 0x1000),
-            (0x440000, 0x40_0000),
+            (0x20000_u32, 0x1000_u32, MemoryPermissions::READ_WRITE),
+            (0x10000, 0x1000, MemoryPermissions::READ_WRITE),
+            (0x440000, destination_size, destination_permissions),
         ];
         if with_vertex_buffer {
-            regions.push((0x430000, 0x1000));
+            regions.push((0x430000, 0x1000, MemoryPermissions::READ_WRITE));
         }
-        for (base, size) in regions {
+        for (base, size, permissions) in regions {
             space
-                .map(
-                    GuestAddress(0xA000_0000 + base),
-                    size as usize,
-                    MemoryPermissions::READ_WRITE,
-                )
+                .map(GuestAddress(0xA000_0000 + base), size as usize, permissions)
                 .unwrap();
         }
         let mut memory = GuestPhysicalMemory::new(space);
@@ -3922,10 +3938,21 @@ mod tests {
         backend: &SynchronizedVulkanDrawBackend,
         memory: &mut GuestPhysicalMemory<'_>,
     ) {
+        let outcome = run_authentic_triangle_outcome(backend, memory);
+        assert_eq!(
+            outcome,
+            xenia_core::gpu::GpuDrawSubmissionOutcome::Completed
+        );
+    }
+
+    fn run_authentic_triangle_outcome(
+        backend: &SynchronizedVulkanDrawBackend,
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> xenia_core::gpu::GpuDrawSubmissionOutcome {
         use crate::guest_draw_snapshot::tests::{PS, VS, pending};
-        use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource};
+        use xenia_core::gpu::GpuIndirectBufferSource;
         let pending = pending(&[]);
-        let outcome = backend.execute_indirect_draw(
+        backend.execute_indirect_draw(
             &pending.draw,
             &VS,
             &PS,
@@ -3937,8 +3964,7 @@ mod tests {
                 base: 0x20000,
                 dwords: 234,
             },
-        );
-        assert_eq!(outcome, GpuDrawSubmissionOutcome::Completed);
+        )
     }
 
     fn resolve_draw() -> GpuDrawCommand {
@@ -4109,6 +4135,218 @@ mod tests {
             .unwrap();
         reject(&backend, &mut memory, &registers, "rect vertex changed");
         assert_eq!(backend.edram_generation(), 1);
+    }
+
+    #[test]
+    fn indirect_resolve_writeback_is_all_or_nothing_for_a_bad_destination() {
+        use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::GpuDrawSubmissionOutcome;
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        // Half-mapped destination, then a read-only one: the footprint is
+        // [0x440000, 0x7D8000), so the first words WOULD be writable.
+        for (size, permissions, label) in [
+            (0x20_0000, MemoryPermissions::READ_WRITE, "partially mapped"),
+            (0x40_0000, MemoryPermissions::READ_ONLY, "read-only"),
+        ] {
+            let backend = SynchronizedVulkanDrawBackend::new(
+                VulkanBackend::new().expect("device available above"),
+            );
+            let mut space = GuestAddressSpace::new();
+            map_authentic_triangle_memory_with_destination(&mut space, true, size, permissions);
+            let mut memory = GuestPhysicalMemory::new(&mut space);
+            // The bad destination is rejected while the snapshot is derived from
+            // the live mapping, before any Vulkan work or EDRAM effect.
+            assert!(
+                matches!(
+                    run_authentic_triangle_outcome(&backend, &mut memory),
+                    GpuDrawSubmissionOutcome::Rejected(_)
+                ),
+                "{label}: triangle"
+            );
+            let registers = crate::guest_resolve::tests::resolve_registers();
+            let outcome = dispatch_resolve(&backend, &mut memory, &registers);
+            assert!(
+                matches!(outcome, GpuDrawSubmissionOutcome::Rejected(_)),
+                "{label}: {outcome:?}"
+            );
+            // Neither guest memory nor EDRAM changed.
+            assert_eq!(backend.edram_generation(), 0, "{label}");
+            assert!(backend.last_resolve_report().is_none(), "{label}");
+            for address in [0x440000_u32, 0x440004, 0x5FFFFC] {
+                assert_eq!(memory.read_u32_be(address), Ok(0), "{label} {address:#x}");
+            }
+        }
+        drop(vulkan);
+    }
+
+    #[test]
+    fn indirect_resolve_rejected_after_staging_leaves_memory_and_edram_unchanged() {
+        use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::GpuDrawSubmissionOutcome;
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        {
+            let mut memory = GuestPhysicalMemory::new(&mut space);
+            run_authentic_triangle(&backend, &mut memory);
+        }
+        // The destination becomes read-only after the triangle reached EDRAM:
+        // the resolve stages its writes and EDRAM clear, then the preflight of
+        // the whole batch refuses.
+        space
+            .protect(GuestAddress(0xA044_0000), MemoryPermissions::READ_ONLY)
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        let registers = crate::guest_resolve::tests::resolve_registers();
+        let outcome = dispatch_resolve(&backend, &mut memory, &registers);
+        assert!(
+            matches!(outcome, GpuDrawSubmissionOutcome::Rejected(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(backend.edram_generation(), 1, "staged clear not installed");
+        assert!(backend.last_resolve_report().is_none());
+        for address in [0x440000_u32, 0x440004, 0x5FFFFC, 0x7D7FFC] {
+            assert_eq!(memory.read_u32_be(address), Ok(0), "{address:#x}");
+        }
+        // Restoring the permission lets the very same resolve complete.
+        drop(memory);
+        space
+            .protect(GuestAddress(0xA044_0000), MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        assert_eq!(
+            dispatch_resolve(&backend, &mut memory, &registers),
+            GpuDrawSubmissionOutcome::Completed
+        );
+        assert_eq!(backend.edram_generation(), 2);
+    }
+
+    /// M3.6.7: the parent ring's RPTR, its writeback and the guest's own fence
+    /// write move only after the whole INDIRECT_BUFFER has really run: Vulkan
+    /// draw, verified readback, atomic physical commit.
+    #[test]
+    fn parent_rptr_and_fence_advance_only_after_the_resolve_is_committed() {
+        use std::sync::Arc;
+        use xenia_core::MemoryPermissions;
+        use xenia_core::gpu::{GpuCommandBlocker, GuestGpuState};
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = Arc::new(SynchronizedVulkanDrawBackend::new(vulkan));
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x8000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        // Ring: INDIRECT_BUFFER(0x20000, 234 dwords), then the guest's own
+        // EVENT_WRITE_SHD fence (value 2 to 0x10200).
+        const WRITEBACK: u32 = 0x10000;
+        const FENCE: u32 = 0x10200;
+        let ring_len: u32;
+        // The IB's IM_LOAD packets fetch the shaders from guest memory.
+        space
+            .map(
+                GuestAddress(0xA042_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        {
+            use crate::guest_draw_snapshot::tests::{PS, VS};
+            let mut memory = GuestPhysicalMemory::new(&mut space);
+            let shaders: Vec<(u32, u32)> = VS
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (0x420000 + 4 * i as u32, *w))
+                .chain(
+                    PS.iter()
+                        .enumerate()
+                        .map(|(i, w)| (0x420100 + 4 * i as u32, *w)),
+                )
+                .collect();
+            memory.write_u32_be_batch_atomic(&shaders).unwrap();
+            // The ring first replays the RB/PA state the guest had set outside
+            // the IB (type-0 register writes), then the INDIRECT_BUFFER and the
+            // guest's own fence write.
+            let mut ring: Vec<u32> = Vec::new();
+            for (register, value) in
+                &crate::guest_draw_snapshot::tests::authentic_snapshot(&[]).registers
+            {
+                if (0x2000..0x2400).contains(register) {
+                    ring.extend([*register as u32, *value]);
+                }
+            }
+            ring.extend([0xC001_3F00, 0x20000, 234, 0xC002_5800, 3, FENCE | 2, 2]);
+            let words: Vec<(u32, u32)> = ring
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (4 * i as u32, *w))
+                .collect();
+            ring_len = ring.len() as u32;
+            memory.write_u32_be_batch_atomic(&words).unwrap();
+        }
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0, 12).unwrap();
+        gpu.enable_read_pointer_writeback(WRITEBACK, 6).unwrap();
+        gpu.set_draw_backend(Some(backend.clone()));
+
+        // 1. The destination refuses the resolve: the ring must not retire.
+        space
+            .protect(GuestAddress(0xA044_0000), MemoryPermissions::READ_ONLY)
+            .unwrap();
+        {
+            let mut memory = GuestPhysicalMemory::new(&mut space);
+            let blocked = gpu.execute_known_pm4_prefix_with_physical_memory(ring_len, &mut memory);
+            assert!(
+                matches!(
+                    blocked.stalled,
+                    Some(GpuCommandBlocker::DrawBackendRejected { .. })
+                ),
+                "{:?}",
+                blocked.stalled
+            );
+            // The register prefix retired; RPTR stays on the INDIRECT_BUFFER
+            // packet (the 7 trailing dwords are the IB packet and the fence).
+            assert_eq!(
+                blocked.read_index,
+                ring_len - 7,
+                "RPTR must stay on the INDIRECT_BUFFER"
+            );
+            assert_eq!(
+                memory.read_u32_be(WRITEBACK),
+                Ok(ring_len - 7),
+                "writeback must not pass the INDIRECT_BUFFER"
+            );
+            assert_eq!(memory.read_u32_be(FENCE), Ok(0), "no fence");
+            assert_eq!(memory.read_u32_be(0x440000), Ok(0), "no pixels published");
+        }
+        // 2. With a writable destination the same ring completes causally.
+        space
+            .protect(GuestAddress(0xA044_0000), MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        let done = gpu.execute_known_pm4_prefix_with_physical_memory(ring_len, &mut memory);
+        assert_eq!(done.stalled, None, "{done:?}");
+        assert_eq!(done.read_index, ring_len);
+        assert_eq!(memory.read_u32_be(WRITEBACK), Ok(ring_len));
+        assert_eq!(memory.read_u32_be(FENCE), Ok(2));
+        let report = backend.last_resolve_report().expect("resolve committed");
+        assert_eq!(report.pixels, 1280 * 720);
+        let covered =
+            0x440000 + crate::guest_resolve::tests::reference_tiled_offset(640, 300, 1280);
+        let word = memory.read_u32_be(covered).unwrap();
+        assert_eq!(word & 0xFF, 0xFF, "covered pixel published with alpha");
+        assert_ne!(word, 0xFF, "covered pixel has color");
+        assert!(backend.last_edram_draw_report().is_some());
     }
 
     #[test]
