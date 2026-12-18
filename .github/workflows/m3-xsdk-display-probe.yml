@@ -159,15 +159,18 @@ jobs:
           grep -Fq 'guest log line "triangle: done"' m5-run-to-exit.log
           grep -Fq 'guest log line "exit: status 0"' m5-run-to-exit.log
           grep -Eq '^probe-title: bounded continuation; instructions=[0-9]+, .*reason=guest_process_terminated$' m5-run-to-exit.log
-      - name: M5 - the guest's own self-check passes on the emulated first frame
+      - name: M5 - the guest's own self-checks pass and frames keep flowing
         run: |
           set -euxo pipefail
           lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
           test -n "$lvp_icd"
-          VK_ICD_FILENAMES="$lvp_icd" timeout 1500 target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 400000000 --diagnostic-gpu-vulkan --diagnostic-display-interrupts > m5-self-check.log 2>&1
+          VK_ICD_FILENAMES="$lvp_icd" timeout 1500 target/release/xenia-rust probe-title m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex --diagnostic-instruction-limit 144500000 --diagnostic-gpu-vulkan --diagnostic-display-interrupts > m5-self-check.log 2>&1
           grep -Fq 'guest log line "PASS: triangle: the first frame shows red, green and blue corners"' m5-self-check.log
-          grep -Fq 'guest log line "checks: 1 passed, 0 failed"' m5-self-check.log
-          grep -Fq 'guest log line "exit: status 0"' m5-self-check.log
+          grep -Fq 'guest log line "PASS: triangle: the first frame after the colours moved shows them moved"' m5-self-check.log
+          if grep -Fq 'guest log line "FAIL' m5-self-check.log; then exit 1; fi
+          # Frames keep flowing: many guest swaps, the ring drains and nothing stalls.
+          grep -Eq '^probe-title: gpu XE_SWAP requests_observed=([2-9]|[1-9][0-9]+)$' m5-self-check.log
+          grep -Eq '^probe-title: gpu command read_index=[0-9]+ .* stalled=None$' m5-self-check.log
       - name: Seal reproducible raw evidence and hashes
         if: always()
         env:

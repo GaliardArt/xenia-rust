@@ -219,12 +219,25 @@ impl GuestDrawSnapshot {
         if pending.draw.primitive_type != 4 || pending.draw.index_count != 3 {
             return Err(SnapshotError::NotATriangleList);
         }
+        // The slots the vertex shader itself fetches from; if the shader does
+        // not translate, every non-empty fetch constant stays in scope.
+        let fetched_slots: Option<Vec<u32>> =
+            crate::xenos_translator::translate_vertex_shader_with(&pending.vertex_microcode, false)
+                .ok()
+                .map(|vertex| {
+                    vertex
+                        .fetches
+                        .iter()
+                        .map(|fetch| fetch.fetch_constant_slot)
+                        .collect()
+                });
         let evidence = derive_guest_rt_evidence(
             &RtEvidenceInput {
                 indirect_base,
                 indirect_words,
                 draw_registers: &pending.registers,
                 snapshot: gpu,
+                fetched_slots: fetched_slots.as_deref(),
             },
             region_of,
             read_word,

@@ -82,6 +82,9 @@ pub struct RtEvidenceInput<'a> {
     /// Register file captured when the draw was parked by the command processor.
     pub draw_registers: &'a [u32],
     pub snapshot: &'a GuestGpuSnapshot,
+    /// Vertex fetch constant slots the vertex shader reads. Other slots may hold
+    /// stale values from earlier draws and are ignored; `None` keeps every slot.
+    pub fetched_slots: Option<&'a [u32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +612,12 @@ pub fn derive_guest_rt_evidence(
                 continue;
             }
             let slot = (group * 3 + pair) as u32;
+            if input
+                .fetched_slots
+                .is_some_and(|slots| !slots.contains(&slot))
+            {
+                continue;
+            }
             let address = d0 & !3;
             let bytes = ((d1 >> 2) & 0x03FF_FFFF).saturating_mul(4);
             let region = region_of(address)
@@ -862,6 +871,7 @@ pub(crate) mod tests {
                 indirect_words: ib,
                 draw_registers: regs,
                 snapshot: &snapshot(),
+                fetched_slots: None,
             },
             &mut lookup(regions),
             &mut |address| {

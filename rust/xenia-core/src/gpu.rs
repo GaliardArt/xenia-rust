@@ -801,6 +801,11 @@ where
                 ));
             }
             GpuPm4PacketKind::Nop => {}
+            // A type-3 NOP (any length) has no effects, as in the ring.
+            GpuPm4PacketKind::Command {
+                opcode: 0x10,
+                predicated: false,
+            } => {}
             _ => {
                 return Err(IndirectDecodeFailure::Unsupported {
                     offset_dwords: Some(cursor + packet.offset_dwords as u32),
