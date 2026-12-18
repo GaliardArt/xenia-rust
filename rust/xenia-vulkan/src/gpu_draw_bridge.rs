@@ -2861,7 +2861,7 @@ mod tests {
                 Err(GpuDrawBackendError::UnsupportedPrimitive)
             );
         }
-        let mut two = draw.clone();
+        let mut two = draw;
         two.index_count = 2;
         assert_eq!(
             run(&registers, &two, &[0, 1]),
