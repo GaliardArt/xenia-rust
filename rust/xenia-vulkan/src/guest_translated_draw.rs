@@ -244,16 +244,15 @@ pub fn verify_translated_draw_on_device(
                 .expect("RGBA pixel");
             if weights.iter().all(|w| *w > EDGE_MARGIN) {
                 let mut expected = [0_u8; 3];
-                for channel in 0..3 {
+                for (channel, slot) in expected.iter_mut().enumerate() {
                     let value: f32 = weights
                         .iter()
                         .zip(&vertices)
                         .map(|(w, vertex)| w * vertex[2 + channel])
                         .sum();
-                    expected[channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    report.max_channel_error = report
-                        .max_channel_error
-                        .max(expected[channel].abs_diff(actual[channel]));
+                    *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    report.max_channel_error =
+                        report.max_channel_error.max(slot.abs_diff(actual[channel]));
                 }
                 if report.max_channel_error > CHANNEL_TOLERANCE || actual[3] != 255 {
                     return Err(ShaderExecutionError::InsideMismatch {

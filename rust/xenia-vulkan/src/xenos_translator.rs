@@ -402,9 +402,9 @@ impl Translator {
         let old = self.registers[dst_reg as usize];
         let mut lanes = [0_u32; 4];
         let mut written = 0_u8;
-        for lane in 0..4 {
+        for (lane, slot) in lanes.iter_mut().enumerate() {
             let select = (dst_swizzle >> (3 * lane)) & 7;
-            lanes[lane] = match select {
+            *slot = match select {
                 0..=3 => {
                     if select >= components {
                         return Err(TranslateError::UnsupportedFetch("component-not-fetched"));
@@ -524,18 +524,27 @@ impl Translator {
         }
 
         let mut values = Vec::new();
-        for index in 0..operand_count {
-            if is_temp[index] == 0 {
+        let operands: Vec<(u32, u32, u32, u32)> = (0..operand_count)
+            .map(|index| {
+                (
+                    is_temp[index],
+                    sources[index],
+                    swizzle[index],
+                    negate[index],
+                )
+            })
+            .collect();
+        for (temp, source, operand_swizzle, operand_negate) in operands {
+            if temp == 0 {
                 return Err(TranslateError::UnsupportedAlu("constant-register-source"));
             }
-            let source = sources[index];
             if source & 0x40 != 0 {
                 return Err(TranslateError::UnsupportedAlu("relative-source"));
             }
             if source & 0x80 != 0 {
                 return Err(TranslateError::UnsupportedAlu("absolute-source"));
             }
-            let lanes = swizzle_lanes(swizzle[index]);
+            let lanes = swizzle_lanes(operand_swizzle);
             let mut needed = 0_u8;
             for (lane, source_lane) in lanes.iter().enumerate() {
                 if consumed & (1 << lane) != 0 {
@@ -548,7 +557,7 @@ impl Translator {
             } else {
                 self.shuffle(register, register, lanes)
             };
-            if negate[index] != 0 {
+            if operand_negate != 0 {
                 let ty = self.t_v4;
                 value = self.emit(127, ty, &[value]);
             }
@@ -589,8 +598,8 @@ impl Translator {
         }
         let old = self.registers[register as usize];
         let mut lanes = [0_u32; 4];
-        for lane in 0..4 {
-            lanes[lane] = if mask & (1 << lane) != 0 {
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            *slot = if mask & (1 << lane) != 0 {
                 self.extract(result, lane as u32)
             } else {
                 self.old_lane(old, lane as u32)
@@ -633,10 +642,10 @@ impl Translator {
         };
         let mut lanes = [0_u32; 4];
         let mut defined = old_defined;
-        for lane in 0..4 {
+        for (lane, slot) in lanes.iter_mut().enumerate() {
             let vm = vector_mask & (1 << lane) != 0;
             let sm = scalar_mask & (1 << lane) != 0;
-            lanes[lane] = match (vm, sm) {
+            *slot = match (vm, sm) {
                 (true, true) => {
                     defined |= 1 << lane;
                     self.float_const(1.0)
@@ -824,7 +833,7 @@ mod tests {
         );
         // A scalar opcode other than retain_prev.
         let mut scalar = VS;
-        scalar[21] = (scalar[21] & !(0x3F << 26)) | (0 << 26);
+        scalar[21] = scalar[21] & !(0x3F << 26);
         assert_eq!(
             translate_vertex_shader(&scalar),
             Err(TranslateError::UnsupportedScalarOpcode(0))
