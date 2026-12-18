@@ -52,6 +52,8 @@ const VD_HSIO_CALIBRATION_LOCK_ORDINAL: u16 = 0x01C1;
 const KE_CERT_MONITOR_DATA_ORDINAL: u16 = 0x0266;
 const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.1888.0
 
+const XMA_REGISTER_BASE: GuestAddress = GuestAddress(0x7FEA_0000);
+const XMA_REGISTER_SIZE: usize = 0x1_0000;
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
 /// Xenon time-base frequency (mftb), independent of the kernel tick frequency.
@@ -4403,6 +4405,8 @@ pub struct KernelRuntime {
     execution_info_address: Arc<Mutex<Option<u32>>>,
     device_enumerators: Arc<Mutex<HashMap<u32, usize>>>,
     content_enumerators: Arc<Mutex<HashMap<u32, std::collections::VecDeque<Vec<u8>>>>>,
+    /// Keep a runnable thread on its hardware thread across quanta instead of yielding it.
+    sticky_cpu: Arc<AtomicBool>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4673,6 +4677,15 @@ impl KernelRuntime {
             MemoryPermissions::READ_WRITE,
         )?;
         write_ke_timestamp_bundle(&processes, &clock)?;
+        // The XMA (audio decoder) register block. The SDK's XMA library pokes it directly, so
+        // it has to be mapped. This is a plain read/write stub: writes stick and reads return
+        // them. It decodes nothing; a title that polls the hardware for completion will see
+        // its own writes.
+        processes.map_shared_kernel_memory_at(
+            XMA_REGISTER_BASE,
+            XMA_REGISTER_SIZE,
+            MemoryPermissions::READ_WRITE,
+        )?;
         let scheduler = GuestScheduler::new();
         let guest_objects = Arc::new(Mutex::new(HashMap::new()));
         let clock_worker = KernelClockWorker::spawn(
@@ -4702,6 +4715,7 @@ impl KernelRuntime {
             execution_info_address: Arc::new(Mutex::new(None)),
             device_enumerators: Arc::new(Mutex::new(HashMap::new())),
             content_enumerators: Arc::new(Mutex::new(HashMap::new())),
+            sticky_cpu: Arc::new(AtomicBool::new(false)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4730,6 +4744,7 @@ impl KernelRuntime {
         runtime.register_default_file_shims()?;
         runtime.register_default_xam_shims()?;
         runtime.register_default_video_query_shims()?;
+        runtime.register_default_runtime_support_shims()?;
         Ok(runtime)
     }
 
@@ -4982,6 +4997,13 @@ impl KernelRuntime {
     /// Makes the display and audio interrupts follow guest time (instructions
     /// retired plus credited sleeps, in time-base ticks) instead of the host
     /// clock, so they land at the same guest points on any machine.
+    /// Pins a runnable guest thread to the hardware thread it runs on: with several
+    /// threads and several hardware threads this models threads that run side by side,
+    /// so a high-priority spinner cannot starve the rest. Off by default.
+    pub fn set_sticky_cpu_assignment(&self, enabled: bool) {
+        self.sticky_cpu.store(enabled, Ordering::Release);
+    }
+
     pub fn set_deterministic_interrupts(&self, enabled: bool) {
         self.deterministic_interrupts
             .store(enabled, Ordering::Release);
@@ -7335,6 +7357,94 @@ impl KernelRuntime {
             create_file,
         )?;
 
+        // NtOpenFile(handle*, access, OBJECT_ATTRIBUTES*, IO_STATUS_BLOCK*, share, options)
+        // is NtCreateFile with FILE_OPEN; the shared leading arguments sit in the same slots.
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let open_file: ContextualKernelCall = Arc::new(move |context, arguments| {
+            if arguments.len() < 4 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let handle_pointer = arguments[0] as u32;
+            let io_status_pointer = arguments[3] as u32;
+            if handle_pointer == 0 || io_status_pointer == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
+                .and_then(|name| vfs.open(context.process_id, &name, arguments[1] as u32, 1));
+            match result {
+                Ok(opened) => {
+                    if processes
+                        .write_memory(
+                            context.process_id,
+                            GuestAddress(handle_pointer),
+                            opened.handle,
+                        )
+                        .is_err()
+                        || write_file_io_status(
+                            &processes,
+                            context.process_id,
+                            io_status_pointer,
+                            STATUS_SUCCESS,
+                            opened.information,
+                        )
+                        .is_err()
+                    {
+                        let _ = vfs.close(context.process_id, opened.handle);
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    Ok(0)
+                }
+                Err(status) => {
+                    write_file_io_status(
+                        &processes,
+                        context.process_id,
+                        io_status_pointer,
+                        status,
+                        0,
+                    )?;
+                    Err(status)
+                }
+            }
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtOpenFile".to_owned()),
+            open_file,
+        )?;
+
+        // NtQueryFullAttributesFile(OBJECT_ATTRIBUTES*, FILE_NETWORK_OPEN_INFORMATION*): times
+        // are zero (the VFS keeps none), the size is exact, and attributes are directory (0x10)
+        // or normal (0x80).
+        let vfs = self.vfs.clone();
+        let processes = self.processes.clone();
+        let query_attributes: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let attributes = arguments.first().copied().unwrap_or(0) as u32;
+            let output = arguments.get(1).copied().unwrap_or(0) as u32;
+            if attributes == 0 || output == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let name = read_guest_file_name(&processes, context.process_id, attributes)?;
+            let (directory, size) = vfs.query_attributes(&name)?;
+            let mut info = [0_u8; 56];
+            let allocation = size.div_ceil(0x1000) * 0x1000;
+            info[32..40].copy_from_slice(&allocation.to_be_bytes());
+            info[40..48].copy_from_slice(&size.to_be_bytes());
+            let file_attributes: u32 = if directory { 0x10 } else { 0x80 };
+            info[48..52].copy_from_slice(&file_attributes.to_be_bytes());
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(output), &info)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("NtQueryFullAttributesFile".to_owned()),
+            query_attributes,
+        )?;
+
         let vfs = self.vfs.clone();
         let objects = self.objects.clone();
         let guest_objects = self.guest_objects.clone();
@@ -8286,6 +8396,437 @@ impl KernelRuntime {
                 "xboxkrnl.exe",
                 &KernelImportSymbol::Name(name.to_owned()),
                 call,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Exports a C runtime and a homebrew title lean on: privilege checks, string headers,
+    /// handle-based events/semaphores and spin locks.
+    fn register_default_runtime_support_shims(&self) -> Result<(), KernelError> {
+        let bind = |name: &str, call: ContextualKernelCall| {
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                call,
+            )
+        };
+        // No system-flags header in the XEX means no executable privilege is granted.
+        bind("XexCheckExecutablePrivilege", Arc::new(|_, _| Ok(0)))?;
+        bind("DbgPrint", Arc::new(|_, _| Ok(0)))?;
+        // Void or status-only calls with nothing to do in this emulation. The title-terminate
+        // notification routine is recorded by nobody, so it is never called at exit.
+        for name in [
+            "ExRegisterTitleTerminateNotification",
+            "KeEnableFpuExceptions",
+            "KeLockL2",
+            "KeUnlockL2",
+            "RtlFreeAnsiString",
+            "KiApcNormalRoutineNop",
+            // EDRAM training is a hardware step; the emulated EDRAM needs none.
+            "VdRetrainEDRAM",
+            "VdRetrainEDRAMWorker",
+        ] {
+            bind(name, Arc::new(|_, _| Ok(0)))?;
+        }
+        // ExGetXConfigSetting: only the user category (3). Language 1 and country 103 come
+        // from the console's own log (XSDK milestone 31); the time-zone settings read 0. The
+        // video-flags size and value (setting 0x0A) are NOT verified against a console.
+        let processes = self.processes.clone();
+        bind(
+            "ExGetXConfigSetting",
+            Arc::new(move |context, arguments| {
+                // (category u16, setting u16, buffer, buffer bytes u16, required bytes u16*)
+                let category = arguments.first().copied().unwrap_or(0) as u16;
+                let setting = arguments.get(1).copied().unwrap_or(0) as u16;
+                let buffer = arguments.get(2).copied().unwrap_or(0) as u32;
+                let capacity = arguments.get(3).copied().unwrap_or(0) as u16;
+                let required_pointer = arguments.get(4).copied().unwrap_or(0) as u32;
+                const INVALID_PARAMETER_2: NtStatus = 0xC000_00F0_u32 as i32;
+                const BUFFER_TOO_SMALL: NtStatus = 0xC000_0023_u32 as i32;
+                let value: Vec<u8> = match (category, setting) {
+                    (3, 1..=7) => vec![0; 4],
+                    (3, 9) => vec![1],
+                    (3, 10) => 0x0004_0000_u32.to_be_bytes().to_vec(),
+                    (3, 14) => vec![103],
+                    _ => return Err(INVALID_PARAMETER_2),
+                };
+                if required_pointer != 0 {
+                    processes
+                        .write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(required_pointer),
+                            &(value.len() as u16).to_be_bytes(),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                if buffer == 0 || usize::from(capacity) < value.len() {
+                    return Err(BUFFER_TOO_SMALL);
+                }
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(buffer), &value)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        // ObReferenceObjectByHandle hands back the guest address that backs a handle (a thread's
+        // KTHREAD today); references are not counted, so ObDereferenceObject has nothing to do.
+        let processes = self.processes.clone();
+        let bindings = self.guest_objects.clone();
+        bind(
+            "ObReferenceObjectByHandle",
+            Arc::new(move |context, arguments| {
+                // (handle, object type, object*)
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                let output = arguments.get(2).copied().unwrap_or(0) as u32;
+                if output == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let address = bindings
+                    .lock()
+                    .map_err(|_| STATUS_NOT_SUPPORTED)?
+                    .get(&handle)
+                    .filter(|binding| binding.process_id == context.process_id)
+                    .map(|binding| binding.address.0)
+                    .ok_or(STATUS_INVALID_HANDLE)?;
+                processes
+                    .write_memory(context.process_id, GuestAddress(output), address)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        bind("ObDereferenceObject", Arc::new(|_, _| Ok(0)))?;
+        // VdQueryVideoFlags follows Canary's rule over the mode VdQueryVideoMode reports
+        // (1920 wide, widescreen): bit 0 widescreen, bit 1 width >= 1024, bit 2 width >= 1920.
+        // Not verified against a console.
+        bind("VdQueryVideoFlags", Arc::new(|_, _| Ok(0b111)))?;
+        bind("VdIsHSIOTrainingSucceeded", Arc::new(|_, _| Ok(1)))?;
+        // XAudioGetVoiceCategoryVolume(category, float*): full volume, as Canary answers.
+        // Not verified against a console.
+        let processes = self.processes.clone();
+        bind(
+            "XAudioGetVoiceCategoryVolume",
+            Arc::new(move |context, arguments| {
+                let volume = arguments.get(1).copied().unwrap_or(0) as u32;
+                if volume == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(volume),
+                        &1.0_f32.to_bits().to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        // The usual NTSTATUS -> Win32 error map; anything else is ERROR_MR_MID_NOT_FOUND (317),
+        // which is what Windows answers for a status without a message.
+        bind(
+            "RtlNtStatusToDosError",
+            Arc::new(|_, arguments| {
+                let status = arguments.first().copied().unwrap_or(0) as u32;
+                let dos_error: u32 = match status {
+                    0x0000_0000 => 0,
+                    0x0000_0103 => 997,
+                    0x8000_0005 => 234,
+                    0x8000_0006 => 18,
+                    0xC000_0001 => 31,
+                    0xC000_0002 => 1,
+                    0xC000_0005 => 998,
+                    0xC000_0008 => 6,
+                    0xC000_000D => 87,
+                    0xC000_000F | 0xC000_0034 => 2,
+                    0xC000_0011 => 38,
+                    0xC000_0017 => 8,
+                    0xC000_0022 => 5,
+                    0xC000_0023 => 122,
+                    0xC000_0033 => 123,
+                    0xC000_0035 => 183,
+                    0xC000_003A => 3,
+                    0xC000_0043 => 32,
+                    0xC000_007F => 112,
+                    0xC000_00BB => 50,
+                    0xC000_0101 => 145,
+                    0xC000_0103 => 267,
+                    _ => 317,
+                };
+                Ok(u64::from(dos_error))
+            }),
+        )?;
+        // VdGetCurrentDisplayGamma(type*, gamma*): gamma type 2 and 2.2, as Canary reports.
+        // Not verified against a console.
+        let processes = self.processes.clone();
+        bind(
+            "VdGetCurrentDisplayGamma",
+            Arc::new(move |context, arguments| {
+                let type_pointer = arguments.first().copied().unwrap_or(0) as u32;
+                let gamma_pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+                if type_pointer == 0 || gamma_pointer == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(type_pointer),
+                        &2_u32.to_be_bytes(),
+                    )
+                    .and_then(|()| {
+                        processes.write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(gamma_pointer),
+                            &2.2_f32.to_bits().to_be_bytes(),
+                        )
+                    })
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        bind(
+            "RtlFillMemoryUlong",
+            Arc::new(move |context, arguments| {
+                // (destination, length in bytes, 32-bit pattern)
+                let destination = arguments.first().copied().unwrap_or(0) as u32;
+                let length = arguments.get(1).copied().unwrap_or(0) as u32 & !3;
+                let pattern = arguments.get(2).copied().unwrap_or(0) as u32;
+                let bytes: Vec<u8> = (0..length / 4)
+                    .flat_map(|_| pattern.to_be_bytes())
+                    .collect();
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(destination), &bytes)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        bind(
+            "RtlCompareMemoryUlong",
+            Arc::new(move |context, arguments| {
+                // Returns how many leading bytes (a multiple of 4) equal the pattern.
+                let source = arguments.first().copied().unwrap_or(0) as u32;
+                let length = arguments.get(1).copied().unwrap_or(0) as u32 & !3;
+                let pattern = arguments.get(2).copied().unwrap_or(0) as u32;
+                let bytes = processes
+                    .read_guest_bytes(context.process_id, GuestAddress(source), length as usize)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let matched = bytes
+                    .chunks_exact(4)
+                    .take_while(|word| *word == pattern.to_be_bytes())
+                    .count();
+                Ok((matched * 4) as u64)
+            }),
+        )?;
+
+        // ANSI_STRING / UNICODE_STRING headers: {u16 length, u16 maximum, u32 buffer}.
+        for (name, wide) in [("RtlInitAnsiString", false), ("RtlInitUnicodeString", true)] {
+            let processes = self.processes.clone();
+            bind(
+                name,
+                Arc::new(move |context, arguments| {
+                    let destination = arguments.first().copied().unwrap_or(0) as u32;
+                    let source = arguments.get(1).copied().unwrap_or(0) as u32;
+                    if destination == 0 {
+                        return Err(STATUS_INVALID_PARAMETER);
+                    }
+                    let unit = if wide { 2_u32 } else { 1 };
+                    let mut length = 0_u32;
+                    if source != 0 {
+                        loop {
+                            let bytes = processes
+                                .read_guest_bytes(
+                                    context.process_id,
+                                    GuestAddress(source + length * unit),
+                                    unit as usize,
+                                )
+                                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                            if bytes.iter().all(|byte| *byte == 0) || length >= 0x7FFF {
+                                break;
+                            }
+                            length += 1;
+                        }
+                    }
+                    let bytes_long = (length * unit) as u16;
+                    let maximum = if source == 0 {
+                        0
+                    } else {
+                        bytes_long + unit as u16
+                    };
+                    let mut header = [0_u8; 8];
+                    header[0..2].copy_from_slice(&bytes_long.to_be_bytes());
+                    header[2..4].copy_from_slice(&maximum.to_be_bytes());
+                    header[4..8].copy_from_slice(&source.to_be_bytes());
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(destination), &header)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    Ok(0)
+                }),
+            )?;
+        }
+
+        // Handle-based events. Names are not kept: objects are always unnamed.
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        bind(
+            "NtCreateEvent",
+            Arc::new(move |context, arguments| {
+                // (handle*, OBJECT_ATTRIBUTES*, type: 0 notification / 1 synchronization, initial)
+                let handle_pointer = arguments.first().copied().unwrap_or(0) as u32;
+                let event_type = arguments.get(2).copied().unwrap_or(0) as u32;
+                let initial = arguments.get(3).copied().unwrap_or(0) != 0;
+                if handle_pointer == 0 || event_type > 1 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let handle = objects
+                    .create_event(event_type == 0, initial, None)
+                    .map_err(kernel_error_status)?;
+                processes
+                    .write_memory(context.process_id, GuestAddress(handle_pointer), handle)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        bind(
+            "NtSetEvent",
+            Arc::new(move |context, arguments| {
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                let previous_pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+                let previous = objects.set_event(handle).map_err(kernel_error_status)?;
+                if previous_pointer != 0 {
+                    processes
+                        .write_memory(
+                            context.process_id,
+                            GuestAddress(previous_pointer),
+                            u32::from(previous),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+        let objects = self.objects.clone();
+        bind(
+            "NtClearEvent",
+            Arc::new(move |_, arguments| {
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                objects.reset_event(handle).map_err(kernel_error_status)?;
+                Ok(0)
+            }),
+        )?;
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        bind(
+            "NtCreateSemaphore",
+            Arc::new(move |context, arguments| {
+                // (handle*, OBJECT_ATTRIBUTES*, initial, maximum)
+                let handle_pointer = arguments.first().copied().unwrap_or(0) as u32;
+                let initial = arguments.get(2).copied().unwrap_or(0) as u32;
+                let maximum = arguments.get(3).copied().unwrap_or(0) as u32;
+                if handle_pointer == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let handle = objects
+                    .create_semaphore(initial, maximum, None)
+                    .map_err(kernel_error_status)?;
+                processes
+                    .write_memory(context.process_id, GuestAddress(handle_pointer), handle)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let objects = self.objects.clone();
+        let processes = self.processes.clone();
+        bind(
+            "NtReleaseSemaphore",
+            Arc::new(move |context, arguments| {
+                // (handle, release count, previous count*)
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                let count = arguments.get(1).copied().unwrap_or(0) as u32;
+                let previous_pointer = arguments.get(2).copied().unwrap_or(0) as u32;
+                let previous = objects
+                    .release_semaphore(handle, count)
+                    .map_err(kernel_error_status)?;
+                if previous_pointer != 0 {
+                    processes
+                        .write_memory(context.process_id, GuestAddress(previous_pointer), previous)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+
+        // Spin locks: one guest thread runs at a time here, so a lock is its word plus the
+        // IRQL change. KfAcquireSpinLock returns the IRQL to restore.
+        let processes = self.processes.clone();
+        let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
+        bind(
+            "KfAcquireSpinLock",
+            Arc::new(move |context, arguments| {
+                let lock = arguments.first().copied().unwrap_or(0) as u32;
+                if lock != 0 {
+                    processes
+                        .write_memory(context.process_id, GuestAddress(lock), 1)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                let previous = update_guest_irql(
+                    &processes,
+                    &irql_by_thread,
+                    &kpcr_by_thread,
+                    context.thread_id,
+                    2,
+                    1,
+                )?;
+                Ok(u64::from(previous))
+            }),
+        )?;
+        let processes = self.processes.clone();
+        let irql_by_thread = self.irql_by_thread.clone();
+        let kpcr_by_thread = self.kpcr_by_thread.clone();
+        bind(
+            "KfReleaseSpinLock",
+            Arc::new(move |context, arguments| {
+                let lock = arguments.first().copied().unwrap_or(0) as u32;
+                let old_irql = arguments.get(1).copied().unwrap_or(0);
+                if old_irql > 31 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                if lock != 0 {
+                    processes
+                        .write_memory(context.process_id, GuestAddress(lock), 0)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                update_guest_irql(
+                    &processes,
+                    &irql_by_thread,
+                    &kpcr_by_thread,
+                    context.thread_id,
+                    old_irql as u8,
+                    -1,
+                )?;
+                Ok(0)
+            }),
+        )?;
+        for (name, value) in [
+            ("KeAcquireSpinLockAtRaisedIrql", 1_u32),
+            ("KeReleaseSpinLockFromRaisedIrql", 0),
+        ] {
+            let processes = self.processes.clone();
+            bind(
+                name,
+                Arc::new(move |context, arguments| {
+                    let lock = arguments.first().copied().unwrap_or(0) as u32;
+                    if lock != 0 {
+                        processes
+                            .write_memory(context.process_id, GuestAddress(lock), value)
+                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    }
+                    Ok(0)
+                }),
             )?;
         }
         Ok(())
@@ -12497,10 +13038,11 @@ impl KernelRuntime {
         }
         self.guest_ticks
             .fetch_add(executed as u64, Ordering::AcqRel);
-        if self
-            .scheduler
-            .thread(thread_id)
-            .is_some_and(|thread| thread.state == GuestThreadState::Running)
+        if !self.sticky_cpu.load(Ordering::Acquire)
+            && self
+                .scheduler
+                .state_and_cpu(thread_id)
+                .is_some_and(|(state, _)| state == GuestThreadState::Running)
         {
             self.scheduler
                 .yield_thread(thread_id)

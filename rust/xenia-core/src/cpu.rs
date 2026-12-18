@@ -926,11 +926,12 @@ impl PpcInterpreter {
         } else {
             (lhs as i64, rhs as i64, lhs, rhs)
         };
-        (to & 0x10 != 0 && unsigned_lhs > unsigned_rhs)
-            || (to & 0x08 != 0 && unsigned_lhs < unsigned_rhs)
+        // TO bits, most significant first: signed <, signed >, equal, unsigned <, unsigned >.
+        (to & 0x10 != 0 && signed_lhs < signed_rhs)
+            || (to & 0x08 != 0 && signed_lhs > signed_rhs)
             || (to & 0x04 != 0 && unsigned_lhs == unsigned_rhs)
-            || (to & 0x02 != 0 && signed_lhs > signed_rhs)
-            || (to & 0x01 != 0 && signed_lhs < signed_rhs)
+            || (to & 0x02 != 0 && unsigned_lhs < unsigned_rhs)
+            || (to & 0x01 != 0 && unsigned_lhs > unsigned_rhs)
     }
 
     fn check_fp_single_load_alignment(
@@ -2082,6 +2083,17 @@ impl PpcInterpreter {
         let next_pc = pc.wrapping_add(4);
 
         match opcode {
+            // tdi TO,RA,SI — the doubleword form of twi: the full 64-bit RA against the
+            // sign-extended immediate.
+            2 => {
+                let to = ((instruction >> 21) & 0x1F) as u8;
+                if Self::trap_condition(to, self.state.gpr[ra], immediate as u64, false) {
+                    let exception =
+                        self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
+                    return Err(PpcError::PendingException(exception));
+                }
+                self.state.pc = next_pc;
+            }
             // twi TO,RA,SI — raise a Program exception when any selected
             // signed/unsigned comparison condition is true.
             3 => {
@@ -2451,9 +2463,10 @@ impl PpcInterpreter {
                                 | ((self.state.xer >> 31) as u8 & 1);
                         }
                     }
-                    4 => {
+                    // tw compares the low 32 bits, td the full 64.
+                    4 | 68 => {
                         let to = ((instruction >> 21) & 0x1F) as u8;
-                        if Self::trap_condition(to, left, right, false) {
+                        if Self::trap_condition(to, left, right, extended_opcode == 4) {
                             let exception =
                                 self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
                             return Err(PpcError::PendingException(exception));
@@ -2685,10 +2698,28 @@ impl PpcInterpreter {
                         }
                         return Ok(());
                     }
+                    // dcbz / dcbz128: zero one aligned cache block. RT = 1 is the Xenon's 128-byte
+                    // form, RT = 0 the standard 32-byte one (that pairing is NOT verified against
+                    // hardware here).
+                    1014 => {
+                        let base = if ra == 0 {
+                            0
+                        } else {
+                            self.state.gpr[ra] as u32
+                        };
+                        let address = base.wrapping_add(self.state.gpr[rb] as u32);
+                        let size: u32 = if rt_rs == 1 { 128 } else { 32 };
+                        let start = address & !(size - 1);
+                        memory
+                            .write_bytes(GuestAddress(start), &vec![0_u8; size as usize])
+                            .map_err(Into::into)?;
+                        self.state.pc = next_pc;
+                        return Ok(());
+                    }
                     // dcbst, dcbf, dcbtst, dcbt, icbi, eieio: cache-management hints and a
                     // memory-ordering barrier. Guest memory is coherent and instructions are
                     // fetched straight from it, so there is nothing to flush or order; none of
-                    // them can fault. (dcbz is not here: its block size is not verified.)
+                    // them can fault.
                     54 | 86 | 246 | 278 | 982 | 854 => {
                         self.state.pc = next_pc;
                         return Ok(());
@@ -3281,6 +3312,46 @@ impl PpcInterpreter {
                             _ => unreachable!(),
                         };
                         self.state.gpr[rt_rs] = value;
+                        if update {
+                            self.state.gpr[ra] = address as u64;
+                        }
+                    }
+                    // ldx, ldux, lwax, lwaux, stdx, stdux: the indexed doubleword forms and the
+                    // sign-extending word load. The update forms need RA != 0 (and RA != RT
+                    // for loads).
+                    21 | 53 | 341 | 373 | 149 | 181 => {
+                        let update = matches!(xo, 53 | 373 | 181);
+                        let is_load = matches!(xo, 21 | 53 | 341 | 373);
+                        if update && (ra == 0 || (is_load && ra == rt_rs)) {
+                            let exception = self.raise_program_exception(
+                                pc,
+                                PpcProgramExceptionCause::IllegalInstruction,
+                            );
+                            return Err(PpcError::PendingException(exception));
+                        }
+                        let base = if ra == 0 {
+                            0
+                        } else {
+                            self.state.gpr[ra] as u32
+                        };
+                        let address = base.wrapping_add(self.state.gpr[rb] as u32);
+                        match xo {
+                            21 | 53 => {
+                                self.state.gpr[rt_rs] = memory
+                                    .read_u64_be(GuestAddress(address))
+                                    .map_err(Into::into)?;
+                            }
+                            341 | 373 => {
+                                self.state.gpr[rt_rs] =
+                                    (memory
+                                        .read_u32_be(GuestAddress(address))
+                                        .map_err(Into::into)?
+                                        as i32 as i64) as u64;
+                            }
+                            _ => memory
+                                .write_u64_be(GuestAddress(address), self.state.gpr[rt_rs])
+                                .map_err(Into::into)?,
+                        }
                         if update {
                             self.state.gpr[ra] = address as u64;
                         }
@@ -6671,7 +6742,8 @@ mod tests {
     #[test]
     fn twi_trap_enters_program_vector_with_trap_syndrome() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
-        let instruction = (3 << 26) | (0x10 << 21) | (3 << 16) | 4;
+        // twi TO=unsigned-greater, r3, 4: 5 >u 4 traps.
+        let instruction = (3 << 26) | (0x01 << 21) | (3 << 16) | 4;
         put_instruction(&mut memory, 0x1000, instruction);
         let mut cpu = vmx_enabled_cpu();
         cpu.state.pc = 0x1000;
@@ -6711,10 +6783,103 @@ mod tests {
     }
 
     #[test]
+    fn trap_to_bits_follow_the_isa_order() {
+        // twi 6,r3,0 is the compiler's divide-by-zero check: TO = equal | unsigned-less.
+        let run = |to: u32, r3: u64, immediate: u32| {
+            let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+            put_instruction(
+                &mut memory,
+                0x1000,
+                (3 << 26) | (to << 21) | (3 << 16) | immediate,
+            );
+            let mut cpu = vmx_enabled_cpu();
+            cpu.state.pc = 0x1000;
+            cpu.state.gpr[3] = r3;
+            matches!(cpu.step(&mut memory), Err(PpcError::PendingException(_)))
+        };
+        assert!(!run(6, 1, 0), "a nonzero divisor must not trap");
+        assert!(run(6, 0, 0), "a zero divisor traps");
+        // Signed less-than (0x10) versus unsigned less-than (0x02) on -1 against 0.
+        assert!(run(0x10, u64::MAX, 0));
+        assert!(!run(0x02, u64::MAX, 0));
+        // Signed greater-than (0x08) versus unsigned greater-than (0x01) on -1 against 0.
+        assert!(!run(0x08, u64::MAX, 0));
+        assert!(run(0x01, u64::MAX, 0));
+        // 31 traps unconditionally.
+        assert!(run(31, 7, 7));
+    }
+
+    #[test]
+    fn dcbz_zeroes_an_aligned_block_of_32_or_128_bytes() {
+        let run = |rt: u32| {
+            let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x400);
+            for offset in 0..0x400_u32 {
+                memory
+                    .write_u8(GuestAddress(0x1000 + offset), 0xFF)
+                    .unwrap();
+            }
+            // dcbz RT,r5,r6 at an unaligned address.
+            put_instruction(
+                &mut memory,
+                0x1000,
+                (31 << 26) | (rt << 21) | (5 << 16) | (6 << 11) | (1014 << 1),
+            );
+            let mut cpu = PpcInterpreter::default();
+            cpu.state.pc = 0x1000;
+            cpu.state.gpr[5] = 0x1100;
+            cpu.state.gpr[6] = 0x47;
+            cpu.step(&mut memory).unwrap();
+            (0x1100_u32..0x1200)
+                .filter(|address| memory.read_u8(GuestAddress(*address)) == Ok(0))
+                .collect::<Vec<_>>()
+        };
+        // 0x1147 rounds down to 0x1140 (32) or 0x1100 (128).
+        assert_eq!(run(0), (0x1140..0x1160).collect::<Vec<_>>());
+        assert_eq!(run(1), (0x1100..0x1180).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn tdi_compares_all_64_bits() {
+        let run = |r3: u64| {
+            let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+            // tdi 6,r3,0 is the 64-bit divide-by-zero check.
+            put_instruction(&mut memory, 0x1000, (2 << 26) | (6 << 21) | (3 << 16));
+            let mut cpu = vmx_enabled_cpu();
+            cpu.state.pc = 0x1000;
+            cpu.state.gpr[3] = r3;
+            matches!(cpu.step(&mut memory), Err(PpcError::PendingException(_)))
+        };
+        assert!(!run(1));
+        assert!(run(0));
+        // The high word counts: 0x1_0000_0000 is not zero (twi would see a zero low word).
+        assert!(!run(0x1_0000_0000));
+    }
+
+    #[test]
+    fn tw_compares_32_bits_and_td_compares_64() {
+        let run = |xo: u32| {
+            let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+            // TO = equal.
+            put_instruction(
+                &mut memory,
+                0x1000,
+                (31 << 26) | (4 << 21) | (3 << 16) | (4 << 11) | (xo << 1),
+            );
+            let mut cpu = PpcInterpreter::default();
+            cpu.state.pc = 0x1000;
+            cpu.state.gpr[3] = 0x1_0000_0005;
+            cpu.state.gpr[4] = 0x5;
+            matches!(cpu.step(&mut memory), Err(PpcError::PendingException(_)))
+        };
+        assert!(run(4), "tw: the low words are equal");
+        assert!(!run(68), "td: the 64-bit values differ");
+    }
+
+    #[test]
     fn tw_register_trap_uses_signed_comparison() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
-        // tw TO=LT, r3, r4
-        let instruction = (31 << 26) | (1 << 21) | (3 << 16) | (4 << 11) | (4 << 1);
+        // tw TO=signed-less-than, r3, r4: -1 < 1
+        let instruction = (31 << 26) | (0x10 << 21) | (3 << 16) | (4 << 11) | (4 << 1);
         put_instruction(&mut memory, 0x1000, instruction);
         let mut cpu = PpcInterpreter::default();
         cpu.state.pc = 0x1000;
@@ -7494,6 +7659,63 @@ mod tests {
         }
         assert_eq!(cpu.state.pc, 0x1018);
         assert_eq!(cpu.state.gpr, before);
+    }
+
+    #[test]
+    fn indexed_doubleword_and_sign_extending_word_forms_work() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x100);
+        let xform = |rt: u32, ra: u32, rb: u32, xo: u32| {
+            (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1)
+        };
+        memory
+            .write_u64_be(GuestAddress(0x1080), 0x0102_0304_0506_0708)
+            .unwrap();
+        memory
+            .write_u32_be(GuestAddress(0x1090), 0xFFFF_FFFE)
+            .unwrap();
+        // ldx r3,r4,r5; lwax r7,r4,r8; stdx r3,r4,r9;
+        // ldux r6,r11,r5; lwaux r10,r12,r8; stdux r3,r13,r9.
+        let program = [
+            xform(3, 4, 5, 21),
+            xform(7, 4, 8, 341),
+            xform(3, 4, 9, 149),
+            xform(6, 11, 5, 53),
+            xform(10, 12, 8, 373),
+            xform(3, 13, 9, 181),
+        ];
+        for (slot, word) in program.into_iter().enumerate() {
+            put_instruction(&mut memory, 0x1000 + slot as u32 * 4, word);
+        }
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.pc = 0x1000;
+        for register in [4, 11, 12, 13] {
+            cpu.state.gpr[register] = 0x1000;
+        }
+        cpu.state.gpr[5] = 0x80;
+        cpu.state.gpr[8] = 0x90;
+        cpu.state.gpr[9] = 0xA0;
+        for _ in 0..program.len() {
+            cpu.step(&mut memory).unwrap();
+        }
+        assert_eq!(cpu.state.gpr[3], 0x0102_0304_0506_0708);
+        assert_eq!(cpu.state.gpr[6], 0x0102_0304_0506_0708);
+        // lwax / lwaux sign-extend the word 0xFFFFFFFE to -2.
+        assert_eq!(cpu.state.gpr[7], (-2_i64) as u64);
+        assert_eq!(cpu.state.gpr[10], (-2_i64) as u64);
+        assert_eq!(
+            memory.read_u64_be(GuestAddress(0x10A0)),
+            Ok(0x0102_0304_0506_0708)
+        );
+        // The update forms wrote the effective address back into RA.
+        assert_eq!(cpu.state.gpr[11], 0x1080);
+        assert_eq!(cpu.state.gpr[12], 0x1090);
+        assert_eq!(cpu.state.gpr[13], 0x10A0);
+        // An update load whose RA is also RT is an illegal form.
+        put_instruction(&mut memory, 0x1018, xform(4, 4, 5, 53));
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(PpcError::PendingException(_))
+        ));
     }
 
     #[test]

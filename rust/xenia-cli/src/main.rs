@@ -222,6 +222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_display_interrupts = false;
             let mut diagnostic_audio_callbacks = false;
             let mut diagnostic_deterministic = false;
+            let mut diagnostic_all_cpus = false;
             let mut press_back_at: Option<usize> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
@@ -279,6 +280,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         press_back_at = Some(value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction count")
                         })?);
+                    }
+                    "--diagnostic-all-cpus" if !diagnostic_all_cpus => {
+                        diagnostic_all_cpus = true;
                     }
                     "--diagnostic-deterministic-interrupts" if !diagnostic_deterministic => {
                         diagnostic_deterministic = true;
@@ -358,6 +362,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
             runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
             runtime.set_deterministic_interrupts(diagnostic_deterministic);
+            runtime.set_sticky_cpu_assignment(diagnostic_all_cpus);
+            let mut cpu_cursor: usize = 0;
             if let Some(directory) = &content_dir {
                 let snapshot = read_content_directory(std::path::Path::new(directory))?;
                 runtime.restore_guest_content(&snapshot).map_err(|status| {
@@ -857,14 +863,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let mut completed_syscall = None;
                 let call_registers = interpreter.state.gpr;
                 let call_lr = interpreter.state.lr;
-                match runtime.run_guest_quantum(0, &mut interpreter, quantum_budget, |pc, level| {
+                let mut resolve = |pc: u32, level: u8| {
                     if level == 2 {
                         if let Some(import) = boot.imports.iter().find(|import| {
                             import.record_address == pc && import.variable_address.is_none()
                         }) {
-                            if seen_syscalls
-                                .insert((import.library_name.clone(), import.ordinal))
-                            {
+                            if seen_syscalls.insert((import.library_name.clone(), import.ordinal)) {
                                 println!(
                                     "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
                                     import.library_name, import.ordinal, import.implemented
@@ -890,10 +894,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 for (trace_pc, trace_sp, _) in &recent_steps {
                                     let instruction = runtime
                                         .processes
-                                        .fetch_instruction(
-                                            boot.process_id,
-                                            GuestAddress(*trace_pc),
-                                        )
+                                        .fetch_instruction(boot.process_id, GuestAddress(*trace_pc))
                                         .ok();
                                     println!(
                                         "probe-title: xsdk TLS lead-in pc=0x{trace_pc:08X} op={instruction:08X?} sp=0x{trace_sp:08X}",
@@ -953,8 +954,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     );
                                 }
                             }
-                            completed_syscall =
-                                Some((import.library_name.clone(), import.ordinal));
+                            completed_syscall = Some((import.library_name.clone(), import.ordinal));
                             if !import.implemented {
                                 println!(
                                     "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X}",
@@ -967,7 +967,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     println!("probe-title: unresolved syscall at pc=0x{pc:08X}, level={level}");
                     Err(STATUS_NOT_SUPPORTED)
-                }) {
+                };
+                // Without --diagnostic-all-cpus only hardware thread 0 runs (the established
+                // single-CPU evidence). With it, the six Xenon hardware threads take turns, so
+                // a title that spins a high-priority worker does not starve its other threads.
+                let cpu_count: u8 = if diagnostic_all_cpus { 6 } else { 1 };
+                let mut outcome = Ok(None);
+                for step in 0..cpu_count {
+                    let cpu = ((cpu_cursor + step as usize) % cpu_count as usize) as u8;
+                    outcome = runtime.run_guest_quantum(
+                        cpu,
+                        &mut interpreter,
+                        quantum_budget,
+                        &mut resolve,
+                    );
+                    if !matches!(outcome, Ok(None)) {
+                        cpu_cursor = cpu as usize + 1;
+                        break;
+                    }
+                }
+                match outcome {
                     Ok(Some((thread_id, executed)))
                         if thread_id == boot.main_thread_id && executed > 0 =>
                     {
@@ -976,7 +995,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                             if let Some((library, ordinal)) = completed_syscall {
                                 let value = interpreter.state.gpr[3] as u32;
                                 if seen_syscall_results.len() < 128
-                                    && seen_syscall_results.insert((library.clone(), ordinal, value))
+                                    && seen_syscall_results.insert((
+                                        library.clone(),
+                                        ordinal,
+                                        value,
+                                    ))
                                 {
                                     println!(
                                         "probe-title: distinct syscall result library={library}, ordinal=0x{ordinal:04X}, r3=0x{value:08X}"
@@ -984,6 +1007,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                         }
+                    }
+                    // A secondary guest thread ran: it counts toward the budget like the main one.
+                    Ok(Some((_, executed))) if executed > 0 => {
+                        quanta_completed += executed;
                     }
                     Ok(_) => {
                         stop_reason = if runtime
@@ -1022,10 +1049,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         for (trace_pc, trace_sp, trace_lr) in &recent_steps {
                             let instruction = runtime
                                 .processes
-                                .fetch_instruction(
-                                    boot.process_id,
-                                    GuestAddress(*trace_pc),
-                                )
+                                .fetch_instruction(boot.process_id, GuestAddress(*trace_pc))
                                 .ok();
                             println!(
                                 "probe-title: error preceding pc=0x{trace_pc:08X} instruction={instruction:08X?} sp=0x{trace_sp:016X} lr=0x{trace_lr:016X}"
@@ -1870,6 +1894,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu last presented scanout frame base=0x{:08X} pitch_pixels={} extent={}x{}",
                     request.physical_base, request.pitch_pixels, request.width, request.height,
                 );
+            }
+            for thread_id in boot.main_thread_id..boot.main_thread_id + 64 {
+                if let Some(thread) = runtime.scheduler.thread(thread_id) {
+                    println!(
+                        "probe-title: guest thread id={} state={:?} pc=0x{:08X} priority={} affinity=0x{:X} cpu={} entry=0x{:08X} r3=0x{:08X}",
+                        thread.id,
+                        thread.state,
+                        thread.context.pc,
+                        thread.priority,
+                        thread.affinity_mask,
+                        thread.active_cpu,
+                        thread.start_address,
+                        thread.context.gpr[3] as u32,
+                    );
+                }
             }
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",

@@ -324,6 +324,25 @@ impl GuestVfs {
         Ok(opened)
     }
 
+    /// Whether `name` exists, and its size, without opening or creating it:
+    /// `(is_directory, size_in_bytes)`.
+    pub(crate) fn query_attributes(&self, name: &str) -> Result<(bool, u64), NtStatus> {
+        let path = self.canonical(name)?;
+        let state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let directory_path = path.trim_end_matches('\\').to_owned();
+        if is_directory(&state.files, &directory_path) || state.packages.contains(&directory_path) {
+            return Ok((true, 0));
+        }
+        if path.ends_with('\\') {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        state
+            .files
+            .get(&path)
+            .map(|bytes| (false, bytes.len() as u64))
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+
     fn new_handle(
         state: &mut VfsState,
         path: String,
