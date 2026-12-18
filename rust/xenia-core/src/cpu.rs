@@ -13086,8 +13086,10 @@ mod tests {
 
     #[test]
     fn sleeping_advances_the_time_base_beyond_the_instruction_count() {
-        let mut cpu = PpcInterpreter::default();
-        cpu.time_base = 0x0000_0001_FFFF_FFF0;
+        let mut cpu = PpcInterpreter {
+            time_base: 0x0000_0001_FFFF_FFF0,
+            ..PpcInterpreter::default()
+        };
         cpu.advance_time_base(0x20);
         assert_eq!(cpu.time_base, 0x0000_0002_0000_0010);
         cpu.advance_time_base(u64::MAX);
