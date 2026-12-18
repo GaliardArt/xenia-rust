@@ -19,10 +19,11 @@ O trabalho ativo possui objetivo observável, critério de aceite e escopo fecha
 | M2 — Xenos/SPIR-V | VS/PS reais traduzidos e diferencial CPU×GPU aprovado | P19–P22, P24 | **CONCLUÍDO para o XEX homebrew observado** |
 | M3 — Pixels guest | Raster/RT/readback Vulkan de comandos guest com estado fiel | P26–P29 | **CONCLUÍDO — M3.5 (3.5.1–3.5.6) e M3.6 (3.6.1–3.6.9); prova física: `docs/evidence/m3.6.9-rx580.txt`** |
 | M4 — Frame | Primeiro frame guest apresentado, capturado e reproduzido em GPU física Linux | P30–P32 | **CONCLUÍDO — XE_SWAP guest frame 1280×720 validado na RX 580 (fixture, 2026-12-17) e do XEX autêntico `triangle.xex` apresentado (`accepted=1`), capturado e reproduzido (2026-12-18, `docs/evidence/m4-authentic-rx580.txt`)** |
-| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | NÃO INICIADO |
-| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | NÃO INICIADO |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | P02–P09 | EM ANDAMENTO (modo determinístico opt-in medido com 1 thread de guest) |
+| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | P10–P16 | EM ANDAMENTO (AES/LZX, VFS, NT I/O, XAM, APU parciais) |
 | M7 — Diferencial | Divergências bloqueadoras do caminho real classificadas/resolvidas contra Canary | P03, P33–P34 | NÃO INICIADO |
 | M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace no Linux | P35–P36 | NÃO INICIADO |
+| M9 — Primeiro jogo real | Um título simples e conhecido, escolhido por critério objetivo, de ISO real até o menu e um save persistente, com som e entrada de controle | P37–P45 | NÃO INICIADO (depois do M8) |
 
 ## Decomposição fixa do M3 — M3.5 e M3.6
 
@@ -943,3 +944,24 @@ Medição dos workflows (60 execuções cada): `M3 XSDK RECTANGLE_LIST` ≈ 1,5 
 Causa da divergência restante confirmada e removida **no modo opt-in** `--diagnostic-deterministic-interrupts`: (1) `KeDelayExecutionThread` bloqueava o host em tempo real; agora, nesse modo, credita os ticks (50 MHz) e retorna na hora; (2) o relógio do kernel (`KeInterruptTime`/`SystemTime`/uptime, `KeQuerySystemTime`) lia o relógio de parede; agora lê o tempo virtual (`guest_ticks`); (3) o worker de 1 ms (decaimento de prioridade e refresh do bundle de tempo) fica parado nesse modo. **Prova local (RX 580, 60 M instruções, display interrupts, 2 execuções):** 0 de 599 amostras de `pc` divergem (antes: 130/599) e os logs são idênticos fora de linhas de tempo decorrido. Execução até a saída do guest: `exit: status 0` nos dois modos. Suíte inteira verde (593/6/2/297).
 
 Limites: só vale no modo opt-in; sem o modo, o relógio continua sendo o de parede. Threads de host concorrentes (o GPU worker real) ainda não são escalonadas pelo tempo do guest; com um único thread de guest ativo a prova acima vale, e múltiplos threads de guest simultâneos não foram medidos. M5 continua EM ANDAMENTO (P02–P09).
+
+## M9 — Primeiro jogo real (proposta registrada em 2026-12-18)
+
+| Item | Tarefa | Prova de aceite |
+|---|---|---|
+| P37 | Leitura de ISO (XISO/GDF): parsing do volume, diretórios e arquivos, montada como `game:\` somente leitura | Listar e ler os arquivos de uma ISO real. Comparar o hash de cada arquivo com a extração por ferramenta independente |
+| P38 | XEX retail: chave verificada contra um título real e LZX validado dentro de um XEX real | Carregar o XEX do jogo escolhido. Verificar o hash da imagem descomprimida contra a referência |
+| P39 | CPU: cobertura das instruções, exceções e threads que o jogo usa | Rodar o jogo até o menu sem opcode não implementado |
+| P40 | GPU: shaders, formatos de textura, EDRAM e resolves do jogo | Quadros do jogo, comparados com o Canary |
+| P41 | Áudio com som: callbacks no thread dedicado, mixagem, XMA e saída de áudio no Linux | Som audível e sincronizado com o vídeo, com `XAudioSubmitRenderDriverFrame` verificado |
+| P42 | XAM completo para o jogo: teclado e mensagens na tela, perfis, conteúdo e saves persistentes, `XamContentCreateEnumerator` | Salvar, reiniciar o emulador e carregar o save |
+| P43 | Escolha do primeiro título: um jogo simples e conhecido, com critério de aceite objetivo | Registro do título, do hash da ISO e dos critérios |
+| P44 | Estabilidade: execução reproduzível, sem travar por uma sessão longa | Sessão sem erro e determinismo medido |
+| P45 | Entrada e interface: abrir o jogo sem linha de comando e entrada de controle real do host (evdev) | Abrir a ISO por uma interface e jogar com um controle físico |
+
+**Ordem:** P43 primeiro (a escolha define os requisitos), depois P37 e P38 (carregar), P39–P42, e P44–P45 fecham o marco. **Estado:** NÃO INICIADO, depois do M8.
+
+**Observações:** o M9 só vale com M7 e M8 fechados (base de comparação com o Canary e boot de homebrew); mesmo aceito, prova só o título escolhido, não compatibilidade geral; P39 e P40 são os de maior risco e prazo incerto.
+
+### Medição de determinismo (2026-12-18, antes do M9)
+Três execuções de 100 M instruções (modo determinístico, display interrupts, Vulkan): `pc` e estado final idênticos; `f1`≡`f3` byte a byte; `f1` vs `f2` diferem em 10 linhas do log `guest physical CPU write sequence` (causa não investigada). Vale para 1 thread de guest ativo; com 400 M o guest com display interrupts não sai (renderiza frames sem parar).
