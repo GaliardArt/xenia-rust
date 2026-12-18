@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -268,6 +268,8 @@ struct KernelInner {
 #[derive(Clone, Default)]
 pub struct ObjectTable {
     inner: Arc<(Mutex<KernelInner>, Condvar)>,
+    /// Timers that exist; `poll_timers` has nothing to do while it is zero.
+    timers: Arc<AtomicUsize>,
 }
 
 impl ObjectTable {
@@ -383,7 +385,7 @@ impl ObjectTable {
         manual_reset: bool,
         name: Option<&str>,
     ) -> Result<Handle, KernelError> {
-        self.insert(
+        let handle = self.insert(
             DispatcherObject::Timer {
                 manual_reset,
                 signaled: false,
@@ -394,7 +396,9 @@ impl ObjectTable {
                 process_id: None,
             },
             name,
-        )
+        )?;
+        self.timers.fetch_add(1, Ordering::AcqRel);
+        Ok(handle)
     }
 
     pub fn create_thread_object(
@@ -447,6 +451,23 @@ impl ObjectTable {
         if entry.generation != generation {
             inner.slots[index] = Some(entry);
             return Err(KernelError::InvalidHandle);
+        }
+        if matches!(
+            &*entry.object.lock().expect("dispatcher object poisoned"),
+            DispatcherObject::Timer { .. }
+        ) {
+            let mut count = self.timers.load(Ordering::Acquire);
+            while count > 0 {
+                match self.timers.compare_exchange(
+                    count,
+                    count - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => count = current,
+                }
+            }
         }
         inner.names.retain(|_, value| *value != handle);
         inner.generations[index] = generation.wrapping_add(1).max(1);
@@ -733,6 +754,9 @@ impl ObjectTable {
     }
 
     pub fn poll_timers(&self) {
+        if self.timers.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut inner = self.inner.0.lock().expect("kernel object table poisoned");
         let objects = inner
             .slots
@@ -2865,6 +2889,23 @@ impl GuestScheduler {
 
     pub fn thread(&self, id: ThreadId) -> Option<GuestThread> {
         self.inner.lock().ok()?.threads.get(&id).cloned()
+    }
+
+    /// A thread's state and the CPU it is running on, without cloning its
+    /// saved context (the per-instruction hot path only needs these two).
+    pub fn state_and_cpu(&self, id: ThreadId) -> Option<(GuestThreadState, u8)> {
+        self.inner
+            .lock()
+            .ok()?
+            .threads
+            .get(&id)
+            .map(|thread| (thread.state, thread.active_cpu))
+    }
+
+    /// True when the thread is `Running` on `cpu`.
+    pub fn thread_is_running_on(&self, id: ThreadId, cpu: u8) -> bool {
+        self.state_and_cpu(id)
+            .is_some_and(|(state, active)| state == GuestThreadState::Running && active == cpu)
     }
 
     pub fn active_cpu(&self, id: ThreadId) -> Option<u8> {
@@ -7040,6 +7081,7 @@ impl KernelRuntime {
 
         let vfs = self.vfs.clone();
         let processes = self.processes.clone();
+        let objects = self.objects.clone();
         let read_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -7051,6 +7093,12 @@ impl KernelRuntime {
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            // An APC completion routine would need queued delivery to the caller; refuse it
+            // rather than complete the I/O and silently never run the routine.
+            if arguments[2] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let event = arguments[1] as u32;
             let offset =
                 read_file_byte_offset(&processes, context.process_id, arguments[7] as u32)?;
             match vfs.read_at(context.process_id, handle, offset, length) {
@@ -7065,6 +7113,10 @@ impl KernelRuntime {
                         STATUS_SUCCESS,
                         bytes.len() as u32,
                     )?;
+                    // The transfer completed before the call returns, so a supplied event is signaled now.
+                    if event != 0 {
+                        objects.set_event(event).map_err(kernel_error_status)?;
+                    }
                     Ok(0)
                 }
                 Err(status) => {
@@ -7088,6 +7140,7 @@ impl KernelRuntime {
 
         let vfs = self.vfs.clone();
         let processes = self.processes.clone();
+        let objects = self.objects.clone();
         let write_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -7099,6 +7152,12 @@ impl KernelRuntime {
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            // An APC completion routine would need queued delivery to the caller; refuse it
+            // rather than complete the I/O and silently never run the routine.
+            if arguments[2] != 0 {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+            let event = arguments[1] as u32;
             let offset =
                 read_file_byte_offset(&processes, context.process_id, arguments[7] as u32)?;
             let bytes = processes
@@ -7112,6 +7171,9 @@ impl KernelRuntime {
                 STATUS_SUCCESS,
                 count as u32,
             )?;
+            if event != 0 {
+                objects.set_event(event).map_err(kernel_error_status)?;
+            }
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -11207,13 +11269,11 @@ impl KernelRuntime {
         if hardware_thread >= XENON_HARDWARE_THREADS {
             return Err(KernelError::InvalidParameter);
         }
-        let thread = self
+        let (state, active_cpu) = self
             .scheduler
-            .thread(thread_id)
+            .state_and_cpu(thread_id)
             .ok_or(KernelError::InvalidParameter)?;
-        if thread.state != GuestThreadState::Running
-            || self.scheduler.active_cpu(thread_id) != Some(hardware_thread)
-        {
+        if state != GuestThreadState::Running || active_cpu != hardware_thread {
             return Err(KernelError::InvalidParameter);
         }
         let previous_irql = self.current_irql(thread_id);
@@ -11457,11 +11517,11 @@ impl KernelRuntime {
         interpreter: &mut PpcInterpreter,
         thread_id: ThreadId,
     ) -> Result<bool, KernelError> {
-        let thread = self
+        let (state, _) = self
             .scheduler
-            .thread(thread_id)
+            .state_and_cpu(thread_id)
             .ok_or(KernelError::InvalidParameter)?;
-        if thread.state != GuestThreadState::Running || self.current_irql(thread_id) >= 1 {
+        if state != GuestThreadState::Running || self.current_irql(thread_id) >= 1 {
             return Ok(false);
         }
         if self
@@ -12126,12 +12186,10 @@ impl KernelRuntime {
         let mut step_error = None;
         let quantum_started = Instant::now();
         for _ in 0..instruction_budget {
-            let Some(thread) = self.scheduler.thread(thread_id) else {
+            let Some((state, active_cpu)) = self.scheduler.state_and_cpu(thread_id) else {
                 break;
             };
-            if thread.state != GuestThreadState::Running
-                || self.scheduler.active_cpu(thread_id) != Some(hardware_thread)
-            {
+            if state != GuestThreadState::Running || active_cpu != hardware_thread {
                 break;
             }
             if let Err(error) =
@@ -12250,11 +12308,11 @@ impl KernelRuntime {
         M::Error: Into<PpcError>,
         F: FnMut(u32, u8) -> Result<u32, NtStatus>,
     {
-        let thread = self
+        let (state, cpu_hint) = self
             .scheduler
-            .thread(thread_id)
+            .state_and_cpu(thread_id)
             .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
-        if thread.state != GuestThreadState::Running {
+        if state != GuestThreadState::Running {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
         if self.restore_callback_if_returned(interpreter, thread_id)? {
@@ -12273,13 +12331,20 @@ impl KernelRuntime {
             {
                 return Ok(());
             }
-            if let Some(cpu) = self.scheduler.active_cpu(thread_id) {
-                if self
-                    .dispatch_next_dpc(interpreter, thread_id, cpu)
+            // Most instructions have no interrupt or DPC waiting; checking two counters is
+            // far cheaper than the full dispatch path.
+            if self.scheduler.thread_is_running_on(thread_id, cpu_hint)
+                && (!self
+                    .pending_graphics_interrupts
+                    .lock()
+                    .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
+                    .is_empty()
+                    || self.scheduler.pending_dpc_count(cpu_hint).unwrap_or(1) > 0)
+                && self
+                    .dispatch_next_dpc(interpreter, thread_id, cpu_hint)
                     .map_err(KernelExecutionError::Kernel)?
-                {
-                    return Ok(());
-                }
+            {
+                return Ok(());
             }
         }
 
@@ -13655,6 +13720,29 @@ mod tests {
         assert_eq!(
             call("NtQueryInformationFile", &[handle, 0x2140, 0x2500, 4, 5]),
             Err(0xC000_0004u32 as i32)
+        );
+        // A supplied event is signaled once the transfer completes; an APC routine is refused.
+        let event = runtime.objects.create_event(true, false, None).unwrap();
+        runtime
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x2610), &10_i64.to_be_bytes())
+            .unwrap();
+        call("NtSetInformationFile", &[handle, 0x2140, 0x2610, 8, 14]).unwrap();
+        assert_eq!(runtime.objects.signal_state(event), Ok(0));
+        assert_eq!(
+            call(
+                "NtReadFile",
+                &[handle, u64::from(event), 0, 0, 0x2140, 0x2400, 2, 0]
+            ),
+            Ok(0)
+        );
+        assert_eq!(runtime.objects.signal_state(event), Ok(1));
+        assert_eq!(
+            call(
+                "NtReadFile",
+                &[handle, 0, 0x8200_0000, 0, 0x2140, 0x2400, 2, 0]
+            ),
+            Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(call("NtClose", &[handle]), Ok(0));
     }
