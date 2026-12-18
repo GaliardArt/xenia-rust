@@ -10,6 +10,7 @@ use crate::kernel::{NtStatus, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER};
 
 const STATUS_OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
+const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
@@ -184,6 +185,75 @@ impl GuestVfs {
         }
         state.packages.insert(prefix);
         Ok(())
+    }
+
+    /// Stores the package's display name block (the 256 bytes of XCONTENT_DATA) in a hidden
+    /// file inside the package, so it persists with the rest of the content.
+    pub(crate) fn set_package_meta(&self, prefix: &str, bytes: &[u8]) -> Result<(), NtStatus> {
+        let prefix = Self::normalize(prefix)?;
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if !state.packages.contains(&prefix) {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+        }
+        state
+            .files
+            .insert(format!("{prefix}\\{PACKAGE_META}"), bytes.to_vec());
+        Ok(())
+    }
+
+    pub(crate) fn package_meta(&self, prefix: &str) -> Option<Vec<u8>> {
+        let prefix = Self::normalize(prefix).ok()?;
+        self.inner
+            .lock()
+            .ok()?
+            .files
+            .get(&format!("{prefix}\\{PACKAGE_META}"))
+            .cloned()
+    }
+
+    /// The packages directly below `prefix` (sorted), e.g. every saved game of one title.
+    pub(crate) fn packages_under(&self, prefix: &str) -> Vec<String> {
+        let Ok(prefix) = Self::normalize(prefix) else {
+            return Vec::new();
+        };
+        let below = format!("{prefix}\\");
+        let Ok(state) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut found: Vec<String> = state
+            .packages
+            .iter()
+            .filter(|package| {
+                package
+                    .strip_prefix(&below)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('\\'))
+            })
+            .cloned()
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Removes a package and everything inside it. False if it does not exist or a root is
+    /// still mounted on it.
+    pub(crate) fn delete_package(&self, prefix: &str) -> Result<bool, NtStatus> {
+        let prefix = Self::normalize(prefix)?;
+        if self
+            .mounts
+            .lock()
+            .map_err(|_| STATUS_INVALID_PARAMETER)?
+            .values()
+            .any(|mounted| *mounted == prefix)
+        {
+            return Err(STATUS_SHARING_VIOLATION);
+        }
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if !state.packages.remove(&prefix) {
+            return Ok(false);
+        }
+        let inside = format!("{prefix}\\");
+        state.files.retain(|key, _| !key.starts_with(&inside));
+        Ok(true)
     }
 
     /// Mounts `root:` onto an existing package. False if the root is taken.
@@ -542,6 +612,9 @@ fn is_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> bool {
 }
 
 /// Immediate children of `path`, files and implied subdirectories, sorted by name.
+/// Hidden per-package file holding the XCONTENT_DATA display name.
+const PACKAGE_META: &str = "$xcontent";
+
 fn list_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> Vec<DirectoryEntry> {
     let prefix = format!("{path}\\");
     let mut entries: std::collections::BTreeMap<String, DirectoryEntry> = Default::default();
@@ -553,6 +626,9 @@ fn list_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> Vec<Directory
             Some((first, _)) => (first, true),
             None => (rest, false),
         };
+        if name == PACKAGE_META {
+            continue;
+        }
         entries.insert(
             name.to_owned(),
             DirectoryEntry {

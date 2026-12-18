@@ -4393,6 +4393,7 @@ pub struct KernelRuntime {
     user_profile: Arc<Mutex<Option<UserProfile>>>,
     execution_info_address: Arc<Mutex<Option<u32>>>,
     device_enumerators: Arc<Mutex<HashMap<u32, usize>>>,
+    content_enumerators: Arc<Mutex<HashMap<u32, std::collections::VecDeque<Vec<u8>>>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4583,6 +4584,9 @@ const HDD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const HDD_NAME: &str = "Hard Drive";
 const CONTENT_DEVICE_DATA_SIZE: usize = 80;
 const ERROR_NO_MORE_ITEMS: u64 = 0x103;
+const ERROR_NO_MORE_FILES: u64 = 0x12;
+/// XCONTENT_DATA: device, type, 256-byte display name, 42-byte file name, 2 padding.
+const CONTENT_ITEM_SIZE: usize = 308;
 const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
 
 /// CONTENT_DEVICE_DATA for the one virtual hard disk: id, type, total, free,
@@ -4688,6 +4692,7 @@ impl KernelRuntime {
             user_profile: Arc::new(Mutex::new(None)),
             execution_info_address: Arc::new(Mutex::new(None)),
             device_enumerators: Arc::new(Mutex::new(HashMap::new())),
+            content_enumerators: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -6711,6 +6716,9 @@ impl KernelRuntime {
                     vfs.unmount_root(&root);
                     return (ERROR_FUNCTION_FAILED, 0x8007_0057, 0);
                 }
+                if create || truncate || vfs.package_meta(&prefix).is_none() {
+                    let _ = vfs.set_package_meta(&prefix, &content[8..306]);
+                }
                 // 1 = a new package was made, 2 = an existing one was opened.
                 (
                     0,
@@ -6879,7 +6887,183 @@ impl KernelRuntime {
             create_device_enumerator,
         )?;
 
+        // Content enumeration and deletion share the package path scheme of XamContentCreateEx.
+        let content_title_id = {
+            let processes = self.processes.clone();
+            let execution_info = self.execution_info_address.clone();
+            move || -> u32 {
+                execution_info
+                    .lock()
+                    .ok()
+                    .and_then(|address| *address)
+                    .and_then(|address| {
+                        processes
+                            .read_shared_kernel_bytes(GuestAddress(address + 12), 4)
+                            .ok()
+                    })
+                    .map_or(0, |bytes| {
+                        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                    })
+            }
+        };
+
+        let vfs = self.vfs.clone();
+        let objects = self.objects.clone();
+        let profile = self.user_profile.clone();
+        let enumerators = self.content_enumerators.clone();
+        let title_id_of = content_title_id.clone();
+        let enum_processes = self.processes.clone();
+        let create_content_enumerator: ContextualKernelCall =
+            Arc::new(move |context, arguments| {
+                // (user, device, content_type, flags, items, buffer_bytes*, handle*)
+                let (user, device, content_type) = (
+                    arguments.first().copied().unwrap_or(0) as u32,
+                    arguments.get(1).copied().unwrap_or(0) as u32,
+                    arguments.get(2).copied().unwrap_or(0) as u32,
+                );
+                let items = arguments.get(4).copied().unwrap_or(0) as u32;
+                let bytes_pointer = arguments.get(5).copied().unwrap_or(0) as u32;
+                let handle_pointer = arguments.get(6).copied().unwrap_or(0) as u32;
+                if items == 0 || bytes_pointer == 0 || handle_pointer == 0 {
+                    return Ok(X_E_INVALIDARG);
+                }
+                let scope = match (
+                    profile
+                        .lock()
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?
+                        .clone(),
+                    user,
+                ) {
+                    (Some(profile), 0) => profile.xuid,
+                    (None, 0) => return Ok(0x525),
+                    _ => 0,
+                };
+                if device != HDD_DEVICE_ID && device != 0 {
+                    return Ok(ERROR_DEVICE_NOT_CONNECTED);
+                }
+                let directory = format!(
+                    "hdd:\\content\\{scope:016x}\\{:08x}\\{content_type:08x}",
+                    title_id_of()
+                );
+                let packages: std::collections::VecDeque<Vec<u8>> = vfs
+                    .packages_under(&directory)
+                    .into_iter()
+                    .map(|package| {
+                        let name = package.rsplit('\\').next().unwrap_or("");
+                        let mut record = vec![0_u8; CONTENT_ITEM_SIZE];
+                        record[0..4].copy_from_slice(&HDD_DEVICE_ID.to_be_bytes());
+                        record[4..8].copy_from_slice(&content_type.to_be_bytes());
+                        // Meta = 256-byte display name + the 42-byte file name as the title spelled it.
+                        if let Some(meta) = vfs.package_meta(&package) {
+                            let count = meta.len().min(298);
+                            record[8..8 + count].copy_from_slice(&meta[..count]);
+                        } else {
+                            let name = name.as_bytes();
+                            let count = name.len().min(42);
+                            record[264..264 + count].copy_from_slice(&name[..count]);
+                        }
+                        record
+                    })
+                    .collect();
+                let handle = objects
+                    .create_event(true, false, None)
+                    .map_err(kernel_error_status)?;
+                enumerators
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .insert(handle, packages);
+                enum_processes
+                    .write_memory(
+                        context.process_id,
+                        GuestAddress(bytes_pointer),
+                        items * CONTENT_ITEM_SIZE as u32,
+                    )
+                    .and_then(|()| {
+                        enum_processes.write_memory(
+                            context.process_id,
+                            GuestAddress(handle_pointer),
+                            handle,
+                        )
+                    })
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentCreateEnumerator".to_owned()),
+            create_content_enumerator,
+        )?;
+
+        let vfs = self.vfs.clone();
+        let objects = self.objects.clone();
+        let profile = self.user_profile.clone();
+        let delete_processes = self.processes.clone();
+        let delete_content: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (user, XCONTENT_DATA*, overlapped*)
+            let (user, data, overlapped) = (
+                arguments.first().copied().unwrap_or(0) as u32,
+                arguments.get(1).copied().unwrap_or(0) as u32,
+                arguments.get(2).copied().unwrap_or(0) as u32,
+            );
+            if data == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let content = delete_processes
+                .read_guest_bytes(context.process_id, GuestAddress(data), 8 + 256 + 42)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let content_type = u32::from_be_bytes([content[4], content[5], content[6], content[7]]);
+            let file_name = content[264..306]
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| char::from(*byte))
+                .collect::<String>();
+            let signed_in = profile
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .clone();
+            let outcome = (|| {
+                let scope = match (&signed_in, user) {
+                    (Some(profile), 0) => profile.xuid,
+                    (None, 0) => return (ERROR_FUNCTION_FAILED, 0x8007_0525),
+                    _ => 0,
+                };
+                if file_name.is_empty() || file_name.contains(['\\', '/', ':']) {
+                    return (ERROR_FUNCTION_FAILED, 0x8007_0057);
+                }
+                let prefix = format!(
+                    "hdd:\\content\\{scope:016x}\\{:08x}\\{content_type:08x}\\{file_name}",
+                    content_title_id()
+                );
+                match vfs.delete_package(&prefix) {
+                    Ok(true) => (0, 0),
+                    Ok(false) => (ERROR_FUNCTION_FAILED, 0x8007_0002),
+                    Err(_) => (ERROR_FUNCTION_FAILED, 0x8007_0020),
+                }
+            })();
+            if overlapped == 0 {
+                return Ok(u64::from(outcome.0));
+            }
+            complete_xam_overlapped(
+                &delete_processes,
+                &objects,
+                context.process_id,
+                overlapped,
+                outcome.0,
+                0,
+                outcome.1,
+            )?;
+            Ok(ERROR_IO_PENDING)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentDelete".to_owned()),
+            delete_content,
+        )?;
+
         let enumerators = self.device_enumerators.clone();
+        let content_lists = self.content_enumerators.clone();
         let device_processes = self.processes.clone();
         let enumerate: ContextualKernelCall = Arc::new(move |context, arguments| {
             // (handle, flags, buffer, buffer_bytes, items*, overlapped*)
@@ -6889,6 +7073,42 @@ impl KernelRuntime {
             let items_pointer = arguments.get(4).copied().unwrap_or(0) as u32;
             if buffer == 0 {
                 return Ok(X_E_INVALIDARG);
+            }
+            {
+                let mut lists = content_lists.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if let Some(pending) = lists.get_mut(&handle) {
+                    // Each pass hands over as many whole items as the buffer holds.
+                    let fit = capacity / CONTENT_ITEM_SIZE;
+                    if fit == 0 {
+                        return Ok(X_E_INVALIDARG);
+                    }
+                    if pending.is_empty() {
+                        if items_pointer != 0 {
+                            device_processes
+                                .write_memory(context.process_id, GuestAddress(items_pointer), 0)
+                                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                        }
+                        return Ok(ERROR_NO_MORE_FILES);
+                    }
+                    let take = fit.min(pending.len());
+                    let mut bytes = Vec::with_capacity(take * CONTENT_ITEM_SIZE);
+                    for record in pending.drain(..take) {
+                        bytes.extend_from_slice(&record);
+                    }
+                    device_processes
+                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    if items_pointer != 0 {
+                        device_processes
+                            .write_memory(
+                                context.process_id,
+                                GuestAddress(items_pointer),
+                                take as u32,
+                            )
+                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    }
+                    return Ok(0);
+                }
             }
             let mut enumerators = enumerators.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
             let Some(delivered) = enumerators.get_mut(&handle) else {
@@ -14341,6 +14561,157 @@ mod tests {
             Ok(0x3E4)
         );
         assert_eq!(word(0x2500), 0xA5A5_A5A5);
+    }
+
+    #[test]
+    fn xam_content_enumeration_and_delete_follow_the_console_protocol() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x4000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let word = |address: u32| {
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(address))
+                .unwrap()
+        };
+        let write = |address: u32, bytes: &[u8]| {
+            runtime
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap()
+        };
+        // An XCONTENT_DATA: device 1, type 1, UTF-16BE display name, file name.
+        let package = |address: u32, display: &str, file: &str| {
+            let mut data = vec![0_u8; 308];
+            data[0..4].copy_from_slice(&1_u32.to_be_bytes());
+            data[4..8].copy_from_slice(&1_u32.to_be_bytes());
+            for (index, unit) in display.encode_utf16().enumerate() {
+                data[8 + index * 2..10 + index * 2].copy_from_slice(&unit.to_be_bytes());
+            }
+            data[264..264 + file.len()].copy_from_slice(file.as_bytes());
+            write(address, &data);
+        };
+        write(0x2300, b"save\0");
+        for (slot, display, file) in [(0x2400, "First", "SaveA"), (0x2600, "Second", "SaveB")] {
+            package(slot, display, file);
+            // (user 0xFE, root, data, OPEN_ALWAYS-style create 4, disposition*, license*, 0, 0, 0)
+            assert_eq!(
+                call(
+                    "XamContentCreateEx",
+                    &[0xFE, 0x2300, slot as u64, 4, 0x2010, 0, 0, 0, 0]
+                ),
+                Ok(0)
+            );
+            assert_eq!(call("XamContentClose", &[0x2300, 0]), Ok(0));
+        }
+        // (user, device 1, saved games = 1, flags, 16 items, &bytes, &handle).
+        assert_eq!(
+            call(
+                "XamContentCreateEnumerator",
+                &[0xFE, 1, 1, 0, 16, 0x2000, 0x2004]
+            ),
+            Ok(0)
+        );
+        assert_eq!(word(0x2000), 16 * 308);
+        let handle = u64::from(word(0x2004));
+        assert_eq!(
+            call("XamEnumerate", &[handle, 0, 0x3000, 16 * 308, 0x2008, 0]),
+            Ok(0)
+        );
+        assert_eq!(word(0x2008), 2);
+        let items = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x3000), 2 * 308)
+            .unwrap();
+        assert_eq!(&items[4..8], &1_u32.to_be_bytes());
+        assert_eq!(&items[8..12], &[0, b'F', 0, b'i']);
+        // The file name keeps the case the title used, though the VFS folds it.
+        assert_eq!(&items[264..269], b"SaveA");
+        assert_eq!(&items[308 + 264..308 + 269], b"SaveB");
+        assert_eq!(
+            call("XamEnumerate", &[handle, 0, 0x3000, 16 * 308, 0x2008, 0]),
+            Ok(0x12)
+        );
+        assert_eq!(word(0x2008), 0);
+        // A buffer for one item takes them one pass at a time.
+        assert_eq!(
+            call(
+                "XamContentCreateEnumerator",
+                &[0xFE, 1, 1, 0, 16, 0x2000, 0x2004]
+            ),
+            Ok(0)
+        );
+        let small = u64::from(word(0x2004));
+        assert_eq!(
+            call("XamEnumerate", &[small, 0, 0x3000, 308, 0x2008, 0]),
+            Ok(0)
+        );
+        assert_eq!(word(0x2008), 1);
+        assert_eq!(
+            call("XamEnumerate", &[small, 0, 0x3000, 308, 0x2008, 0]),
+            Ok(0)
+        );
+        assert_eq!(
+            call("XamEnumerate", &[small, 0, 0x3000, 308, 0x2008, 0]),
+            Ok(0x12)
+        );
+        // Another user's area, and a signed-out user 0, list nothing / are refused.
+        assert_eq!(
+            call(
+                "XamContentCreateEnumerator",
+                &[0, 1, 1, 0, 16, 0x2000, 0x2004]
+            ),
+            Ok(0x525)
+        );
+        // Deleting a package that is still mounted is refused; after closing it works.
+        assert_eq!(
+            call(
+                "XamContentCreateEx",
+                &[0xFE, 0x2300, 0x2400, 3, 0x2010, 0, 0, 0, 0]
+            ),
+            Ok(0)
+        );
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0x65B));
+        assert_eq!(call("XamContentClose", &[0x2300, 0]), Ok(0));
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0));
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0x65B));
+        // Through an overlapped it is pending on return and complete by the time it is read.
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2600, 0x2800]), Ok(0x3E5));
+        assert_eq!(word(0x2800), 0);
+        assert_eq!(
+            call(
+                "XamContentCreateEnumerator",
+                &[0xFE, 1, 1, 0, 16, 0x2000, 0x2004]
+            ),
+            Ok(0)
+        );
+        let after = u64::from(word(0x2004));
+        assert_eq!(
+            call("XamEnumerate", &[after, 0, 0x3000, 16 * 308, 0x2008, 0]),
+            Ok(0x12)
+        );
     }
 
     #[test]
