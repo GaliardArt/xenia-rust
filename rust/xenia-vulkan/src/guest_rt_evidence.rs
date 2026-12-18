@@ -287,7 +287,7 @@ pub struct ResolveRect {
 
 /// Port of Canary `ui::FloatToD3D11Fixed16p8` (D3D11 float -> 16.8 fixed).
 fn float_to_fixed_16p8(value: f32) -> i32 {
-    if !(value.abs() >= 1.0 / 512.0) {
+    if value.is_nan() || value.abs() < 1.0 / 512.0 {
         return 0;
     }
     if value >= 32768.0 - 1.0 / 256.0 {
