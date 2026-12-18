@@ -4326,6 +4326,7 @@ pub struct KernelRuntime {
     gamepad: Arc<Mutex<crate::input::Gamepad>>,
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
     user_profile: Arc<Mutex<Option<UserProfile>>>,
+    execution_info_address: Arc<Mutex<Option<u32>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4528,6 +4529,7 @@ impl KernelRuntime {
             gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             user_profile: Arc::new(Mutex::new(None)),
+            execution_info_address: Arc::new(Mutex::new(None)),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -4719,6 +4721,30 @@ impl KernelRuntime {
     /// The last vibration (left, right motor) the guest set on controller 0.
     pub fn gamepad_vibration(&self) -> (u16, u16) {
         self.gamepad.lock().expect("gamepad poisoned").vibration()
+    }
+
+    /// Publishes the running title's XEX execution info at a shared kernel
+    /// address that `XamGetExecutionId` hands to the guest.
+    pub fn set_execution_info(
+        &self,
+        info: crate::loader::XexExecutionInfo,
+    ) -> Result<(), KernelError> {
+        let mut address = self
+            .execution_info_address
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?;
+        let target = match *address {
+            Some(existing) => GuestAddress(existing),
+            None => self.processes.allocate_shared_kernel_memory(
+                crate::loader::XEX_EXECUTION_INFO_SIZE,
+                16,
+                MemoryPermissions::READ_WRITE,
+            )?,
+        };
+        self.processes
+            .write_shared_kernel_bytes(target, &info.to_guest_bytes())?;
+        *address = Some(target.0);
+        Ok(())
     }
 
     /// Signs user 0 in with a local profile (`None` signs out). Without a
@@ -6270,6 +6296,31 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamUserCheckPrivilege".to_owned()),
             check_privilege,
+        )?;
+
+        let execution_info = self.execution_info_address.clone();
+        let execution_processes = self.processes.clone();
+        let get_execution_id: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let output = arguments.first().copied().unwrap_or(0) as u32;
+            if output == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let Some(address) = *execution_info
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+            else {
+                return Ok(0x8000_4005); // X_E_FAIL: no title execution info
+            };
+            execution_processes
+                .write_memory(context.process_id, GuestAddress(output), address)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamGetExecutionId".to_owned()),
+            get_execution_id,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -13286,6 +13337,85 @@ mod tests {
         assert_eq!(
             call("XamUserCheckPrivilege", &[0, 0xFB, 0x2300]),
             Ok(0x8007_0525)
+        );
+    }
+
+    #[test]
+    fn xam_get_execution_id_points_at_the_title_execution_info() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let id = runtime
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Name("XamGetExecutionId".to_owned()),
+            )
+            .unwrap()
+            .syscall_id;
+        let call = |arguments: &[u64]| {
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        assert_eq!(call(&[0x2000]), Ok(0x8000_4005));
+        let info = crate::loader::XexExecutionInfo {
+            media_id: 1,
+            version: 2,
+            base_version: 3,
+            title_id: 0x4D53_07D1,
+            platform: 4,
+            executable_type: 5,
+            disc_number: 1,
+            disc_count: 1,
+            savegame_id: 9,
+        };
+        runtime.set_execution_info(info).unwrap();
+        assert_eq!(call(&[0]), Ok(0x8007_0057));
+        assert_eq!(call(&[0x2000]), Ok(0));
+        let pointer = runtime
+            .processes
+            .read_memory(process_id, GuestAddress(0x2000))
+            .unwrap();
+        let bytes = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(pointer), 24)
+            .unwrap();
+        assert_eq!(bytes, info.to_guest_bytes());
+        assert_eq!(&bytes[12..16], &0x4D53_07D1_u32.to_be_bytes());
+        // Updating reuses the same guest address.
+        runtime
+            .set_execution_info(crate::loader::XexExecutionInfo {
+                title_id: 0x1234_5678,
+                ..info
+            })
+            .unwrap();
+        assert_eq!(call(&[0x2004]), Ok(0));
+        assert_eq!(
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(0x2004))
+                .unwrap(),
+            pointer
+        );
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(pointer + 12), 4)
+                .unwrap(),
+            0x1234_5678_u32.to_be_bytes()
         );
     }
 

@@ -424,6 +424,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime
                 .set_loaded_title_identity(&path)
                 .map_err(|error| io::Error::other(format!("title identity: {error:?}")))?;
+            if let Some(info) = image.execution_info {
+                runtime
+                    .set_execution_info(info)
+                    .map_err(|error| io::Error::other(format!("execution info: {error:?}")))?;
+                println!(
+                    "probe-title: execution info title_id=0x{:08X} media_id=0x{:08X} version=0x{:08X}",
+                    info.title_id, info.media_id, info.version
+                );
+            }
             let mut missing_exports = BTreeSet::new();
             let mut missing_variable_backings = BTreeSet::new();
             if let Some(imports) = &image.imports {

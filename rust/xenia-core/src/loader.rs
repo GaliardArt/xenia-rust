@@ -18,6 +18,8 @@ use crate::xex_crypto::Aes128;
 
 pub const XEX_HEADER_FILE_FORMAT_INFO: u32 = 0x0000_03FF;
 pub const XEX_HEADER_IMAGE_BASE_ADDRESS: u32 = 0x0001_0201;
+pub const XEX_HEADER_EXECUTION_INFO: u32 = 0x0004_0006;
+pub const XEX_EXECUTION_INFO_SIZE: usize = 24;
 const FILE_FORMAT_FIXED_SIZE: usize = 8;
 const XEX_ENCRYPTION_NONE: u16 = 0;
 const XEX_ENCRYPTION_NORMAL: u16 = 1;
@@ -37,6 +39,56 @@ pub struct XexLoadedImage {
     pub image: Vec<u8>,
     /// Import-library names, versions and guest descriptor addresses from the XEX header.
     pub imports: Option<XexImportTable>,
+    /// The title's execution info (title id, media id, versions), if the XEX has it.
+    pub execution_info: Option<XexExecutionInfo>,
+}
+
+/// `XEX_EXECUTION_INFO`: 24 big-endian bytes at a header-relative offset.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XexExecutionInfo {
+    pub media_id: u32,
+    pub version: u32,
+    pub base_version: u32,
+    pub title_id: u32,
+    pub platform: u8,
+    pub executable_type: u8,
+    pub disc_number: u8,
+    pub disc_count: u8,
+    pub savegame_id: u32,
+}
+
+impl XexExecutionInfo {
+    pub fn parse(bytes: &[u8], header: &XexHeader) -> Option<Self> {
+        let offset = header.optional_header_value(XEX_HEADER_EXECUTION_INFO)? as usize;
+        let raw = bytes.get(offset..offset.checked_add(XEX_EXECUTION_INFO_SIZE)?)?;
+        let word = |at: usize| u32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        Some(Self {
+            media_id: word(0),
+            version: word(4),
+            base_version: word(8),
+            title_id: word(12),
+            platform: raw[16],
+            executable_type: raw[17],
+            disc_number: raw[18],
+            disc_count: raw[19],
+            savegame_id: word(20),
+        })
+    }
+
+    /// The guest-visible big-endian layout.
+    pub fn to_guest_bytes(self) -> [u8; XEX_EXECUTION_INFO_SIZE] {
+        let mut out = [0_u8; XEX_EXECUTION_INFO_SIZE];
+        out[0..4].copy_from_slice(&self.media_id.to_be_bytes());
+        out[4..8].copy_from_slice(&self.version.to_be_bytes());
+        out[8..12].copy_from_slice(&self.base_version.to_be_bytes());
+        out[12..16].copy_from_slice(&self.title_id.to_be_bytes());
+        out[16] = self.platform;
+        out[17] = self.executable_type;
+        out[18] = self.disc_number;
+        out[19] = self.disc_count;
+        out[20..24].copy_from_slice(&self.savegame_id.to_be_bytes());
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -471,6 +523,7 @@ pub fn load_xex2_image_with_keys(
         return Err(XexLoadError::SectionOutsideImage);
     }
 
+    let execution_info = XexExecutionInfo::parse(bytes, &header);
     Ok(XexLoadedImage {
         header,
         security,
@@ -478,6 +531,7 @@ pub fn load_xex2_image_with_keys(
         layout,
         image,
         imports,
+        execution_info,
     })
 }
 
@@ -651,6 +705,7 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::{XEX_HEADER_EXECUTION_INFO, XexExecutionInfo};
     use super::{
         XEX_HEADER_FILE_FORMAT_INFO, XexLoadError, load_xex2_image, load_xex2_image_with_keys,
     };
@@ -1012,6 +1067,34 @@ mod tests {
         }
         frame.extend_from_slice(data);
         frame
+    }
+
+    #[test]
+    fn execution_info_is_read_from_its_header_offset_and_round_trips() {
+        let mut xex = valid_xex();
+        let mut header = parse_xex2_header(&xex).unwrap();
+        let offset = 0x20_usize;
+        let raw: [u8; 24] = [
+            0, 0, 0, 7, 0, 1, 0, 2, 0, 1, 0, 0, 0x58, 0x53, 0x44, 0x4B, 6, 1, 2, 3, 0, 0, 0, 9,
+        ];
+        xex[offset..offset + 24].copy_from_slice(&raw);
+        assert_eq!(XexExecutionInfo::parse(&xex, &header), None);
+        header.optional_headers.push(crate::xex::XexOptionalHeader {
+            key: XEX_HEADER_EXECUTION_INFO,
+            value: offset as u32,
+        });
+        let info = XexExecutionInfo::parse(&xex, &header).unwrap();
+        assert_eq!(info.title_id, 0x5853_444B);
+        assert_eq!(info.media_id, 7);
+        assert_eq!(
+            (info.platform, info.disc_number, info.disc_count),
+            (6, 2, 3)
+        );
+        assert_eq!(info.savegame_id, 9);
+        assert_eq!(info.to_guest_bytes(), raw);
+        // An offset past the file is absent, not a panic.
+        header.optional_headers.last_mut().unwrap().value = xex.len() as u32 - 4;
+        assert_eq!(XexExecutionInfo::parse(&xex, &header), None);
     }
 
     #[test]

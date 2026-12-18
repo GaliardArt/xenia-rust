@@ -92,8 +92,8 @@ pub use kernel_abi::{
 pub use kernel_exports::{KernelExportInfo, KernelExportKind, XAM_EXPORTS, XBOXKRNL_EXPORTS};
 pub use layout::{ImageLayout, LayoutError, LoadedSection, plan_image_layout};
 pub use loader::{
-    XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexLoadError, XexLoadedImage,
-    XexResolvedImport, load_xex2_image, load_xex2_image_with_keys,
+    XEX_HEADER_FILE_FORMAT_INFO, XEX_HEADER_IMAGE_BASE_ADDRESS, XexExecutionInfo, XexLoadError,
+    XexLoadedImage, XexResolvedImport, load_xex2_image, load_xex2_image_with_keys,
 };
 pub use memory::{GuestAddress, GuestMemory, GuestMemoryAccess, MemoryError};
 pub use pe::{PeError, PeSection, XboxPeImage, parse_xbox_pe32};
