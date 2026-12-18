@@ -1921,28 +1921,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
-#[cfg(test)]
-mod guest_draw_probe_tests {
-    use super::*;
-    use xenia_core::gpu::decode_gpu_draw_packet;
-
-    #[test]
-    fn authentic_one_point_autoindex_does_not_pass_triangle_gate() {
-        // Public XSDK homebrew first DRAW_INDX_2 initiator (PM4 offset 769).
-        let point = decode_gpu_draw_packet(0x36, &[0x0001_0081]).unwrap();
-        assert_eq!(point.primitive_type, 1);
-        assert_eq!(point.index_count, 1);
-        assert_eq!(guest_triangle_shape_gate(&point), "unsupported-primitive");
-        let triangle = decode_gpu_draw_packet(0x36, &[0x0003_0084]).unwrap();
-        assert_eq!(guest_triangle_shape_gate(&triangle), "shape-eligible-only");
-        let short_triangle = decode_gpu_draw_packet(0x36, &[0x0002_0084]).unwrap();
-        assert_eq!(
-            guest_triangle_shape_gate(&short_triangle),
-            "unsupported-index-count"
-        );
-    }
-}
-
 /// Copies the regular files below `root` into the guest VFS under `game:\`.
 /// The guest only ever sees the copies; symlinks are not followed and nothing
 /// is written back to the host.
@@ -1981,4 +1959,26 @@ fn mount_game_directory(
     let mut count = 0;
     walk(runtime, root, "game:\\", &mut count)?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod guest_draw_probe_tests {
+    use super::*;
+    use xenia_core::gpu::decode_gpu_draw_packet;
+
+    #[test]
+    fn authentic_one_point_autoindex_does_not_pass_triangle_gate() {
+        // Public XSDK homebrew first DRAW_INDX_2 initiator (PM4 offset 769).
+        let point = decode_gpu_draw_packet(0x36, &[0x0001_0081]).unwrap();
+        assert_eq!(point.primitive_type, 1);
+        assert_eq!(point.index_count, 1);
+        assert_eq!(guest_triangle_shape_gate(&point), "unsupported-primitive");
+        let triangle = decode_gpu_draw_packet(0x36, &[0x0003_0084]).unwrap();
+        assert_eq!(guest_triangle_shape_gate(&triangle), "shape-eligible-only");
+        let short_triangle = decode_gpu_draw_packet(0x36, &[0x0002_0084]).unwrap();
+        assert_eq!(
+            guest_triangle_shape_gate(&short_triangle),
+            "unsupported-index-count"
+        );
+    }
 }
