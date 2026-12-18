@@ -4327,6 +4327,7 @@ pub struct KernelRuntime {
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
     user_profile: Arc<Mutex<Option<UserProfile>>>,
     execution_info_address: Arc<Mutex<Option<u32>>>,
+    device_enumerators: Arc<Mutex<HashMap<u32, usize>>>,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
@@ -4510,6 +4511,28 @@ fn read_guest_c_string(
     Err(STATUS_INVALID_PARAMETER)
 }
 
+const HDD_DEVICE_ID: u32 = 1;
+const HDD_DEVICE_TYPE: u32 = 1;
+const HDD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const HDD_NAME: &str = "Hard Drive";
+const CONTENT_DEVICE_DATA_SIZE: usize = 80;
+const ERROR_NO_MORE_ITEMS: u64 = 0x103;
+const ERROR_DEVICE_NOT_CONNECTED: u64 = 0x48F;
+
+/// CONTENT_DEVICE_DATA for the one virtual hard disk: id, type, total, free,
+/// then a 28-character UTF-16 name, all big-endian.
+fn hdd_device_data() -> [u8; CONTENT_DEVICE_DATA_SIZE] {
+    let mut out = [0_u8; CONTENT_DEVICE_DATA_SIZE];
+    out[0..4].copy_from_slice(&HDD_DEVICE_ID.to_be_bytes());
+    out[4..8].copy_from_slice(&HDD_DEVICE_TYPE.to_be_bytes());
+    out[8..16].copy_from_slice(&HDD_TOTAL_BYTES.to_be_bytes());
+    out[16..24].copy_from_slice(&HDD_TOTAL_BYTES.to_be_bytes());
+    for (index, unit) in HDD_NAME.encode_utf16().take(27).enumerate() {
+        out[24 + index * 2..26 + index * 2].copy_from_slice(&unit.to_be_bytes());
+    }
+    out
+}
+
 const FILE_DIRECTORY_INFORMATION: u32 = 1;
 const FILE_DIRECTORY_INFORMATION_HEADER: usize = 64;
 const FILE_STANDARD_INFORMATION: u32 = 5;
@@ -4593,6 +4616,7 @@ impl KernelRuntime {
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             user_profile: Arc::new(Mutex::new(None)),
             execution_info_address: Arc::new(Mutex::new(None)),
+            device_enumerators: Arc::new(Mutex::new(HashMap::new())),
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -6661,6 +6685,166 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamGetOverlappedResult".to_owned()),
             get_overlapped_result,
+        )?;
+
+        let objects = self.objects.clone();
+        let enumerators = self.device_enumerators.clone();
+        let device_processes = self.processes.clone();
+        let create_device_enumerator: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (content_type, flags, items, buffer_bytes*, handle*)
+            let items = arguments.get(2).copied().unwrap_or(0) as u32;
+            let bytes_pointer = arguments.get(3).copied().unwrap_or(0) as u32;
+            let handle_pointer = arguments.get(4).copied().unwrap_or(0) as u32;
+            if items == 0 || bytes_pointer == 0 || handle_pointer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let handle = objects
+                .create_event(true, false, None)
+                .map_err(kernel_error_status)?;
+            enumerators
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .insert(handle, 0);
+            device_processes
+                .write_memory(
+                    context.process_id,
+                    GuestAddress(bytes_pointer),
+                    items * CONTENT_DEVICE_DATA_SIZE as u32,
+                )
+                .and_then(|()| {
+                    device_processes.write_memory(
+                        context.process_id,
+                        GuestAddress(handle_pointer),
+                        handle,
+                    )
+                })
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentCreateDeviceEnumerator".to_owned()),
+            create_device_enumerator,
+        )?;
+
+        let enumerators = self.device_enumerators.clone();
+        let device_processes = self.processes.clone();
+        let enumerate: ContextualKernelCall = Arc::new(move |context, arguments| {
+            // (handle, flags, buffer, buffer_bytes, items*, overlapped*)
+            let handle = arguments.first().copied().unwrap_or(0) as u32;
+            let buffer = arguments.get(2).copied().unwrap_or(0) as u32;
+            let capacity = arguments.get(3).copied().unwrap_or(0) as usize;
+            let items_pointer = arguments.get(4).copied().unwrap_or(0) as u32;
+            if buffer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            let mut enumerators = enumerators.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let Some(delivered) = enumerators.get_mut(&handle) else {
+                return Ok(ERROR_DEVICE_NOT_CONNECTED);
+            };
+            if *delivered >= 1 {
+                return Ok(ERROR_NO_MORE_ITEMS);
+            }
+            if capacity < CONTENT_DEVICE_DATA_SIZE {
+                return Ok(X_E_INVALIDARG);
+            }
+            device_processes
+                .write_guest_bytes(context.process_id, GuestAddress(buffer), &hdd_device_data())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if items_pointer != 0 {
+                device_processes
+                    .write_memory(context.process_id, GuestAddress(items_pointer), 1)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            *delivered = 1;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamEnumerate".to_owned()),
+            enumerate,
+        )?;
+
+        let device_processes = self.processes.clone();
+        let get_device_data: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let device = arguments.first().copied().unwrap_or(0) as u32;
+            let pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+            if pointer == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            if device != HDD_DEVICE_ID {
+                return Ok(ERROR_DEVICE_NOT_CONNECTED);
+            }
+            device_processes
+                .write_guest_bytes(
+                    context.process_id,
+                    GuestAddress(pointer),
+                    &hdd_device_data(),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentGetDeviceData".to_owned()),
+            get_device_data,
+        )?;
+
+        let device_processes = self.processes.clone();
+        let get_device_name: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let device = arguments.first().copied().unwrap_or(0) as u32;
+            let pointer = arguments.get(1).copied().unwrap_or(0) as u32;
+            let characters = arguments.get(2).copied().unwrap_or(0) as usize;
+            if pointer == 0 || characters == 0 {
+                return Ok(X_E_INVALIDARG);
+            }
+            if device != HDD_DEVICE_ID {
+                return Ok(ERROR_DEVICE_NOT_CONNECTED);
+            }
+            let mut units: Vec<u16> = HDD_NAME.encode_utf16().take(characters - 1).collect();
+            units.push(0);
+            let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_be_bytes()).collect();
+            device_processes
+                .write_guest_bytes(context.process_id, GuestAddress(pointer), &bytes)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentGetDeviceName".to_owned()),
+            get_device_name,
+        )?;
+
+        let objects = self.objects.clone();
+        let device_processes = self.processes.clone();
+        let get_device_state: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let device = arguments.first().copied().unwrap_or(0) as u32;
+            let overlapped = arguments.get(1).copied().unwrap_or(0) as u32;
+            let known = device == HDD_DEVICE_ID;
+            let result = if known { 0 } else { ERROR_FUNCTION_FAILED };
+            if overlapped == 0 {
+                return Ok(if known { 0 } else { ERROR_DEVICE_NOT_CONNECTED });
+            }
+            complete_xam_overlapped(
+                &device_processes,
+                &objects,
+                context.process_id,
+                overlapped,
+                result,
+                0,
+                0,
+            )?;
+            Ok(ERROR_IO_PENDING)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentGetDeviceState".to_owned()),
+            get_device_state,
         )?;
 
         // The Xbox ABI marks this export as non-returning. It is handled
@@ -13943,6 +14127,103 @@ mod tests {
             Ok(0x3E4)
         );
         assert_eq!(word(0x2500), 0xA5A5_A5A5);
+    }
+
+    #[test]
+    fn xam_device_enumeration_finds_the_hard_disk_the_way_the_xsdk_does() {
+        let runtime = KernelRuntime::new().unwrap();
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        runtime
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x2000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 0,
+        };
+        let call = |export: &str, arguments: &[u64]| {
+            let id = runtime
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(export.to_owned()))
+                .unwrap()
+                .syscall_id;
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, arguments)
+        };
+        let word = |address: u32| {
+            runtime
+                .processes
+                .read_memory(process_id, GuestAddress(address))
+                .unwrap()
+        };
+        // (content_type 1, flags 0, 8 items, &bytes, &handle) as the XSDK calls it.
+        assert_eq!(
+            call(
+                "XamContentCreateDeviceEnumerator",
+                &[1, 0, 8, 0x2000, 0x2004]
+            ),
+            Ok(0)
+        );
+        assert_eq!(word(0x2000), 0x280);
+        let handle = u64::from(word(0x2004));
+        assert_eq!(
+            call("XamEnumerate", &[handle, 0, 0x2100, 0x280, 0x2008, 0]),
+            Ok(0)
+        );
+        assert_eq!(word(0x2008), 1);
+        let entry = runtime
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x2100), 80)
+            .unwrap();
+        assert_eq!(
+            (&entry[0..4], &entry[4..8]),
+            (&[0, 0, 0, 1][..], &[0, 0, 0, 1][..])
+        );
+        assert_eq!(&entry[24..30], &[0, b'H', 0, b'a', 0, b'r']);
+        // The next pass says there is nothing more, as the console's 0x103.
+        assert_eq!(
+            call("XamEnumerate", &[handle, 0, 0x2100, 0x280, 0x2008, 0]),
+            Ok(0x103)
+        );
+        let close_id = runtime
+            .modules
+            .resolve(
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name("NtClose".to_owned()),
+            )
+            .unwrap()
+            .syscall_id;
+        assert_eq!(
+            runtime
+                .exports
+                .dispatch_syscall_with_context(context, close_id, &[handle]),
+            Ok(0)
+        );
+        assert_eq!(call("XamContentGetDeviceData", &[1, 0x2200]), Ok(0));
+        assert_eq!(word(0x2200), 1);
+        assert_eq!(call("XamContentGetDeviceData", &[3, 0x2200]), Ok(0x48F));
+        assert_eq!(call("XamContentGetDeviceName", &[1, 0x2300, 28]), Ok(0));
+        assert_eq!(
+            runtime
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(0x2300), 22)
+                .unwrap(),
+            [
+                0, b'H', 0, b'a', 0, b'r', 0, b'd', 0, b' ', 0, b'D', 0, b'r', 0, b'i', 0, b'v', 0,
+                b'e', 0, 0
+            ]
+        );
+        assert_eq!(call("XamContentGetDeviceState", &[1, 0]), Ok(0));
+        assert_eq!(call("XamContentGetDeviceState", &[0x7F, 0x2400]), Ok(0x3E5));
+        assert_eq!(word(0x2400), 0x65B);
+        assert_eq!(call("XamContentGetDeviceState", &[1, 0x2400]), Ok(0x3E5));
+        assert_eq!(word(0x2400), 0);
     }
 
     #[test]
