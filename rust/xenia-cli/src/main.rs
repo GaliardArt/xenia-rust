@@ -1263,6 +1263,215 @@ fn run() -> Result<(), Box<dyn Error>> {
                         gpu.read_mmio_bytes(xenia_core::gpu::XENON_GPU_MMIO_BASE + 0x0A31 * 4, 4)
                     );
                 }
+                // M3.5/M3.6: evidence from the typed snapshot the live PM4
+                // dispatcher built for the first INDIRECT_BUFFER triangle. The
+                // draw may already have retired, so the pending draw is not the
+                // source.
+                if let Some(typed) = bridge_handle
+                    .as_ref()
+                    .and_then(|bridge| bridge.last_indirect_snapshot())
+                {
+                    let e = &typed.evidence;
+                    println!(
+                        "probe-title: M3.5.4 rt-evidence VALID draw_dword={} resolve_dword={} extent={}x{} scissor_tl=0x{:08X} scissor_br=0x{:08X}",
+                        e.draw_packet_dword,
+                        e.resolve_packet_dword,
+                        e.width,
+                        e.height,
+                        e.scissor_tl,
+                        e.scissor_br,
+                    );
+                    println!(
+                        "probe-title: M3.5.4 edram base_tile={} pitch_tiles={} cols={} rows={} end_tile={} depth={:?}",
+                        e.edram_base_tile,
+                        e.edram_pitch_tiles,
+                        e.edram_cols,
+                        e.edram_rows,
+                        e.edram_end_tile,
+                        e.depth,
+                    );
+                    println!(
+                        "probe-title: M3.5.4 resolve copy_command={} color_clear={} depth_clear={} dest_base=0x{:08X} dest_pitch_px={} dest_height_px={} layout={:?} footprint_end=0x{:08X} coherency={:08X?}",
+                        e.copy_command,
+                        e.color_clear,
+                        e.depth_clear,
+                        e.dest_base,
+                        e.dest_pitch_pixels,
+                        e.dest_height_pixels,
+                        e.dest_layout,
+                        e.dest_footprint_end,
+                        e.coherency,
+                    );
+                    println!(
+                        "probe-title: M3.5.4 regions dest={:08X?} indirect={:08X?}",
+                        e.dest_region, e.indirect_region,
+                    );
+                    println!(
+                        "probe-title: M3.5.5 resolve-rect={:?} vertices={:?} vertex_address=0x{:08X} covers_render_target={} copy_command={} color_clear={} depth_clear={}",
+                        e.resolve_rect,
+                        e.resolve_vertices,
+                        e.resolve_vertex_address,
+                        e.covers_render_target,
+                        e.copy_command,
+                        e.color_clear,
+                        e.depth_clear,
+                    );
+                    println!(
+                        "probe-title: M3.5.5 provenance draw_writers={} resolve_writers={}",
+                        e.draw_register_writers.len(),
+                        e.resolve_register_writers.len(),
+                    );
+                    for vertex in &e.vertex_buffers {
+                        println!(
+                            "probe-title: M3.5.4 vertex-buffer slot={} address=0x{:08X} bytes={} region={:08X?}",
+                            vertex.slot, vertex.address, vertex.bytes, vertex.region,
+                        );
+                    }
+                    let fields = typed.fields();
+                    println!(
+                        "probe-title: M3.5.5 snapshot fingerprint=0x{:016X} fields={} registers={} memory_words={} vs_dwords={} ps_dwords={}",
+                        typed.fingerprint(),
+                        fields.len(),
+                        typed.registers.len(),
+                        typed.memory.len(),
+                        typed.vertex_microcode.len(),
+                        typed.pixel_microcode.len(),
+                    );
+                    for field in &fields {
+                        println!(
+                            "probe-title: M3.5.5 field {} = {} <- {:?}",
+                            field.name, field.value, field.source
+                        );
+                    }
+                    println!(
+                        "probe-title: M3.5.5 bridge-preflight {:?} raw={:?}",
+                        xenia_vulkan::gpu_draw_bridge::preflight_guest_draw_snapshot(&typed),
+                        typed.preflight().err(),
+                    );
+                    for divergence in xenia_vulkan::guest_draw_snapshot::CANARY_DIVERGENCES {
+                        println!(
+                            "probe-title: M3.5.5 canary-divergence {:?} field={:?} resolved_by={:?}",
+                            divergence.class, divergence.field, divergence.resolved_by
+                        );
+                    }
+                    let xex_sha256 = fs::read(&path)
+                        .map(|bytes| xenia_vulkan::guest_trace_gate::sha256_hex(&bytes))
+                        .unwrap_or_default();
+                    match xenia_vulkan::guest_trace_gate::verify_authentic_triangle_trace(
+                        &xex_sha256,
+                        Some(&typed),
+                    ) {
+                        Ok(report) => println!(
+                            "probe-title: M3.5.6 gate PASS xex_sha256={xex_sha256} fingerprint=0x{:016X} fields={} rt={}x{} ib_derived_registers={}",
+                            report.fingerprint,
+                            report.fields,
+                            report.render_target.0,
+                            report.render_target.1,
+                            report.ib_derived_registers,
+                        ),
+                        Err(error) => println!(
+                            "probe-title: M3.5.6 gate FAIL xex_sha256={xex_sha256} {error:?}"
+                        ),
+                    }
+                    // M3.6.1: the dispatcher built this very snapshot.
+                    let dispatcher = bridge_handle
+                        .as_ref()
+                        .and_then(|bridge| bridge.last_indirect_snapshot_fingerprint());
+                    println!(
+                        "probe-title: M3.6.1 dispatcher snapshot fingerprint={} matches_probe_snapshot={}",
+                        dispatcher.map_or("none".to_owned(), |f| format!("0x{f:016X}")),
+                        dispatcher == Some(typed.fingerprint()),
+                    );
+                    // M3.6.2: translate and execute on a separate host device.
+                    match typed.translate() {
+                        Ok(translated) => {
+                            println!(
+                                "probe-title: M3.6.2 translated vs_fetches={} vs_interpolators={:?} ps_interpolators={:?} vs_spirv_words={} ps_spirv_words={} stream_bytes={}",
+                                translated.vertex.fetches.len(),
+                                translated.vertex.interpolators,
+                                translated.pixel.interpolators,
+                                translated.vertex.spirv.len(),
+                                translated.pixel.spirv.len(),
+                                translated.stream.len(),
+                            );
+                            match xenia_vulkan::guest_translated_draw::verify_translated_draw_on_device(
+                                &translated,
+                                &typed,
+                            ) {
+                                Ok(report) => println!(
+                                    "probe-title: M3.6.2 shader-execution PASS device={:?} extent={} inside_samples={} outside_samples={} max_channel_error={}",
+                                    report.device,
+                                    report.extent,
+                                    report.inside_samples,
+                                    report.outside_samples,
+                                    report.max_channel_error,
+                                ),
+                                Err(error) => println!(
+                                    "probe-title: M3.6.2 shader-execution FAIL {error:?}"
+                                ),
+                            }
+                        }
+                        Err(failure) => {
+                            println!("probe-title: M3.6.2 translation REJECTED {failure:?}")
+                        }
+                    }
+                    // M3.6.3: the live dispatcher drew the triangle through EDRAM.
+                    match bridge_handle
+                        .as_ref()
+                        .and_then(|bridge| bridge.last_edram_draw_report())
+                    {
+                        Some(report) => println!(
+                            "probe-title: M3.6.4 raster physical_device={} scissor={:?} pipeline=depth_off,blend_pass_through,mask_rgba",
+                            report.physical_device, report.scissor,
+                        ),
+                        None => println!("probe-title: M3.6.4 raster none"),
+                    }
+                    match bridge_handle
+                        .as_ref()
+                        .and_then(|bridge| bridge.last_edram_draw_report())
+                    {
+                        Some(report) => println!(
+                            "probe-title: M3.6.3 edram-draw device={:?} extent={}x{} edram_base_tile={} edram_pitch_tiles={} loaded_from_guest_edram={} generation={} inside_checked={} outside_checked={} max_channel_error={}",
+                            report.device,
+                            report.extent.0,
+                            report.extent.1,
+                            report.edram_base_tile,
+                            report.edram_pitch_tiles,
+                            report.loaded_from_guest_edram,
+                            report.generation,
+                            report.inside_checked,
+                            report.outside_checked,
+                            report.max_channel_error,
+                        ),
+                        None => println!("probe-title: M3.6.3 edram-draw none"),
+                    }
+                    match bridge_handle
+                        .as_ref()
+                        .and_then(|bridge| bridge.last_resolve_report())
+                    {
+                        Some(report) => println!(
+                            "probe-title: M3.6.5 resolve dest=0x{:08X} footprint_end=0x{:08X} pixels={} destination_hash=0x{:016X} clear_rgba={:?} depth_clear_unmodelled={} edram_generation={}",
+                            report.destination_base,
+                            report.footprint_end,
+                            report.pixels,
+                            report.destination_hash,
+                            report.clear_rgba,
+                            report.depth_clear_unmodelled,
+                            report.edram_generation,
+                        ),
+                        None => println!("probe-title: M3.6.5 resolve none"),
+                    }
+                    println!(
+                        "probe-title: M3.6.3 edram generation={}",
+                        bridge_handle
+                            .as_ref()
+                            .map_or(0, |bridge| bridge.edram_generation()),
+                    );
+                } else {
+                    println!(
+                        "probe-title: M3.5.4 rt-evidence unavailable: no INDIRECT_BUFFER triangle snapshot"
+                    );
+                }
                 if let Some(state) = gpu.pending_draw_diagnostic() {
                     let snapshot = gpu.snapshot();
                     println!(
@@ -1330,199 +1539,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 );
                             }
                         }
-                    }
-                    // M3.5/M3.6: evidence from the typed snapshot the live PM4
-                    // dispatcher built for the first INDIRECT_BUFFER triangle. The
-                    // draw may already have retired, so the pending draw is not the
-                    // source.
-                    if let Some(typed) = bridge_handle
-                        .as_ref()
-                        .and_then(|bridge| bridge.last_indirect_snapshot())
-                    {
-                        let e = &typed.evidence;
-                        println!(
-                            "probe-title: M3.5.4 rt-evidence VALID draw_dword={} resolve_dword={} extent={}x{} scissor_tl=0x{:08X} scissor_br=0x{:08X}",
-                            e.draw_packet_dword,
-                            e.resolve_packet_dword,
-                            e.width,
-                            e.height,
-                            e.scissor_tl,
-                            e.scissor_br,
-                        );
-                        println!(
-                            "probe-title: M3.5.4 edram base_tile={} pitch_tiles={} cols={} rows={} end_tile={} depth={:?}",
-                            e.edram_base_tile,
-                            e.edram_pitch_tiles,
-                            e.edram_cols,
-                            e.edram_rows,
-                            e.edram_end_tile,
-                            e.depth,
-                        );
-                        println!(
-                            "probe-title: M3.5.4 resolve copy_command={} color_clear={} depth_clear={} dest_base=0x{:08X} dest_pitch_px={} dest_height_px={} layout={:?} footprint_end=0x{:08X} coherency={:08X?}",
-                            e.copy_command,
-                            e.color_clear,
-                            e.depth_clear,
-                            e.dest_base,
-                            e.dest_pitch_pixels,
-                            e.dest_height_pixels,
-                            e.dest_layout,
-                            e.dest_footprint_end,
-                            e.coherency,
-                        );
-                        println!(
-                            "probe-title: M3.5.4 regions dest={:08X?} indirect={:08X?}",
-                            e.dest_region, e.indirect_region,
-                        );
-                        println!(
-                            "probe-title: M3.5.5 resolve-rect={:?} vertices={:?} vertex_address=0x{:08X} covers_render_target={} copy_command={} color_clear={} depth_clear={}",
-                            e.resolve_rect,
-                            e.resolve_vertices,
-                            e.resolve_vertex_address,
-                            e.covers_render_target,
-                            e.copy_command,
-                            e.color_clear,
-                            e.depth_clear,
-                        );
-                        println!(
-                            "probe-title: M3.5.5 provenance draw_writers={} resolve_writers={}",
-                            e.draw_register_writers.len(),
-                            e.resolve_register_writers.len(),
-                        );
-                        for vertex in &e.vertex_buffers {
-                            println!(
-                                "probe-title: M3.5.4 vertex-buffer slot={} address=0x{:08X} bytes={} region={:08X?}",
-                                vertex.slot, vertex.address, vertex.bytes, vertex.region,
-                            );
-                        }
-                        let fields = typed.fields();
-                        println!(
-                            "probe-title: M3.5.5 snapshot fingerprint=0x{:016X} fields={} registers={} memory_words={} vs_dwords={} ps_dwords={}",
-                            typed.fingerprint(),
-                            fields.len(),
-                            typed.registers.len(),
-                            typed.memory.len(),
-                            typed.vertex_microcode.len(),
-                            typed.pixel_microcode.len(),
-                        );
-                        for field in &fields {
-                            println!(
-                                "probe-title: M3.5.5 field {} = {} <- {:?}",
-                                field.name, field.value, field.source
-                            );
-                        }
-                        println!(
-                            "probe-title: M3.5.5 bridge-preflight {:?} raw={:?}",
-                            xenia_vulkan::gpu_draw_bridge::preflight_guest_draw_snapshot(&typed),
-                            typed.preflight().err(),
-                        );
-                        for divergence in xenia_vulkan::guest_draw_snapshot::CANARY_DIVERGENCES {
-                            println!(
-                                "probe-title: M3.5.5 canary-divergence {:?} field={:?} resolved_by={:?}",
-                                divergence.class, divergence.field, divergence.resolved_by
-                            );
-                        }
-                        let xex_sha256 = fs::read(&path)
-                            .map(|bytes| xenia_vulkan::guest_trace_gate::sha256_hex(&bytes))
-                            .unwrap_or_default();
-                        match xenia_vulkan::guest_trace_gate::verify_authentic_triangle_trace(
-                            &xex_sha256,
-                            Some(&typed),
-                        ) {
-                            Ok(report) => println!(
-                                "probe-title: M3.5.6 gate PASS xex_sha256={xex_sha256} fingerprint=0x{:016X} fields={} rt={}x{} ib_derived_registers={}",
-                                report.fingerprint,
-                                report.fields,
-                                report.render_target.0,
-                                report.render_target.1,
-                                report.ib_derived_registers,
-                            ),
-                            Err(error) => println!(
-                                "probe-title: M3.5.6 gate FAIL xex_sha256={xex_sha256} {error:?}"
-                            ),
-                        }
-                        // M3.6.1: the dispatcher built this very snapshot.
-                        let dispatcher = bridge_handle
-                            .as_ref()
-                            .and_then(|bridge| bridge.last_indirect_snapshot_fingerprint());
-                        println!(
-                            "probe-title: M3.6.1 dispatcher snapshot fingerprint={} matches_probe_snapshot={}",
-                            dispatcher.map_or("none".to_owned(), |f| format!("0x{f:016X}")),
-                            dispatcher == Some(typed.fingerprint()),
-                        );
-                        // M3.6.2: translate and execute on a separate host device.
-                        match typed.translate() {
-                            Ok(translated) => {
-                                println!(
-                                    "probe-title: M3.6.2 translated vs_fetches={} vs_interpolators={:?} ps_interpolators={:?} vs_spirv_words={} ps_spirv_words={} stream_bytes={}",
-                                    translated.vertex.fetches.len(),
-                                    translated.vertex.interpolators,
-                                    translated.pixel.interpolators,
-                                    translated.vertex.spirv.len(),
-                                    translated.pixel.spirv.len(),
-                                    translated.stream.len(),
-                                );
-                                match xenia_vulkan::guest_translated_draw::verify_translated_draw_on_device(
-                                    &translated,
-                                    &typed,
-                                ) {
-                                    Ok(report) => println!(
-                                        "probe-title: M3.6.2 shader-execution PASS device={:?} extent={} inside_samples={} outside_samples={} max_channel_error={}",
-                                        report.device,
-                                        report.extent,
-                                        report.inside_samples,
-                                        report.outside_samples,
-                                        report.max_channel_error,
-                                    ),
-                                    Err(error) => println!(
-                                        "probe-title: M3.6.2 shader-execution FAIL {error:?}"
-                                    ),
-                                }
-                            }
-                            Err(failure) => {
-                                println!("probe-title: M3.6.2 translation REJECTED {failure:?}")
-                            }
-                        }
-                        // M3.6.3: the live dispatcher drew the triangle through EDRAM.
-                        match bridge_handle
-                            .as_ref()
-                            .and_then(|bridge| bridge.last_edram_draw_report())
-                        {
-                            Some(report) => println!(
-                                "probe-title: M3.6.4 raster physical_device={} scissor={:?} pipeline=depth_off,blend_pass_through,mask_rgba",
-                                report.physical_device, report.scissor,
-                            ),
-                            None => println!("probe-title: M3.6.4 raster none"),
-                        }
-                        match bridge_handle
-                            .as_ref()
-                            .and_then(|bridge| bridge.last_edram_draw_report())
-                        {
-                            Some(report) => println!(
-                                "probe-title: M3.6.3 edram-draw device={:?} extent={}x{} edram_base_tile={} edram_pitch_tiles={} loaded_from_guest_edram={} generation={} inside_checked={} outside_checked={} max_channel_error={}",
-                                report.device,
-                                report.extent.0,
-                                report.extent.1,
-                                report.edram_base_tile,
-                                report.edram_pitch_tiles,
-                                report.loaded_from_guest_edram,
-                                report.generation,
-                                report.inside_checked,
-                                report.outside_checked,
-                                report.max_channel_error,
-                            ),
-                            None => println!("probe-title: M3.6.3 edram-draw none"),
-                        }
-                        println!(
-                            "probe-title: M3.6.3 edram generation={}",
-                            bridge_handle
-                                .as_ref()
-                                .map_or(0, |bridge| bridge.edram_generation()),
-                        );
-                    } else {
-                        println!(
-                            "probe-title: M3.5.4 rt-evidence unavailable: no INDIRECT_BUFFER triangle snapshot"
-                        );
                     }
                     let start = progress.read_index.saturating_sub(8);
                     let end = progress

@@ -138,6 +138,8 @@ pub struct SynchronizedVulkanDrawBackend {
     guest_render_target: Mutex<Option<GuestRenderTargetBinding>>,
     last_indirect_snapshot_fingerprint: Mutex<Option<u64>>,
     last_edram_draw_report: Mutex<Option<crate::guest_rt_draw::RtDrawReport>>,
+    last_resolve_report: Mutex<Option<crate::guest_resolve::ResolveReport>>,
+    depth_only_noop_draws: std::sync::atomic::AtomicU64,
     last_indirect_snapshot: Mutex<Option<crate::guest_draw_snapshot::GuestDrawSnapshot>>,
     #[cfg(target_os = "linux")]
     presenter: Option<Arc<XlibVulkanPresenterService>>,
@@ -850,6 +852,8 @@ impl SynchronizedVulkanDrawBackend {
             guest_render_target: Mutex::new(None),
             last_indirect_snapshot_fingerprint: Mutex::new(None),
             last_edram_draw_report: Mutex::new(None),
+            last_resolve_report: Mutex::new(None),
+            depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             #[cfg(target_os = "linux")]
             presenter: None,
@@ -868,6 +872,8 @@ impl SynchronizedVulkanDrawBackend {
             guest_render_target: Mutex::new(None),
             last_indirect_snapshot_fingerprint: Mutex::new(None),
             last_edram_draw_report: Mutex::new(None),
+            last_resolve_report: Mutex::new(None),
+            depth_only_noop_draws: std::sync::atomic::AtomicU64::new(0),
             last_indirect_snapshot: Mutex::new(None),
             presenter: Some(Arc::new(presenter)),
         }
@@ -951,6 +957,158 @@ impl SynchronizedVulkanDrawBackend {
             .lock()
             .expect("indirect snapshot poisoned")
             .clone()
+    }
+
+    /// Number of depth-only draws proven to have no framebuffer effect.
+    pub fn depth_only_noop_draws(&self) -> u64 {
+        self.depth_only_noop_draws
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A depth-only (`RB_MODECONTROL=5`) rectangle draw writes no color. With
+    /// the depth test enabled and `zfunc = NEVER`, no fragment passes, and with
+    /// depth write and stencil off nothing else can change, so the draw has no
+    /// effect on any state this backend models. Anything that could write depth
+    /// or stencil stays rejected. The vertex data is irrelevant to the proof.
+    fn execute_indirect_depth_only_noop(
+        &self,
+        draw: &GpuDrawCommand,
+        indices: &[u32],
+        registers: &[u32],
+    ) -> Result<(), GpuDrawBackendError> {
+        let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
+        if draw.index_count != 3 || indices != [0, 1, 2] {
+            return Err(reject("depth-only-primitive"));
+        }
+        let depth = registers[crate::pm4_raster_state::RB_DEPTHCONTROL];
+        let stencil_enable = depth & 1 != 0;
+        let z_enable = depth & 2 != 0;
+        let z_write = depth & 4 != 0;
+        let zfunc_never = (depth >> 4) & 7 == 0;
+        // Backface stencil bits only matter with stencil enabled, which is off.
+        if stencil_enable || !z_enable || z_write || !zfunc_never {
+            return Err(reject("depth-only-may-write"));
+        }
+        self.depth_only_noop_draws
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Report of the last guest resolve published to memory. Evidence only.
+    pub fn last_resolve_report(&self) -> Option<crate::guest_resolve::ResolveReport> {
+        self.last_resolve_report
+            .lock()
+            .expect("resolve report poisoned")
+            .clone()
+    }
+
+    /// The guest's resolve draw (COPY mode, kConvert + clears) that follows the
+    /// triangle (M3.6.5). Everything it uses is cross-checked against the
+    /// snapshot of the triangle it resolves; the live registers must equal the
+    /// IB writes that snapshot recorded. The guest-memory writes are one atomic
+    /// batch; the staged EDRAM clear is installed only after they land. The
+    /// parent INDIRECT_BUFFER keeps ownership of RPTR and fences.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_resolve(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::guest_resolve::{ResolveReport, decode_resolve_plan};
+        let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
+        if !crate::pm4_color_clear::is_xsdk_resolve_vertex_shader(vertex_microcode) {
+            return Err(reject("resolve-vertex-shader"));
+        }
+        if draw.primitive_type != 8 || draw.index_count != 3 || indices != [0, 1, 2] {
+            return Err(reject("resolve-primitive"));
+        }
+        let typed = self
+            .last_indirect_snapshot
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .clone()
+            .ok_or(reject("resolve-no-triangle"))?;
+        let evidence = &typed.evidence;
+        // The live state must be what the IB replay said the guest wrote.
+        for (register, dword) in &evidence.resolve_register_writers {
+            if *register >= registers.len()
+                || typed.indirect_words.get(*dword).copied() != Some(registers[*register])
+            {
+                return Err(reject("resolve-registers-diverge"));
+            }
+        }
+        // The resolve rectangle comes from the live vertices (Canary rule).
+        let mut vertices = [0.0_f32; 6];
+        for (index, vertex) in vertices.iter_mut().enumerate() {
+            let address = evidence
+                .resolve_vertex_address
+                .checked_add(index as u32 * 4)
+                .ok_or(reject("resolve-vertices"))?;
+            *vertex = f32::from_bits(
+                memory
+                    .read_u32_be(address)
+                    .map_err(|_| reject("resolve-vertices"))?,
+            );
+        }
+        let rect = crate::guest_rt_evidence::canary_resolve_rect(registers, vertices)
+            .map_err(|_| reject("resolve-rect"))?;
+        let (width, height) = (evidence.width, evidence.height);
+        if rect != evidence.resolve_rect
+            || (rect.x0, rect.y0, rect.x1, rect.y1) != (0, 0, width as i32, height as i32)
+        {
+            return Err(reject("resolve-rect-coverage"));
+        }
+        if !matches!(
+            evidence.depth,
+            crate::guest_rt_evidence::DepthEvidence::Disabled
+        ) {
+            return Err(reject("resolve-depth-enabled"));
+        }
+        let plan =
+            decode_resolve_plan(registers, width, height).map_err(|_| reject("resolve-plan"))?;
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| reject("resolve-edram-target"))?;
+        let footprint = plan.surface.footprint_end();
+        let region = evidence.dest_region;
+        if !region.writable
+            || u64::from(plan.surface.physical_base) < u64::from(region.base)
+            || footprint > u64::from(region.base) + u64::from(region.size)
+            || footprint != evidence.dest_footprint_end
+        {
+            return Err(reject("resolve-destination-region"));
+        }
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let staged = plan
+            .stage(&edram, target)
+            .map_err(|_| reject("resolve-stage"))?;
+        memory
+            .write_u32_be_batch_atomic(&staged.writes)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let report = ResolveReport {
+            destination_base: plan.surface.physical_base,
+            footprint_end: footprint,
+            pixels: staged.writes.len() as u64,
+            destination_hash: staged.destination_hash,
+            clear_rgba: plan.clear_rgba,
+            depth_clear_unmodelled: plan.depth_clear,
+            edram_generation: staged.next_edram.generation(),
+        };
+        *edram = staged.next_edram;
+        *self
+            .last_resolve_report
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(report);
+        Ok(())
     }
 
     /// Report of the last in-IB triangle drawn through EDRAM. Evidence only.
@@ -1959,6 +2117,33 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             // The draw's effect is the persistent EDRAM only; publishing pixels
             // to guest memory is the later resolve, which stays fail-closed.
             return match self.draw_indirect_triangle_through_edram(&typed) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // Depth-only RECTANGLE_LIST whose depth state can write nothing (M3.6.5).
+        if draw.primitive_type == 8 && registers.get(RB_MODECONTROL).copied() == Some(5) {
+            return match self.execute_indirect_depth_only_noop(draw, indices, registers) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // The guest's resolve of that triangle: COPY mode, kConvert + clears.
+        if draw.primitive_type == 8
+            && registers.get(RB_MODECONTROL).copied() == Some(6)
+            && registers
+                .get(crate::edram_persistence::RB_COPY_CONTROL)
+                .copied()
+                == Some(0x0010_0300)
+            && self.last_indirect_snapshot_fingerprint().is_some()
+        {
+            return match self.execute_indirect_resolve(
+                draw,
+                vertex_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
                 Ok(()) => GpuDrawSubmissionOutcome::Completed,
                 Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
             };
@@ -3730,6 +3915,200 @@ mod tests {
             Some(authentic_snapshot(&[]).fingerprint())
         );
         assert!(backend.guest_render_target.lock().unwrap().is_none());
+    }
+
+    /// Runs the authentic triangle draw, returning the pieces the resolve needs.
+    fn run_authentic_triangle(
+        backend: &SynchronizedVulkanDrawBackend,
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) {
+        use crate::guest_draw_snapshot::tests::{PS, VS, pending};
+        use xenia_core::gpu::{GpuDrawSubmissionOutcome, GpuIndirectBufferSource};
+        let pending = pending(&[]);
+        let outcome = backend.execute_indirect_draw(
+            &pending.draw,
+            &VS,
+            &PS,
+            &[0, 1, 2],
+            &pending.registers,
+            memory,
+            &crate::guest_rt_evidence::tests::snapshot(),
+            GpuIndirectBufferSource {
+                base: 0x20000,
+                dwords: 234,
+            },
+        );
+        assert_eq!(outcome, GpuDrawSubmissionOutcome::Completed);
+    }
+
+    fn resolve_draw() -> GpuDrawCommand {
+        let mut draw = crate::guest_draw_snapshot::tests::pending(&[]).draw;
+        draw.primitive_type = 8;
+        draw.index_count = 3;
+        draw
+    }
+
+    fn dispatch_resolve(
+        backend: &SynchronizedVulkanDrawBackend,
+        memory: &mut GuestPhysicalMemory<'_>,
+        registers: &[u32],
+    ) -> xenia_core::gpu::GpuDrawSubmissionOutcome {
+        use xenia_core::gpu::GpuIndirectBufferSource;
+        backend.execute_indirect_draw(
+            &resolve_draw(),
+            &crate::pm4_color_clear::XSDK_RESOLVE_VERTEX_SHADER,
+            &[],
+            &[0, 1, 2],
+            registers,
+            memory,
+            &crate::guest_rt_evidence::tests::snapshot(),
+            GpuIndirectBufferSource {
+                base: 0x20000,
+                dwords: 234,
+            },
+        )
+    }
+
+    #[test]
+    fn indirect_resolve_publishes_the_triangle_to_guest_memory_and_clears_edram() {
+        use xenia_core::gpu::GpuDrawSubmissionOutcome;
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        run_authentic_triangle(&backend, &mut memory);
+        let before = backend
+            .edram
+            .lock()
+            .unwrap()
+            .read_visible_rgba8(
+                validate_edram_target_extent(
+                    &crate::guest_resolve::tests::resolve_registers(),
+                    1280,
+                    720,
+                )
+                .unwrap(),
+                1280,
+                720,
+            )
+            .unwrap();
+        let registers = crate::guest_resolve::tests::resolve_registers();
+        let outcome = dispatch_resolve(&backend, &mut memory, &registers);
+        assert_eq!(outcome, GpuDrawSubmissionOutcome::Completed);
+        let report = backend.last_resolve_report().expect("resolve report");
+        assert_eq!(report.destination_base, 0x440000);
+        assert_eq!(report.pixels, 1280 * 720);
+        assert_eq!(report.clear_rgba, [0x20, 0x20, 0x20, 0xFF]);
+        assert_eq!(report.edram_generation, 2);
+        println!("resolve report: {report:?}");
+        // The guest memory now holds the triangle in tiled BGRA at 0x440000:
+        // sampled against the EDRAM image the resolve read (independent address).
+        let tiled = |x: u32, y: u32| {
+            crate::guest_resolve::tests::reference_tiled_offset(x, y, 1280) + 0x440000
+        };
+        // Read back the WHOLE destination and compare each dword with the
+        // independent reference (tiling, BGRA swap, big-endian dword).
+        let (mut covered, mut uncovered) = (0_u32, 0_u32);
+        for y in 0..720_u32 {
+            for x in 0..1280_u32 {
+                let at = (y as usize * 1280 + x as usize) * 4;
+                let rgba = &before[at..at + 4];
+                let word = memory.read_u32_be(tiled(x, y)).unwrap();
+                assert_eq!(
+                    word,
+                    u32::from_be_bytes([rgba[2], rgba[1], rgba[0], rgba[3]]),
+                    "pixel {x},{y}"
+                );
+                if rgba[3] == 255 {
+                    covered += 1;
+                } else {
+                    uncovered += 1;
+                    assert_eq!(rgba, [0, 0, 0, 0], "uncovered pixel {x},{y}");
+                }
+            }
+        }
+        assert!(
+            covered > 200_000 && uncovered > 600_000,
+            "{covered}/{uncovered}"
+        );
+        // EDRAM now holds the guest's clear color.
+        let after = backend
+            .edram
+            .lock()
+            .unwrap()
+            .read_visible_rgba8(
+                validate_edram_target_extent(&registers, 1280, 720).unwrap(),
+                1280,
+                720,
+            )
+            .unwrap();
+        assert!(after.chunks_exact(4).all(|p| p == [0x20, 0x20, 0x20, 0xFF]));
+        assert_eq!(backend.edram_generation(), 2);
+    }
+
+    #[test]
+    fn indirect_resolve_fails_closed_without_touching_memory_or_edram() {
+        use xenia_core::gpu::GpuDrawSubmissionOutcome;
+        let Ok(vulkan) = VulkanBackend::new() else {
+            return;
+        };
+        let backend = SynchronizedVulkanDrawBackend::new(vulkan);
+        let mut space = GuestAddressSpace::new();
+        map_authentic_triangle_memory(&mut space, true);
+        let mut memory = GuestPhysicalMemory::new(&mut space);
+        // No preceding triangle: nothing to resolve.
+        let registers = crate::guest_resolve::tests::resolve_registers();
+        assert_ne!(
+            dispatch_resolve(&backend, &mut memory, &registers),
+            GpuDrawSubmissionOutcome::Completed
+        );
+        run_authentic_triangle(&backend, &mut memory);
+        let reject = |backend: &SynchronizedVulkanDrawBackend,
+                      memory: &mut GuestPhysicalMemory<'_>,
+                      registers: &[u32],
+                      label: &str| {
+            let outcome = dispatch_resolve(backend, memory, registers);
+            assert!(
+                matches!(outcome, GpuDrawSubmissionOutcome::Rejected(_)),
+                "{label}: {outcome:?}"
+            );
+            assert_eq!(backend.edram_generation(), 1, "{label}: EDRAM changed");
+            assert!(backend.last_resolve_report().is_none(), "{label}");
+            assert_eq!(memory.read_u32_be(0x440000), Ok(0), "{label}: memory");
+            assert_eq!(memory.read_u32_be(0x7D7FFC), Ok(0), "{label}: memory");
+        };
+        // Live registers that differ from what the IB replay wrote.
+        let mut diverged = registers.clone();
+        diverged[0x2319] = 0x450000;
+        reject(&backend, &mut memory, &diverged, "dest base diverges");
+        let mut cleared = registers.clone();
+        cleared[0x231e] = 0xff000000;
+        cleared[0x231f] = 0xff000000;
+        reject(&backend, &mut memory, &cleared, "clear color diverges");
+        // Wrong vertex shader.
+        let outcome = backend.execute_indirect_draw(
+            &resolve_draw(),
+            &[0; 12],
+            &[],
+            &[0, 1, 2],
+            &registers,
+            &mut memory,
+            &crate::guest_rt_evidence::tests::snapshot(),
+            xenia_core::gpu::GpuIndirectBufferSource {
+                base: 0x20000,
+                dwords: 234,
+            },
+        );
+        assert!(matches!(outcome, GpuDrawSubmissionOutcome::Rejected(_)));
+        // The resolve rectangle no longer covers the target: shrink a vertex.
+        memory
+            .write_u32_be_batch_atomic(&[(0x10400 + 8, 0x4000_0000), (0x10400 + 16, 0x4000_0000)])
+            .unwrap();
+        reject(&backend, &mut memory, &registers, "rect vertex changed");
+        assert_eq!(backend.edram_generation(), 1);
     }
 
     #[test]

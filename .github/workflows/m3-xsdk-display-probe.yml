@@ -103,11 +103,14 @@ jobs:
           if grep -Eq 'M3.6.2 (translation REJECTED|shader-execution FAIL)' m3-window-probe.log; then exit 1; fi
           # M3.6.3: the live dispatcher drew the triangle through persistent EDRAM using the guest render target and viewport.
           grep -Eq '^probe-title: M3.6.3 edram-draw device=.* extent=1280x720 edram_base_tile=720 edram_pitch_tiles=16 loaded_from_guest_edram=false generation=1 inside_checked=[1-9][0-9]* outside_checked=[1-9][0-9]* max_channel_error=[0-3]$' m3-window-probe.log
-          grep -Fq 'probe-title: M3.6.3 edram generation=1' m3-window-probe.log
+          grep -Fq 'probe-title: M3.6.3 edram generation=2' m3-window-probe.log
           # M3.6.4: guest scissor/depth/blend mapping applied; the runner has no physical GPU, so physical_device may be false here (physical evidence is local).
           grep -Eq '^probe-title: M3.6.4 raster physical_device=(true|false) scissor=\(0, 0, 1280, 720\) pipeline=depth_off,blend_pass_through,mask_rgba$' m3-window-probe.log
-          # Next real gate (fail-closed): the guest's resolve (kConvert + color/depth clear) is not implemented yet (3.6.5).
-          grep -Fq 'error: UnsupportedStateAt("ib-rect-list-copy-clear-decode")' m3-window-probe.log
+          # M3.6.5: the guest's resolve (kConvert + color/depth clear) published the triangle to 0x440000 (tiled BGRA) and cleared EDRAM.
+          grep -Eq '^probe-title: M3.6.5 resolve dest=0x00440000 footprint_end=0x007D8000 pixels=921600 destination_hash=0x[0-9A-F]{16} clear_rgba=\[32, 32, 32, 255\] depth_clear_unmodelled=true edram_generation=2$' m3-window-probe.log
+          # The whole guest ring now executes: RPTR reaches WPTR with the guest's own fence and XE_SWAP consumed (no bypass).
+          grep -Fq 'probe-title: gpu ring physical=0x00000000 bytes=32768 write_index=Some(954) read_index=Some(954) fence=Some(2)' m3-window-probe.log
+          grep -Fq 'probe-title: gpu XE_SWAP consumed ring=0x00000000 rptr=883 frontbuffer=0x00440000 extent=1280x720' m3-window-probe.log
           python3 - <<'PY'
           import re
           from pathlib import Path

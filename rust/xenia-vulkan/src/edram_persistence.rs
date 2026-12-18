@@ -66,16 +66,29 @@ impl PersistentEdramRgba8 {
         width: u32,
         height: u32,
     ) -> Result<Self, PersistentEdramError> {
+        self.staged_color_clear(target, width, height, [0, 0, 0, 255])
+    }
+
+    /// Prepare a resolve-time color clear of the visible target with `rgba`.
+    /// Same contract as [`Self::staged_full_black_clear`]: nothing is published
+    /// until the caller commits the resolve's guest writes.
+    pub(crate) fn staged_color_clear(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+        rgba: [u8; 4],
+    ) -> Result<Self, PersistentEdramError> {
         let size = usize::try_from(u64::from(width) * u64::from(height) * 4)
             .map_err(|_| PersistentEdramError::InvalidDestination)?;
         if size > 16 * 1024 * 1024 {
             return Err(PersistentEdramError::InvalidDestination);
         }
-        let mut black = vec![0_u8; size];
-        for rgba in black.chunks_exact_mut(4) {
-            rgba[3] = 255;
+        let mut cleared = Vec::with_capacity(size);
+        for _ in 0..size / 4 {
+            cleared.extend_from_slice(&rgba);
         }
-        let staged = stage_edram_tile_image(target, width, height, &black)
+        let staged = stage_edram_tile_image(target, width, height, &cleared)
             .map_err(PersistentEdramError::Edram)?;
         let mut candidate = self.clone();
         candidate.samples.extend(staged.samples);
@@ -328,6 +341,22 @@ pub fn decode_copy_destination(
     let control = *registers
         .get(RB_COPY_CONTROL)
         .ok_or(PersistentEdramError::InvalidDestination)?;
+    // Copy command must be raw resolve (0) with source RT0, sample 0,
+    // no clears. All unknown / reserved control bits fail closed.
+    if control != 0 {
+        return Err(PersistentEdramError::UnsupportedCopyCommand);
+    }
+    decode_copy_destination_layout(registers, width, height)
+}
+
+/// The destination half of [`decode_copy_destination`]: base, pitch and
+/// RB_COPY_DEST_INFO only. The caller owns the validation of RB_COPY_CONTROL
+/// (command, source, clears).
+pub fn decode_copy_destination_layout(
+    registers: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<GuestColorSurface, PersistentEdramError> {
     let base = *registers
         .get(RB_COPY_DEST_BASE)
         .ok_or(PersistentEdramError::InvalidDestination)?;
@@ -337,11 +366,6 @@ pub fn decode_copy_destination(
     let info = *registers
         .get(RB_COPY_DEST_INFO)
         .ok_or(PersistentEdramError::InvalidDestination)?;
-    // Copy command must be raw resolve (0) with source RT0, sample 0,
-    // no clears. All unknown / reserved control bits fail closed.
-    if control != 0 {
-        return Err(PersistentEdramError::UnsupportedCopyCommand);
-    }
     // Format ColorFormat::k_8_8_8_8 = 6, unsigned normalized number = 0.
     // No endian conversion, array/slice, component swap or exponent bias.
     if info & 7 != 0 {

@@ -23,6 +23,7 @@ pub mod guest_color_target;
 pub mod guest_draw_preflight;
 pub mod guest_draw_snapshot;
 pub mod guest_pm4_target;
+pub mod guest_resolve;
 pub mod guest_rt_draw;
 pub mod guest_rt_evidence;
 pub mod guest_trace_gate;
