@@ -491,7 +491,7 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 - RX 580/RADV (`physical_device=true`): trace autêntico 228.828/630.132; scissor (320,100,640,400) 133.360/761.450; viewport 640×360 (scale 320/-180) 57.462/849.018; erro máx 1. O runner do CI usa llvmpipe: `physical_device` lá pode ser false, então a prova física é local (RX 580).
 - Limites: só depth desligado e blend pass-through (o que o trace exige); sem depth attachment nem blend real. Retomada: CI do SHA e marcar 3.6.4; depois 3.6.5 (resolve kConvert + clears).
 
-### M3.6.5–3.6.7 — Resolve, writeback atômico e causalidade PM4 (2026-12-18; EM VALIDAÇÃO DE CI)
+### M3.6.5–3.6.7 — Resolve, writeback atômico e causalidade PM4 (2026-12-18; CONCLUÍDO, CI 50228065961/62/73)
 
 - `guest_resolve.rs`: `decode_resolve_plan` (RB_MODECONTROL=6, `RB_COPY_CONTROL=0x00100300` = RT0, amostra 0, kConvert + clear de cor + clear de depth; `RB_COLOR_CLEAR`==`_LO`; destino pelo `decode_copy_destination_layout`, formato 6 + swap = BGRA tiled big-endian). `stage` lê a EDRAM **antiga** (todas as amostras precisam existir), calcula 921.600 dwords e prepara o clear `0xFF202020` (RGBA `[0x20,0x20,0x20,0xFF]`, R no byte baixo). O clear de depth não tem efeito modelado (tiles de depth não sobrepõem a cor; `depth_clear_unmodelled=true`).
 - Referência independente do tiling (`reference_tiled_offset`, fórmula de `TiledOffset2DOuter/Inner` do Xenia escrita em separado) bate com a produção nos 921.600 pixels; o teste do dispatcher lê de volta TODO o destino e compara com a EDRAM lida pelo resolve.
@@ -499,3 +499,7 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 - Efeito no probe real: o ring autêntico vai até WPTR (954 = RPTR), `fence=2`, `XE_SWAP consumed rptr=883 frontbuffer=0x00440000 1280x720`, `stalled=None`. `destination_hash` depende do rasterizador (RX 580 `0x9AB4451C149A45D1`, llvmpipe `0x0D6A2ABD75DE319D`; diferença de 1 nível de canal esperada).
 - 3.6.6: testes de destino parcialmente mapeado/somente leitura e de rejeição *depois* do staging (memória e EDRAM intactas; a mesma operação conclui depois de restaurar a permissão). 3.6.7: `parent_rptr_and_fence_advance_only_after_the_resolve_is_committed` usa o `GuestGpuState` real: com destino somente leitura o RPTR/writeback ficam no INDIRECT_BUFFER e a fence do guest não é escrita; com destino gravável RPTR=WPTR, writeback e fence=2.
 - Divergências abertas: EDRAM nunca escrita = zero (3.6.8), depth EDRAM não modelada. Retomada: CI do SHA, marcar 3.6.5–3.6.7; depois 3.6.8 e 3.6.9.
+
+### M3 CONCLUÍDO (2026-12-18)
+
+M3.5 e M3.6 aceitos; evidência física em `docs/evidence/m3.6.9-rx580.txt`. O frame do triângulo autêntico existe na memória guest (`0x440000`) e o ring executa inteiro. Próximo bloqueio global: `gpu presentation accepted=0 failures=0 observed=1` (apresentação do XE_SWAP; M4/M8), e o runtime da CPU para além do limite de 143M instruções (M5); `docs/Context.md` anterior descreve P05–P16 como não iniciados.
