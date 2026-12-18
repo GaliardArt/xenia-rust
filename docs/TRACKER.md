@@ -720,3 +720,19 @@ Esta revisão é exclusivamente documental: nenhum código, teste, execução XE
 
 **Limite:** isto **não** é rasterização nem RT validado; nenhum RPTR/fence foi alterado. M3.5.3 continua aberto: o draw está identificado, mas falta o snapshot completo do estado consumido (vertex fetch + memória, constantes, viewport/scissor, RB). M3.6 continua bloqueada pela ordem fixa; a ausência de rota in-IB para TRIANGLE_LIST é um insumo de 3.6.1.
 
+
+
+### M3.5.3 — captura do estado do primeiro TRIANGLE_LIST completa no log local (2026-12-17; checkbox aguarda artefato do CI)
+
+Execução local, RX 580 (RADV POLARIS10), XEX SHA-256 `5c0f9c26…1e90`, código `c2c9ae77` + dump de vertex fetch; log SHA-256 `2850405cc967aae7ab154dd429ca16ebd146cde1a7597b9909336ab8d6efbd61`. Estado imediatamente anterior ao draw rejeitado (RPTR 873, IB base `0x20000`, 234 dwords):
+
+- **Ring/ponteiros:** ring físico `0x0`, 32768 bytes, WPTR 954, RPTR 873, fence 1; writeback `0x10000`.
+- **Draw:** `TRIANGLE_LIST`, 3 índices, `AutoIndex` (sem buffer de índices), initiator `0x00030084`.
+- **Vertex fetch:** slot 95 (`reg[0x48BE]=0x00430003`, `reg[0x48BF]=0x1000003E`) → endereço físico `0x00430000`, 15 dwords, endian 2. Bytes lidos da memória guest: v0 `(0,0.75)` cor `(1,0,0)`; v1 `(-0.75,-0.75)` `(0,1,0)`; v2 `(0.75,-0.75)` `(0,0,1)`. Coincide com `samples/triangle/main.c` (frame 0).
+- **Shaders:** VS 24 e PS 9 dwords, dump integral; constantes ALU não-zero: `reg[0x47FC]=reg[0x47FD]=0x3F000000`.
+- **RT:** `RB_SURFACE_INFO=0x14000500`, `RB_COLOR_INFO=0x2D0`, `RB_MODECONTROL=4`, `RB_COLOR_MASK=0xF`, `RB_COPY_DEST_PITCH=0x00100300`.
+- **Viewport/scissor:** `VPORT` X `640/640`, Y `-360/360`, Z `1.0`, VTE `0x43F`; `reg[0x2080..]`/`0x2307-8` registrados no dump.
+
+**Achado novo (bloqueia M3.6.2, não M3.5.3):** o VS (upload seq 5) e o PS (seq 4) do triângulo são shaders distintos dos do M2 e **ambos `translated_spirv_dwords=None` / `UnsupportedMicrocode`** (`M2 shader-inventory uploads=6 unique=4 unsupported=2`). Mesmo com a rota in-IB, o triângulo não rasteriza sem ampliar o tradutor; ver `ib-draw-no-host-target` como o primeiro, não o único, bloqueio.
+
+**Limites:** captura ≠ RT validado. 3.5.4 (base/formato/pitch/faixa do RT a partir de registradores + memória) segue aberto; `RB_COLOR_INFO=0x2D0` e `RB_SURFACE_INFO` ainda não foram confrontados com o Canary. Checkbox 3.5.3 só será marcado após inspecionar o artefato do CI deste commit.

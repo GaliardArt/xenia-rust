@@ -667,3 +667,8 @@ O artefato `c927779b` confirma um `TRIANGLE_LIST` de três índices e shaders VS
 - XEX autêntico na RX 580: rejeição em `UnsupportedStateAt("ib-draw-no-host-target")`, RPTR 873. Nenhum alvo host existe, porque nenhum RECTANGLE_LIST/first-overwrite foi executado antes. O stall do guest em `xsdk_present_begin` (`present.flipped=0`) é consequência dessa rejeição (fence 0 nunca conclui). Detalhes e provas em [TRACKER.md](TRACKER.md) e [Context.md](Context.md).
 - Implicação para M3.6.1: a integração real precisa de uma rota in-IB para TRIANGLE_LIST que derive a extensão do RT dos registradores guest (`decode_guest_render_target_extent`), não de um alvo host. Não iniciar isso antes do aceite de M3.5.
 
+
+
+### Vertex fetch do primeiro TRIANGLE_LIST e shaders não traduzidos (2026-12-17)
+
+O dump `first-draw` agora inclui `vertex-fetch slot=N address size_dwords endian` e os dwords do vertex buffer lidos da memória física guest (slot 95, `0x430000`, 60 bytes: três vértices pos2+cor3). Os shaders VS/PS do triângulo (uploads seq 5/4) retornam `UnsupportedMicrocode` no tradutor atual (`translated_spirv_dwords=None`), diferentemente dos do M2; é requisito de M3.6.2. Ver [TRACKER.md](TRACKER.md).

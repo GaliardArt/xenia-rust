@@ -1299,6 +1299,34 @@ fn run() -> Result<(), Box<dyn Error>> {
                             }
                         }
                     }
+                    // Vertex fetch constants: 32 groups of 6 dwords at 0x4800,
+                    // each holding three 2-dword vertex slots. dword0 holds the
+                    // type in bits 0..1 (3 = vertex) and the byte address in the
+                    // upper bits; dword1 holds endianness (0..1) and the size in
+                    // dwords (bits 2..25). Values come only from guest registers
+                    // and guest memory; nothing here is synthesized.
+                    for group in 0..32_usize {
+                        for slot in 0..3_usize {
+                            let base = 0x4800 + group * 6 + slot * 2;
+                            let (d0, d1) = (reg(base), reg(base + 1));
+                            if d0 & 3 != 3 {
+                                continue;
+                            }
+                            let fetch_slot = group * 3 + slot;
+                            let address = d0 & !3;
+                            let size_dwords = (d1 >> 2) & 0x03FF_FFFF;
+                            println!(
+                                "probe-title: gpu first-draw vertex-fetch slot={fetch_slot} address=0x{address:08X} size_dwords={size_dwords} endian={} raw=[0x{d0:08X},0x{d1:08X}]",
+                                d1 & 3,
+                            );
+                            for i in 0..size_dwords.min(64) {
+                                let word = address.checked_add(i * 4).and_then(read_phys_word);
+                                println!(
+                                    "probe-title: gpu first-draw vertex-fetch slot={fetch_slot} word[{i}]={word:08X?}"
+                                );
+                            }
+                        }
+                    }
                     let start = progress.read_index.saturating_sub(8);
                     let end = progress
                         .read_index
