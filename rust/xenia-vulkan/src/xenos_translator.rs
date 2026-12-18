@@ -82,6 +82,17 @@ pub struct TranslatedPixelShader {
     pub spirv: Vec<u32>,
     /// Interpolator indices the shader reads, ascending.
     pub interpolators: Vec<u32>,
+    /// 2D textures the shader samples, by descriptor binding (set 0).
+    pub textures: Vec<TextureFetchBinding>,
+}
+
+/// One sampled 2D texture of a translated pixel shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureFetchBinding {
+    /// Vulkan descriptor binding in set 0 (combined image sampler).
+    pub binding: u32,
+    /// Texture fetch constant slot (0..32).
+    pub fetch_constant_slot: u32,
 }
 
 pub fn translate_vertex_shader(
@@ -146,10 +157,12 @@ pub fn translate_pixel_shader(microcode: &[u32]) -> Result<TranslatedPixelShader
         });
     }
     let interpolators: Vec<u32> = t.inputs.keys().copied().collect();
+    let textures = t.textures.clone();
     let spirv = t.finish_pixel();
     Ok(TranslatedPixelShader {
         spirv,
         interpolators,
+        textures,
     })
 }
 
@@ -193,6 +206,13 @@ struct Translator {
     /// Constant slot and stride of the latest `vfetch_full`, reused by a following mini fetch.
     last_full_fetch: Option<FullFetch>,
     flip_y: bool,
+    /// Sampled textures in binding order, and their SPIR-V variables.
+    textures: Vec<TextureFetchBinding>,
+    texture_variables: Vec<u32>,
+    /// Lazily created `vec2`, sampled-image type and its UniformConstant pointer type.
+    t_v2: u32,
+    t_sampled: u32,
+    t_ptr_sampled: u32,
 }
 
 fn op(out: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
@@ -231,6 +251,11 @@ impl Translator {
             index_valid: true,
             last_full_fetch: None,
             flip_y: false,
+            textures: Vec::new(),
+            texture_variables: Vec::new(),
+            t_v2: 0,
+            t_sampled: 0,
+            t_ptr_sampled: 0,
         };
         t.t_void = t.id();
         t.t_fn = t.id();
@@ -352,7 +377,7 @@ impl Translator {
                             }
                             ClauseInstructionKind::Alu => self.alu(clause.words)?,
                             ClauseInstructionKind::TextureFetch => {
-                                return Err(TranslateError::UnsupportedClause("texture-fetch"));
+                                self.texture_fetch(clause.words)?
                             }
                             ClauseInstructionKind::OtherFetch { .. } => {
                                 return Err(TranslateError::UnsupportedClause("other-fetch"));
@@ -507,6 +532,125 @@ impl Translator {
         }
         let filled = self.construct(lanes);
         self.exports.insert(export, (filled, 0xF));
+    }
+
+    /// Declare (once) the 2D sampled-image types and return the variable for a fetch constant.
+    fn texture_variable(&mut self, fetch_constant: u32) -> (u32, u32) {
+        if let Some(index) = self
+            .textures
+            .iter()
+            .position(|texture| texture.fetch_constant_slot == fetch_constant)
+        {
+            return (self.texture_variables[index], self.textures[index].binding);
+        }
+        if self.t_sampled == 0 {
+            let (f32_type, image, sampled, pointer, v2) =
+                (self.t_f32, self.id(), self.id(), self.id(), self.id());
+            op(&mut self.types, 23, &[v2, f32_type, 2]);
+            // OpTypeImage: sampled type f32, 2D, not depth, not arrayed, single-sampled,
+            // used with a sampler, unknown format.
+            op(&mut self.types, 25, &[image, f32_type, 1, 0, 0, 0, 1, 0]);
+            op(&mut self.types, 27, &[sampled, image]);
+            op(&mut self.types, 32, &[pointer, 0, sampled]); // UniformConstant
+            (self.t_v2, self.t_sampled, self.t_ptr_sampled) = (v2, sampled, pointer);
+        }
+        let binding = self.textures.len() as u32;
+        let variable = self.id();
+        let pointer = self.t_ptr_sampled;
+        op(&mut self.globals, 59, &[pointer, variable, 0]);
+        op(&mut self.decorations, 71, &[variable, 34, 0]); // DescriptorSet 0
+        op(&mut self.decorations, 71, &[variable, 33, binding]); // Binding
+        self.textures.push(TextureFetchBinding {
+            binding,
+            fetch_constant_slot: fetch_constant,
+        });
+        self.texture_variables.push(variable);
+        (variable, binding)
+    }
+
+    /// `tfetch2D` (`ucode.h::TextureFetchInstruction`). Only the plain case is accepted: a 2D
+    /// fetch with normalized coordinates taken from two lanes of a register, filters, LOD bias,
+    /// offsets and gradients left to the fetch constant / zero, not predicated. Anything else is
+    /// refused rather than approximated.
+    fn texture_fetch(&mut self, words: [u32; 3]) -> Result<(), TranslateError> {
+        if self.stage != ShaderStage::Pixel {
+            return Err(TranslateError::UnsupportedFetch("texture-in-vertex-shader"));
+        }
+        let [d0, d1, d2] = words;
+        if d0 & 0x1F != 1 {
+            return Err(TranslateError::UnsupportedFetch("texture-opcode"));
+        }
+        let src_reg = (d0 >> 5) & 0x3F;
+        let dst_reg = (d0 >> 12) & 0x3F;
+        if (d0 >> 11) & 1 != 0 || (d0 >> 18) & 1 != 0 {
+            return Err(TranslateError::UnsupportedFetch("relative-register"));
+        }
+        let fetch_constant = (d0 >> 20) & 0x1F;
+        if (d0 >> 25) & 1 != 0 {
+            return Err(TranslateError::UnsupportedFetch("unnormalized-coordinates"));
+        }
+        let src_swizzle = (d0 >> 26) & 0x3F;
+        let (u_lane, v_lane) = (src_swizzle & 3, (src_swizzle >> 2) & 3);
+        let dst_swizzle = d1 & 0xFFF;
+        // mag, min and mip filters all say "use the fetch constant" (3); no register LOD and
+        // not predicated (bit 28, computed LOD, is irrelevant for a single-level texture).
+        let filters_from_constant =
+            (d1 >> 12) & 3 == 3 && (d1 >> 14) & 3 == 3 && (d1 >> 16) & 3 == 3;
+        if !filters_from_constant || (d1 >> 29) & 1 != 0 || (d1 >> 31) & 1 != 0 {
+            return Err(TranslateError::UnsupportedFetch("texture-filter-or-lod"));
+        }
+        let dimension = (d2 >> 14) & 3;
+        if dimension != 1 {
+            return Err(TranslateError::UnsupportedFetch("texture-dimension"));
+        }
+        // Register gradients, sample location, LOD bias and the three offsets must be zero.
+        if d2 & 0x3FFF != 0 || (d2 >> 16) & 0x7FFF != 0 || (d2 >> 31) & 1 != 0 {
+            return Err(TranslateError::UnsupportedFetch("texture-bias-or-offset"));
+        }
+        let needed = (1_u8 << u_lane) | (1_u8 << v_lane);
+        let source = self.read_register(src_reg, needed)?;
+        let u = self.extract(source, u_lane);
+        let v = self.extract(source, v_lane);
+        let (variable, _binding) = self.texture_variable(fetch_constant);
+        let v2 = self.t_v2;
+        let coordinate = self.emit(80, v2, &[u, v]);
+        let sampled_type = self.t_sampled;
+        let sampler = self.emit(61, sampled_type, &[variable]);
+        let lod = self.float_const(0.0);
+        let vec4 = self.t_v4;
+        // OpImageSampleExplicitLod with Lod 0: the accepted textures have a single mip level.
+        let color = self.emit(88, vec4, &[sampler, coordinate, 2, lod]);
+        let old = self.registers[dst_reg as usize];
+        let mut lanes = [0_u32; 4];
+        let mut written = 0_u8;
+        for (lane, slot) in lanes.iter_mut().enumerate() {
+            let select = (dst_swizzle >> (3 * lane)) & 7;
+            *slot = match select {
+                0..=3 => {
+                    written |= 1 << lane;
+                    self.extract(color, select)
+                }
+                4 => {
+                    written |= 1 << lane;
+                    self.float_const(0.0)
+                }
+                5 => {
+                    written |= 1 << lane;
+                    self.float_const(1.0)
+                }
+                7 => self.old_lane(old, lane as u32),
+                _ => return Err(TranslateError::UnsupportedFetch("swizzle")),
+            };
+        }
+        let value = self.construct(lanes);
+        self.registers[dst_reg as usize] = Register {
+            value: Some(value),
+            defined: old.defined | written,
+        };
+        if dst_reg == 0 {
+            self.index_valid = false;
+        }
+        Ok(())
     }
 
     fn old_lane(&mut self, old: Register, lane: u32) -> u32 {
@@ -974,6 +1118,54 @@ mod tests {
             translate_vertex_shader(&clobbered),
             Err(TranslateError::UnsupportedFetch("mini-index-overwritten"))
         );
+    }
+
+    /// The pixel shader of anarch360's textured quad, as Canary submits it: sample fetch
+    /// constant 0 at interpolator 0 and export the result.
+    pub(super) const ANARCH_QUAD_PS: [u32; 15] = [
+        0x00011002, 0x00001200, 0xC4000000, 0x00001003, 0x00002200, 0x00000000, 0x10080001,
+        0x1F1FF688, 0x00004000, 0xC80F8000, 0x00000000, 0xE2000000, 0, 0, 0,
+    ];
+
+    #[test]
+    fn a_plain_2d_texture_fetch_translates_with_one_binding() {
+        let shader = translate_pixel_shader(&ANARCH_QUAD_PS).unwrap();
+        assert_eq!(
+            shader.textures,
+            vec![TextureFetchBinding {
+                binding: 0,
+                fetch_constant_slot: 0
+            }]
+        );
+        assert_eq!(shader.interpolators, vec![0]);
+    }
+
+    #[test]
+    fn texture_fetch_modifiers_outside_the_plain_case_are_refused() {
+        let refuse = |index: usize, mask: u32, value: u32, why: &'static str| {
+            let mut ps = ANARCH_QUAD_PS;
+            ps[index] = (ps[index] & !mask) | value;
+            assert_eq!(
+                translate_pixel_shader(&ps).map(|_| ()),
+                Err(TranslateError::UnsupportedFetch(why)),
+                "{why}"
+            );
+        };
+        // A different fetch opcode (here 3, set gradients) is classified as a non-texture fetch.
+        let mut other = ANARCH_QUAD_PS;
+        other[6] = (other[6] & !0x1F) | 3;
+        assert_eq!(
+            translate_pixel_shader(&other).map(|_| ()),
+            Err(TranslateError::UnsupportedClause("other-fetch"))
+        );
+        refuse(6, 1 << 25, 1 << 25, "unnormalized-coordinates");
+        refuse(6, 1 << 11, 1 << 11, "relative-register");
+        refuse(7, 3 << 12, 1 << 12, "texture-filter-or-lod"); // explicit magnification filter
+        refuse(7, 1 << 29, 1 << 29, "texture-filter-or-lod"); // register LOD
+        refuse(7, 1 << 31, 1 << 31, "texture-filter-or-lod"); // predicated
+        refuse(8, 3 << 14, 2 << 14, "texture-dimension"); // 3D
+        refuse(8, 0x7F << 2, 4 << 2, "texture-bias-or-offset"); // LOD bias
+        refuse(8, 0x1F << 16, 1 << 16, "texture-bias-or-offset"); // offset x
     }
 
     #[test]
