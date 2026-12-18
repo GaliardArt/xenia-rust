@@ -71,6 +71,7 @@ jobs:
       - name: Run authentic XSDK triangle with Linux Vulkan window enabled
         env:
           XENIA_SCANOUT_DUMP_PATH: m3-guest-scanout.ppm
+          XENIA_PROBE_FRAME_PPM: m3-guest-frame.ppm
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
@@ -110,6 +111,9 @@ jobs:
           grep -Eq '^probe-title: M3.6.5 resolve dest=0x00440000 footprint_end=0x007D8000 pixels=921600 destination_hash=0x[0-9A-F]{16} clear_rgba=\[32, 32, 32, 255\] depth_clear_unmodelled=true edram_generation=2$' m3-window-probe.log
           # M3.6.9: the resolved frame was read back from guest memory (hash depends on the rasterizer; format only here).
           grep -Eq '^probe-title: M3.6.9 framebuffer sha256=[0-9a-f]{64} bytes=3768320 base=0x00440000$' m3-window-probe.log
+          # M4 (authentic XEX): the guest's XE_SWAP of the resolved frame is presented, and the frame equals the resolved EDRAM image.
+          grep -Fq 'probe-title: gpu presentation accepted=1 failures=0 observed=1 last_error=None' m3-window-probe.log
+          grep -Eq '^Vulkan XE_SWAP guest frame stats base=0x00440000 extent=1280x720 non_black_pixels=[1-9][0-9]*/921600 ' m3-window-probe.log
           # The whole guest ring now executes: RPTR reaches WPTR with the guest's own fence and XE_SWAP consumed (no bypass).
           grep -Fq 'probe-title: gpu ring physical=0x00000000 bytes=32768 write_index=Some(954) read_index=Some(954) fence=Some(2)' m3-window-probe.log
           grep -Fq 'probe-title: gpu XE_SWAP consumed ring=0x00000000 rptr=883 frontbuffer=0x00440000 extent=1280x720' m3-window-probe.log
@@ -172,7 +176,7 @@ jobs:
             printf 'hot_loop_trace_policy=%s\n' 'when two consecutive 100k progress checkpoints repeat PC and SP, print the PPC32 back-chain return addresses once per distinct chain (max 8) and capture one 128-instruction single-step window (max 4); no hard-coded guest PC'
             printf 'interpretation=%s\n' 'authentic XEX continuation with bounded guest CPU physical-write provenance; RT/rasterization require independent evidence'
           } > m3-evidence-manifest.txt
-          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
+          files=(m3-evidence-manifest.txt m3-inspect.log m3-display-probe.log m3-window-probe.log m3-guest-scanout.ppm m3-guest-frame.ppm m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex)
           existing=()
           for file in "${files[@]}"; do
             if test -s "$file"; then existing+=("$file"); fi
@@ -188,6 +192,7 @@ jobs:
             m3-display-probe.log
             m3-window-probe.log
             m3-guest-scanout.ppm
+            m3-guest-frame.ppm
             m3-evidence-manifest.txt
             m3-evidence.sha256
             m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex

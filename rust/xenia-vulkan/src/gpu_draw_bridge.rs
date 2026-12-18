@@ -1110,6 +1110,18 @@ impl SynchronizedVulkanDrawBackend {
             edram_generation: staged.next_edram.generation(),
         };
         *edram = staged.next_edram;
+        // The resolved frontbuffer is what the guest's XE_SWAP presents: bind
+        // it (surface + the exact resolved pixels) only after the commit.
+        *self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(GuestRenderTargetBinding {
+            target,
+            width,
+            height,
+            surface: Some(plan.surface),
+            last_resolved_physical: Some(staged.resolved_rgba),
+        });
         *self
             .last_resolve_report
             .lock()
@@ -4085,6 +4097,10 @@ mod tests {
             .unwrap();
         assert!(after.chunks_exact(4).all(|p| p == [0x20, 0x20, 0x20, 0xFF]));
         assert_eq!(backend.edram_generation(), 2);
+        let binding = backend.guest_render_target.lock().unwrap();
+        let binding = binding.as_ref().expect("resolved frontbuffer binding");
+        assert_eq!(binding.surface.unwrap().physical_base, 0x440000);
+        assert_eq!(binding.last_resolved_physical.as_deref(), Some(&before[..]));
     }
 
     #[test]

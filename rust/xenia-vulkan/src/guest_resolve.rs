@@ -78,6 +78,10 @@ pub struct StagedResolve {
     pub next_edram: PersistentEdramRgba8,
     /// FNV-1a 64 of the destination dwords in write order (evidence).
     pub destination_hash: u64,
+    /// The resolved image as tightly packed RGBA8 (what the guest memory holds,
+    /// before the destination swap); the presenter compares the guest frame
+    /// against it.
+    pub resolved_rgba: Vec<u8>,
 }
 
 pub fn decode_resolve_plan(
@@ -158,6 +162,7 @@ impl GuestResolvePlan {
             writes,
             next_edram,
             destination_hash: hash,
+            resolved_rgba: source,
         })
     }
 }
