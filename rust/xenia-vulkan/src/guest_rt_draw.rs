@@ -381,11 +381,7 @@ mod tests {
         );
         // The stored range is exactly tiles [720, 1440).
         assert!(edram.sample_at_offset(719 * 5120 + 4).is_none());
-        assert!(
-            edram
-                .sample_at_offset(1440 * 5120 % (2048 * 5120))
-                .is_none()
-        );
+        assert!(edram.sample_at_offset(1440 * 5120).is_none());
         assert!(edram.sample_at_offset(1439 * 5120 + 5116).is_some());
     }
 
