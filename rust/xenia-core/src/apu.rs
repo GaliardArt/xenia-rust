@@ -11,6 +11,7 @@ pub const DRIVER_HANDLE_BASE: u32 = 0x4155_0000;
 pub const MAX_CLIENTS: usize = 8;
 pub const FRAME_SAMPLES: usize = 256;
 pub const FRAME_CHANNELS: usize = 6;
+pub const SAMPLE_RATE: u64 = 48_000;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * FRAME_CHANNELS * 4;
 const MAX_BUFFERED_FRAMES: usize = 256;
 
@@ -22,11 +23,16 @@ pub const X_E_FAIL: u64 = 0x8000_4005;
 pub struct AudioClient {
     pub callback: u32,
     pub argument: u32,
+    /// Guest address of a word holding `argument`: the callback receives a
+    /// pointer to its context, not the context itself.
+    pub context_address: u32,
+    pub process_id: u32,
 }
 
 #[derive(Default)]
 pub struct AudioDriver {
     clients: [Option<AudioClient>; MAX_CLIENTS],
+    next_due: [Option<u64>; MAX_CLIENTS],
     frames: VecDeque<Vec<f32>>,
     submitted: u64,
     dropped: u64,
@@ -37,6 +43,7 @@ impl AudioDriver {
     pub fn register(&mut self, client: AudioClient) -> Option<u32> {
         let slot = self.clients.iter().position(Option::is_none)?;
         self.clients[slot] = Some(client);
+        self.next_due[slot] = None;
         Some(DRIVER_HANDLE_BASE | slot as u32)
     }
 
@@ -49,14 +56,30 @@ impl AudioDriver {
         Self::slot(handle).and_then(|slot| self.clients[slot])
     }
 
-    pub fn unregister(&mut self, handle: u32) -> bool {
-        match Self::slot(handle) {
-            Some(slot) if self.clients[slot].is_some() => {
-                self.clients[slot] = None;
-                true
+    /// Removes a client and returns it (so the caller can free its context word).
+    pub fn unregister(&mut self, handle: u32) -> Option<AudioClient> {
+        let slot = Self::slot(handle)?;
+        self.next_due[slot] = None;
+        self.clients[slot].take()
+    }
+
+    /// The clients whose next frame request is due at `now_ticks`. One frame
+    /// is 256 samples at 48 kHz (every 5.33 ms, 187.5 a second); a client that
+    /// falls behind gets one request, not a burst.
+    pub fn due_clients(&mut self, now_ticks: u64, tick_frequency: u64) -> Vec<AudioClient> {
+        let period = (tick_frequency * FRAME_SAMPLES as u64 / SAMPLE_RATE).max(1);
+        let mut due = Vec::new();
+        for slot in 0..MAX_CLIENTS {
+            let Some(client) = self.clients[slot] else {
+                continue;
+            };
+            let next = self.next_due[slot].unwrap_or(now_ticks);
+            if now_ticks >= next {
+                self.next_due[slot] = Some(now_ticks + period);
+                due.push(client);
             }
-            _ => false,
         }
+        due
     }
 
     /// Accepts one frame of guest bytes (big-endian f32, interleaved). The
@@ -107,6 +130,8 @@ mod tests {
         let client = AudioClient {
             callback: 0x8200_1000,
             argument: 7,
+            context_address: 0xF000_0000,
+            process_id: 1,
         };
         let handle = driver.register(client).unwrap();
         assert_eq!(handle, 0x4155_0000);
@@ -119,9 +144,51 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].len(), FRAME_SAMPLES * FRAME_CHANNELS);
         assert!(drained[0].iter().all(|sample| *sample == 0.5));
-        assert!(driver.unregister(handle));
-        assert!(!driver.unregister(handle));
+        assert_eq!(driver.unregister(handle), Some(client));
+        assert_eq!(driver.unregister(handle), None);
         assert_eq!(driver.submit(handle, &frame(0.0)), Err(X_E_INVALIDARG));
+    }
+
+    #[test]
+    fn frame_requests_come_every_256_samples_per_client_without_bursts() {
+        let mut driver = AudioDriver::default();
+        let client = AudioClient {
+            callback: 1,
+            argument: 2,
+            context_address: 0,
+            process_id: 1,
+        };
+        let first = driver.register(client).unwrap();
+        // 50 MHz time base: one frame is 50_000_000 * 256 / 48_000 ticks.
+        let period = 50_000_000 * 256 / 48_000;
+        assert_eq!(driver.due_clients(1_000, 50_000_000).len(), 1);
+        assert!(
+            driver
+                .due_clients(1_000 + period - 1, 50_000_000)
+                .is_empty()
+        );
+        assert_eq!(driver.due_clients(1_000 + period, 50_000_000).len(), 1);
+        // Falling far behind yields a single request, then the cadence resumes.
+        assert_eq!(
+            driver.due_clients(1_000 + 100 * period, 50_000_000).len(),
+            1
+        );
+        assert!(
+            driver
+                .due_clients(1_000 + 100 * period + 1, 50_000_000)
+                .is_empty()
+        );
+        // A second client starts its own cadence.
+        let second = driver.register(client).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            driver
+                .due_clients(1_000 + 100 * period + 2, 50_000_000)
+                .len(),
+            1
+        );
+        assert!(driver.unregister(first).is_some());
+        assert!(driver.due_clients(1_000 + 300 * period, 50_000_000).len() == 1);
     }
 
     #[test]
@@ -130,6 +197,8 @@ mod tests {
         let client = AudioClient {
             callback: 1,
             argument: 2,
+            context_address: 0,
+            process_id: 1,
         };
         let handles: Vec<_> = (0..MAX_CLIENTS)
             .map(|_| driver.register(client).unwrap())

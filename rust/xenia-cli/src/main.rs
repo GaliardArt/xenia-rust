@@ -220,6 +220,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_gpu_vulkan = false;
             let mut diagnostic_gpu_present = false;
             let mut diagnostic_display_interrupts = false;
+            let mut diagnostic_audio_callbacks = false;
             let mut press_back_at: Option<usize> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
@@ -277,6 +278,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         press_back_at = Some(value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction count")
                         })?);
+                    }
+                    "--diagnostic-audio-callbacks" if !diagnostic_audio_callbacks => {
+                        diagnostic_audio_callbacks = true;
                     }
                     "--diagnostic-display-interrupts" if !diagnostic_display_interrupts => {
                         diagnostic_display_interrupts = true;
@@ -348,6 +352,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .guest_gpu_state()
                 .enable_guest_physical_cpu_write_trace();
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
+            runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
             if let Some(directory) = &content_dir {
                 let snapshot = read_content_directory(std::path::Path::new(directory))?;
                 runtime.restore_guest_content(&snapshot).map_err(|status| {

@@ -4322,6 +4322,7 @@ pub struct KernelRuntime {
     /// interrupt was raised.
     display_interrupt_half_frame: Arc<AtomicU64>,
     display_interrupts_enabled: Arc<AtomicBool>,
+    audio_callbacks_enabled: Arc<AtomicBool>,
     /// Injected controller 0: (packet number, button mask). `None` = absent.
     gamepad: Arc<Mutex<crate::input::Gamepad>>,
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
@@ -4448,6 +4449,7 @@ pub struct UserProfile {
 
 const X_E_NO_SUCH_USER: u64 = 0x8007_0525;
 const X_E_INVALIDARG: u64 = 0x8007_0057;
+const STATUS_INSUFFICIENT_RESOURCES_FOR_AUDIO: NtStatus = 0xC000_009Au32 as i32;
 const ERROR_IO_PENDING: u64 = 0x3E5;
 const ERROR_IO_INCOMPLETE: u64 = 0x3E4;
 const ERROR_FUNCTION_FAILED: u32 = 0x65B;
@@ -4612,6 +4614,7 @@ impl KernelRuntime {
             time_base_credit: Arc::new(AtomicU64::new(0)),
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
+            audio_callbacks_enabled: Arc::new(AtomicBool::new(false)),
             gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             user_profile: Arc::new(Mutex::new(None)),
@@ -4860,6 +4863,49 @@ impl KernelRuntime {
     pub fn audio_frame_counts(&self) -> (u64, u64) {
         let audio = self.audio.lock().expect("audio poisoned");
         (audio.submitted_frames(), audio.dropped_frames())
+    }
+
+    /// Opt in to the timed audio frame requests (the registered client
+    /// callbacks, 187.5 times a second each, delivered like the display interrupt).
+    pub fn set_audio_callbacks_enabled(&self, enabled: bool) {
+        self.audio_callbacks_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Queues the callbacks of audio clients whose frame is due. They run as
+    /// DPC-level guest calls on the running hardware thread (the console uses
+    /// a dedicated one); at most one request is outstanding at a time.
+    fn raise_audio_callbacks(&self, hardware_thread: u8) -> Result<(), KernelError> {
+        if !self.audio_callbacks_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let backlog = self
+            .pending_graphics_interrupts
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .len();
+        if backlog > 0 {
+            return Ok(());
+        }
+        let due = self
+            .audio
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?
+            .due_clients(self.clock.interrupt_time_ticks(), self.clock.tick_frequency);
+        let mut pending = self
+            .pending_graphics_interrupts
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?;
+        for client in due.into_iter().take(1) {
+            pending.push_back(PendingGraphicsInterrupt {
+                process_id: client.process_id,
+                callback: client.callback,
+                user_data: 0,
+                source: client.context_address,
+                target_cpu: hardware_thread,
+            });
+        }
+        Ok(())
     }
 
     /// Opt in to the timed display (vblank) graphics interrupt. Off by default
@@ -6221,15 +6267,24 @@ impl KernelRuntime {
             let words = audio_processes
                 .read_guest_bytes(context.process_id, GuestAddress(callback), 8)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let context_address = audio_processes
+                .allocate_shared_kernel_memory(16, 16, MemoryPermissions::READ_WRITE)
+                .map_err(|_| STATUS_INSUFFICIENT_RESOURCES_FOR_AUDIO)?;
+            audio_processes
+                .write_shared_kernel_bytes(context_address, &words[4..8])
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
             let client = crate::apu::AudioClient {
                 callback: u32::from_be_bytes([words[0], words[1], words[2], words[3]]),
                 argument: u32::from_be_bytes([words[4], words[5], words[6], words[7]]),
+                context_address: context_address.0,
+                process_id: context.process_id,
             };
             let Some(handle) = audio
                 .lock()
                 .map_err(|_| STATUS_INVALID_PARAMETER)?
                 .register(client)
             else {
+                let _ = audio_processes.unmap_shared_kernel_memory(context_address);
                 return Ok(crate::apu::X_E_FAIL);
             };
             audio_processes
@@ -6245,13 +6300,18 @@ impl KernelRuntime {
         )?;
 
         let audio = self.audio.clone();
+        let unregister_processes = self.processes.clone();
         let unregister_client: ContextualKernelCall = Arc::new(move |_, arguments| {
             let handle = arguments.first().copied().unwrap_or(0) as u32;
             let removed = audio
                 .lock()
                 .map_err(|_| STATUS_INVALID_PARAMETER)?
                 .unregister(handle);
-            Ok(if removed {
+            if let Some(client) = &removed {
+                let _ = unregister_processes
+                    .unmap_shared_kernel_memory(GuestAddress(client.context_address));
+            }
+            Ok(if removed.is_some() {
                 crate::apu::X_E_SUCCESS
             } else {
                 crate::apu::X_E_INVALIDARG
@@ -11988,6 +12048,8 @@ impl KernelRuntime {
         self.refresh_ke_timestamp_bundle()
             .map_err(KernelExecutionError::Kernel)?;
         self.raise_display_interrupt(hardware_thread)
+            .map_err(KernelExecutionError::Kernel)?;
+        self.raise_audio_callbacks(hardware_thread)
             .map_err(KernelExecutionError::Kernel)?;
         let Some(thread_id) = self
             .scheduler
@@ -20233,6 +20295,74 @@ mod guest_apc_dpc_export_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn audio_client_callbacks_arrive_as_dpc_calls_with_a_context_pointer() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        for (base, permissions) in [
+            (0x31_0000, MemoryPermissions::READ_WRITE),
+            (0x32_0000, MemoryPermissions::READ_EXECUTE),
+        ] {
+            kernel
+                .processes
+                .map_memory(process_id, GuestAddress(base), 0x1000, permissions)
+                .unwrap();
+        }
+        let mut registration = Vec::new();
+        registration.extend_from_slice(&0x32_0000_u32.to_be_bytes());
+        registration.extend_from_slice(&0xC0DE_F00D_u32.to_be_bytes());
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x31_0000), &registration)
+            .unwrap();
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "XAudioRegisterRenderDriverClient",
+                &[0x31_0000, 0x31_0100],
+            ),
+            Ok(0)
+        );
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        interpreter.state.lr = 0x2000;
+
+        // Off until opted in.
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert!(
+            kernel
+                .pending_graphics_interrupts
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        kernel.set_audio_callbacks_enabled(true);
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(kernel.pending_graphics_interrupts.lock().unwrap().len(), 1);
+        // A request already outstanding is not stacked.
+        kernel.raise_audio_callbacks(2).unwrap();
+        assert_eq!(kernel.pending_graphics_interrupts.lock().unwrap().len(), 1);
+        assert!(
+            kernel
+                .dispatch_next_dpc(&mut interpreter, thread_id, 2)
+                .unwrap()
+        );
+        assert_eq!(interpreter.state.pc, 0x32_0000);
+        // r3 points at a word holding the client's context, as the XSDK expects.
+        let context = interpreter.state.gpr[3] as u32;
+        assert_eq!(
+            kernel
+                .processes
+                .read_shared_kernel_bytes(GuestAddress(context), 4)
+                .unwrap(),
+            0xC0DE_F00D_u32.to_be_bytes()
+        );
+        assert_eq!(kernel.current_irql(thread_id), 2);
     }
 
     #[test]
