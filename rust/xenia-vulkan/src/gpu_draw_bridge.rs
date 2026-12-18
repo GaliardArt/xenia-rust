@@ -1441,7 +1441,9 @@ impl AtomicGuestColorMemory for GuestPhysicalMemory<'_> {
 pub fn preflight_guest_draw_snapshot(
     snapshot: &crate::guest_draw_snapshot::GuestDrawSnapshot,
 ) -> Result<(), GpuDrawBackendError> {
-    snapshot.preflight().map_err(map_preflight_error)
+    snapshot
+        .preflight()
+        .map_err(|failure| GpuDrawBackendError::UnsupportedStateAt(failure.label()))
 }
 
 fn map_preflight_error(error: GuestDrawPreflightError) -> GpuDrawBackendError {
@@ -3609,12 +3611,13 @@ mod tests {
                 dwords: 234,
             },
         );
-        // The dispatcher now stops at the real next gate, not at the host
-        // target, and the snapshot it built is the M3.5 one.
+        // The guest shaders now translate, so the dispatcher gets past the
+        // snapshot preflight and stops at the host render-target gate, which
+        // 3.6.3/3.6.4 replace. The snapshot it built is the M3.5 one.
         assert_eq!(
             outcome,
             GpuDrawSubmissionOutcome::Rejected(GpuDrawBackendError::UnsupportedStateAt(
-                "preflight-vertex-fetch-translation"
+                "ib-draw-no-host-target"
             ))
         );
         assert_eq!(

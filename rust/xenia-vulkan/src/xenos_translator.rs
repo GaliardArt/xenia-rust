@@ -1,0 +1,906 @@
+//! Xenos microcode to SPIR-V translation for the guest shaders of M3.6.2.
+//!
+//! This translates by decoding instructions, not by matching a known shader.
+//! The covered subset is deliberately small and every instruction outside it is
+//! rejected with a named error, never approximated:
+//!
+//! * control flow: `exec`, `exec_end`, `alloc`, `nop` (no loops, calls, jumps
+//!   or predicated execution);
+//! * vertex fetch: full `vfetch` of 32-bit float formats from `r0.x`, with the
+//!   destination swizzle (`x y z w`, constant 0, constant 1, keep);
+//! * ALU vector ops `add`, `mul`, `max`, `min`, with temporary-register sources
+//!   (swizzle, negate), vector clamp, and exports with the Xenos write-mask
+//!   rules; the scalar slot must be `retain_prev` and write nothing;
+//! * exports: vertex position (62) and interpolators 0..15; pixel color 0.
+//!
+//! Constants, relative addressing, absolute-value sources, predication, scalar
+//! ops, textures and other exports are rejected.
+//!
+//! Interface contract with the host pipeline: vertex fetch number *n* (in
+//! program order) is Vulkan input location *n*, a `vec4` already decoded to
+//! host floats (see [`crate::guest_vertex_stream`]); vertex interpolator *k* is
+//! output location *k*; pixel shader register `r`*k* reads input location *k*
+//! when it is used before being written; pixel color 0 is output location 0.
+
+use crate::shader::{
+    CfOpcode, ClauseInstruction, ClauseInstructionKind, ShaderDecodeError, ShaderStage,
+    decode_shader_inspection_ir,
+};
+use std::collections::BTreeMap;
+
+const MAX_INTERPOLATORS: u32 = 16;
+const EXPORT_POSITION: u32 = 62;
+const SCALAR_RETAIN_PREV: u32 = 50;
+const FORMAT_32_FLOAT: u32 = 36;
+const FORMAT_32_32_FLOAT: u32 = 37;
+const FORMAT_32_32_32_32_FLOAT: u32 = 38;
+const FORMAT_32_32_32_FLOAT: u32 = 57;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranslateError {
+    Decode(ShaderDecodeError),
+    UnsupportedControlFlow(CfOpcode),
+    MissingEnd,
+    UnsupportedClause(&'static str),
+    UnsupportedFetch(&'static str),
+    UnsupportedVectorOpcode(u32),
+    UnsupportedScalarOpcode(u32),
+    UnsupportedAlu(&'static str),
+    UnsupportedExport(u32),
+    ReadsUndefinedRegister { register: u32, mask: u8 },
+    UnwrittenExport { export: u32, defined: u8 },
+    NoPositionExport,
+    NoColorExport,
+    TooManyFetches,
+}
+
+/// One vertex fetch of the translated vertex shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexFetchBinding {
+    /// Vulkan input location (the fetch's position in the program).
+    pub location: u32,
+    /// Vertex fetch constant slot (0..96).
+    pub fetch_constant_slot: u32,
+    pub offset_dwords: u32,
+    pub stride_dwords: u32,
+    /// `xenos::VertexFormat` value.
+    pub format: u32,
+    /// Floats the format provides (1..=4).
+    pub components: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslatedVertexShader {
+    pub spirv: Vec<u32>,
+    pub fetches: Vec<VertexFetchBinding>,
+    /// Interpolator indices the shader exports, ascending.
+    pub interpolators: Vec<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslatedPixelShader {
+    pub spirv: Vec<u32>,
+    /// Interpolator indices the shader reads, ascending.
+    pub interpolators: Vec<u32>,
+}
+
+pub fn translate_vertex_shader(
+    microcode: &[u32],
+) -> Result<TranslatedVertexShader, TranslateError> {
+    let mut t = Translator::new(ShaderStage::Vertex);
+    t.run(microcode)?;
+    let position = t
+        .exports
+        .get(&EXPORT_POSITION)
+        .copied()
+        .ok_or(TranslateError::NoPositionExport)?;
+    if position.1 != 0xF {
+        return Err(TranslateError::UnwrittenExport {
+            export: EXPORT_POSITION,
+            defined: position.1,
+        });
+    }
+    let mut interpolators = Vec::new();
+    for (&export, &(_, defined)) in &t.exports {
+        if export == EXPORT_POSITION {
+            continue;
+        }
+        if defined != 0xF {
+            return Err(TranslateError::UnwrittenExport { export, defined });
+        }
+        interpolators.push(export);
+    }
+    let spirv = t.finish_vertex(&interpolators);
+    Ok(TranslatedVertexShader {
+        spirv,
+        fetches: t.fetches,
+        interpolators,
+    })
+}
+
+pub fn translate_pixel_shader(microcode: &[u32]) -> Result<TranslatedPixelShader, TranslateError> {
+    let mut t = Translator::new(ShaderStage::Pixel);
+    t.run(microcode)?;
+    let color = t
+        .exports
+        .get(&0)
+        .copied()
+        .ok_or(TranslateError::NoColorExport)?;
+    if color.1 != 0xF {
+        return Err(TranslateError::UnwrittenExport {
+            export: 0,
+            defined: color.1,
+        });
+    }
+    let interpolators: Vec<u32> = t.inputs.keys().copied().collect();
+    let spirv = t.finish_pixel();
+    Ok(TranslatedPixelShader {
+        spirv,
+        interpolators,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Register {
+    value: Option<u32>,
+    defined: u8,
+}
+
+struct Translator {
+    stage: ShaderStage,
+    next_id: u32,
+    types: Vec<u32>,
+    decorations: Vec<u32>,
+    globals: Vec<u32>,
+    body: Vec<u32>,
+    constants: BTreeMap<u32, u32>,
+    // Fixed type ids.
+    t_void: u32,
+    t_fn: u32,
+    t_f32: u32,
+    t_v4: u32,
+    t_ptr_in: u32,
+    t_ptr_out: u32,
+    glsl: u32,
+    zero_vec: u32,
+    registers: Vec<Register>,
+    /// Export index -> (current value, defined component mask).
+    exports: BTreeMap<u32, (u32, u8)>,
+    /// Vertex input / pixel interpolator variables by location.
+    inputs: BTreeMap<u32, u32>,
+    fetches: Vec<VertexFetchBinding>,
+    /// r0.x still holds the hardware vertex index.
+    index_valid: bool,
+}
+
+fn op(out: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
+    out.push(((operands.len() as u32 + 1) << 16) | opcode);
+    out.extend_from_slice(operands);
+}
+
+impl Translator {
+    fn new(stage: ShaderStage) -> Self {
+        let mut t = Self {
+            stage,
+            next_id: 1,
+            types: Vec::new(),
+            decorations: Vec::new(),
+            globals: Vec::new(),
+            body: Vec::new(),
+            constants: BTreeMap::new(),
+            t_void: 0,
+            t_fn: 0,
+            t_f32: 0,
+            t_v4: 0,
+            t_ptr_in: 0,
+            t_ptr_out: 0,
+            glsl: 0,
+            zero_vec: 0,
+            registers: vec![
+                Register {
+                    value: None,
+                    defined: 0
+                };
+                64
+            ],
+            exports: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            fetches: Vec::new(),
+            index_valid: true,
+        };
+        t.t_void = t.id();
+        t.t_fn = t.id();
+        t.t_f32 = t.id();
+        t.t_v4 = t.id();
+        t.t_ptr_in = t.id();
+        t.t_ptr_out = t.id();
+        t.glsl = t.id();
+        op(&mut t.types, 19, &[t.t_void]);
+        op(&mut t.types, 33, &[t.t_fn, t.t_void]);
+        op(&mut t.types, 22, &[t.t_f32, 32]);
+        op(&mut t.types, 23, &[t.t_v4, t.t_f32, 4]);
+        op(&mut t.types, 32, &[t.t_ptr_in, 1, t.t_v4]);
+        op(&mut t.types, 32, &[t.t_ptr_out, 3, t.t_v4]);
+        let zero = t.float_const(0.0);
+        t.zero_vec = t.id();
+        let (v4, zv) = (t.t_v4, t.zero_vec);
+        op(&mut t.types, 44, &[v4, zv, zero, zero, zero, zero]);
+        if stage == ShaderStage::Pixel {
+            // Pixel shaders start with no defined registers; interpolators are
+            // bound lazily on first read.
+        }
+        t
+    }
+
+    fn id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn float_const(&mut self, value: f32) -> u32 {
+        let bits = value.to_bits();
+        if let Some(&id) = self.constants.get(&bits) {
+            return id;
+        }
+        let id = self.id();
+        let ty = self.t_f32;
+        op(&mut self.types, 43, &[ty, id, bits]);
+        self.constants.insert(bits, id);
+        id
+    }
+
+    fn emit(&mut self, opcode: u32, ty: u32, operands: &[u32]) -> u32 {
+        let result = self.id();
+        let mut all = vec![ty, result];
+        all.extend_from_slice(operands);
+        op(&mut self.body, opcode, &all);
+        result
+    }
+
+    fn extract(&mut self, vector: u32, lane: u32) -> u32 {
+        let ty = self.t_f32;
+        self.emit(81, ty, &[vector, lane])
+    }
+
+    fn shuffle(&mut self, a: u32, b: u32, lanes: [u32; 4]) -> u32 {
+        let ty = self.t_v4;
+        self.emit(79, ty, &[a, b, lanes[0], lanes[1], lanes[2], lanes[3]])
+    }
+
+    fn construct(&mut self, lanes: [u32; 4]) -> u32 {
+        let ty = self.t_v4;
+        self.emit(80, ty, &lanes)
+    }
+
+    fn ext(&mut self, instruction: u32, operands: &[u32]) -> u32 {
+        let (ty, glsl) = (self.t_v4, self.glsl);
+        let mut all = vec![glsl, instruction];
+        all.extend_from_slice(operands);
+        self.emit(12, ty, &all)
+    }
+
+    fn input_variable(&mut self, location: u32) -> u32 {
+        if let Some(&variable) = self.inputs.get(&location) {
+            return variable;
+        }
+        let variable = self.id();
+        let ptr = self.t_ptr_in;
+        op(&mut self.globals, 59, &[ptr, variable, 1]);
+        op(&mut self.decorations, 71, &[variable, 30, location]);
+        self.inputs.insert(location, variable);
+        variable
+    }
+
+    fn load_input(&mut self, location: u32) -> u32 {
+        let variable = self.input_variable(location);
+        let ty = self.t_v4;
+        self.emit(61, ty, &[variable])
+    }
+
+    fn run(&mut self, microcode: &[u32]) -> Result<(), TranslateError> {
+        let ir =
+            decode_shader_inspection_ir(self.stage, microcode).map_err(TranslateError::Decode)?;
+        if !ir.control_flow.has_unconditional_end {
+            return Err(TranslateError::MissingEnd);
+        }
+        let mut ended = false;
+        for cf in &ir.control_flow.instructions {
+            if ended {
+                // Nothing after the final exec_end may be reachable.
+                break;
+            }
+            match cf.opcode {
+                CfOpcode::Nop | CfOpcode::Alloc => {}
+                CfOpcode::Exec | CfOpcode::ExecEnd => {
+                    let clauses: Vec<&ClauseInstruction> = ir
+                        .clauses
+                        .iter()
+                        .filter(|clause| clause.cf_index == cf.index)
+                        .collect();
+                    if Some(clauses.len()) != cf.clause_count() {
+                        return Err(TranslateError::UnsupportedClause("clause-count"));
+                    }
+                    for clause in clauses {
+                        match clause.kind {
+                            ClauseInstructionKind::VertexFetch => {
+                                self.vertex_fetch(clause.words)?
+                            }
+                            ClauseInstructionKind::Alu => self.alu(clause.words)?,
+                            ClauseInstructionKind::TextureFetch => {
+                                return Err(TranslateError::UnsupportedClause("texture-fetch"));
+                            }
+                            ClauseInstructionKind::OtherFetch { .. } => {
+                                return Err(TranslateError::UnsupportedClause("other-fetch"));
+                            }
+                        }
+                    }
+                    ended = cf.opcode == CfOpcode::ExecEnd;
+                }
+                other => return Err(TranslateError::UnsupportedControlFlow(other)),
+            }
+        }
+        if !ended {
+            return Err(TranslateError::MissingEnd);
+        }
+        Ok(())
+    }
+
+    fn vertex_fetch(&mut self, words: [u32; 3]) -> Result<(), TranslateError> {
+        if self.stage != ShaderStage::Vertex {
+            return Err(TranslateError::UnsupportedFetch("fetch-in-pixel-shader"));
+        }
+        let [d0, d1, d2] = words;
+        let src_reg = (d0 >> 5) & 0x3F;
+        let src_relative = (d0 >> 11) & 1;
+        let dst_reg = (d0 >> 12) & 0x3F;
+        let dst_relative = (d0 >> 18) & 1;
+        let slot = ((d0 >> 20) & 0x1F) * 3 + ((d0 >> 25) & 3);
+        let src_swizzle = (d0 >> 30) & 3;
+        if d0 & 0x1F != 0 {
+            return Err(TranslateError::UnsupportedFetch("opcode"));
+        }
+        if src_relative != 0 || dst_relative != 0 {
+            return Err(TranslateError::UnsupportedFetch("relative-register"));
+        }
+        // The hardware vertex index lives in r0.x until something overwrites it.
+        if src_reg != 0 || src_swizzle != 0 || !self.index_valid {
+            return Err(TranslateError::UnsupportedFetch("index-source"));
+        }
+        let dst_swizzle = d1 & 0xFFF;
+        let format = (d1 >> 16) & 0x3F;
+        let exp_adjust = (d1 >> 24) & 0x3F;
+        let mini = (d1 >> 30) & 1;
+        let predicated = (d1 >> 31) & 1;
+        let index_rounded = (d1 >> 15) & 1;
+        let signed_rf = (d1 >> 14) & 1;
+        if mini != 0 || predicated != 0 || exp_adjust != 0 || index_rounded != 0 || signed_rf != 0 {
+            return Err(TranslateError::UnsupportedFetch("fetch-modifier"));
+        }
+        let components = match format {
+            FORMAT_32_FLOAT => 1,
+            FORMAT_32_32_FLOAT => 2,
+            FORMAT_32_32_32_FLOAT => 3,
+            FORMAT_32_32_32_32_FLOAT => 4,
+            _ => return Err(TranslateError::UnsupportedFetch("format")),
+        };
+        if (d2 >> 31) & 1 != 0 {
+            return Err(TranslateError::UnsupportedFetch("predicate-condition"));
+        }
+        let stride = d2 & 0xFF;
+        let offset = (d2 >> 8) & 0x7F_FFFF;
+        if stride == 0 {
+            return Err(TranslateError::UnsupportedFetch("stride"));
+        }
+        let location = self.fetches.len() as u32;
+        if location >= 16 {
+            return Err(TranslateError::TooManyFetches);
+        }
+        // Destination swizzle per component: 0..3 fetched, 4 = 0.0, 5 = 1.0,
+        // 7 = keep the register's component.
+        let loaded = self.load_input(location);
+        let old = self.registers[dst_reg as usize];
+        let mut lanes = [0_u32; 4];
+        let mut written = 0_u8;
+        for lane in 0..4 {
+            let select = (dst_swizzle >> (3 * lane)) & 7;
+            lanes[lane] = match select {
+                0..=3 => {
+                    if select >= components {
+                        return Err(TranslateError::UnsupportedFetch("component-not-fetched"));
+                    }
+                    written |= 1 << lane;
+                    self.extract(loaded, select)
+                }
+                4 => {
+                    written |= 1 << lane;
+                    self.float_const(0.0)
+                }
+                5 => {
+                    written |= 1 << lane;
+                    self.float_const(1.0)
+                }
+                7 => self.old_lane(old, lane as u32),
+                _ => return Err(TranslateError::UnsupportedFetch("swizzle")),
+            };
+        }
+        if written != 0 {
+            let value = self.construct(lanes);
+            self.registers[dst_reg as usize] = Register {
+                value: Some(value),
+                defined: old.defined | written,
+            };
+        }
+        if dst_reg == 0 {
+            self.index_valid = false;
+        }
+        self.fetches.push(VertexFetchBinding {
+            location,
+            fetch_constant_slot: slot,
+            offset_dwords: offset,
+            stride_dwords: stride,
+            format,
+            components,
+        });
+        Ok(())
+    }
+
+    fn old_lane(&mut self, old: Register, lane: u32) -> u32 {
+        match old.value {
+            Some(value) => self.extract(value, lane),
+            None => self.float_const(0.0),
+        }
+    }
+
+    /// Reads the components of a temporary register that `needed` selects.
+    fn read_register(&mut self, register: u32, needed: u8) -> Result<u32, TranslateError> {
+        let mut state = self.registers[register as usize];
+        if state.defined == 0 && self.stage == ShaderStage::Pixel && register < MAX_INTERPOLATORS {
+            // First use of a pixel shader register: the interpolator.
+            let value = self.load_input(register);
+            state = Register {
+                value: Some(value),
+                defined: 0xF,
+            };
+            self.registers[register as usize] = state;
+        }
+        if state.defined & needed != needed {
+            return Err(TranslateError::ReadsUndefinedRegister {
+                register,
+                mask: needed & !state.defined,
+            });
+        }
+        Ok(state.value.unwrap_or(self.zero_vec))
+    }
+
+    fn alu(&mut self, words: [u32; 3]) -> Result<(), TranslateError> {
+        let [d0, d1, d2] = words;
+        let vector_dest = d0 & 0x3F;
+        let vector_dest_relative = (d0 >> 6) & 1;
+        let abs_constants = (d0 >> 7) & 1;
+        let scalar_dest_relative = (d0 >> 14) & 1;
+        let export = (d0 >> 15) & 1 != 0;
+        let vector_mask = ((d0 >> 16) & 0xF) as u8;
+        let scalar_mask = ((d0 >> 20) & 0xF) as u8;
+        let vector_clamp = (d0 >> 24) & 1 != 0;
+        let scalar_clamp = (d0 >> 25) & 1;
+        let scalar_opcode = (d0 >> 26) & 0x3F;
+        let swizzle = [(d1 >> 16) & 0xFF, (d1 >> 8) & 0xFF, d1 & 0xFF];
+        let negate = [(d1 >> 26) & 1, (d1 >> 25) & 1, (d1 >> 24) & 1];
+        let predicated = (d1 >> 28) & 1;
+        let const_relative = (d1 >> 29) & 1;
+        let sources = [(d2 >> 16) & 0xFF, (d2 >> 8) & 0xFF, d2 & 0xFF];
+        let vector_opcode = (d2 >> 24) & 0x1F;
+        let is_temp = [(d2 >> 31) & 1, (d2 >> 30) & 1, (d2 >> 29) & 1];
+
+        if predicated != 0 || const_relative != 0 || abs_constants != 0 {
+            return Err(TranslateError::UnsupportedAlu(
+                "predicate-or-constant-addressing",
+            ));
+        }
+        if vector_dest_relative != 0 {
+            return Err(TranslateError::UnsupportedAlu("relative-destination"));
+        }
+        if scalar_opcode != SCALAR_RETAIN_PREV || scalar_clamp != 0 {
+            return Err(TranslateError::UnsupportedScalarOpcode(scalar_opcode));
+        }
+        let operand_count = match vector_opcode {
+            0..=3 => 2,
+            other => return Err(TranslateError::UnsupportedVectorOpcode(other)),
+        };
+
+        // Which result lanes are consumed, to know which source lanes matter.
+        let consumed = if export {
+            vector_mask & !scalar_mask
+        } else {
+            vector_mask
+        };
+        if scalar_mask & !vector_mask != 0 && export {
+            // Component taken from the scalar result.
+            return Err(TranslateError::UnsupportedAlu("export-scalar-result"));
+        }
+        if !export && scalar_mask != 0 {
+            return Err(TranslateError::UnsupportedAlu("scalar-result-write"));
+        }
+
+        let mut values = Vec::new();
+        for index in 0..operand_count {
+            if is_temp[index] == 0 {
+                return Err(TranslateError::UnsupportedAlu("constant-register-source"));
+            }
+            let source = sources[index];
+            if source & 0x40 != 0 {
+                return Err(TranslateError::UnsupportedAlu("relative-source"));
+            }
+            if source & 0x80 != 0 {
+                return Err(TranslateError::UnsupportedAlu("absolute-source"));
+            }
+            let lanes = swizzle_lanes(swizzle[index]);
+            let mut needed = 0_u8;
+            for (lane, source_lane) in lanes.iter().enumerate() {
+                if consumed & (1 << lane) != 0 {
+                    needed |= 1 << source_lane;
+                }
+            }
+            let register = self.read_register(source & 0x3F, needed)?;
+            let mut value = if lanes == [0, 1, 2, 3] {
+                register
+            } else {
+                self.shuffle(register, register, lanes)
+            };
+            if negate[index] != 0 {
+                let ty = self.t_v4;
+                value = self.emit(127, ty, &[value]);
+            }
+            values.push(value);
+        }
+        let ty = self.t_v4;
+        let mut result = match vector_opcode {
+            0 => self.emit(129, ty, &[values[0], values[1]]),
+            1 => self.emit(133, ty, &[values[0], values[1]]),
+            2 => self.ext(40, &[values[0], values[1]]),
+            _ => self.ext(37, &[values[0], values[1]]),
+        };
+        if vector_clamp {
+            let zero = self.float_const(0.0);
+            let one = self.float_const(1.0);
+            let lo = self.construct([zero; 4]);
+            let hi = self.construct([one; 4]);
+            result = self.ext(43, &[result, lo, hi]);
+        }
+
+        if export {
+            self.write_export(
+                vector_dest,
+                result,
+                vector_mask,
+                scalar_mask,
+                scalar_dest_relative != 0,
+            )
+        } else {
+            self.write_temp(vector_dest, result, vector_mask);
+            Ok(())
+        }
+    }
+
+    fn write_temp(&mut self, register: u32, result: u32, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        let old = self.registers[register as usize];
+        let mut lanes = [0_u32; 4];
+        for lane in 0..4 {
+            lanes[lane] = if mask & (1 << lane) != 0 {
+                self.extract(result, lane as u32)
+            } else {
+                self.old_lane(old, lane as u32)
+            };
+        }
+        let value = self.construct(lanes);
+        self.registers[register as usize] = Register {
+            value: Some(value),
+            defined: old.defined | mask,
+        };
+        if register == 0 {
+            self.index_valid = false;
+        }
+    }
+
+    /// Xenos export write masking: both masks set writes constant 1.0, the
+    /// vector mask alone takes the vector result, neither writes constant 0.0
+    /// when the scalar destination is relative and otherwise leaves the
+    /// component unchanged.
+    fn write_export(
+        &mut self,
+        export: u32,
+        result: u32,
+        vector_mask: u8,
+        scalar_mask: u8,
+        zero_unwritten: bool,
+    ) -> Result<(), TranslateError> {
+        let valid = match self.stage {
+            ShaderStage::Vertex => export == EXPORT_POSITION || export < MAX_INTERPOLATORS,
+            ShaderStage::Pixel => export == 0,
+        };
+        if !valid {
+            return Err(TranslateError::UnsupportedExport(export));
+        }
+        let old = self.exports.get(&export).copied();
+        let (old_value, old_defined) = old.map_or((None, 0), |(v, d)| (Some(v), d));
+        let old_register = Register {
+            value: old_value,
+            defined: old_defined,
+        };
+        let mut lanes = [0_u32; 4];
+        let mut defined = old_defined;
+        for lane in 0..4 {
+            let vm = vector_mask & (1 << lane) != 0;
+            let sm = scalar_mask & (1 << lane) != 0;
+            lanes[lane] = match (vm, sm) {
+                (true, true) => {
+                    defined |= 1 << lane;
+                    self.float_const(1.0)
+                }
+                (true, false) => {
+                    defined |= 1 << lane;
+                    self.extract(result, lane as u32)
+                }
+                (false, true) => unreachable!("rejected before the export write"),
+                (false, false) if zero_unwritten => {
+                    defined |= 1 << lane;
+                    self.float_const(0.0)
+                }
+                (false, false) => self.old_lane(old_register, lane as u32),
+            };
+        }
+        let value = self.construct(lanes);
+        self.exports.insert(export, (value, defined));
+        Ok(())
+    }
+
+    fn finish_vertex(&mut self, interpolators: &[u32]) -> Vec<u32> {
+        let position_var = self.id();
+        let ptr_out = self.t_ptr_out;
+        op(&mut self.globals, 59, &[ptr_out, position_var, 3]);
+        op(&mut self.decorations, 71, &[position_var, 11, 0]); // BuiltIn Position
+        let mut interface: Vec<u32> = self.inputs.values().copied().collect();
+        interface.push(position_var);
+        let position = self.exports[&EXPORT_POSITION].0;
+        op(&mut self.body, 62, &[position_var, position]);
+        for &interpolator in interpolators {
+            let variable = self.id();
+            op(&mut self.globals, 59, &[ptr_out, variable, 3]);
+            op(&mut self.decorations, 71, &[variable, 30, interpolator]);
+            interface.push(variable);
+            let value = self.exports[&interpolator].0;
+            op(&mut self.body, 62, &[variable, value]);
+        }
+        self.assemble(0, &interface)
+    }
+
+    fn finish_pixel(&mut self) -> Vec<u32> {
+        let variable = self.id();
+        let ptr_out = self.t_ptr_out;
+        op(&mut self.globals, 59, &[ptr_out, variable, 3]);
+        op(&mut self.decorations, 71, &[variable, 30, 0]);
+        let mut interface: Vec<u32> = self.inputs.values().copied().collect();
+        interface.push(variable);
+        let color = self.exports[&0].0;
+        op(&mut self.body, 62, &[variable, color]);
+        self.assemble(4, &interface)
+    }
+
+    /// `execution_model`: 0 vertex, 4 fragment.
+    fn assemble(&mut self, execution_model: u32, interface: &[u32]) -> Vec<u32> {
+        let main = self.id();
+        let label = self.id();
+        let mut out = vec![0x0723_0203, 0x0001_0000, 0, 0, 0];
+        op(&mut out, 17, &[1]); // Shader
+        let glsl = self.glsl;
+        let mut import = vec![glsl];
+        import.extend(string_words("GLSL.std.450"));
+        op(&mut out, 11, &import);
+        op(&mut out, 14, &[0, 1]); // Logical, GLSL450
+        let mut entry = vec![execution_model, main];
+        entry.extend(string_words("main"));
+        entry.extend_from_slice(interface);
+        op(&mut out, 15, &entry);
+        if execution_model == 4 {
+            op(&mut out, 16, &[main, 7]); // OriginUpperLeft
+        }
+        out.extend_from_slice(&self.decorations);
+        out.extend_from_slice(&self.types);
+        out.extend_from_slice(&self.globals);
+        let (t_void, t_fn) = (self.t_void, self.t_fn);
+        op(&mut out, 54, &[t_void, main, 0, t_fn]);
+        op(&mut out, 248, &[label]);
+        out.extend_from_slice(&self.body);
+        op(&mut out, 253, &[]);
+        op(&mut out, 56, &[]);
+        out[3] = self.next_id;
+        out
+    }
+}
+
+fn swizzle_lanes(swizzle: u32) -> [u32; 4] {
+    let mut lanes = [0_u32; 4];
+    for (component, lane) in lanes.iter_mut().enumerate() {
+        *lane = ((swizzle >> (2 * component)) + component as u32) & 3;
+    }
+    lanes
+}
+
+fn string_words(text: &str) -> Vec<u32> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest_draw_snapshot::tests::{PS, VS};
+
+    fn validate(words: &[u32]) {
+        crate::spirv_validation::validate_spirv_structure(words).unwrap();
+        // Official validation when the tool is installed (it is in the Linux CI).
+        let Ok(dir) = std::env::var("CARGO_TARGET_TMPDIR").or_else(|_| {
+            std::env::temp_dir()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+        }) else {
+            return;
+        };
+        let path = std::path::Path::new(&dir).join(format!(
+            "xenos_translator_{}_{}.spv",
+            std::process::id(),
+            words.len()
+        ));
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        if let Ok(status) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.0"])
+            .arg(&path)
+            .status()
+        {
+            assert!(status.success(), "spirv-val rejected the translated shader");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn authentic_vertex_shader_is_translated_by_decoding() {
+        let vs = translate_vertex_shader(&VS).unwrap();
+        validate(&vs.spirv);
+        assert_eq!(vs.interpolators, vec![0]);
+        assert_eq!(
+            vs.fetches,
+            vec![
+                // r1 <- 3 floats (color) at dword offset 2.
+                VertexFetchBinding {
+                    location: 0,
+                    fetch_constant_slot: 95,
+                    offset_dwords: 2,
+                    stride_dwords: 5,
+                    format: 57,
+                    components: 3,
+                },
+                // r0 <- 2 floats (position) at dword offset 0, z=0 w=1.
+                VertexFetchBinding {
+                    location: 1,
+                    fetch_constant_slot: 95,
+                    offset_dwords: 0,
+                    stride_dwords: 5,
+                    format: 37,
+                    components: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn authentic_pixel_shader_reads_interpolator_zero() {
+        let ps = translate_pixel_shader(&PS).unwrap();
+        validate(&ps.spirv);
+        assert_eq!(ps.interpolators, vec![0]);
+    }
+
+    #[test]
+    fn unsupported_instructions_are_rejected_by_name() {
+        // Vector opcode 4 (dp4-like family) is outside the subset.
+        let mut mul_to_dot = VS;
+        // Last ALU clause (words 21..24): d2 = 0xE2010100, opcode field = 2.
+        mul_to_dot[23] = (mul_to_dot[23] & !(0x1F << 24)) | (4 << 24);
+        assert_eq!(
+            translate_vertex_shader(&mul_to_dot),
+            Err(TranslateError::UnsupportedVectorOpcode(4))
+        );
+        // A scalar opcode other than retain_prev.
+        let mut scalar = VS;
+        scalar[21] = (scalar[21] & !(0x3F << 26)) | (0 << 26);
+        assert_eq!(
+            translate_vertex_shader(&scalar),
+            Err(TranslateError::UnsupportedScalarOpcode(0))
+        );
+        // Constant-register source.
+        let mut constant = VS;
+        constant[23] &= !(1 << 31);
+        assert_eq!(
+            translate_vertex_shader(&constant),
+            Err(TranslateError::UnsupportedAlu("constant-register-source"))
+        );
+        // Relative source register.
+        let mut relative = VS;
+        relative[23] |= 0x40 << 16;
+        assert_eq!(
+            translate_vertex_shader(&relative),
+            Err(TranslateError::UnsupportedAlu("relative-source"))
+        );
+        // Predicated ALU.
+        let mut predicated = VS;
+        predicated[22] |= 1 << 28;
+        assert_eq!(
+            translate_vertex_shader(&predicated),
+            Err(TranslateError::UnsupportedAlu(
+                "predicate-or-constant-addressing"
+            ))
+        );
+        // Unsupported export (interpolator 16 and up do not exist).
+        let mut export = VS;
+        export[21] = (export[21] & !0x3F) | 40;
+        assert_eq!(
+            translate_vertex_shader(&export),
+            Err(TranslateError::UnsupportedExport(40))
+        );
+    }
+
+    #[test]
+    fn unsupported_fetches_and_missing_exports_are_rejected() {
+        // Integer vertex format.
+        let mut format = VS;
+        format[9 + 1] = (format[9 + 1] & !(0x3F << 16)) | (6 << 16);
+        assert_eq!(
+            translate_vertex_shader(&format),
+            Err(TranslateError::UnsupportedFetch("format"))
+        );
+        // Mini fetch.
+        let mut mini = VS;
+        mini[10] |= 1 << 30;
+        assert_eq!(
+            translate_vertex_shader(&mini),
+            Err(TranslateError::UnsupportedFetch("fetch-modifier"))
+        );
+        // A pixel shader cannot contain a vertex fetch.
+        assert!(matches!(
+            translate_pixel_shader(&VS),
+            Err(TranslateError::UnsupportedFetch(_)) | Err(TranslateError::Decode(_))
+        ));
+        // A vertex shader with no ALU exports has no position.
+        let mut empty = VS;
+        for word in &mut empty[15..24] {
+            *word = 0;
+        }
+        assert!(translate_vertex_shader(&empty).is_err());
+        // Vertex shader fed to the pixel path must not produce a color.
+        assert!(translate_pixel_shader(&[]).is_err());
+    }
+
+    #[test]
+    fn control_flow_beyond_straight_line_exec_is_rejected() {
+        // Replace the second CF word pair's alloc by a loop start (opcode 7).
+        let mut looped = PS;
+        // CF word 0 (alloc, opcode in bits 44..48 of the 48-bit instruction).
+        looped[1] = (looped[1] & !(0xF << 12)) | (7 << 12);
+        assert!(matches!(
+            translate_pixel_shader(&looped),
+            Err(TranslateError::UnsupportedControlFlow(_)) | Err(TranslateError::Decode(_))
+        ));
+    }
+}

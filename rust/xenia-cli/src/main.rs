@@ -1493,6 +1493,43 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         &mut |physical| read_phys_word(physical),
                                     )
                                     .ok();
+                                // M3.6.2: translate the guest shaders from the snapshot and run
+                                // them on a separate host device against a CPU reference.
+                                match typed.as_ref().map(|t| (t, t.translate())) {
+                                    Some((snapshot_typed, Ok(translated))) => {
+                                        println!(
+                                            "probe-title: M3.6.2 translated vs_fetches={} vs_interpolators={:?} ps_interpolators={:?} vs_spirv_words={} ps_spirv_words={} stream_bytes={}",
+                                            translated.vertex.fetches.len(),
+                                            translated.vertex.interpolators,
+                                            translated.pixel.interpolators,
+                                            translated.vertex.spirv.len(),
+                                            translated.pixel.spirv.len(),
+                                            translated.stream.len(),
+                                        );
+                                        match xenia_vulkan::guest_translated_draw::verify_translated_draw_on_device(
+                                            &translated,
+                                            snapshot_typed,
+                                        ) {
+                                            Ok(report) => println!(
+                                                "probe-title: M3.6.2 shader-execution PASS device={:?} extent={} inside_samples={} outside_samples={} max_channel_error={}",
+                                                report.device,
+                                                report.extent,
+                                                report.inside_samples,
+                                                report.outside_samples,
+                                                report.max_channel_error,
+                                            ),
+                                            Err(error) => println!(
+                                                "probe-title: M3.6.2 shader-execution FAIL {error:?}"
+                                            ),
+                                        }
+                                    }
+                                    Some((_, Err(failure))) => println!(
+                                        "probe-title: M3.6.2 translation REJECTED {failure:?}"
+                                    ),
+                                    None => println!(
+                                        "probe-title: M3.6.2 translation skipped: no snapshot"
+                                    ),
+                                }
                                 // M3.6.1: the live dispatcher built its own snapshot from guest
                                 // memory; it must equal the one derived here.
                                 let dispatcher = bridge_handle

@@ -469,3 +469,9 @@ Pergunta do usuário: "o próximo passo aproxima do objetivo da M3.5.3?". Respos
 
 - `GpuDrawBackend::execute_indirect_draw` (core) + override na bridge: lê IB, cria `GuestDrawSnapshot` da memória viva (`GuestPhysicalMemory::region`), preflight só sobre o snapshot, `last_indirect_snapshot_fingerprint()` para evidência. Bloqueio real agora: `preflight-vertex-fetch-translation` (antes `ib-draw-no-host-target`). Fingerprint do dispatcher = `0x697910F35A0C0E7D` (igual ao M3.5).
 - Se o preflight passar, ainda cai no caminho diagnóstico antigo; substituição em 3.6.3/3.6.4. Retomada: 3.6.2 (tradução do VS com `UnsupportedControlFlow`).
+
+### M3.6.2 — Shaders do triângulo traduzidos e executados (2026-12-18; EM ANDAMENTO)
+
+- `xenos_translator.rs` (decodificação real, subset fechado, rejeições nomeadas), `guest_translated_draw.rs` (stream de vértices do snapshot + `verify_translated_draw_on_device` com referência CPU), `VulkanBackend::draw_translated_guest_triangle_diagnostic`. Snapshot `preflight` = tradução; dispatcher agora para em `ib-draw-no-host-target`.
+- VS: fetch cor(57)@off2 → r1, posição(37)@off0 → r0; pos=(r0.x,r0.y,0,1); o0=r1. PS: color0=(r0.xyz,1). RX 580: 760/2472 amostras, erro máx 1.
+- Falta (3.6.3/3.6.4): viewport/VTE do guest, RT/EDRAM derivados do snapshot em vez do alvo host. Retomada: confirmar CI/artefato, marcar 3.6.2.

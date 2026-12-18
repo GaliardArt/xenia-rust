@@ -15,7 +15,6 @@ use xenia_core::gpu::{GpuDrawCommand, GpuPendingDrawDiagnostic, GuestGpuSnapshot
 
 use crate::edram_persistence::RB_COPY_DEST_BASE;
 use crate::edram_tiled::{RB_COLOR_INFO, RB_SURFACE_INFO};
-use crate::guest_draw_preflight::{GuestDrawPreflightError, prepare_guest_gpu_fetch_triangle};
 use crate::guest_rt_evidence::{
     GuestRegion, GuestRtEvidence, RtEvidenceError, RtEvidenceInput, derive_guest_rt_evidence,
 };
@@ -26,8 +25,6 @@ const RB_DEPTH_INFO: usize = 0x2002;
 
 /// Largest vertex buffer the snapshot will copy, in dwords.
 const MAX_VERTEX_DWORDS: u32 = 4096;
-/// Index buffer of an auto-indexed triangle.
-const AUTO_TRIANGLE_INDICES: [u32; 3] = [0, 1, 2];
 const FETCH_CONSTANT_BASE: usize = 0x4800;
 
 /// Where the value of a snapshot field came from.
@@ -385,21 +382,11 @@ impl GuestDrawSnapshot {
         hash
     }
 
-    /// Runs the real draw preflight on the snapshot alone, reading vertex data
-    /// only from the words captured in it. Validation only: no rasterization,
-    /// no guest writes, no RPTR or fence change.
-    pub fn preflight(&self) -> Result<(), GuestDrawPreflightError> {
-        let registers = self.dense_registers();
-        let mut reader = |address: u32| self.memory.get(&address).copied();
-        prepare_guest_gpu_fetch_triangle(
-            &self.draw,
-            &self.vertex_microcode,
-            &self.pixel_microcode,
-            &AUTO_TRIANGLE_INDICES,
-            &registers,
-            &mut reader,
-        )
-        .map(|_| ())
+    /// Translates the snapshot's shaders and decodes its vertex stream from the
+    /// words it captured; nothing is read from live memory. Validation only:
+    /// no rasterization, no guest writes, no RPTR or fence change.
+    pub fn preflight(&self) -> Result<(), crate::guest_translated_draw::TranslationFailure> {
+        self.translate().map(|_| ())
     }
 }
 
@@ -554,18 +541,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn snapshot_preflight_reports_the_real_next_gate_and_is_validation_only() {
+    fn snapshot_preflight_translates_the_guest_shaders_and_is_validation_only() {
         let snapshot = capture(&pending(&[]), authentic_regions()).unwrap();
-        // The triangle's vertex shader uses control flow the translator does
-        // not implement: that, not the host-target gate, is the next blocker.
-        assert!(matches!(
-            snapshot.preflight(),
-            Err(GuestDrawPreflightError::VertexFetchTranslation(_))
-        ));
+        // The triangle's shaders translate and its vertex stream decodes from
+        // the words captured in the snapshot alone.
+        assert_eq!(snapshot.preflight(), Ok(()));
         assert_eq!(
             crate::gpu_draw_bridge::preflight_guest_draw_snapshot(&snapshot),
+            Ok(())
+        );
+        // A shader outside the translated subset is named and rejected.
+        let mut other = snapshot.clone();
+        other.pixel_microcode[3] = (other.pixel_microcode[3] & !(0x1F << 24)) | (4 << 24);
+        assert_eq!(
+            crate::gpu_draw_bridge::preflight_guest_draw_snapshot(&other),
             Err(xenia_core::gpu::GpuDrawBackendError::UnsupportedStateAt(
-                "preflight-vertex-fetch-translation"
+                "preflight-pixel-translation"
             ))
         );
     }

@@ -97,7 +97,12 @@ jobs:
           if grep -q 'M3.5.6 gate FAIL' m3-window-probe.log; then exit 1; fi
           # M3.6.1: the live PM4 dispatcher must build the same snapshot and stop at the real next gate (fail-closed).
           grep -Fq 'probe-title: M3.6.1 dispatcher snapshot fingerprint=0x697910F35A0C0E7D matches_probe_snapshot=true' m3-window-probe.log
-          grep -Fq 'error: UnsupportedStateAt("preflight-vertex-fetch-translation")' m3-window-probe.log
+          # M3.6.2: the guest shaders translate and execute on a real Vulkan device against a CPU reference.
+          grep -Eq '^probe-title: M3.6.2 translated vs_fetches=2 vs_interpolators=\[0\] ps_interpolators=\[0\] ' m3-window-probe.log
+          grep -Eq '^probe-title: M3.6.2 shader-execution PASS device=.* extent=64 inside_samples=[1-9][0-9]* outside_samples=[1-9][0-9]* max_channel_error=[0-3]$' m3-window-probe.log
+          if grep -Eq 'M3.6.2 (translation REJECTED|shader-execution FAIL)' m3-window-probe.log; then exit 1; fi
+          # Next real gate of the live dispatcher (fail-closed): no guest-derived host render target yet.
+          grep -Fq 'error: UnsupportedStateAt("ib-draw-no-host-target")' m3-window-probe.log
           python3 - <<'PY'
           import re
           from pathlib import Path

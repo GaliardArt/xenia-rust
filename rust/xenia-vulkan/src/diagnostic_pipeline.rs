@@ -481,6 +481,36 @@ impl VulkanBackend {
         )
     }
 
+    /// Rasterize one translated guest triangle (M3.6.2) into the host offscreen
+    /// target through a real Vulkan vertex-input layout. `stream` holds one
+    /// `vec4` per attribute location per vertex. Diagnostic only: this never
+    /// retires PM4, writes guest memory or models Xenos viewport/EDRAM state.
+    pub fn draw_translated_guest_triangle_diagnostic(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        stream: &[u8],
+        stride_bytes: usize,
+    ) -> Result<(), DiagnosticDrawError> {
+        if stride_bytes == 0 || stride_bytes % 16 != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        self.upload_interleaved_vertex_bytes(stream, stride_bytes)
+            .map_err(DiagnosticDrawError::Upload)?;
+        let range = 0..3_u32;
+        self.draw_uploaded_with_vertex_layout(
+            vertex_words,
+            pixel_words,
+            false,
+            vk::ColorComponentFlags::RGBA,
+            None,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            stride_bytes,
+            stride_bytes / 16,
+            std::slice::from_ref(&range),
+        )
+    }
+
     /// GPU-side pixel write-mask verification for the supported RT0 path.
     /// PM4 retirement remains disabled until the other Xenos states and the
     /// independent readback proof are supported.
