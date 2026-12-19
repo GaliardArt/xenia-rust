@@ -1143,4 +1143,16 @@ Ainda aberto: `presentation accepted=0` — os 12 swaps são observados mas nenh
 - `python3 -I scripts/compare_anarch_frame.py out.ppm canary.png canary.xtr` aplica a rampa de gama de 256 entradas do trace do Canary (`(v*255+511)//1023`) e compara por faixa.
 - Resultado contra o frame 120 do Canary: **linhas 540–1080 (o menu inteiro) 100,000% idênticas** (0 pixels diferentes, também contra os frames 30/300/600); linhas 0–96 idênticas após um deslocamento horizontal de 76 px. O restante do topo é um fundo com paralaxe em fase de animação diferente (o Rust parou no 12º swap; o Canary no 120º), então ele não é comparável pixel a pixel sem o mesmo instante.
 
-Não afirmado: igualdade do frame completo, nem execução contínua além de 12 swaps em 200M instruções (o ritmo de swaps cai depois disso; não foi investigado). M7 continua EM ANDAMENTO até o Rust e o Canary serem comparados no mesmo instante da animação.
+**Mesmo instante (correção e resultado).** O ritmo de swaps é estável, não cai: 6 / 12 / 24 swaps em 100M / 200M / 400M instruções (um swap a cada ~16,7M instruções, vsync de 60 Hz sobre a base de tempo por instrução). Parando o Rust em cada contagem de swaps e comparando com o frame 30 do Canary (`scripts/compare_anarch_frame.py`, 1920×1080):
+
+| swaps observados no Rust | pixels idênticos ao frame 30 do Canary |
+|---|---|
+| 29 | 85,551% |
+| 30 | 90,446% |
+| 31 | 95,220% |
+| **32** | **100,000%** (0 de 2.073.600 pixels diferentes) |
+| 33 | 95,144% |
+
+O desvio de numeração (swap 32 do Rust ↔ frame 30 do trace do Canary) não foi explicado; é uma constatação empírica, e o pico único de 100% entre vizinhos de 95% e 90% indica que não é coincidência. Medido com `--diagnostic-instruction-limit` ≈ 525M, ~3,5 min de execução.
+
+Escopo: um frame de um homebrew de 1 título, 1 instante de animação. Não afirmado: frames posteriores, entrada de controle, áudio, nem tempo real. M7 passa a ter prova de igualdade de frame completo para esse instante; continua EM ANDAMENTO até haver critério de aceite para mais frames/títulos.
