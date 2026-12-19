@@ -113,7 +113,7 @@ Status consolidado no Tracker em 2026-12-17:
 O Tracker mantém **2/36 aceitos: P01 e P25**. O placar é deliberadamente conservador:
 - P01 aceito: bootstrap MSR/FPU/VMX com prova negativa.
 - P25 aceito: bootstrap Vulkan, clear/readback offscreen inicial e build Linux, infraestrutura somente.
-- P02–P09 estão SUBSTITUÍDOS (`[~]`) pelo critério do M5 aprovado pelo usuário em 2026-12-19; P10–P24, P26–P36 permanecem desmarcados, mesmo quando existem subfunções implementadas/testadas.
+- P02–P09 estão marcados `[x]` por decisão do usuário (2026-12-19, "marque como concluído") sob o critério trocado do M5, sem prova do critério original; P10–P24, P26–P36 permanecem desmarcados, mesmo quando existem subfunções implementadas/testadas.
 
 Categorias:
 - P01–P09: CPU, kernel e runtime.

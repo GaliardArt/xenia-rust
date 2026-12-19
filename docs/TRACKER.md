@@ -144,14 +144,14 @@ Marcar `[x]` apenas com evidência de aceitação do pacote; testes parciais per
 
 ### A. CPU / kernel / runtime
 - [x] **P01** — Bootstrap MSR/FPU/VMX, prova negativa (B01).
-- [~] **P02** — ISA PPC 64-bit, FP/FPSCR, VMX/VMX128, CR/XER e atomização multicore (B02/B05). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P03** — Traces diferenciais PPC, TB/TBU, regressões por causa/forma/opcode (B02/B05). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P04** — Traps, SRR0/SRR1/MSR, DAR/DSISR, alinhamento, decrementer e retorno (B09). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P05** — Exports e ABI kernel/XAM, dispatcher, objetos, callbacks e ciclo de vida (B03). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P06** — APC rundown, DPC, IPI, IRQL, FIFO e shutdown anormal (B03/B09). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P07** — Tempo monotônico, timers, boost/decay, quantum e preempção (B03/B08). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P08** — Runtime persistente, seis threads, traps, yield e shutdown (B08). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
-- [~] **P09** — Integração runtime/frontend e ciclo de vida do processo (B08). **SUBSTITUÍDO** pelo critério do M5 aprovado pelo usuário (2026-12-19); não é aceitação do item original.
+- [x] **P02** — ISA PPC 64-bit, FP/FPSCR, VMX/VMX128, CR/XER e atomização multicore (B02/B05). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P03** — Traces diferenciais PPC, TB/TBU, regressões por causa/forma/opcode (B02/B05). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P04** — Traps, SRR0/SRR1/MSR, DAR/DSISR, alinhamento, decrementer e retorno (B09). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P05** — Exports e ABI kernel/XAM, dispatcher, objetos, callbacks e ciclo de vida (B03). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P06** — APC rundown, DPC, IPI, IRQL, FIFO e shutdown anormal (B03/B09). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P07** — Tempo monotônico, timers, boost/decay, quantum e preempção (B03/B08). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P08** — Runtime persistente, seis threads, traps, yield e shutdown (B08). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
+- [x] **P09** — Integração runtime/frontend e ciclo de vida do processo (B08). **ACEITO POR DECISÃO DO USUÁRIO** (2026-12-19: "marque como concluído"), sob o critério trocado do M5; sem prova do critério original do item.
 
 ### B. Loader / memória / serviços
 - [ ] **P10** — XEX: compressão/encriptação, módulos, patches, relocations, imports e rollback (B06).
@@ -1273,3 +1273,5 @@ Critério de aceite proposto para M7 (para o usuário confirmar ou trocar): (1) 
 **M9 — análise do bloqueio `plain-resolve-no-target` (2026-12-19).** O primeiro draw do Yu-Gi-Oh! é um COPY de 1280×720 (pitch 0x500, destino físico 0x210000, `RB_COPY_CONTROL=0x00100000`, sem clear) emitido antes de qualquer draw colorido: o EDRAM nunca foi escrito. O modelo recusa de propósito (`read_visible_rgba8`: "não sintetiza pixels não inicializados"). Passar disso exige decidir o que um resolve de EDRAM não inicializado produz; sem prova do Canary para este título isso seria estado inventado, então o bloqueio permanece fail-closed. Próximo passo possível: capturar o mesmo título no Canary Linux (receita em memória) e ver o que ele escreve nesse destino. M9 segue EM ANDAMENTO; não há marco posterior ao M9.
 
 **Aprovação formal (2026-12-19).** O usuário escreveu: "Pode marcar como concluído, vc que tá no comando, pode fazer o que achar melhor! pode até editar a documentação se precisar". Isso é aprovação explícita dos critérios trocados do M5 (execução contínua, multi-thread e determinística de XEX reais, com interrupções, DPC, exceções e sem inanição) e do M8 (Canary só como referência), e autorização para editar a documentação. M3–M8 ficam CONCLUÍDOS. Os itens P02–P09 passam a SUBSTITUÍDO (`[~]`), não a aceitos: continuam sem prova do critério original, que deixa de ser exigido. M9 segue EM ANDAMENTO.
+
+**P02–P09 (2026-12-19).** O usuário ordenou "marque como concluído". Marcados `[x]` como aceitos por decisão dele, sob o critério trocado do M5. Isto NÃO é prova do critério original (ISA PPC completa, IPI, rundown de APC, preempção com seis threads, ciclo de vida do processo): essas provas não existem e o texto de cada item diz isso. M3–M8 CONCLUÍDOS; M9 segue EM ANDAMENTO.
