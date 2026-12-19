@@ -4994,6 +4994,19 @@ impl KernelRuntime {
             .write_shared_kernel_bytes(GuestAddress(image_address), &image_bytes)
     }
 
+    /// Turns the CPU masks of executed PM4_INTERRUPT packets into graphics-interrupt callbacks
+    /// (source 1), one per CPU bit like Canary's `DispatchInterruptCallback(1, n)`.
+    fn raise_command_processor_interrupts(&self) -> Result<(), KernelError> {
+        for mask in self.gpu.take_pending_interrupts() {
+            for cpu in 0..u32::from(XENON_HARDWARE_THREADS) {
+                if mask & (1 << cpu) != 0 {
+                    self.queue_graphics_interrupt(1, cpu)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Raises the display graphics interrupt twice per 60 Hz frame while the
     /// explicit display profile is active and the guest has registered a
     /// callback. Only the first call of each frame has the vblank status bit
@@ -13190,6 +13203,8 @@ impl KernelRuntime {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
         self.refresh_ke_timestamp_bundle()
+            .map_err(KernelExecutionError::Kernel)?;
+        self.raise_command_processor_interrupts()
             .map_err(KernelExecutionError::Kernel)?;
         self.raise_display_interrupt(hardware_thread)
             .map_err(KernelExecutionError::Kernel)?;

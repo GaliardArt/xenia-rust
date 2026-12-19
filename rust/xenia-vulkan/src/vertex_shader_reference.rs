@@ -82,6 +82,12 @@ pub fn evaluate_vertex_shader_reference(
             ..Default::default()
         };
         let mut exports = VertexExportFile::default();
+        // Canary zeroes the 16 interpolators before the shader runs
+        // (spirv_shader_translator.cc, "Zero the interpolators"), so a shader may export only
+        // some components of one. Position and the other special exports stay uninitialised.
+        for slot in exports.slots.iter_mut().take(16) {
+            *slot = Some([0.0; 4]);
+        }
         let mut alu_state = ShaderAluState::default();
         registers.temporary[0][0] = index as f32;
         for &(clause_index, a_l) in &scheduled {

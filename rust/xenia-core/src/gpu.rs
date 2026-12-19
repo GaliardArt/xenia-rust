@@ -471,6 +471,11 @@ struct PreparedIndirectSegment {
     nested: Option<(u32, u32)>,
     /// (word index: mask lo, mask hi, select lo, select hi; value), in packet order.
     bin_writes: Vec<(u8, u32)>,
+    /// PM4_INTERRUPT CPU masks, raised only when the list commits.
+    interrupts: Vec<u32>,
+    /// A WAIT_REG_MEM that does not hold yet: (offset dwords, header, words). Everything
+    /// before it is complete and commits; the list resumes at the wait.
+    wait: Option<(u32, u32, Vec<u32>)>,
 }
 
 #[derive(Debug)]
@@ -481,11 +486,6 @@ enum IndirectDecodeFailure {
         words: Vec<u32>,
     },
     Physical(u32),
-    WaitCondition {
-        offset_dwords: u32,
-        header: u32,
-        words: Vec<u32>,
-    },
 }
 
 #[cfg(test)]
@@ -574,6 +574,8 @@ where
         requires_coherence: false,
         nested: None,
         bin_writes: Vec::new(),
+        interrupts: Vec::new(),
+        wait: None,
     };
     let mut register_values = register_snapshot.to_vec();
     register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
@@ -645,6 +647,9 @@ where
                     let target = index + if repeated { 0 } else { offset };
                     prepared.registers.push((target, value));
                     register_values[target] = value;
+                    if let Some(write) = scratch_writeback(&register_values, target) {
+                        prepared.physical.push(write);
+                    }
                 }
             }
             GpuPm4PacketKind::Command {
@@ -778,8 +783,20 @@ where
                     if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                         return Err(IndirectDecodeFailure::Physical(physical));
                     }
-                    let guest_word =
-                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    // Words stored earlier in this list (scratch write-back, EVENT_WRITE_SHD)
+                    // are not in guest memory until the list commits, but the CP has
+                    // executed them by the time it reaches this wait.
+                    let pending = prepared
+                        .physical
+                        .iter()
+                        .rev()
+                        .find(|(address, _)| *address == physical)
+                        .map(|(_, word)| *word);
+                    let guest_word = match pending {
+                        Some(word) => word,
+                        None => read_physical(physical)
+                            .ok_or(IndirectDecodeFailure::Physical(physical))?,
+                    };
                     xenos_gpu_swap32(guest_word.swap_bytes(), location & 3)
                 } else {
                     let register = location as usize;
@@ -805,11 +822,14 @@ where
                     observed
                 };
                 if !gpu_wait_condition(value & mask, reference, wait_info) {
-                    return Err(IndirectDecodeFailure::WaitCondition {
-                        offset_dwords: cursor + packet.offset_dwords as u32,
-                        header: packet.header,
-                        words,
-                    });
+                    // The CP spins on this packet while everything before it has already
+                    // taken effect (scratch write-back, interrupts, events). Hand that
+                    // prefix back and park the list on the wait.
+                    prepared.packets -= 1;
+                    prepared.next_offset = cursor + packet_cursor;
+                    prepared.wait =
+                        Some((cursor + packet.offset_dwords as u32, packet.header, words));
+                    return Ok(prepared);
                 }
             }
             GpuPm4PacketKind::Command {
@@ -910,6 +930,14 @@ where
                 // halves, 2/3 the select's.
                 prepared.bin_writes.push((opcode - 0x60, args[0]));
                 bin_words[usize::from(opcode - 0x60)] = Some(args[0]);
+            }
+            GpuPm4PacketKind::Command {
+                opcode: 0x54,
+                predicated: false,
+            } if args.len() == 1 => {
+                // PM4_INTERRUPT: Canary dispatches the graphics-interrupt callback (source 1)
+                // once per CPU bit set in the mask. Held until the list commits.
+                prepared.interrupts.push(args[0]);
             }
             GpuPm4PacketKind::Command {
                 opcode: opcode @ (0x50 | 0x51),
@@ -1013,6 +1041,27 @@ fn xenos_gpu_swap32(value: u32, endian: u32) -> u32 {
         3 => value.rotate_left(16),
         _ => unreachable!("two-bit Xenos endian mode"),
     }
+}
+
+/// First CP scratch register (SCRATCH_REG0) and the registers that control its write-back.
+const GPU_SCRATCH_REG0: usize = 0x0578;
+const GPU_SCRATCH_REG_COUNT: usize = 8;
+const GPU_SCRATCH_UMSK: usize = 0x01DC;
+const GPU_SCRATCH_ADDR: usize = 0x01DD;
+
+/// Canary CommandProcessor::WriteRegister: writing SCRATCH_REGn with its SCRATCH_UMSK bit set
+/// also stores the value, as a plain (big-endian) guest word, at SCRATCH_ADDR + 4 * n. The
+/// D3D runtime polls those words with WAIT_REG_MEM to synchronise with the command stream.
+/// `registers` must already hold the new value of `register`.
+fn scratch_writeback(registers: &[u32], register: usize) -> Option<(u32, u32)> {
+    let index = register.checked_sub(GPU_SCRATCH_REG0)?;
+    if index >= GPU_SCRATCH_REG_COUNT || registers[GPU_SCRATCH_UMSK] & (1 << index) == 0 {
+        return None;
+    }
+    Some((
+        registers[GPU_SCRATCH_ADDR].wrapping_add(index as u32 * 4),
+        registers[register],
+    ))
 }
 
 fn event_word_for_guest_memory(value: u32, endian: u32) -> u32 {
@@ -1288,6 +1337,8 @@ struct GpuCommandEngine {
     indirect_resume: Option<IndirectResume>,
     /// Bin mask/select words last written by the guest; unwritten means every bin selected.
     bin_words: [Option<u32>; 4],
+    /// CPU masks of PM4_INTERRUPT packets the kernel has not yet turned into callbacks.
+    pending_interrupts: Vec<u32>,
 }
 
 impl GpuPm4Packet {
@@ -1484,6 +1535,9 @@ pub struct GuestGpuState {
     // big-endian byte ordering. This is the register-bank foundation:
     // command processor side effects and rendering remain unimplemented.
     registers: Arc<Mutex<Vec<u32>>>,
+    /// Scratch-register write-backs caused by CPU MMIO writes; the command processor, which
+    /// owns the physical-memory access, stores them the next time it runs.
+    pending_scratch_writes: Arc<Mutex<Vec<(u32, u32)>>>,
     // Enabled only by KernelRuntime's explicit XSDK display compatibility profile.
     display_hle_profile_enabled: Arc<AtomicBool>,
     display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
@@ -1965,6 +2019,12 @@ impl GuestGpuState {
                     _ => {}
                 }
             }
+            if let Some(write) = scratch_writeback(&registers, offset / 4) {
+                self.pending_scratch_writes
+                    .lock()
+                    .expect("GPU scratch writes poisoned")
+                    .push(write);
+            }
             self.record_display_mmio(address, written, true);
         }
         Ok(())
@@ -2048,6 +2108,17 @@ impl GuestGpuState {
         Ok(())
     }
 
+    /// Drains the CPU masks of the PM4_INTERRUPT packets the command processor has executed.
+    pub fn take_pending_interrupts(&self) -> Vec<u32> {
+        std::mem::take(
+            &mut self
+                .command_engine
+                .lock()
+                .expect("GPU processor poisoned")
+                .pending_interrupts,
+        )
+    }
+
     pub fn set_interrupt_callback(&self, process_id: u32, callback: u32, argument: u32) {
         self.inner
             .lock()
@@ -2122,6 +2193,19 @@ impl GuestGpuState {
         engine.progress.stalled = None;
         engine.progress.pending_draw = None;
         engine.pending_draw_diagnostic = None;
+        // CPU writes to SCRATCH_REGn reach memory through the command processor.
+        let scratch_writes = std::mem::take(
+            &mut *self
+                .pending_scratch_writes
+                .lock()
+                .expect("GPU scratch writes poisoned"),
+        );
+        for (physical, word) in scratch_writes {
+            if physical > 0x1FFF_FFFF || !write_physical(physical, word) {
+                engine.progress.stalled = Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                return engine.progress.clone();
+            }
+        }
         engine.progress.indirect_context_available = None;
         engine.progress.indirect_base = None;
         engine.progress.indirect_dwords = None;
@@ -2210,8 +2294,24 @@ impl GuestGpuState {
                     if registers.is_empty() {
                         registers.resize(register_count, 0);
                     }
+                    let mut scratch_writes = Vec::new();
                     for (i, value) in arguments.iter().copied().enumerate() {
-                        registers[base_index + if repeated { 0 } else { i }] = value;
+                        let target = base_index + if repeated { 0 } else { i };
+                        registers[target] = value;
+                        if let Some(write) = scratch_writeback(&registers, target) {
+                            scratch_writes.push(write);
+                        }
+                    }
+                    drop(registers);
+                    for (physical, word) in scratch_writes {
+                        if physical > 0x1FFF_FFFF || !write_physical(physical, word) {
+                            engine.progress.stalled =
+                                Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                            break;
+                        }
+                    }
+                    if engine.progress.stalled.is_some() {
+                        break;
                     }
                 }
                 GpuPm4PacketKind::TwoRegisters {
@@ -2774,21 +2874,6 @@ impl GuestGpuState {
                                     Some(GpuCommandBlocker::InvalidPhysicalAddress(address));
                                 break;
                             }
-                            Err(IndirectDecodeFailure::WaitCondition {
-                                offset_dwords,
-                                header: nested_header,
-                                words,
-                            }) => {
-                                engine.progress.indirect_words = words;
-                                engine.progress.indirect_position =
-                                    Some((resume.base, offset_dwords));
-                                engine.progress.indirect_header = Some(nested_header);
-                                indirect_blocker = Some(GpuCommandBlocker::WaitConditionNotMet {
-                                    read_index: index,
-                                    header,
-                                });
-                                break;
-                            }
                             Err(IndirectDecodeFailure::Unsupported {
                                 offset_dwords,
                                 header: nested_header,
@@ -2870,6 +2955,7 @@ impl GuestGpuState {
                         for (word, value) in prepared.bin_writes.drain(..) {
                             engine.bin_words[word as usize] = Some(value);
                         }
+                        engine.pending_interrupts.append(&mut prepared.interrupts);
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
                         resume.last_invalidation_mask = prepared
@@ -2899,6 +2985,16 @@ impl GuestGpuState {
                             resume.dwords = nested_dwords;
                             resume.cursor = 0;
                             continue;
+                        }
+                        if let Some((offset_dwords, nested_header, words)) = prepared.wait.take() {
+                            engine.progress.indirect_words = words;
+                            engine.progress.indirect_position = Some((resume.base, offset_dwords));
+                            engine.progress.indirect_header = Some(nested_header);
+                            indirect_blocker = Some(GpuCommandBlocker::WaitConditionNotMet {
+                                read_index: index,
+                                header,
+                            });
+                            break;
                         }
                         if resume.cursor == 0 && resume.dwords != 0 {
                             indirect_blocker = Some(GpuCommandBlocker::UnsupportedPacket {
@@ -2958,6 +3054,12 @@ impl GuestGpuState {
                         height,
                         texture_fetch,
                     });
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x54,
+                    predicated: false,
+                } if arguments.len() == 1 => {
+                    engine.pending_interrupts.push(arguments[0]);
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x46,
@@ -3519,6 +3621,71 @@ mod tests {
             prepared.registers,
             [(0x81, 0x8001_00F0), (0x82, 0x8001_00F0 | 0x4)]
         );
+    }
+
+    #[test]
+    fn scratch_register_writes_reach_memory_and_a_wait_sees_them_and_parks_the_list() {
+        let base = 0x0002_0000;
+        // SCRATCH_REG1 = 1 (type 0, reg 0x579), PM4_INTERRUPT(mask 4), then a memory wait on
+        // scratch word 1 == 1 (satisfied by the pending write) and one on word 0 == 7 (not yet).
+        let words = [
+            0x0000_0579,
+            1,
+            0xC000_5400,
+            4,
+            0xC004_3C00,
+            0x13,
+            0x0000_3006,
+            1,
+            0xFFFF_FFFF,
+            0x100,
+            0xC004_3C00,
+            0x13,
+            0x0000_3002,
+            7,
+            0xFFFF_FFFF,
+            0x100,
+            0xDEAD_BEEF,
+        ];
+        let mut snapshot = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        snapshot[GPU_SCRATCH_UMSK] = 0b10;
+        snapshot[GPU_SCRATCH_ADDR] = 0x3000;
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| {
+                if address >= base {
+                    return words.get(((address - base) / 4) as usize).copied();
+                }
+                Some(0)
+            },
+            &snapshot,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.physical, [(0x3004, 1)]);
+        assert_eq!(prepared.interrupts, [4]);
+        // The first wait held, the second did not: the list parks on it.
+        let (offset, header, _) = prepared.wait.clone().unwrap();
+        assert_eq!((offset, header), (10, 0xC004_3C00));
+        assert_eq!(prepared.next_offset, 10);
+    }
+
+    #[test]
+    fn scratch_writeback_needs_the_umsk_bit() {
+        let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        registers[GPU_SCRATCH_ADDR] = 0x1FCA_7000;
+        registers[GPU_SCRATCH_REG0 + 3] = 0xBADF_00D;
+        assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3), None);
+        registers[GPU_SCRATCH_UMSK] = 1 << 3;
+        assert_eq!(
+            scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3),
+            Some((0x1FCA_700C, 0xBADF_00D))
+        );
+        assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 8), None);
+        assert_eq!(scratch_writeback(&registers, 0x100), None);
     }
 
     #[test]
