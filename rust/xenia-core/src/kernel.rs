@@ -796,6 +796,46 @@ impl ObjectTable {
             .collect()
     }
 
+    /// The dispatcher-header type byte and signal state a guest sees for a host-created object,
+    /// or `None` for objects that have no header form here (threads are backed by a KTHREAD).
+    fn guest_header_form(&self, handle: Handle) -> Result<Option<(u8, i32)>, KernelError> {
+        let object = self.object(handle)?;
+        let state = object.lock().expect("dispatcher object poisoned");
+        Ok(match &*state {
+            DispatcherObject::Event {
+                manual_reset,
+                signaled,
+                ..
+            } => Some((
+                if *manual_reset {
+                    GuestObjectType::EventNotification as u8
+                } else {
+                    GuestObjectType::EventSynchronization as u8
+                },
+                i32::from(*signaled),
+            )),
+            DispatcherObject::Semaphore { count, .. } => {
+                Some((GuestObjectType::Semaphore as u8, *count as i32))
+            }
+            DispatcherObject::Mutant { owner, .. } => {
+                Some((GuestObjectType::Mutant as u8, i32::from(owner.is_none())))
+            }
+            DispatcherObject::Timer {
+                manual_reset,
+                signaled,
+                ..
+            } => Some((
+                if *manual_reset {
+                    GuestObjectType::TimerNotification as u8
+                } else {
+                    GuestObjectType::TimerSynchronization as u8
+                },
+                i32::from(*signaled),
+            )),
+            DispatcherObject::Thread { .. } => None,
+        })
+    }
+
     /// Waits for one object. A zero timeout polls; None waits indefinitely.
     pub fn wait_one(
         &self,
@@ -2427,6 +2467,10 @@ struct SchedulerInner {
     apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
     dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
     recently_running: HashSet<ThreadId>,
+    /// Threads whose last cooperative wait found nothing to wait for. They count as blocked:
+    /// another ready thread of the CPU is picked ahead of them whatever its priority, so a
+    /// high-priority worker polling an unsignaled event cannot starve a lower-priority thread.
+    polling: HashSet<ThreadId>,
 }
 
 /// Deterministic cooperative scheduler model for the six Xenon hardware
@@ -2622,6 +2666,14 @@ impl GuestScheduler {
         Ok(inner.dpc_queues[hardware_thread as usize].len())
     }
 
+    /// Marks a thread as polling a wait that cannot be satisfied yet (see `SchedulerInner`).
+    pub fn mark_polling(&self, id: ThreadId) {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        if inner.threads.contains_key(&id) {
+            inner.polling.insert(id);
+        }
+    }
+
     pub fn make_ready(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         inner
@@ -2674,15 +2726,30 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right.priority.cmp(&left.priority).then_with(|| match last {
-                    Some(last_id) => (left.id <= last_id)
-                        .cmp(&(right.id <= last_id))
-                        .then(left.id.cmp(&right.id)),
-                    None => left.id.cmp(&right.id),
-                })
+                inner
+                    .polling
+                    .contains(&left.id)
+                    .cmp(&inner.polling.contains(&right.id))
+                    .then_with(|| {
+                        // Two polling threads are both effectively blocked: priority no longer
+                        // orders them (a polling priority-17 worker must not starve a priority-8
+                        // thread that is about to be signaled); they rotate.
+                        if inner.polling.contains(&left.id) {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            right.priority.cmp(&left.priority)
+                        }
+                    })
+                    .then_with(|| match last {
+                        Some(last_id) => (left.id <= last_id)
+                            .cmp(&(right.id <= last_id))
+                            .then(left.id.cmp(&right.id)),
+                        None => left.id.cmp(&right.id),
+                    })
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
+            inner.polling.remove(&id);
             let thread = inner.threads.get_mut(&id).expect("selected thread exists");
             thread.state = GuestThreadState::Running;
             thread.active_cpu = hardware_thread;
@@ -2733,15 +2800,30 @@ impl GuestScheduler {
                     && thread.affinity_mask & (1u32 << hardware_thread) != 0
             })
             .min_by(|left, right| {
-                right.priority.cmp(&left.priority).then_with(|| match last {
-                    Some(last_id) => (left.id <= last_id)
-                        .cmp(&(right.id <= last_id))
-                        .then(left.id.cmp(&right.id)),
-                    None => left.id.cmp(&right.id),
-                })
+                inner
+                    .polling
+                    .contains(&left.id)
+                    .cmp(&inner.polling.contains(&right.id))
+                    .then_with(|| {
+                        // Two polling threads are both effectively blocked: priority no longer
+                        // orders them (a polling priority-17 worker must not starve a priority-8
+                        // thread that is about to be signaled); they rotate.
+                        if inner.polling.contains(&left.id) {
+                            std::cmp::Ordering::Equal
+                        } else {
+                            right.priority.cmp(&left.priority)
+                        }
+                    })
+                    .then_with(|| match last {
+                        Some(last_id) => (left.id <= last_id)
+                            .cmp(&(right.id <= last_id))
+                            .then(left.id.cmp(&right.id)),
+                        None => left.id.cmp(&right.id),
+                    })
             })
             .map(|thread| thread.id);
         if let Some(id) = selected {
+            inner.polling.remove(&id);
             inner
                 .threads
                 .get_mut(&id)
@@ -3312,6 +3394,7 @@ fn update_guest_event_at(
     set: bool,
     priority_increment: u8,
 ) -> Result<bool, NtStatus> {
+    adopt_guest_dispatcher_object(objects, processes, bindings, process_id, address);
     let (handle, binding) = {
         let bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
         let mut matches = bindings
@@ -3480,6 +3563,70 @@ fn queue_io_completion_apc(
             release(slots);
             Err(kernel_error_status(error))
         }
+    }
+}
+
+/// A title may initialise a dispatcher object inline (the SDK headers write the header fields
+/// themselves) and then wait on or signal it without ever calling `KeInitializeEvent`. As
+/// Canary's `XObject::GetNativeObject` does, create the host object from the guest header the
+/// first time such an address is used: an event (types 0/1) or a semaphore (type 5, limit read
+/// from the KSEMAPHORE), provided the wait list is the self-referencing empty list of a freshly
+/// initialised header. Anything else stays unbound and fails as before.
+fn adopt_guest_dispatcher_object(
+    objects: &ObjectTable,
+    processes: &ProcessTable,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    process_id: u32,
+    address: GuestAddress,
+) {
+    let Ok(mut table) = bindings.lock() else {
+        return;
+    };
+    if table
+        .values()
+        .any(|binding| binding.process_id == process_id && binding.address == address)
+    {
+        return;
+    }
+    let Ok(header) = processes.read_dispatcher_header(process_id, address) else {
+        return;
+    };
+    if header.wait_list_forward != address.0.wrapping_add(8)
+        || header.wait_list_backward != address.0.wrapping_add(8)
+    {
+        return;
+    }
+    let handle = match header.object_type {
+        t if t == GuestObjectType::EventNotification as u8 => {
+            objects.create_event(true, header.signal_state > 0, None)
+        }
+        t if t == GuestObjectType::EventSynchronization as u8 => {
+            objects.create_event(false, header.signal_state > 0, None)
+        }
+        t if t == GuestObjectType::Semaphore as u8 => {
+            let Ok(bytes) = processes.read_guest_bytes(
+                process_id,
+                address,
+                crate::kernel_abi::GUEST_KSEMAPHORE_SIZE,
+            ) else {
+                return;
+            };
+            let Ok(semaphore) = GuestKSemaphore::decode(&bytes) else {
+                return;
+            };
+            objects.create_semaphore(header.signal_state.max(0) as u32, semaphore.limit(), None)
+        }
+        _ => return,
+    };
+    if let Ok(handle) = handle {
+        table.insert(
+            handle,
+            GuestObjectBinding {
+                process_id,
+                address,
+                thread_id: None,
+            },
+        );
     }
 }
 
@@ -3985,6 +4132,7 @@ fn wait_guest_objects_at(
     let mut handles = Vec::with_capacity(addresses.len());
     let mut has_mutant = false;
     for address in addresses {
+        adopt_guest_dispatcher_object(objects, processes, bindings, process_id, *address);
         let (handle, binding) = guest_object_binding_at(bindings, process_id, *address)?;
         if processes
             .thread_owner(thread_id)
@@ -4626,6 +4774,12 @@ const COMMAND_PROCESSOR_POLL_QUANTA: u64 = 32;
 /// System modules a title can ask `XexLoadImage` for, with the opaque handles it gets back.
 const SYSTEM_MODULE_HANDLES: [(&str, u32); 2] =
     [("xam.xex", 0xF801_0001), ("xboxkrnl.exe", 0xF801_0002)];
+/// Guest time credited to a blocked thread each time its wait is retried (10 microseconds).
+const COOPERATIVE_RETRY_TICKS: u64 = 500;
+/// Consecutive retries (no guest instruction in between) after which the machine counts as idle,
+/// and the larger credit (100 microseconds) each further retry then gets.
+const IDLE_RETRY_STREAK: u32 = 64;
+const IDLE_RETRY_TICKS: u64 = 5_000;
 const STATUS_NO_SUCH_FILE_ERROR: NtStatus = 0xC000_000Fu32 as i32;
 const STATUS_DRIVER_ENTRYPOINT_NOT_FOUND: NtStatus = 0xC000_0139u32 as i32;
 const STATUS_INVALID_HANDLE_VALUE: NtStatus = 0xC000_0008u32 as i32;
@@ -4680,6 +4834,7 @@ pub struct KernelRuntime {
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
+    idle_retry_streak: Arc<AtomicU32>,
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
@@ -5002,6 +5157,7 @@ impl KernelRuntime {
             command_processor_poll_quanta: Arc::new(AtomicU64::new(0)),
             title_xex_headers: Arc::new(Mutex::new(Vec::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
+            idle_retry_streak: Arc::new(AtomicU32::new(0)),
             guest_ticks: virtual_ticks,
             deterministic_interrupts: virtual_enabled,
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
@@ -9380,10 +9536,14 @@ impl KernelRuntime {
                 Ok(0)
             }),
         )?;
-        // ObReferenceObjectByHandle hands back the guest address that backs a handle (a thread's
-        // KTHREAD today); references are not counted, so ObDereferenceObject has nothing to do.
+        // ObReferenceObjectByHandle hands back the guest address that backs a handle. A thread
+        // already has its KTHREAD; an event, semaphore, mutant or timer created through the
+        // handle API (NtCreateEvent, ...) gets a guest dispatcher header on first reference, as
+        // Canary's XObject does, and the handle is bound to it so KeWaitForSingleObject /
+        // KeSetEvent on that pointer reach the same object. References are not counted.
         let processes = self.processes.clone();
         let bindings = self.guest_objects.clone();
+        let objects = self.objects.clone();
         bind(
             "ObReferenceObjectByHandle",
             Arc::new(move |context, arguments| {
@@ -9393,13 +9553,42 @@ impl KernelRuntime {
                 if output == 0 {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
-                let address = bindings
+                let existing = bindings
                     .lock()
                     .map_err(|_| STATUS_NOT_SUPPORTED)?
                     .get(&handle)
                     .filter(|binding| binding.process_id == context.process_id)
-                    .map(|binding| binding.address.0)
-                    .ok_or(STATUS_INVALID_HANDLE)?;
+                    .map(|binding| binding.address.0);
+                let address = match existing {
+                    Some(address) => address,
+                    None => {
+                        let form = objects
+                            .guest_header_form(handle)
+                            .map_err(|_| STATUS_INVALID_HANDLE)?
+                            .ok_or(STATUS_INVALID_HANDLE)?;
+                        let block = processes
+                            .allocate_shared_kernel_memory(
+                                crate::kernel_abi::GUEST_KSEMAPHORE_SIZE.max(0x20),
+                                16,
+                                MemoryPermissions::READ_WRITE,
+                            )
+                            .map_err(kernel_error_status)?;
+                        let header = initialized_dispatcher_header(block, form.0, form.1)
+                            .map_err(kernel_error_status)?;
+                        processes
+                            .write_shared_kernel_bytes(block, &header.encode())
+                            .map_err(kernel_error_status)?;
+                        bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?.insert(
+                            handle,
+                            GuestObjectBinding {
+                                process_id: context.process_id,
+                                address: block,
+                                thread_id: None,
+                            },
+                        );
+                        block.0
+                    }
+                };
                 processes
                     .write_memory(context.process_id, GuestAddress(output), address)
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -14250,10 +14439,12 @@ impl KernelRuntime {
             (step_result, tracked_memory.fault())
         };
         match step_result {
-            Ok(()) => self
-                .scheduler
-                .save_interpreter_state(thread_id, interpreter)
-                .map_err(KernelExecutionError::Kernel),
+            Ok(()) => {
+                self.idle_retry_streak.store(0, Ordering::Relaxed);
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)
+            }
             Err(PpcError::Memory(_) | PpcError::AddressSpace(_)) if memory_fault.is_some() => {
                 let fault = memory_fault.expect("guarded memory fault");
                 interpreter.raise_data_storage_exception(
@@ -14296,12 +14487,36 @@ impl KernelRuntime {
                     if let Some(before) = before {
                         interpreter.state = before;
                     }
+                    // A blocked thread still lets time pass. Retries cost almost no instructions,
+                    // so a wait with a timeout would need millions of them before the
+                    // instruction-driven clock reached it. Each retry is credited a small polling
+                    // cost, and once many retries happen in a row with no guest instruction
+                    // executed in between (every thread is blocked: an idle console), the credit
+                    // jumps so the clock fast-forwards to the next deadline.
+                    let streak = self.idle_retry_streak.fetch_add(1, Ordering::Relaxed);
+                    let credit = if streak >= IDLE_RETRY_STREAK {
+                        IDLE_RETRY_TICKS
+                    } else {
+                        COOPERATIVE_RETRY_TICKS
+                    };
+                    interpreter.advance_time_base(credit);
+                    self.guest_ticks.fetch_add(credit, Ordering::AcqRel);
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
                         .map_err(KernelExecutionError::Kernel)?;
-                    self.scheduler
-                        .yield_thread(thread_id)
-                        .map_err(KernelExecutionError::Kernel)?;
+                    self.scheduler.mark_polling(thread_id);
+                    // A wait on a guest dispatcher object has already taken the thread off its
+                    // hardware thread (wait, then wake leaves it Ready); only a thread that is
+                    // still Running has a CPU to give up.
+                    if self
+                        .scheduler
+                        .state_and_cpu(thread_id)
+                        .is_some_and(|(state, _)| state == GuestThreadState::Running)
+                    {
+                        self.scheduler
+                            .yield_thread(thread_id)
+                            .map_err(KernelExecutionError::Kernel)?;
+                    }
                     return Ok(());
                 }
                 let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
@@ -18279,6 +18494,40 @@ mod tests {
     }
 
     #[test]
+    fn polling_threads_do_not_starve_a_lower_priority_thread() {
+        let scheduler = GuestScheduler::new();
+        scheduler
+            .register_thread(scheduler_thread(1, 8, 0b000001))
+            .unwrap();
+        scheduler
+            .register_thread(scheduler_thread(2, 17, 0b000001))
+            .unwrap();
+        scheduler
+            .register_thread(scheduler_thread(3, 17, 0b000001))
+            .unwrap();
+        // Both priority-17 threads poll an unsignaled wait: the priority-8 thread runs.
+        scheduler.mark_polling(2);
+        scheduler.mark_polling(3);
+        assert_eq!(scheduler.schedule_next(0), Ok(Some(1)));
+        scheduler.yield_thread(1).unwrap();
+        // A thread that is not polling still outranks it by priority.
+        scheduler.mark_polling(1);
+        assert_eq!(scheduler.schedule_next(0), Ok(Some(2)));
+        scheduler.yield_thread(2).unwrap();
+        scheduler.mark_polling(2);
+        // With every thread polling they rotate instead of the highest priority winning.
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let id = scheduler.schedule_next(0).unwrap().unwrap();
+            seen.push(id);
+            scheduler.yield_thread(id).unwrap();
+            scheduler.mark_polling(id);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![1, 2, 3]);
+    }
+
+    #[test]
     fn scheduler_preemption_yield_and_suspend_update_states() {
         let scheduler = GuestScheduler::new();
         scheduler
@@ -21243,6 +21492,67 @@ mod tests {
                     .0
             ),
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn a_title_initialised_event_header_is_adopted_on_first_set_and_wait() {
+        let kernel = KernelRuntime::new().unwrap();
+        let resolve = |name: &str| {
+            kernel
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap()
+                .syscall_id
+        };
+        let (set, wait) = (resolve("KeSetEvent"), resolve("KeWaitForSingleObject"));
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x100,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread(process, scheduler_thread(910, 8, 0x3F))
+            .unwrap();
+        // The title wrote a synchronization-event header itself (type 1, empty wait list) and
+        // never called KeInitializeEvent.
+        let mut bytes = [0_u8; 16];
+        bytes[0] = GuestObjectType::EventSynchronization as u8;
+        bytes[2] = 4;
+        bytes[8..12].copy_from_slice(&0xA008_u32.to_be_bytes());
+        bytes[12..16].copy_from_slice(&0xA008_u32.to_be_bytes());
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &bytes)
+            .unwrap();
+
+        let mut context = PpcState::default();
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 1;
+        context.gpr[5] = 0;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 910, set);
+        assert_eq!(
+            context.gpr[3], 0,
+            "the event was not signaled before: previous state 0"
+        );
+        context.gpr[3] = 0xA000;
+        context.gpr[4] = 3;
+        context.gpr[5] = 1;
+        context.gpr[6] = 0;
+        context.gpr[7] = 0;
+        kernel.dispatch_ppc_syscall_for_thread(&mut context, 910, wait);
+        assert_eq!(
+            context.gpr[3], STATUS_SUCCESS as u32 as u64,
+            "the signal set on the adopted event satisfies the wait"
         );
     }
 
