@@ -430,7 +430,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
             runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
             runtime.set_deterministic_interrupts(diagnostic_deterministic);
-            runtime.set_sticky_cpu_assignment(diagnostic_all_cpus);
+            // XENIA_PROBE_NO_STICKY=1 lets threads migrate between hardware threads each quantum.
+            runtime.set_sticky_cpu_assignment(
+                diagnostic_all_cpus && std::env::var_os("XENIA_PROBE_NO_STICKY").is_none(),
+            );
             runtime.set_cooperative_waits(diagnostic_all_cpus);
             let mut cpu_cursor: usize = 0;
             if let Some(directory) = &content_dir {
