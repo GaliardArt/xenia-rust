@@ -6607,6 +6607,73 @@ impl KernelRuntime {
             game_region,
         )?;
 
+        // RtlMultiByteToUnicodeN / RtlUnicodeToMultiByteN follow Canary's xboxkrnl_rtl.cc: a
+        // plain Latin-1 widening and a narrowing that substitutes '?' above 0xFF. Neither
+        // reads or writes past the shorter of the two buffers.
+        let processes = self.processes.clone();
+        let multibyte_to_unicode: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let [destination, destination_len, written, source, source_len] =
+                [0, 1, 2, 3, 4].map(|index| arguments.get(index).copied().unwrap_or(0) as u32);
+            let copy_len = (destination_len >> 1).min(source_len);
+            let bytes = processes
+                .read_guest_bytes(context.process_id, GuestAddress(source), copy_len as usize)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let wide = bytes
+                .iter()
+                .flat_map(|byte| [0, *byte])
+                .collect::<Vec<u8>>();
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(destination), &wide)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if written != 0 {
+                processes
+                    .write_memory(context.process_id, GuestAddress(written), copy_len << 1)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("RtlMultiByteToUnicodeN".to_owned()),
+            multibyte_to_unicode,
+        )?;
+        let processes = self.processes.clone();
+        let unicode_to_multibyte: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let [destination, destination_len, written, source, source_len] =
+                [0, 1, 2, 3, 4].map(|index| arguments.get(index).copied().unwrap_or(0) as u32);
+            let copy_len = (source_len >> 1).min(destination_len);
+            let wide = processes
+                .read_guest_bytes(
+                    context.process_id,
+                    GuestAddress(source),
+                    copy_len as usize * 2,
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let narrow = wide
+                .chunks_exact(2)
+                .map(|pair| {
+                    let unit = u16::from_be_bytes([pair[0], pair[1]]);
+                    if unit < 256 { unit as u8 } else { b'?' }
+                })
+                .collect::<Vec<u8>>();
+            processes
+                .write_guest_bytes(context.process_id, GuestAddress(destination), &narrow)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if written != 0 {
+                processes
+                    .write_memory(context.process_id, GuestAddress(written), copy_len)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("RtlUnicodeToMultiByteN".to_owned()),
+            unicode_to_multibyte,
+        )?;
+
         // No host controller provider is connected to this runtime. Match Xenia's
         // XamInputGetState behavior for an absent controller instead of inventing
         // neutral input as a successful controller state.
@@ -23757,6 +23824,71 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.pc, 0x1004);
         assert_eq!(interpreter.state.gpr[3], 5);
         assert_eq!(kernel.current_irql(thread_id), 0);
+    }
+
+    #[test]
+    fn rtl_multibyte_unicode_conversions_match_canarys_latin1_semantics() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let write = |address: u32, bytes: &[u8]| {
+            kernel
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap()
+        };
+        let read = |address: u32, length: usize| {
+            kernel
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(address), length)
+                .unwrap()
+        };
+        // Widening: the shorter of destination/2 and source wins; written is in bytes.
+        write(0x2100, b"Hi\xE9!");
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "RtlMultiByteToUnicodeN",
+                &[0x2200, 6, 0x2300, 0x2100, 4],
+            ),
+            Ok(0)
+        );
+        assert_eq!(read(0x2200, 6), [0, b'H', 0, b'i', 0, 0xE9]);
+        assert_eq!(read(0x2300, 4), 6_u32.to_be_bytes());
+        // Narrowing: values above 0xFF become '?'; written is in characters.
+        write(0x2400, &[0, b'A', 0x01, 0x00, 0, 0xFF, 0, b'Z']);
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "RtlUnicodeToMultiByteN",
+                &[0x2500, 3, 0x2600, 0x2400, 8],
+            ),
+            Ok(0)
+        );
+        assert_eq!(read(0x2500, 3), [b'A', b'?', 0xFF]);
+        assert_eq!(read(0x2600, 4), 3_u32.to_be_bytes());
+        // A null `written` pointer is allowed.
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "RtlUnicodeToMultiByteN",
+                &[0x2500, 1, 0, 0x2400, 2],
+            ),
+            Ok(0)
+        );
     }
 
     #[test]
