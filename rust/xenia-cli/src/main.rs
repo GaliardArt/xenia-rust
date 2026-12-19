@@ -232,6 +232,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // after the first press (to step through screens that need repeated presses).
             let mut pulse_every: Option<usize> = None;
             let mut poll_script: Option<xenia_core::input::PollScript> = None;
+            let mut poll_clock = false;
             let mut pulse_next: Option<(usize, bool)> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
@@ -281,6 +282,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .map_err(|_| bad())?;
                         }
                         xex_keys.push(key);
+                    }
+                    "--diagnostic-poll-clock" => {
+                        poll_clock = true;
                     }
                     "--diagnostic-input-script" => {
                         let value = args.next().ok_or_else(|| {
@@ -448,6 +452,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             if let Some(script) = poll_script {
                 runtime.set_gamepad_poll_script(script);
+            }
+            if poll_clock {
+                // 49.875 MHz time base at 60 polls per second, like Canary's guest tick rate.
+                runtime.enable_gamepad_poll_clock(49_875_000 / 60);
             }
             if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
                 return Err(io::Error::new(
@@ -720,6 +728,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let count = progress.observed_swap_requests_total;
                     if count != swap_dumped_count && (*lo..=*hi).contains(&count) {
                         swap_dumped_count = count;
+                        {
+                            let ticks = xenia_core::cpu::POLL_CLOCK_TICKS
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let polls = if ticks == xenia_core::cpu::POLL_CLOCK_OFF {
+                                0
+                            } else {
+                                ticks / (49_875_000 / 60)
+                            };
+                            println!("probe-title: XRSWAP n={count} polls={polls}");
+                        }
                         if let Some(request) = progress.last_swap_request {
                             let read_word = |physical: u32| {
                                 physical.checked_add(0xA000_0000).and_then(|address| {

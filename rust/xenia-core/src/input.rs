@@ -71,6 +71,7 @@ impl PollScript {
 #[derive(Default)]
 pub struct Gamepad {
     script: Option<PollScript>,
+    poll_clock_step: Option<u64>,
     polls: u32,
     connected: bool,
     packet: u32,
@@ -129,10 +130,23 @@ impl Gamepad {
         self.update(PadInput::default());
     }
 
+    /// Makes the guest `mftb` advance by `step` ticks per poll and only then (diagnostic): the game's
+    /// per-frame time step becomes constant, independent of how fast the emulator renders.
+    pub fn enable_poll_clock(&mut self, step: u64) {
+        self.poll_clock_step = Some(step);
+        crate::cpu::POLL_CLOCK_TICKS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The state a `XamInputGetState` call reports: counts the poll and applies the script.
     pub fn poll_state(&mut self) -> Option<(u32, PadInput)> {
         if let Some(script) = self.script {
             self.polls += 1;
+            if let Some(step) = self.poll_clock_step {
+                crate::cpu::POLL_CLOCK_TICKS.store(
+                    u64::from(self.polls) * step,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             let buttons = script.buttons_at(self.polls);
             self.update(PadInput {
                 buttons,

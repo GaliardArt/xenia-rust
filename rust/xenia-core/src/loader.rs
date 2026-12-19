@@ -504,7 +504,17 @@ pub fn load_xex2_image_with_keys(
                 .map_err(|_| XexLoadError::AllocationFailed)?;
             payload.extend_from_slice(raw_payload);
             Aes128::new(&file_key).decrypt_cbc_zero_iv(&mut payload);
-            if payload.starts_with(b"MZ") {
+            if compression_type == XEX_COMPRESSION_NORMAL {
+                // The payload starts with block headers, not "MZ": a wrong key yields garbage
+                // that the block chain check or the LZX decoder rejects, so the key is judged
+                // by whether the decompressed image is a PE.
+                if let Ok(image) = build_image(&payload)
+                    && image.starts_with(b"MZ")
+                {
+                    decrypted = Some(image);
+                    break;
+                }
+            } else if payload.starts_with(b"MZ") {
                 decrypted = Some(build_image(&payload)?);
                 break;
             }
@@ -521,6 +531,13 @@ pub fn load_xex2_image_with_keys(
     // runs past its end is still rejected below.
     pe.sections
         .retain(|section| (section.virtual_address as usize) < image.len());
+    // Retail images can list a trailing section (resources) that runs past the declared image
+    // size; the console loader only maps `image_size` bytes, so keep what exists in the image.
+    for section in &mut pe.sections {
+        let available = (image.len() - section.virtual_address as usize) as u32;
+        section.virtual_size = section.virtual_size.min(available);
+        section.raw_size = section.raw_size.min(available);
+    }
     let load_base = header
         .optional_header_value(XEX_HEADER_IMAGE_BASE_ADDRESS)
         .unwrap_or(security.load_address);
@@ -835,11 +852,13 @@ mod tests {
         let loaded = load_xex2_image(&xex_with_extra_section(0x2000, 0x100)).unwrap();
         assert_eq!(loaded.pe.sections.len(), 1);
         assert_eq!(loaded.layout.sections.len(), 1);
-        // ... but one that starts inside the image and runs past its end is still rejected.
-        assert_eq!(
-            load_xex2_image(&xex_with_extra_section(0x1F80, 0x100)).unwrap_err(),
-            XexLoadError::SectionOutsideImage
-        );
+        // ... and one that starts inside the image but runs past its end (a retail trailing
+        // resource section) is kept only as far as the image goes, as the console loader maps
+        // just `image_size` bytes.
+        let clamped = load_xex2_image(&xex_with_extra_section(0x1F80, 0x100)).unwrap();
+        assert_eq!(clamped.pe.sections.len(), 2);
+        assert_eq!(clamped.pe.sections[1].virtual_size, 0x80);
+        assert_eq!(clamped.layout.sections.len(), 2);
     }
 
     fn basic_fixture() -> Vec<u8> {
@@ -1164,6 +1183,57 @@ mod tests {
         broken[at] = 0xFF;
         broken[at + 1] = 0xFF;
         assert!(load_xex2_image(&broken).is_err());
+    }
+
+    #[test]
+    fn loads_an_encrypted_and_lzx_compressed_xex2_judging_the_key_by_the_decoded_pe() {
+        // Retail images are both: after decryption the payload starts with a block header, not
+        // "MZ", so the key must be judged by the decompressed image.
+        let plain = load_xex2_image(&valid_xex()).unwrap();
+        let xex = valid_xex();
+        let header = parse_xex2_header(&xex).unwrap();
+        let image = xex[header.header_size as usize..header.header_size as usize + 0x2000].to_vec();
+        let frame = lzx_raw_frame(&image);
+        let mut block = vec![0_u8; 24];
+        block.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+        block.extend_from_slice(&frame);
+        block.extend_from_slice(&0_u16.to_be_bytes());
+        let format_offset = 0x40 + 0x184 + 0x18;
+        let mut rebuilt = xex[..format_offset].to_vec();
+        let mut info = vec![0_u8; 36];
+        info[0..4].copy_from_slice(&36_u32.to_be_bytes());
+        info[4..6].copy_from_slice(&1_u16.to_be_bytes()); // normal encryption
+        info[6..8].copy_from_slice(&2_u16.to_be_bytes());
+        info[8..12].copy_from_slice(&0x8000_u32.to_be_bytes());
+        info[12..16].copy_from_slice(&(block.len() as u32).to_be_bytes());
+        rebuilt.extend_from_slice(&info);
+        let new_header_size = rebuilt.len();
+        put_u32_be(&mut rebuilt, 8, new_header_size as u32);
+        while block.len() % 16 != 0 {
+            block.push(0);
+        }
+        let (kek, file_key, other) = ([0x11_u8; 16], [0x5A_u8; 16], [0x22_u8; 16]);
+        let mut wrapped = file_key;
+        Aes128::new(&kek).encrypt_block(&mut wrapped);
+        rebuilt[0x40 + 0x150..0x40 + 0x160].copy_from_slice(&wrapped);
+        let cipher = Aes128::new(&file_key);
+        let mut previous = [0_u8; 16];
+        for chunk in block.chunks_exact_mut(16) {
+            let mut plain_block: [u8; 16] = chunk.try_into().unwrap();
+            for (byte, mask) in plain_block.iter_mut().zip(previous) {
+                *byte ^= mask;
+            }
+            cipher.encrypt_block(&mut plain_block);
+            chunk.copy_from_slice(&plain_block);
+            previous = plain_block;
+        }
+        rebuilt.extend_from_slice(&block);
+        assert_eq!(
+            load_xex2_image_with_keys(&rebuilt, &[other]),
+            Err(XexLoadError::NoMatchingEncryptionKey)
+        );
+        let loaded = load_xex2_image_with_keys(&rebuilt, &[other, kek]).unwrap();
+        assert_eq!(loaded.image, plain.image);
     }
 
     #[test]

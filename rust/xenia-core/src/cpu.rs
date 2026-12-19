@@ -5,6 +5,12 @@
 
 use core::cmp::Ordering;
 
+/// Diagnostic clock shared by all CPUs: `POLL_CLOCK_OFF` means `mftb` follows the instruction
+/// count; any other value is returned as the time base (see `Gamepad::enable_poll_clock`).
+pub static POLL_CLOCK_TICKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(POLL_CLOCK_OFF);
+pub const POLL_CLOCK_OFF: u64 = u64::MAX;
+
 use crate::address_space::AddressSpaceError;
 use crate::memory::{GuestAddress, GuestMemoryAccess, MemoryError};
 
@@ -887,6 +893,15 @@ impl PpcInterpreter {
 
     /// Advances the time base (TB/TBU) by elapsed guest time that was not
     /// executed as instructions, such as a kernel sleep.
+    /// The value `mftb` reads: the per-instruction time base, or in the diagnostic poll-clock mode
+    /// the shared clock that only advances when the guest polls the controller.
+    fn read_time_base(&self) -> u64 {
+        match POLL_CLOCK_TICKS.load(std::sync::atomic::Ordering::Relaxed) {
+            POLL_CLOCK_OFF => self.time_base,
+            ticks => ticks,
+        }
+    }
+
     pub fn advance_time_base(&mut self, ticks: u64) {
         self.time_base = self.time_base.wrapping_add(ticks);
     }
@@ -2582,8 +2597,8 @@ impl PpcInterpreter {
                             // TB is a 64-bit clock; TBU reads bits 63..32.
                             // mftb (XO=371) and mfspr TB/TBU (XO=339)
                             // access the same architectural time base.
-                            (339 | 371, 268) => self.state.gpr[rt_rs] = self.time_base,
-                            (339 | 371, 269) => self.state.gpr[rt_rs] = self.time_base >> 32,
+                            (339 | 371, 268) => self.state.gpr[rt_rs] = self.read_time_base(),
+                            (339 | 371, 269) => self.state.gpr[rt_rs] = self.read_time_base() >> 32,
                             (339, 1) => self.state.gpr[rt_rs] = self.state.xer as u32 as u64,
                             (339, 22) => self.state.gpr[rt_rs] = self.decrementer as u64,
                             (339, 310) => {

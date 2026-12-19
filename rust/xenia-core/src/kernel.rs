@@ -5095,6 +5095,37 @@ impl KernelRuntime {
             self.modules
                 .register_variable_address("xboxkrnl.exe", ordinal, block.0)?;
         }
+        // The other object types and the three dispatcher-event variables Canary exports. A title
+        // may import them to pass to ObReferenceObjectByHandle or to wait on; each gets a zeroed
+        // block (an object-type descriptor, or a 16-byte event header). Their pool tags are NOT
+        // verified against a console, and nothing here makes a wait on the events succeed.
+        for (name, size) in [
+            ("ExEventObjectType", X_OBJECT_TYPE_SIZE),
+            ("ExMutantObjectType", X_OBJECT_TYPE_SIZE),
+            ("ExSemaphoreObjectType", X_OBJECT_TYPE_SIZE),
+            ("ExTimerObjectType", X_OBJECT_TYPE_SIZE),
+            ("IoCompletionObjectType", X_OBJECT_TYPE_SIZE),
+            ("IoDeviceObjectType", X_OBJECT_TYPE_SIZE),
+            ("IoFileObjectType", X_OBJECT_TYPE_SIZE),
+            ("ObDirectoryObjectType", X_OBJECT_TYPE_SIZE),
+            ("ObSymbolicLinkObjectType", X_OBJECT_TYPE_SIZE),
+            ("UsbdBootEnumerationDoneEvent", 16),
+            ("UsbdDriverLoadRequiredEvent", 16),
+            ("StfsDeviceErrorEvent", 16),
+        ] {
+            let ordinal = crate::kernel_exports::XBOXKRNL_EXPORTS
+                .iter()
+                .find(|export| export.name == name)
+                .expect("exported variable name")
+                .ordinal;
+            let block = self.processes.allocate_shared_kernel_memory(
+                size,
+                16,
+                MemoryPermissions::READ_WRITE,
+            )?;
+            self.modules
+                .register_variable_address("xboxkrnl.exe", ordinal, block.0)?;
+        }
         self.set_loaded_title_identity("default.xex")?;
         Ok(())
     }
@@ -5222,6 +5253,14 @@ impl KernelRuntime {
                 .store(half_frame, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Diagnostic: guest `mftb` advances `step` ticks per controller poll (see the input module).
+    pub fn enable_gamepad_poll_clock(&self, step: u64) {
+        self.gamepad
+            .lock()
+            .expect("gamepad poisoned")
+            .enable_poll_clock(step);
     }
 
     /// Connects controller 0 and drives it from a diagnostic script indexed by poll count.
@@ -16096,6 +16135,44 @@ mod tests {
         assert_eq!(word(0x2400), 0x65B);
         assert_eq!(call("XamContentGetDeviceState", &[1, 0x2400]), Ok(0x3E5));
         assert_eq!(word(0x2400), 0);
+    }
+
+    #[test]
+    fn every_object_type_and_event_variable_canary_exports_is_backed_and_distinct() {
+        let runtime = KernelRuntime::new().unwrap();
+        let names = [
+            "ExThreadObjectType",
+            "ExEventObjectType",
+            "ExMutantObjectType",
+            "ExSemaphoreObjectType",
+            "ExTimerObjectType",
+            "IoCompletionObjectType",
+            "IoDeviceObjectType",
+            "IoFileObjectType",
+            "ObDirectoryObjectType",
+            "ObSymbolicLinkObjectType",
+            "UsbdBootEnumerationDoneEvent",
+            "UsbdDriverLoadRequiredEvent",
+            "StfsDeviceErrorEvent",
+        ];
+        let mut addresses = Vec::new();
+        for name in names {
+            let ordinal = crate::kernel_exports::XBOXKRNL_EXPORTS
+                .iter()
+                .find(|export| export.name == name)
+                .unwrap()
+                .ordinal;
+            addresses.push(
+                runtime
+                    .modules
+                    .resolve_variable_address("xboxkrnl.exe", ordinal)
+                    .unwrap_or_else(|_| panic!("{name} has no backing")),
+            );
+        }
+        let mut sorted = addresses.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len());
     }
 
     #[test]
