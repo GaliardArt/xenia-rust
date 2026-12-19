@@ -22,6 +22,8 @@ pub struct Texture2dFetch {
 }
 
 pub const FORMAT_8_8_8_8: u32 = 6;
+pub const FORMAT_DXT1: u32 = 18;
+pub const ENDIAN_8IN16: u32 = 1;
 pub const ENDIAN_8IN32: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +105,131 @@ pub fn untile_8888(fetch: &Texture2dFetch, memory: &[u8]) -> Result<Vec<[u8; 4]>
     Ok(out)
 }
 
+/// Decode a linear (untiled) `k_8_8_8_8` 8-in-32 texture: texel (x, y) is the dword at
+/// `(y * pitch_blocks + x) * 4`, with the same component order as [`untile_8888`].
+pub fn decode_8888_linear(
+    fetch: &Texture2dFetch,
+    memory: &[u8],
+) -> Result<Vec<[u8; 4]>, TextureError> {
+    if fetch.tiled || fetch.format != FORMAT_8_8_8_8 {
+        return Err(TextureError::UnsupportedFormat(fetch.format));
+    }
+    if fetch.endian != ENDIAN_8IN32 {
+        return Err(TextureError::UnsupportedEndian(fetch.endian));
+    }
+    if fetch.pitch_blocks < fetch.width {
+        return Err(TextureError::PitchTooSmall);
+    }
+    let mut out = Vec::with_capacity((fetch.width * fetch.height) as usize);
+    for y in 0..fetch.height {
+        for x in 0..fetch.width {
+            let offset = ((y * fetch.pitch_blocks + x) * 4) as usize;
+            let bytes = memory
+                .get(offset..offset + 4)
+                .ok_or(TextureError::SourceTooShort {
+                    need: offset + 4,
+                    have: memory.len(),
+                })?;
+            out.push([bytes[3], bytes[2], bytes[1], bytes[0]]);
+        }
+    }
+    Ok(out)
+}
+
+/// Bytes of guest memory a linear (untiled) DXT1 texture occupies: `ceil(height/4)` rows of
+/// `pitch_blocks` 8-byte blocks.
+pub fn linear_dxt1_byte_count(fetch: &Texture2dFetch) -> u64 {
+    u64::from(fetch.height.div_ceil(4)) * u64::from(fetch.pitch_blocks) * 8
+}
+
+/// Decode a linear `k_DXT1` texture (8-in-16 endian: each pair of guest bytes is swapped back to
+/// the little-endian 16-bit words of a standard BC1 block) into row-major RGBA texels. Colors with
+/// `c0 <= c1` use the 3-color + transparent-black mode (alpha 0), as BC1 specifies.
+pub fn decode_dxt1_linear(
+    fetch: &Texture2dFetch,
+    memory: &[u8],
+) -> Result<Vec<[u8; 4]>, TextureError> {
+    if fetch.tiled {
+        // Tiled DXT needs the macro-tile addressing at 8 bytes per block; not implemented.
+        return Err(TextureError::UnsupportedFormat(fetch.format));
+    }
+    if fetch.format != FORMAT_DXT1 {
+        return Err(TextureError::UnsupportedFormat(fetch.format));
+    }
+    if fetch.endian != ENDIAN_8IN16 {
+        return Err(TextureError::UnsupportedEndian(fetch.endian));
+    }
+    let blocks_x = fetch.width.div_ceil(4);
+    if fetch.pitch_blocks < blocks_x {
+        return Err(TextureError::PitchTooSmall);
+    }
+    let expand = |c: u16| -> [u8; 3] {
+        let (r, g, b) = (
+            u32::from(c >> 11) & 31,
+            u32::from(c >> 5) & 63,
+            u32::from(c) & 31,
+        );
+        [
+            ((r * 255 + 15) / 31) as u8,
+            ((g * 255 + 31) / 63) as u8,
+            ((b * 255 + 15) / 31) as u8,
+        ]
+    };
+    let mut out = vec![[0_u8; 4]; (fetch.width * fetch.height) as usize];
+    for by in 0..fetch.height.div_ceil(4) {
+        for bx in 0..blocks_x {
+            let offset = ((by * fetch.pitch_blocks + bx) * 8) as usize;
+            let raw = memory
+                .get(offset..offset + 8)
+                .ok_or(TextureError::SourceTooShort {
+                    need: offset + 8,
+                    have: memory.len(),
+                })?;
+            let block = [
+                raw[1], raw[0], raw[3], raw[2], raw[5], raw[4], raw[7], raw[6],
+            ];
+            let c0 = u16::from_le_bytes([block[0], block[1]]);
+            let c1 = u16::from_le_bytes([block[2], block[3]]);
+            let (p0, p1) = (expand(c0), expand(c1));
+            let mix = |a: [u8; 3], b: [u8; 3], wa: u32, wb: u32| -> [u8; 4] {
+                let d = wa + wb;
+                [
+                    ((u32::from(a[0]) * wa + u32::from(b[0]) * wb) / d) as u8,
+                    ((u32::from(a[1]) * wa + u32::from(b[1]) * wb) / d) as u8,
+                    ((u32::from(a[2]) * wa + u32::from(b[2]) * wb) / d) as u8,
+                    255,
+                ]
+            };
+            let palette: [[u8; 4]; 4] = if c0 > c1 {
+                [
+                    [p0[0], p0[1], p0[2], 255],
+                    [p1[0], p1[1], p1[2], 255],
+                    mix(p0, p1, 2, 1),
+                    mix(p0, p1, 1, 2),
+                ]
+            } else {
+                [
+                    [p0[0], p0[1], p0[2], 255],
+                    [p1[0], p1[1], p1[2], 255],
+                    mix(p0, p1, 1, 1),
+                    [0, 0, 0, 0],
+                ]
+            };
+            for row in 0..4_u32 {
+                let bits = block[4 + row as usize];
+                for column in 0..4_u32 {
+                    let (x, y) = (bx * 4 + column, by * 4 + row);
+                    if x < fetch.width && y < fetch.height {
+                        out[(y * fetch.width + x) as usize] =
+                            palette[((bits >> (2 * column)) & 3) as usize];
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Apply the fetch constant's destination swizzle (dword 3, bits 1..12: x, y, z, w as 3-bit
 /// selectors) to texels given as `[x, y, z, w]` components, producing tightly packed RGBA8.
 /// Selectors 0..=3 pick a component, 4 is constant 0 and 5 is constant 1; anything else is
@@ -127,6 +254,36 @@ pub fn apply_fetch_swizzle(texels: &[[u8; 4]], dword3: u32) -> Result<Vec<u8>, T
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linear_dxt1_decodes_opaque_and_transparent_blocks_after_the_8in16_swap() {
+        // One 4x4 block (stored big-endian per 16-bit word): c0 = red (0xF800), c1 = blue
+        // (0x001F); indices: row 0 = 0,1,2,3 (red, blue, 2/3 red + 1/3 blue, 1/3 + 2/3).
+        let mut fetch = Texture2dFetch {
+            tiled: false,
+            pitch_blocks: 32,
+            format: FORMAT_DXT1,
+            endian: ENDIAN_8IN16,
+            base_address: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut memory = vec![0_u8; linear_dxt1_byte_count(&fetch) as usize];
+        memory[..8].copy_from_slice(&[0xF8, 0x00, 0x00, 0x1F, 0x00, 0xE4, 0x00, 0x00]);
+        let texels = decode_dxt1_linear(&fetch, &memory).unwrap();
+        assert_eq!(texels[0], [255, 0, 0, 255]);
+        assert_eq!(texels[1], [0, 0, 255, 255]);
+        assert_eq!(texels[2], [170, 0, 85, 255]);
+        assert_eq!(texels[3], [85, 0, 170, 255]);
+        // c0 <= c1: index 3 is transparent black.
+        memory[..8].copy_from_slice(&[0x00, 0x1F, 0xF8, 0x00, 0x00, 0xC0, 0x00, 0x00]);
+        assert_eq!(
+            decode_dxt1_linear(&fetch, &memory).unwrap()[3],
+            [0, 0, 0, 0]
+        );
+        fetch.tiled = true;
+        assert!(decode_dxt1_linear(&fetch, &memory).is_err());
+    }
+
     use super::*;
 
     #[test]

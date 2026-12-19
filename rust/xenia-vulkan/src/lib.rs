@@ -176,6 +176,8 @@ pub struct VulkanBackend {
     physical_device: vk::PhysicalDevice,
     graphics_queue: vk::Queue,
     info: Option<VulkanDeviceInfo>,
+    /// Standard alpha blend (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) for the next textured draw.
+    alpha_blend: bool,
 }
 
 impl VulkanBackend {
@@ -200,6 +202,7 @@ impl VulkanBackend {
             command_pool: None,
             offscreen_target: None,
             vertex_position_buffer: None,
+            alpha_blend: false,
             physical_device: vk::PhysicalDevice::null(),
             graphics_queue: vk::Queue::null(),
             info: None,
@@ -407,6 +410,11 @@ impl VulkanBackend {
     /// Performs a real Vulkan clear on the offscreen color image and waits for
     /// GPU completion. This is a host-side renderer diagnostic, NOT an Xenos
     /// draw or presentation: it never advances the guest PM4 ring or fence.
+    /// Enables standard alpha blending for the following textured diagnostic draws.
+    pub fn set_alpha_blend(&mut self, enabled: bool) {
+        self.alpha_blend = enabled;
+    }
+
     pub fn clear_offscreen_target(&mut self, rgba: [f32; 4]) -> Result<(), VulkanInitError> {
         let target = self
             .offscreen_target

@@ -708,10 +708,12 @@ impl VulkanBackend {
         self.upload_interleaved_vertex_bytes(stream, stride_bytes)
             .map_err(DiagnosticDrawError::Upload)?;
         let range = 0..vertex_count;
+        // A blended draw must keep the target's previous contents (the destination of the blend).
+        let preserve = self.alpha_blend;
         self.draw_uploaded_with_texture(
             vertex_words,
             pixel_words,
-            false,
+            preserve,
             vk::ColorComponentFlags::RGBA,
             guest_raster,
             topology,
@@ -922,8 +924,19 @@ impl VulkanBackend {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let color_attach =
-            [vk::PipelineColorBlendAttachmentState::default().color_write_mask(color_mask)];
+        let color_attach = if self.alpha_blend {
+            [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(color_mask)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .alpha_blend_op(vk::BlendOp::ADD)]
+        } else {
+            [vk::PipelineColorBlendAttachmentState::default().color_write_mask(color_mask)]
+        };
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&color_attach);
         let info = [vk::GraphicsPipelineCreateInfo::default()

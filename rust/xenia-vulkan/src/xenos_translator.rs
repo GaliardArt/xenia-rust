@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 const MAX_INTERPOLATORS: u32 = 16;
 const EXPORT_POSITION: u32 = 62;
 const SCALAR_RETAIN_PREV: u32 = 50;
+const FORMAT_8_8_8_8: u32 = 6;
 const FORMAT_32_FLOAT: u32 = 36;
 const FORMAT_32_32_FLOAT: u32 = 37;
 const FORMAT_32_32_32_32_FLOAT: u32 = 38;
@@ -449,6 +450,8 @@ impl Translator {
             FORMAT_32_32_FLOAT => 2,
             FORMAT_32_32_32_FLOAT => 3,
             FORMAT_32_32_32_32_FLOAT => 4,
+            // k_8_8_8_8 (UNORM): one dword unpacked to four normalized floats.
+            FORMAT_8_8_8_8 => 4,
             _ => return Err(TranslateError::UnsupportedFetch("format")),
         };
         if (d2 >> 31) & 1 != 0 {
@@ -1155,9 +1158,9 @@ mod tests {
 
     #[test]
     fn unsupported_fetches_and_missing_exports_are_rejected() {
-        // Integer vertex format.
+        // A 16-bit vertex format (k_16_16, 25): not supported (k_8_8_8_8, 6, is).
         let mut format = VS;
-        format[9 + 1] = (format[9 + 1] & !(0x3F << 16)) | (6 << 16);
+        format[9 + 1] = (format[9 + 1] & !(0x3F << 16)) | (25 << 16);
         assert_eq!(
             translate_vertex_shader(&format),
             Err(TranslateError::UnsupportedFetch("format"))

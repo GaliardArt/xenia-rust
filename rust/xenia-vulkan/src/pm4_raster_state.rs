@@ -394,10 +394,20 @@ fn profile_value_accepted(registers: &[u32], index: usize, expected: u32) -> boo
         // `hiz_write_enable` (bit 0) only feeds the hardware's hierarchical-Z cache; Canary reads
         // RB_HIZCONTROL only for visibility-survey draws (`draw_util.cc`), never for these.
         RB_HIZCONTROL => value & !1 == 0,
+        // SQ_PROGRAM_CNTL: the register counts, resource flags, export count and ps export mode
+        // only size allocations; Canary reads `vs_export_mode` (memexport), `param_gen`,
+        // `gen_index_pix` and `gen_index_vtx` for behaviour, and all four must be off.
+        SQ_PROGRAM_CNTL => {
+            value & (0b111 << 24) == 0
+                && value & (1 << 18) == 0
+                && value & (1 << 19) == 0
+                && value >> 31 == 0
+        }
         // `sc_sample_cntl` only chooses between centroid and center interpolation, which differ
         // only when the surface is multisampled (`xenos.h`, `SampleControl`).
         SQ_CONTEXT_MISC => {
-            value == 0 && (registers[crate::edram_tiled::RB_SURFACE_INFO] >> 16) & 3 == 0
+            // bits 2-3 are `sc_sample_cntl`: any value is the same on a 1x surface.
+            value & !0b1100 == 0 && (registers[crate::edram_tiled::RB_SURFACE_INFO] >> 16) & 3 == 0
         }
         PA_SU_POINT_MINMAX => value == 0x0400_0010,
         RB_COLORCONTROL => value & 0b1_1000 == 0,

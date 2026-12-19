@@ -1259,7 +1259,24 @@ impl SynchronizedVulkanDrawBackend {
         if target != binding.target || wanted != (width, height) {
             return Err(reject("strip-target-mismatch"));
         }
-        let raster = decode_supported_raster_subset(registers, width, height)
+        // Standard alpha blending (SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ADD on color and alpha) is
+        // handled by this path itself (host blend + a blended proof); the raster subset only
+        // knows pass-through, so it is decoded with that field normalized.
+        let blend_alpha = registers
+            .get(crate::pm4_raster_state::RB_BLENDCONTROL0)
+            .copied()
+            == Some(0x0706_0706)
+            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed);
+        let normalized_registers;
+        let raster_registers = if blend_alpha {
+            let mut copy = registers.to_vec();
+            copy[crate::pm4_raster_state::RB_BLENDCONTROL0] = 0x0001_0001;
+            normalized_registers = copy;
+            normalized_registers.as_slice()
+        } else {
+            registers
+        };
+        let raster = decode_supported_raster_subset(raster_registers, width, height)
             .map_err(|_| reject("strip-raster"))?;
         if decode_rt0_color_write_mask(registers).map_err(|_| reject("strip-color-mask"))? != 0xf {
             return Err(reject("strip-color-mask-value"));
@@ -1270,7 +1287,9 @@ impl SynchronizedVulkanDrawBackend {
         let pixel = crate::xenos_translator::translate_pixel_shader(pixel_microcode)
             .map_err(|_| reject("strip-pixel-translation"))?;
         if pixel.textures.len() != 1
-            || pixel.interpolators != [0]
+            // The matched program samples only interpolator 0; the translator also lists the
+            // alloc-size-dependent interpolator 1 that Yu-Gi-Oh!'s variant carries.
+            || !(pixel.interpolators == [0] || pixel.interpolators == [0, 1])
             || !vertex.interpolators.contains(&0)
             || vertex.fetches.is_empty()
         {
@@ -1288,20 +1307,33 @@ impl SynchronizedVulkanDrawBackend {
         let at = 0x4800 + pixel.textures[0].fetch_constant_slot as usize * 6;
         let fetch = decode_2d_fetch([register(at), register(at + 1), register(at + 2)])
             .map_err(|_| reject("strip-texture-fetch"))?;
-        let rows = fetch.height.div_ceil(32) * 32;
-        let byte_count = u64::from(rows) * u64::from(fetch.pitch_blocks) * 4;
+        let dxt1 = fetch.format == crate::xenos_texture::FORMAT_DXT1;
+        let linear_8888 = !fetch.tiled && fetch.format == crate::xenos_texture::FORMAT_8_8_8_8;
+        let byte_count = if dxt1 {
+            crate::xenos_texture::linear_dxt1_byte_count(&fetch)
+        } else if linear_8888 {
+            u64::from(fetch.height) * u64::from(fetch.pitch_blocks) * 4
+        } else {
+            u64::from(fetch.height.div_ceil(32) * 32) * u64::from(fetch.pitch_blocks) * 4
+        };
         if byte_count == 0 || byte_count > 64 * 1024 * 1024 {
             return Err(reject("strip-texture-size"));
         }
         let mut guest_bytes = Vec::with_capacity(byte_count as usize);
-        for word in 0..(byte_count / 4) as u32 {
+        for word in 0..byte_count.div_ceil(4) as u32 {
             let value = memory
                 .read_u32_be(fetch.base_address + word * 4)
                 .map_err(|_| reject("strip-texture-memory"))?;
             guest_bytes.extend_from_slice(&value.to_be_bytes());
         }
-        let texels =
-            untile_8888(&fetch, &guest_bytes).map_err(|_| reject("strip-texture-decode"))?;
+        let texels = if dxt1 {
+            crate::xenos_texture::decode_dxt1_linear(&fetch, &guest_bytes)
+        } else if linear_8888 {
+            crate::xenos_texture::decode_8888_linear(&fetch, &guest_bytes)
+        } else {
+            untile_8888(&fetch, &guest_bytes)
+        }
+        .map_err(|_| reject("strip-texture-decode"))?;
         let rgba = apply_fetch_swizzle(&texels, register(at + 3))
             .map_err(|_| reject("strip-texture-swizzle"))?;
         let texture = crate::sampled_texture::SampledTexture {
@@ -1407,30 +1439,58 @@ impl SynchronizedVulkanDrawBackend {
         renderer
             .create_offscreen_target(width, height)
             .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        renderer
-            .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
-            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
-        renderer
-            .draw_translated_guest_textured_diagnostic(
-                &vertex.spirv,
-                &pixel.spirv,
-                &stream,
-                vertex.fetches.len() * 16,
-                ash::vk::PrimitiveTopology::TRIANGLE_STRIP,
-                4,
-                &texture,
-                Some(raster),
-            )
-            .map_err(|_| reject("strip-vulkan-submit"))?;
+        let previous_pixels = if blend_alpha {
+            let (present, total) = edram
+                .coverage(target, width, height)
+                .map_err(|_| reject("strip-edram-coverage"))?;
+            let previous = if present == total {
+                edram
+                    .read_visible_rgba8(target, width, height)
+                    .map_err(|_| reject("strip-edram-read"))?
+            } else if present == 0 {
+                // Never-written EDRAM is hardware-undefined; `--lenient-edram` blends over
+                // transparent black (an approximation, as the flag's name says).
+                vec![0_u8; (width * height * 4) as usize]
+            } else {
+                return Err(reject("strip-edram-partial"));
+            };
+            renderer
+                .upload_offscreen_rgba8(&previous)
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+            renderer.set_alpha_blend(true);
+            Some(previous)
+        } else {
+            renderer
+                .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
+                .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+            None
+        };
+        let drawn = renderer.draw_translated_guest_textured_diagnostic(
+            &vertex.spirv,
+            &pixel.spirv,
+            &stream,
+            vertex.fetches.len() * 16,
+            ash::vk::PrimitiveTopology::TRIANGLE_STRIP,
+            4,
+            &texture,
+            Some(raster),
+        );
+        renderer.set_alpha_blend(false);
+        drawn.map_err(|_| reject("strip-vulkan-submit"))?;
         let readback = renderer
             .read_offscreen_rgba8()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
         const CLEAR_SENTINEL: [u8; 4] = [32, 64, 96, 128];
-        let covered = crate::textured_strip_proof::verify_textured_strip_readback(
-            &strip,
-            CLEAR_SENTINEL,
-            &readback,
-        )
+        let covered = match &previous_pixels {
+            Some(previous) => crate::textured_strip_proof::verify_blended_strip_readback(
+                &strip, previous, &readback,
+            ),
+            None => crate::textured_strip_proof::verify_textured_strip_readback(
+                &strip,
+                CLEAR_SENTINEL,
+                &readback,
+            ),
+        }
         .map_err(|_| reject("strip-readback-proof"))?;
         let next = edram
             .staged_merge_covered(target, width, height, &readback, &covered)

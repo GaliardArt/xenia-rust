@@ -82,11 +82,25 @@ pub fn build_vertex_stream(
             }
             let size_dwords = (d1 >> 2) & 0x03FF_FFFF;
             let first = vertex * fetch.stride_dwords + fetch.offset_dwords;
-            if first + fetch.components > size_dwords {
+            let packed = fetch.format == 6;
+            let dwords = if packed { 1 } else { fetch.components };
+            if first + dwords > size_dwords {
                 return Err(StreamError::OutOfBounds { slot, vertex });
             }
             let mut lanes = [0.0_f32; 4];
-            for (component, lane) in lanes.iter_mut().enumerate().take(fetch.components as usize) {
+            if packed {
+                // k_8_8_8_8 UNORM: after the 8-in-32 swap the first lane is the low byte.
+                let address = (d0 & !3) + first * 4;
+                let word = read_word(address).ok_or(StreamError::UnreadableMemory { address })?;
+                for (component, lane) in lanes.iter_mut().enumerate() {
+                    *lane = ((word >> (8 * component)) & 0xFF) as f32 / 255.0;
+                }
+            }
+            for (component, lane) in lanes.iter_mut().enumerate().take(if packed {
+                0
+            } else {
+                fetch.components as usize
+            }) {
                 let address = (d0 & !3) + (first + component as u32) * 4;
                 let word = read_word(address).ok_or(StreamError::UnreadableMemory { address })?;
                 *lane = f32::from_bits(word);

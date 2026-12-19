@@ -59,6 +59,38 @@ fn barycentric(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Option<[f6
 pub fn reference_textured_strip(
     strip: &TexturedStrip<'_>,
 ) -> Result<Vec<Option<[u8; 4]>>, TexturedStripProofError> {
+    reference_textured_strip_cells(strip, false)
+        .map(|cells| cells.into_iter().map(|c| c.0).collect())
+}
+
+/// Like [`reference_textured_strip`] but, with `tolerate_ties`, a pixel center that sits on an
+/// outer edge (a fill-rule call the host GPU makes with its own float rounding) is returned as a
+/// tie `(None, true)` instead of an error; callers must not verify the pixel's value.
+pub fn reference_textured_strip_cells(
+    strip: &TexturedStrip<'_>,
+    tolerate_ties: bool,
+) -> Result<Vec<(Option<[u8; 4]>, bool)>, TexturedStripProofError> {
+    reference_textured_strip_candidates(strip, tolerate_ties, false).map(|cells| {
+        cells
+            .into_iter()
+            .map(|cell| (cell.candidates.first().copied(), cell.tie))
+            .collect()
+    })
+}
+
+/// One pixel of the reference: the texels the sampler may legally return (empty = not covered).
+pub struct StripCell {
+    pub candidates: Vec<[u8; 4]>,
+    pub tie: bool,
+}
+
+/// The reference with every legal texel per pixel. With `tolerate_boundaries`, a coordinate on a
+/// texel boundary yields all neighbors as candidates instead of an `UndecidedTexel` error.
+pub fn reference_textured_strip_candidates(
+    strip: &TexturedStrip<'_>,
+    tolerate_ties: bool,
+    tolerate_boundaries: bool,
+) -> Result<Vec<StripCell>, TexturedStripProofError> {
     let (width, height) = (strip.width, strip.height);
     let texture = strip.texture;
     if width == 0
@@ -94,13 +126,38 @@ pub fn reference_textured_strip(
                 // On the diagonal both triangles touch the point and they agree on its UV.
                 (None, 2) => {
                     let [a, b, c] = triangles[0].map(|v| strip.screen[v]);
-                    barycentric(p, a, b, c).map(|bary| (0, bary))
+                    let bary = barycentric(p, a, b, c)
+                        .ok_or(TexturedStripProofError::DegenerateTriangle)?;
+                    // Only the interior of the shared diagonal (vertices 1-2) qualifies; the
+                    // strip's own corner vertices 1 and 2 touch both triangles too, but they
+                    // are outer-edge points.
+                    if bary[1] > EDGE_EPSILON && bary[2] > EDGE_EPSILON {
+                        Some((0, bary))
+                    } else if tolerate_ties {
+                        out.push(StripCell {
+                            candidates: Vec::new(),
+                            tie: true,
+                        });
+                        continue;
+                    } else {
+                        return Err(TexturedStripProofError::UndecidedCoverage { x, y });
+                    }
                 }
                 (None, 0) => None,
+                (None, _) if tolerate_ties => {
+                    out.push(StripCell {
+                        candidates: Vec::new(),
+                        tie: true,
+                    });
+                    continue;
+                }
                 (None, _) => return Err(TexturedStripProofError::UndecidedCoverage { x, y }),
             };
             let Some((index, bary)) = chosen else {
-                out.push(None);
+                out.push(StripCell {
+                    candidates: Vec::new(),
+                    tie: false,
+                });
                 continue;
             };
             let [va, vb, vc] = triangles[index];
@@ -110,19 +167,42 @@ pub fn reference_textured_strip(
                     + bary[1] * strip.uv[vb][lane]
                     + bary[2] * strip.uv[vc][lane];
             }
-            let mut texel = [0_usize; 2];
+            // On a texel boundary the sampler may pick either neighbor; the pixel is decided
+            // only if every neighbor it could pick holds the same texel.
+            let mut options: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
             for (lane, size) in [texture.width, texture.height].into_iter().enumerate() {
                 let scaled = uv[lane] * f64::from(size);
                 let fraction = scaled - scaled.floor();
+                let clamp = |value: f64| (value.floor().max(0.0) as usize).min(size as usize - 1);
                 if fraction < TEXEL_EPSILON || fraction > 1.0 - TEXEL_EPSILON {
-                    return Err(TexturedStripProofError::UndecidedTexel { x, y });
+                    options[lane] = vec![
+                        clamp(scaled - 2.0 * TEXEL_EPSILON),
+                        clamp(scaled + 2.0 * TEXEL_EPSILON),
+                    ];
+                } else {
+                    options[lane] = vec![clamp(scaled)];
                 }
-                texel[lane] = (scaled.floor().max(0.0) as usize).min(size as usize - 1);
             }
-            let at = (texel[1] * texture.width as usize + texel[0]) * 4;
-            out.push(Some(
-                texture.rgba8[at..at + 4].try_into().expect("RGBA8 texel"),
-            ));
+            let texel_at = |tx: usize, ty: usize| -> [u8; 4] {
+                let at = (ty * texture.width as usize + tx) * 4;
+                texture.rgba8[at..at + 4].try_into().expect("RGBA8 texel")
+            };
+            let mut candidates: Vec<[u8; 4]> = Vec::new();
+            for tx in &options[0] {
+                for ty in &options[1] {
+                    let color = texel_at(*tx, *ty);
+                    if !candidates.contains(&color) {
+                        candidates.push(color);
+                    }
+                }
+            }
+            if candidates.len() > 1 && !tolerate_boundaries {
+                return Err(TexturedStripProofError::UndecidedTexel { x, y });
+            }
+            out.push(StripCell {
+                candidates,
+                tie: false,
+            });
         }
     }
     Ok(out)
@@ -150,6 +230,67 @@ pub fn verify_textured_strip_readback(
             None if actual == sentinel.as_slice() => covered.push(false),
             _ => return Err(TexturedStripProofError::PixelMismatch { x, y }),
         }
+    }
+    if !covered.iter().any(|written| *written) {
+        return Err(TexturedStripProofError::NothingCovered);
+    }
+    Ok(covered)
+}
+
+/// Like [`verify_textured_strip_readback`] for a draw with standard alpha blending
+/// (`src*a + dst*(1-a)` on every channel) over a target that held `previous`: covered pixels must
+/// show the blend of the reference texel and the previous pixel (±1 for the GPU's UNORM
+/// rounding), every other pixel must still show `previous`.
+pub fn verify_blended_strip_readback(
+    strip: &TexturedStrip<'_>,
+    previous: &[u8],
+    pixels: &[u8],
+) -> Result<Vec<bool>, TexturedStripProofError> {
+    let expected = reference_textured_strip_candidates(strip, true, true)?;
+    if pixels.len() != expected.len() * 4 || previous.len() != pixels.len() {
+        return Err(TexturedStripProofError::InvalidSize);
+    }
+    let width = strip.width as usize;
+    let mut covered = Vec::with_capacity(expected.len());
+    for (index, cell) in expected.iter().enumerate() {
+        let actual = &pixels[index * 4..index * 4 + 4];
+        let before = &previous[index * 4..index * 4 + 4];
+        let (x, y) = ((index % width) as u32, (index / width) as u32);
+        if cell.tie {
+            // An outer-edge pixel: the host GPU's fill-rule call is accepted either way, and the
+            // value kept is what the pixel holds after the draw whichever way it fell, so it is
+            // recorded as written (its value is `actual`).
+            covered.push(true);
+            continue;
+        }
+        if cell.candidates.is_empty() {
+            if actual != before {
+                return Err(TexturedStripProofError::PixelMismatch { x, y });
+            }
+            covered.push(false);
+            continue;
+        }
+        // A texel-boundary pixel (several legal texels) depends on the host sampler's rounding
+        // and filtering at the exact boundary; it is the only kind of pixel left unverified.
+        if cell.candidates.len() > 1 {
+            // Inside the strip: the draw wrote it (a blend that leaves the value unchanged still
+            // wrote the pixel).
+            covered.push(true);
+            continue;
+        }
+        // The one texel the sampler must pick.
+        let matches = cell.candidates.iter().any(|texel| {
+            let alpha = f32::from(texel[3]) / 255.0;
+            (0..4).all(|channel| {
+                let blended =
+                    f32::from(texel[channel]) * alpha + f32::from(before[channel]) * (1.0 - alpha);
+                (blended - f32::from(actual[channel])).abs() <= 1.01
+            })
+        });
+        if !matches {
+            return Err(TexturedStripProofError::PixelMismatch { x, y });
+        }
+        covered.push(true);
     }
     if !covered.iter().any(|written| *written) {
         return Err(TexturedStripProofError::NothingCovered);
