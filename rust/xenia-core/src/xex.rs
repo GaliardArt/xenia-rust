@@ -6,6 +6,9 @@
 use core::fmt;
 
 const XEX2_MAGIC: u32 = u32::from_be_bytes(*b"XEX2");
+const XEX1_MAGIC: u32 = u32::from_be_bytes(*b"XEX1");
+/// Canary xex2_info.h: XEX_MODULE_MODULE_PATCH 0x10 | PATCH_FULL 0x20 | PATCH_DELTA 0x40.
+const XEX_MODULE_PATCH_MASK: u32 = 0x10 | 0x20 | 0x40;
 const FIXED_HEADER_SIZE: usize = 24;
 const OPTIONAL_HEADER_ENTRY_SIZE: usize = 8;
 pub const XEX_HEADER_ENTRY_POINT: u32 = 0x0001_0100;
@@ -39,6 +42,11 @@ impl XexHeader {
 pub enum XexError {
     TruncatedHeader,
     InvalidMagic,
+    /// An early "XEX1" image: out of scope, refused instead of mis-decoded.
+    UnsupportedXex1,
+    /// A title-update patch module (module flags patch/full/delta): it only applies on top of
+    /// its base image, which this loader does not combine, so it is refused.
+    UnsupportedPatchModule(u32),
     OptionalHeaderTableOutOfBounds,
     InvalidHeaderSize,
 }
@@ -48,6 +56,13 @@ impl fmt::Display for XexError {
         match self {
             Self::TruncatedHeader => f.write_str("XEX2 fixed header is truncated"),
             Self::InvalidMagic => f.write_str("invalid XEX2 magic"),
+            Self::UnsupportedXex1 => f.write_str("XEX1 images are not supported"),
+            Self::UnsupportedPatchModule(flags) => {
+                write!(
+                    f,
+                    "XEX patch modules are not supported (module flags 0x{flags:08X})"
+                )
+            }
             Self::OptionalHeaderTableOutOfBounds => {
                 f.write_str("XEX2 optional-header table exceeds file bounds")
             }
@@ -64,11 +79,18 @@ pub fn parse_xex2_header(bytes: &[u8]) -> Result<XexHeader, XexError> {
         return Err(XexError::TruncatedHeader);
     }
 
-    if read_u32_be(bytes, 0)? != XEX2_MAGIC {
+    let magic = read_u32_be(bytes, 0)?;
+    if magic == XEX1_MAGIC {
+        return Err(XexError::UnsupportedXex1);
+    }
+    if magic != XEX2_MAGIC {
         return Err(XexError::InvalidMagic);
     }
 
     let module_flags = read_u32_be(bytes, 4)?;
+    if module_flags & XEX_MODULE_PATCH_MASK != 0 {
+        return Err(XexError::UnsupportedPatchModule(module_flags));
+    }
     let header_size = read_u32_be(bytes, 8)?;
     let reserved = read_u32_be(bytes, 12)?;
     let security_info_offset = read_u32_be(bytes, 16)?;
@@ -117,7 +139,7 @@ mod tests {
 
     fn header_with_count(count: u32) -> Vec<u8> {
         let mut bytes = Vec::from(*b"XEX2");
-        for value in [0x1234, 0x40, 0, 0x30, count] {
+        for value in [0x1285, 0x40, 0, 0x30, count] {
             bytes.extend_from_slice(&value.to_be_bytes());
         }
         bytes.resize(0x40, 0);
@@ -132,7 +154,7 @@ mod tests {
 
         let parsed = parse_xex2_header(&bytes).unwrap();
 
-        assert_eq!(parsed.module_flags, 0x1234);
+        assert_eq!(parsed.module_flags, 0x1285);
         assert_eq!(parsed.header_size, 0x40);
         assert_eq!(parsed.reserved, 0);
         assert_eq!(parsed.security_info_offset, 0x30);
@@ -153,6 +175,18 @@ mod tests {
         let mut bytes = header_with_count(0);
         bytes[0..4].copy_from_slice(b"NOPE");
         assert_eq!(parse_xex2_header(&bytes), Err(XexError::InvalidMagic));
+        // XEX1 and the three patch-module kinds are refused with their own errors.
+        let mut xex1 = bytes.clone();
+        xex1[0..4].copy_from_slice(b"XEX1");
+        assert_eq!(parse_xex2_header(&xex1), Err(XexError::UnsupportedXex1));
+        for flag in [0x10_u32, 0x20, 0x40] {
+            let mut patch = header_with_count(0);
+            patch[4..8].copy_from_slice(&(1 | flag).to_be_bytes());
+            assert_eq!(
+                parse_xex2_header(&patch),
+                Err(XexError::UnsupportedPatchModule(1 | flag))
+            );
+        }
     }
 
     #[test]
