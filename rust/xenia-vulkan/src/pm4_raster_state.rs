@@ -197,6 +197,24 @@ pub fn decode_supported_raster_subset(
     if width == 0 || height == 0 {
         return Err(RasterStateError::InvalidScissor);
     }
+    // A Z write (compare ALWAYS) goes to the depth surface at RB_DEPTH_INFO's base; it must not
+    // share EDRAM tiles with the color target or it would overwrite the pixels.
+    if registers[RB_DEPTHCONTROL] & 0b110 == 0b110 {
+        let (tile_w, tile_h) = (
+            crate::edram_tiled::EDRAM_TILE_WIDTH,
+            crate::edram_tiled::EDRAM_TILE_HEIGHT,
+        );
+        let pitch = registers[crate::edram_tiled::RB_SURFACE_INFO] & 0x3fff;
+        let tiles = u64::from(pitch.div_ceil(tile_w)) * u64::from(height.div_ceil(tile_h));
+        let color = u64::from(registers[crate::edram_tiled::RB_COLOR_INFO] & 0x7ff);
+        let depth = u64::from(registers[0x2002] & 0x7ff);
+        if color < depth + tiles && depth < color + tiles {
+            return Err(RasterStateError::UnsupportedRegister {
+                index: 0x2002,
+                value: registers[0x2002],
+            });
+        }
+    }
     let mode = registers[PA_SU_SC_MODE_CNTL];
     let vte = registers[PA_CL_VTE_CNTL];
     // `msaa_enable` (bit 15) is not read by the Canary pipeline.
@@ -373,6 +391,9 @@ fn profile_value_accepted(registers: &[u32], index: usize, expected: u32) -> boo
         // Canary writes depth only with `z_enable`, and stencil only with `stencil_enable`
         // (`VulkanPipelineCache`): with both off the other fields cannot change a pixel.
         RB_DEPTHCONTROL => depth_cannot_change_pixels(value),
+        // `hiz_write_enable` (bit 0) only feeds the hardware's hierarchical-Z cache; Canary reads
+        // RB_HIZCONTROL only for visibility-survey draws (`draw_util.cc`), never for these.
+        RB_HIZCONTROL => value & !1 == 0,
         // `sc_sample_cntl` only chooses between centroid and center interpolation, which differ
         // only when the surface is multisampled (`xenos.h`, `SampleControl`).
         SQ_CONTEXT_MISC => {
@@ -546,6 +567,12 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
         // line width/control (no lines), tessellation (VGT_OUTPUT_PATH_CNTL not 1) and the
         // clip guard band (clipping disabled).
         let unused_feature_state = match index {
+            // RB_DEPTH_INFO: Canary only manages a depth surface for draws that need one; the
+            // surface's overlap with the color tiles is checked by the caller (it knows the size).
+            // PA_SC_AA_CONFIG: MSAA sample layout, only meaningful for the 1x approximation's
+            // lenient mode, where the surface's multisampling is already being ignored.
+            0x2301 => crate::gpu_draw_bridge::lenient_approximations(),
+            0x2002 => depth_cannot_change_pixels(registers[RB_DEPTHCONTROL]),
             0x2282 => value == 0x0000_0008,
             0x2300 => value == 0x0000_0400,
             // Vertex reuse tuning: Canary only initializes these, never reads them.
@@ -566,6 +593,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
             && !blend_constant_unused
             && !rt_blend_unused
             && !(index == RB_DEPTHCONTROL && depth_cannot_change_pixels(value))
+            && !(index == RB_HIZCONTROL && value & !1 == 0)
             && value != 0
         {
             return Err(RasterStateError::UnsupportedRegister { index, value });

@@ -7805,6 +7805,7 @@ impl KernelRuntime {
         let notify_queues: NotifyQueues = Arc::new(Mutex::new(HashMap::new()));
         let notify_startup = Arc::new(AtomicU32::new(0));
         let objects_for_notify = self.objects.clone();
+        let profile_for_notify = self.user_profile.clone();
         let queues_for_create = notify_queues.clone();
         let create_notify_listener: ContextualKernelCall = Arc::new(move |_context, arguments| {
             let mask = arguments.first().copied().unwrap_or(0);
@@ -7816,7 +7817,16 @@ impl KernelRuntime {
                 && notify_startup.fetch_or(1, std::sync::atomic::Ordering::SeqCst) & 1 == 0;
             if first_system {
                 queue.push_back((0x0000_0009, 0)); // XN_SYS_UI, no UI active
-                queue.push_back((0x0000_000A, 1)); // XN_SYS_SIGNINCHANGED
+                // XN_SYS_SIGNINCHANGED only when a profile is signed in: the title reads
+                // XamUserGetSigninState afterwards and a notification that contradicts it
+                // sends the title through initialisation it cannot complete.
+                if profile_for_notify
+                    .lock()
+                    .map(|profile| profile.is_some())
+                    .unwrap_or(false)
+                {
+                    queue.push_back((0x0000_000A, 1));
+                }
             }
             let first_live = mask & 2 != 0
                 && notify_startup.fetch_or(2, std::sync::atomic::Ordering::SeqCst) & 2 == 0;
