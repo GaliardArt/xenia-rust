@@ -7004,7 +7004,21 @@ impl KernelRuntime {
             &self.modules,
             "xam.xex",
             &KernelImportSymbol::Name("XamContentCreateEx".to_owned()),
-            create_ex,
+            create_ex.clone(),
+        )?;
+        // XamContentCreate is XamContentCreateEx with no cache or content size; its overlapped
+        // pointer is the seventh argument (r9) instead of the ninth.
+        let create_plain: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let mut extended = arguments.iter().copied().take(6).collect::<Vec<_>>();
+            extended.resize(6, 0);
+            extended.extend_from_slice(&[0, 0, arguments.get(6).copied().unwrap_or(0)]);
+            create_ex(context, &extended)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentCreate".to_owned()),
+            create_plain,
         )?;
 
         for (name, unmount) in [("XamContentClose", true), ("XamContentFlush", false)] {
@@ -15419,6 +15433,23 @@ mod tests {
                 ],
             )
         };
+        // The non-Ex export takes the overlapped pointer in the seventh argument.
+        let create_plain = |user: u64, flags: u64| {
+            call(
+                "XamContentCreate",
+                &[
+                    user,
+                    0x2200,
+                    0x2000,
+                    flags,
+                    disposition,
+                    license,
+                    overlapped,
+                ],
+            )
+        };
+        assert_eq!(create_plain(0, 4), Ok(0x3E5));
+        assert_eq!(word(0x2300), 0x65B);
         // User 0 without a profile: pending, then 0x65B with ERROR_NO_SUCH_USER as the extended error.
         assert_eq!(create(0, 4), Ok(0x3E5));
         assert_eq!(word(0x2300), 0x65B);
