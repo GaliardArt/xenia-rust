@@ -101,12 +101,12 @@ Status consolidado no Tracker em 2026-12-17:
 | M0 — Processo | Contrato, histórico, checagens e CI Linux | **CONCLUÍDO** |
 | M1 — RPTR 769 | Semântica fiel do primeiro draw/PM4 observado | **CONCLUÍDO** |
 | M2 — Xenos/SPIR-V | Tradução VS/PS reais e diferencial CPU×GPU para o homebrew observado | **CONCLUÍDO para o XEX observado** |
-| M3 — Pixels guest | Draw guest autêntico, RT, Vulkan, EDRAM, resolve/readback e writeback | **EM ANDAMENTO**, dividido em M3.5 e M3.6 |
+| M3 — Pixels guest | Draw guest autêntico, RT, Vulkan, EDRAM, resolve/readback e writeback | **CONCLUÍDO** (ver TRACKER) |
 | M4 — Frame | Primeiro frame guest apresentado/capturado em GPU física Linux | **CONCLUÍDO para XE_SWAP da fixture RECTANGLE_LIST na RX 580** |
-| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções, temporização | **NÃO INICIADO** |
-| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **NÃO INICIADO** |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções, temporização | **EM ANDAMENTO** — anarch360 roda do boot à jogabilidade; escalonamento com threads de afinidade única e workers que giram (Yu-Gi-Oh!) ainda trava (TRACKER, M9) |
+| M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **EM ANDAMENTO** — critério trocado: XEX1/patch recusados (feito); falta verificar o áudio real |
 | M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **CONCLUÍDO** pelo critério trocado pelo usuário (TRACKER, "M7 — critério trocado"); a divergência de tempo dos frames 150–180 fica em M8 |
-| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **NÃO INICIADO** |
+| M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **CONCLUÍDO** pelo critério revisado (TRACKER, "M8 — critério revisado") |
 
 ### Pacotes históricos P01–P36
 
