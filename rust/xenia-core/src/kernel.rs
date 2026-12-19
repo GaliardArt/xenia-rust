@@ -6256,7 +6256,6 @@ impl KernelRuntime {
         // swap marker. This prepares guest commands; it does not present a
         // frame or claim GPU completion.
         let processes = self.processes.clone();
-        let gpu = self.gpu.clone();
         let allocations = self.physical_allocations.clone();
         let swap: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 10 {
@@ -6350,14 +6349,11 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
 
-            let ring = gpu.snapshot().ring.ok_or(STATUS_INVALID_PARAMETER)?;
-            let ring_guest_base =
-                crate::physical_memory::gpu_physical_to_guest_address(ring.physical_base)
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?
-                    .0;
+            // Canary writes the 64 dwords wherever the title points: the primary ring or, as
+            // D3D does here, space it reserved inside an indirect buffer. Both are GPU-visible
+            // guest memory, so require the physical alias and a writable region.
             let buffer_end = u64::from(buffer) + 64 * 4;
-            let ring_end = u64::from(ring_guest_base) + u64::from(ring.size_bytes);
-            if buffer & 3 != 0 || buffer < ring_guest_base || buffer_end > ring_end {
+            if buffer & 3 != 0 || buffer < 0xA000_0000 || buffer_end > 0xB000_0000 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let buffer_region = processes
@@ -12517,6 +12513,10 @@ impl KernelRuntime {
                     .process_type
                     .lock()
                     .map_err(|_| KernelError::InvalidParameter)? = 1; // X_PROCTYPE_TITLE.
+                // The interrupted code may be using the area below its stack pointer (PPC
+                // epilogues reload LR from `-8(r1)` after popping the frame). Real interrupts run
+                // on their own stack; keep the callback's frames clear of that area.
+                interpreter.state.gpr[1] = interpreter.state.gpr[1].wrapping_sub(1024) & !0xF;
                 interpreter.state.pc = interrupt.callback;
                 interpreter.state.lr = DPC_RETURN_TRAMPOLINE as u64;
                 interpreter.state.gpr[3] = interrupt.source as u64;
@@ -13275,8 +13275,6 @@ impl KernelRuntime {
         }
         self.raise_command_processor_interrupts()
             .map_err(KernelExecutionError::Kernel)?;
-        self.raise_display_interrupt(hardware_thread)
-            .map_err(KernelExecutionError::Kernel)?;
         self.raise_audio_callbacks(hardware_thread)
             .map_err(KernelExecutionError::Kernel)?;
         let Some(thread_id) = self
@@ -13286,6 +13284,11 @@ impl KernelRuntime {
         else {
             return Ok(None);
         };
+        // The vblank is aimed at the hardware thread that is running a guest thread right now:
+        // one queued for an idle hardware thread is never taken, and the backlog guard would
+        // then suppress every later vblank.
+        self.raise_display_interrupt(hardware_thread)
+            .map_err(KernelExecutionError::Kernel)?;
         if let Err(error) = self.sync_guest_kpcr_state(thread_id, hardware_thread) {
             self.scheduler
                 .yield_thread(thread_id)
@@ -22223,7 +22226,8 @@ mod guest_apc_dpc_export_tests {
                 thread_id,
                 "VdSwap",
                 &[
-                    0xA002_8000,
+                    // Outside the GPU-visible aperture: never a legal command buffer.
+                    0x9002_8000,
                     0xB000,
                     0,
                     0,
