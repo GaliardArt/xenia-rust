@@ -903,6 +903,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                         interpreter.state.gpr[3],
                         interpreter.state.gpr[4],
                     );
+                    println!(
+                        "probe-title: architectural exception registers r5-r12={:X?} r24-r31={:X?} ctr=0x{:X} lr=0x{:X}",
+                        &interpreter.state.gpr[5..13],
+                        &interpreter.state.gpr[24..32],
+                        interpreter.state.ctr,
+                        interpreter.state.lr
+                    );
                     if let Some(offset) = interpreter
                         .state
                         .srr0
