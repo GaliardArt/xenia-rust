@@ -6589,6 +6589,24 @@ impl KernelRuntime {
             launch_data,
         )?;
 
+        // Canary's cvar default (`avpack`): 8 is HDMI; titles treat anything but 3/4/6/8 as PAL.
+        let av_pack: ContextualKernelCall = Arc::new(move |_context, _arguments| Ok(8));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XGetAVPack".to_owned()),
+            av_pack,
+        )?;
+        // xeXGetGameRegion() indexed by the default xconfig country (103, the same value
+        // ExGetXConfigSetting reports): table[103] = 0x00FF in Canary's xam_locale.cc.
+        let game_region: ContextualKernelCall = Arc::new(move |_context, _arguments| Ok(0x00FF));
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XGetGameRegion".to_owned()),
+            game_region,
+        )?;
+
         // No host controller provider is connected to this runtime. Match Xenia's
         // XamInputGetState behavior for an absent controller instead of inventing
         // neutral input as a successful controller state.
@@ -23739,6 +23757,27 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.pc, 0x1004);
         assert_eq!(interpreter.state.gpr[3], 5);
         assert_eq!(kernel.current_irql(thread_id), 0);
+    }
+
+    #[test]
+    fn xam_reports_canary_default_av_pack_and_game_region() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let xam = |name: &str| {
+            let descriptor = kernel
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            kernel.exports.dispatch_syscall_with_context(
+                KernelCallContext {
+                    process_id,
+                    thread_id,
+                },
+                descriptor.syscall_id,
+                &[],
+            )
+        };
+        assert_eq!(xam("XGetAVPack"), Ok(8));
+        assert_eq!(xam("XGetGameRegion"), Ok(0x00FF));
     }
 
     #[test]
