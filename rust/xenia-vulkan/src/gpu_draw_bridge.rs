@@ -119,6 +119,10 @@ pub struct GuestDrawReadbackRequest<'a> {
 static LENIENT_UNWRITTEN_EDRAM_RESOLVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub fn lenient_approximations() -> bool {
+    LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn set_lenient_unwritten_edram_resolve(enabled: bool) {
     LENIENT_UNWRITTEN_EDRAM_RESOLVE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1155,10 +1159,20 @@ impl SynchronizedVulkanDrawBackend {
             .get(crate::pm4_raster_state::RB_DEPTHCONTROL)
             .copied()
             .unwrap_or(0);
-        if depth & 0b11 != 0 && self.depth_unmodeled_writes() != 0 {
+        // Stencil off and either no depth test or compare ALWAYS (RB_DEPTHCONTROL bits 4-6 = 7):
+        // the draw's pixels cannot depend on the depth contents, so nothing unmodeled is read.
+        // (A Z write still leaves the surface unmodeled; that is counted where draws execute.)
+        let independent_of_depth = crate::pm4_raster_state::depth_cannot_change_pixels(depth);
+        if !independent_of_depth && self.depth_unmodeled_writes() != 0 {
             return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "depth-read-after-unmodeled-write",
             ));
+        }
+        if independent_of_depth && depth & 0b110 == 0b110 {
+            // Z test ALWAYS with Z write: the pixels are unaffected but the depth surface
+            // changed, so a later draw that tests depth must still be refused.
+            self.depth_unmodeled_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     }

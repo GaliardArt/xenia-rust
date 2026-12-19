@@ -215,7 +215,7 @@ pub fn screen_space_positions_to_clip(
     };
     let state = |index: usize| registers.get(index).copied();
     if state(PA_CL_VTE_CNTL) != Some(0x300)
-        || state(RB_DEPTHCONTROL) != Some(0)
+        || !state(RB_DEPTHCONTROL).is_some_and(crate::pm4_raster_state::depth_cannot_change_pixels)
         || state(PA_CL_CLIP_CNTL).is_none_or(|clip| clip & (1 << 16) == 0)
         || width == 0
         || height == 0

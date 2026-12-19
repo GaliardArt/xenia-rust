@@ -54,7 +54,9 @@ pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, 
     if pitch == 0 {
         return Err(EdramColorError::InvalidSurfacePitch);
     }
-    if msaa != 0 {
+    // EXPERIMENT: with the lenient launcher flag MSAA is approximated as 1x (one sample per
+    // pixel at the surface's own size); the EDRAM image stays internally consistent.
+    if msaa != 0 && !crate::gpu_draw_bridge::lenient_approximations() {
         return Err(EdramColorError::UnsupportedMsaa);
     }
     let format = ((color >> 16) & 0xf) as u8;

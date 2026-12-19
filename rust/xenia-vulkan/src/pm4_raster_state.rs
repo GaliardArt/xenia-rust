@@ -31,6 +31,13 @@ pub const SQ_PROGRAM_CNTL: usize = 0x2180;
 pub const SQ_CONTEXT_MISC: usize = 0x2181;
 pub const SQ_INTERPOLATOR: usize = 0x2182;
 pub const RB_DEPTHCONTROL: usize = 0x2200;
+
+/// Stencil off and either no depth test or compare ALWAYS (bits 4-6 = 7): no pixel of the
+/// draw can depend on the depth/stencil contents, so the draw is correct without a depth
+/// attachment. A Z write still changes the (unmodeled) depth surface; the backend counts that.
+pub fn depth_cannot_change_pixels(depth: u32) -> bool {
+    depth & 1 == 0 && (depth & 0b10 == 0 || (depth >> 4) & 7 == 7)
+}
 pub const RB_BLENDCONTROL0: usize = 0x2201;
 pub const RB_COLORCONTROL: usize = 0x2202;
 pub const RB_HIZCONTROL: usize = 0x2203;
@@ -365,7 +372,7 @@ fn profile_value_accepted(registers: &[u32], index: usize, expected: u32) -> boo
         RB_STENCILREFMASK => registers[RB_DEPTHCONTROL] & 1 == 0,
         // Canary writes depth only with `z_enable`, and stencil only with `stencil_enable`
         // (`VulkanPipelineCache`): with both off the other fields cannot change a pixel.
-        RB_DEPTHCONTROL => value & 0b11 == 0,
+        RB_DEPTHCONTROL => depth_cannot_change_pixels(value),
         // `sc_sample_cntl` only chooses between centroid and center interpolation, which differ
         // only when the surface is multisampled (`xenos.h`, `SampleControl`).
         SQ_CONTEXT_MISC => {
@@ -558,7 +565,7 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
             && !reset_index_unused
             && !blend_constant_unused
             && !rt_blend_unused
-            && !(index == RB_DEPTHCONTROL && value & 0b11 == 0)
+            && !(index == RB_DEPTHCONTROL && depth_cannot_change_pixels(value))
             && value != 0
         {
             return Err(RasterStateError::UnsupportedRegister { index, value });
@@ -569,6 +576,17 @@ pub fn validate_no_unhandled_raster_state(registers: &[u32]) -> Result<(), Raste
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn depth_that_cannot_change_a_pixel_is_only_off_or_compare_always_without_stencil() {
+        use super::depth_cannot_change_pixels as ok;
+        assert!(ok(0), "everything off");
+        assert!(ok(0x76), "z test + write with compare ALWAYS (Yu-Gi-Oh!)");
+        assert!(ok(0b10 | (7 << 4)), "z test ALWAYS, no write");
+        assert!(!ok(0b10 | (1 << 4)), "z test LESS reads depth");
+        assert!(!ok(0x77), "stencil enabled");
+        assert!(!ok(0x8777), "stencil + depth (anarch360's depth clear)");
+    }
+
     use super::*;
 
     /// The first RECTANGLE_LIST state a real homebrew (anarch360) leaves, as measured from its
