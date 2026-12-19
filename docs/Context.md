@@ -105,7 +105,7 @@ Status consolidado no Tracker em 2026-12-17:
 | M4 — Frame | Primeiro frame guest apresentado/capturado em GPU física Linux | **CONCLUÍDO para XE_SWAP da fixture RECTANGLE_LIST na RX 580** |
 | M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções, temporização | **NÃO INICIADO** |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **NÃO INICIADO** |
-| M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **NÃO INICIADO** |
+| M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **EM ANDAMENTO** — Canary compilado no Linux; GPU: anarch360 frames 30/120 idênticos ao Canary (ver TRACKER, Atualizações 5–6); CPU/kernel/loader ainda sem diferencial sistemático |
 | M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **NÃO INICIADO** |
 
 ### Pacotes históricos P01–P36
