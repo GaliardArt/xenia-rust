@@ -5550,6 +5550,11 @@ impl KernelRuntime {
         self.audio.lock().expect("audio poisoned").take_frames()
     }
 
+    /// Fingerprint of all PCM the guest has submitted.
+    pub fn audio_fingerprint(&self) -> crate::apu::AudioFingerprint {
+        self.audio.lock().expect("audio poisoned").fingerprint()
+    }
+
     /// Frames submitted so far and frames dropped because nobody drained them.
     pub fn audio_frame_counts(&self) -> (u64, u64) {
         let audio = self.audio.lock().expect("audio poisoned");

@@ -36,6 +36,46 @@ pub struct AudioDriver {
     frames: VecDeque<Vec<f32>>,
     submitted: u64,
     dropped: u64,
+    /// Fingerprint of every sample ever submitted (not only the frames still queued).
+    fingerprint: AudioFingerprint,
+}
+
+/// Running summary of submitted PCM: sample count, non-zero samples, peak magnitude and an
+/// FNV-1a hash over the little-endian bits of every sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioFingerprint {
+    pub samples: u64,
+    pub nonzero_samples: u64,
+    pub peak_bits: u32,
+    pub fnv1a64: u64,
+}
+
+impl Default for AudioFingerprint {
+    fn default() -> Self {
+        Self {
+            samples: 0,
+            nonzero_samples: 0,
+            peak_bits: 0,
+            fnv1a64: 0xcbf2_9ce4_8422_2325,
+        }
+    }
+}
+
+impl AudioFingerprint {
+    fn add(&mut self, sample: f32) {
+        for byte in sample.to_bits().to_le_bytes() {
+            self.fnv1a64 = (self.fnv1a64 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.samples += 1;
+        self.nonzero_samples += u64::from(sample != 0.0);
+        if sample.abs() > f32::from_bits(self.peak_bits) {
+            self.peak_bits = sample.abs().to_bits();
+        }
+    }
+
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits)
+    }
 }
 
 impl AudioDriver {
@@ -88,13 +128,16 @@ impl AudioDriver {
         if self.client(handle).is_none() || bytes.len() != FRAME_BYTES {
             return Err(X_E_INVALIDARG);
         }
-        let frame = bytes
+        let frame: Vec<f32> = bytes
             .chunks_exact(4)
             .map(|word| f32::from_bits(u32::from_be_bytes([word[0], word[1], word[2], word[3]])))
             .collect();
         if self.frames.len() == MAX_BUFFERED_FRAMES {
             self.frames.pop_front();
             self.dropped += 1;
+        }
+        for sample in &frame {
+            self.fingerprint.add(*sample);
         }
         self.frames.push_back(frame);
         self.submitted += 1;
@@ -112,11 +155,43 @@ impl AudioDriver {
     pub fn dropped_frames(&self) -> u64 {
         self.dropped
     }
+
+    pub fn fingerprint(&self) -> AudioFingerprint {
+        self.fingerprint
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_covers_every_submitted_sample_even_after_frames_are_dropped() {
+        let mut driver = AudioDriver::default();
+        let client = AudioClient {
+            callback: 0x8200_0000,
+            argument: 0,
+            context_address: 0x1000,
+            process_id: 1,
+        };
+        let handle = driver.register(client).unwrap();
+        for _ in 0..MAX_BUFFERED_FRAMES + 3 {
+            driver.submit(handle, &frame(0.5)).unwrap();
+        }
+        driver.submit(handle, &frame(0.0)).unwrap();
+        let fingerprint = driver.fingerprint();
+        let frames = (MAX_BUFFERED_FRAMES + 4) as u64;
+        assert_eq!(
+            fingerprint.samples,
+            frames * (FRAME_SAMPLES * FRAME_CHANNELS) as u64
+        );
+        assert_eq!(
+            fingerprint.nonzero_samples,
+            (frames - 1) * (FRAME_SAMPLES * FRAME_CHANNELS) as u64
+        );
+        assert_eq!(fingerprint.peak(), 0.5);
+        assert_ne!(fingerprint.fnv1a64, AudioFingerprint::default().fnv1a64);
+    }
 
     fn frame(value: f32) -> Vec<u8> {
         (0..FRAME_SAMPLES * FRAME_CHANNELS)

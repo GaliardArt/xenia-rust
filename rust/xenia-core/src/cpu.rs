@@ -1075,7 +1075,10 @@ impl PpcInterpreter {
             true
         } else {
             self.state.ctr = self.state.ctr.wrapping_sub(1);
-            (self.state.ctr != 0) != branch_if_ctr_zero
+            // The Xenon tests only the low 32 bits of CTR (Canary truncates it to 32 bits for the
+            // zero test, ppc_emit_control.cc); titles rely on it with counts that arrive
+            // zero-extended from `lwz`.
+            (self.state.ctr as u32 != 0) != branch_if_ctr_zero
         };
 
         condition_ok && count_ok
@@ -7805,6 +7808,25 @@ mod tests {
 
         assert_eq!(cpu.state.pc, 0x1008);
         assert_eq!(cpu.state.lr, 0x1004);
+    }
+
+    #[test]
+    fn bdnz_tests_only_the_low_32_bits_of_ctr() {
+        let mut memory = GuestMemory::new(GuestAddress(0), 0x2000);
+        // 0x1000: bdnz 0x1000 (branches to itself while CTR's low word is non-zero).
+        put_instruction(&mut memory, 0x1000, 0x4200_0000);
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.ctr = 0x1_0000_0001; // decrements to 0x1_0000_0000: low word zero.
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(
+            cpu.state.pc, 0x1004,
+            "the loop ends: the low 32 bits are zero"
+        );
+        cpu.state.pc = 0x1000;
+        cpu.state.ctr = 0x1_0000_0002;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.pc, 0x1000);
     }
 
     #[test]
