@@ -4979,6 +4979,7 @@ pub struct UserProfile {
 const X_E_NO_SUCH_USER: u64 = 0x8007_0525;
 const X_E_INVALIDARG: u64 = 0x8007_0057;
 const STATUS_INSUFFICIENT_RESOURCES_FOR_AUDIO: NtStatus = 0xC000_009Au32 as i32;
+const ERROR_INVALID_PARAMETER_WIN32: u32 = 87;
 const ERROR_IO_PENDING: u64 = 0x3E5;
 const ERROR_IO_INCOMPLETE: u64 = 0x3E4;
 const ERROR_FUNCTION_FAILED: u32 = 0x65B;
@@ -7795,6 +7796,133 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamContentCreateEnumerator".to_owned()),
             create_content_enumerator,
+        )?;
+
+        // XAM notification listeners: a listener is a manual-reset event that is signalled
+        // while notifications are queued (Canary `XNotifyListener`). The first listener that
+        // asks for system / live notifications gets the start-up ones Canary also queues.
+        type NotifyQueues = Arc<Mutex<HashMap<Handle, std::collections::VecDeque<(u32, u32)>>>>;
+        let notify_queues: NotifyQueues = Arc::new(Mutex::new(HashMap::new()));
+        let notify_startup = Arc::new(AtomicU32::new(0));
+        let objects_for_notify = self.objects.clone();
+        let queues_for_create = notify_queues.clone();
+        let create_notify_listener: ContextualKernelCall = Arc::new(move |_context, arguments| {
+            let mask = arguments.first().copied().unwrap_or(0);
+            let handle = objects_for_notify
+                .create_event(true, false, None)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let mut queue = std::collections::VecDeque::new();
+            let first_system = mask & 1 != 0
+                && notify_startup.fetch_or(1, std::sync::atomic::Ordering::SeqCst) & 1 == 0;
+            if first_system {
+                queue.push_back((0x0000_0009, 0)); // XN_SYS_UI, no UI active
+                queue.push_back((0x0000_000A, 1)); // XN_SYS_SIGNINCHANGED
+            }
+            let first_live = mask & 2 != 0
+                && notify_startup.fetch_or(2, std::sync::atomic::Ordering::SeqCst) & 2 == 0;
+            if first_live {
+                queue.push_back((0x0200_0001, 0x0015_10F1)); // live connection: disconnected
+                queue.push_back((0x0200_0009, 0)); // link state changed
+            }
+            if !queue.is_empty() {
+                let _ = objects_for_notify.set_event(handle);
+            }
+            queues_for_create
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .insert(handle, queue);
+            Ok(u64::from(handle))
+        });
+        for name in ["XamNotifyCreateListener", "XamNotifyCreateListenerInternal"] {
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                create_notify_listener.clone(),
+            )?;
+        }
+        let objects_for_next = self.objects.clone();
+        let processes_for_next = self.processes.clone();
+        let queues_for_next = notify_queues.clone();
+        let notify_get_next: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let handle = arguments.first().copied().unwrap_or(0) as u32;
+            let match_id = arguments.get(1).copied().unwrap_or(0) as u32;
+            let id_ptr = arguments.get(2).copied().unwrap_or(0) as u32;
+            let param_ptr = arguments.get(3).copied().unwrap_or(0) as u32;
+            let write = |address: u32, value: u32| {
+                if address != 0 {
+                    let _ = processes_for_next.write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(address),
+                        &value.to_be_bytes(),
+                    );
+                }
+            };
+            write(param_ptr, 0);
+            if id_ptr == 0 {
+                return Ok(0);
+            }
+            write(id_ptr, 0);
+            let mut queues = queues_for_next
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let Some(queue) = queues.get_mut(&handle) else {
+                return Ok(0);
+            };
+            let position = if match_id == 0 {
+                (!queue.is_empty()).then_some(0)
+            } else {
+                queue.iter().position(|(id, _)| *id == match_id)
+            };
+            let Some((id, param)) = position.and_then(|index| queue.remove(index)) else {
+                return Ok(0);
+            };
+            if queue.is_empty() {
+                let _ = objects_for_next.reset_event(handle);
+            }
+            write(id_ptr, id);
+            write(param_ptr, param);
+            Ok(1)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XNotifyGetNext".to_owned()),
+            notify_get_next,
+        )?;
+
+        // XamContentGetLicenseMask(mask*, overlapped*): Canary grants mask 0 with success
+        // (its `license_mask` default) for titles it boots directly.
+        let license_processes = self.processes.clone();
+        let license_objects = self.objects.clone();
+        let license_mask: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let mask = arguments.first().copied().unwrap_or(0) as u32;
+            let overlapped = arguments.get(1).copied().unwrap_or(0) as u32;
+            if mask == 0 {
+                return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
+            }
+            license_processes
+                .write_guest_bytes(context.process_id, GuestAddress(mask), &0_u32.to_be_bytes())
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if overlapped == 0 {
+                return Ok(0);
+            }
+            complete_xam_overlapped(
+                &license_processes,
+                &license_objects,
+                context.process_id,
+                overlapped,
+                0,
+                0,
+                0,
+            )?;
+            Ok(ERROR_IO_PENDING)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamContentGetLicenseMask".to_owned()),
+            license_mask,
         )?;
 
         let vfs = self.vfs.clone();

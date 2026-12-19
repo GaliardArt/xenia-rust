@@ -76,8 +76,9 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
         [
             "--diagnostic-all-cpus",
             "--diagnostic-gpu-vulkan",
+            "--diagnostic-gpu-present",
             "--diagnostic-display-interrupts",
-            "--diagnostic-audio-callbacks",
+            "--lenient-edram",
         ]
         .map(str::to_owned),
     );
@@ -302,6 +303,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-vulkan" if !diagnostic_gpu_vulkan => {
                         diagnostic_gpu_vulkan = true;
+                    }
+                    "--lenient-edram" => {
+                        xenia_vulkan::gpu_draw_bridge::set_lenient_unwritten_edram_resolve(true);
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;

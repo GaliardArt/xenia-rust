@@ -115,6 +115,14 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// queue submission and the wait; no second guest command can interleave.
 /// A PM4 render target must have an established guest-side initial content
 /// state. Diagnostic draws cannot create this binding or enable retire.
+/// Opt-in: skip (instead of rejecting) a resolve whose EDRAM source was never written.
+static LENIENT_UNWRITTEN_EDRAM_RESOLVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_lenient_unwritten_edram_resolve(enabled: bool) {
+    LENIENT_UNWRITTEN_EDRAM_RESOLVE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GuestRenderTargetBinding {
     target: EdramColorTarget,
@@ -1399,12 +1407,25 @@ impl SynchronizedVulkanDrawBackend {
             .transaction
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let binding = self
+        let Some(binding) = self
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
             .clone()
-            .ok_or(reject("plain-resolve-no-target"))?;
+        else {
+            // A resolve before any color draw copies EDRAM that was never written, i.e.
+            // hardware-undefined data. By default that stays fail-closed. With the opt-in
+            // `set_lenient_unwritten_edram_resolve(true)` (the `run` launcher) nothing is
+            // fabricated either: the destination memory is left untouched and the skip is
+            // reported on stderr.
+            if !LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(reject("plain-resolve-no-target"));
+            }
+            eprintln!(
+                "xenia-vulkan: resolve of never-written EDRAM skipped (destination untouched)"
+            );
+            return Ok(());
+        };
         let (width, height) = (binding.width, binding.height);
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| reject("plain-resolve-edram-target"))?;
