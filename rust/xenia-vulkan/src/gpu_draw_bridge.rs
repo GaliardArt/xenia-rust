@@ -1194,13 +1194,17 @@ impl SynchronizedVulkanDrawBackend {
     ) -> Result<(), GpuDrawBackendError> {
         use crate::xenos_texture::{apply_fetch_swizzle, decode_2d_fetch, untile_8888};
         let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
-        if draw.primitive_type != 6
-            || draw.index_count != 4
-            || indices != [0, 1, 2, 3]
+        // A 4-vertex strip, or a 2-triangle list (6 vertices) that is the same quad
+        // (checked below once the guest vertex shader's outputs are known).
+        let list_quad =
+            draw.primitive_type == 4 && draw.index_count == 6 && indices == [0, 1, 2, 3, 4, 5];
+        if !(list_quad
+            || draw.primitive_type == 6 && draw.index_count == 4 && indices == [0, 1, 2, 3])
             || draw.index_source != xenia_core::gpu::GpuDrawIndexSource::AutoIndex
         {
             return Err(reject("strip-primitive"));
         }
+        let fetched_vertices: u32 = if list_quad { 6 } else { 4 };
         if registers.get(RB_MODECONTROL).copied() != Some(4)
             || registers
                 .get(crate::pm4_raster_state::PA_CL_VTE_CNTL)
@@ -1217,21 +1221,42 @@ impl SynchronizedVulkanDrawBackend {
             .transaction
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let binding = self
+        let mut binding_guard = self
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let Some(binding) = binding.as_ref() else {
+        let Some(existing) = binding_guard.as_ref() else {
             return Err(reject("strip-no-target"));
         };
-        let (width, height) = (binding.width, binding.height);
+        let (mut width, mut height) = (existing.width, existing.height);
+        let wanted = decode_guest_render_target_extent_estimated(registers, None)
+            .map_err(|_| reject("strip-extent"))?;
+        if wanted != (width, height)
+            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // The title reconfigured the render target (another size/pitch over the same EDRAM,
+            // after a surface this backend only approximates, see `--lenient-edram`). The old
+            // tiles do not describe the new geometry, so they are discarded rather than
+            // reinterpreted; this draw must then cover the whole new target.
+            let fresh = validate_edram_target_extent(registers, wanted.0, wanted.1)
+                .map_err(|_| reject("strip-target"))?;
+            *self
+                .edram
+                .lock()
+                .map_err(|_| GpuDrawBackendError::DeviceLost)? = PersistentEdramRgba8::default();
+            *binding_guard = Some(GuestRenderTargetBinding {
+                target: fresh,
+                width: wanted.0,
+                height: wanted.1,
+                surface: None,
+                last_resolved_physical: None,
+            });
+            (width, height) = wanted;
+        }
+        let binding = binding_guard.as_ref().ok_or(reject("strip-no-target"))?;
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| reject("strip-target"))?;
-        if target != binding.target
-            || decode_guest_render_target_extent_estimated(registers, None)
-                .map_err(|_| reject("strip-extent"))?
-                != (width, height)
-        {
+        if target != binding.target || wanted != (width, height) {
             return Err(reject("strip-target-mismatch"));
         }
         let raster = decode_supported_raster_subset(registers, width, height)
@@ -1255,7 +1280,7 @@ impl SynchronizedVulkanDrawBackend {
         let stream = crate::guest_translated_draw::build_vertex_stream(
             &vertex.fetches,
             &register,
-            4,
+            fetched_vertices,
             &|address| memory.read_u32_be(address).ok(),
         )
         .map_err(|_| reject("strip-vertex-stream"))?;
@@ -1301,7 +1326,7 @@ impl SynchronizedVulkanDrawBackend {
             &mut physical,
         )
         .map_err(|_| reject("strip-vertex-reference"))?;
-        if evaluated.len() != 4 {
+        if evaluated.len() != fetched_vertices as usize {
             return Err(reject("strip-vertex-count"));
         }
         let float = |index: usize| f64::from(f32::from_bits(register(index)));
@@ -1315,19 +1340,55 @@ impl SynchronizedVulkanDrawBackend {
         );
         let mut screen = [[0.0_f64; 2]; 4];
         let mut uv = [[0.0_f64; 2]; 4];
-        for (index, vertex_result) in evaluated.iter().enumerate() {
+        let mut all_screen = Vec::with_capacity(evaluated.len());
+        let mut all_uv = Vec::with_capacity(evaluated.len());
+        for vertex_result in evaluated.iter() {
             let position = vertex_result.exports.slots[62].ok_or(reject("strip-no-position"))?;
             let coordinate = vertex_result.exports.slots[0].ok_or(reject("strip-no-uv"))?;
             // `w = 1` is what makes the UV interpolation affine and the XY transform exact.
             if position[3] != 1.0 || !position.iter().chain(&coordinate).all(|v| v.is_finite()) {
                 return Err(reject("strip-position"));
             }
-            screen[index] = [
+            all_screen.push([
                 f64::from(position[0]) * scale_x + offset_x,
                 f64::from(position[1]) * scale_y + offset_y,
-            ];
-            uv[index] = [f64::from(coordinate[0]), f64::from(coordinate[1])];
+            ]);
+            all_uv.push([f64::from(coordinate[0]), f64::from(coordinate[1])]);
         }
+        // Strip order of the quad: [unique of triangle 0, shared, shared, unique of triangle 1].
+        let order: [usize; 4] = if list_quad {
+            let same =
+                |a: usize, b: usize| all_screen[a] == all_screen[b] && all_uv[a] == all_uv[b];
+            let shared: Vec<(usize, usize)> = (0..3)
+                .flat_map(|a| (3..6).map(move |b| (a, b)))
+                .filter(|(a, b)| same(*a, *b))
+                .collect();
+            if shared.len() != 2 || shared[0].0 == shared[1].0 || shared[0].1 == shared[1].1 {
+                return Err(reject("strip-list-not-a-quad"));
+            }
+            let unique_a = (0..3)
+                .find(|a| shared.iter().all(|(sa, _)| sa != a))
+                .ok_or(reject("strip-list-not-a-quad"))?;
+            let unique_b = (3..6)
+                .find(|b| shared.iter().all(|(_, sb)| sb != b))
+                .ok_or(reject("strip-list-not-a-quad"))?;
+            [unique_a, shared[0].0, shared[1].0, unique_b]
+        } else {
+            [0, 1, 2, 3]
+        };
+        for (slot, source) in order.iter().enumerate() {
+            screen[slot] = all_screen[*source];
+            uv[slot] = all_uv[*source];
+        }
+        let record = vertex.fetches.len() * 16;
+        let stream: Vec<u8> = order
+            .iter()
+            .flat_map(|source| {
+                stream[source * record..(source + 1) * record]
+                    .iter()
+                    .copied()
+            })
+            .collect();
         let strip = crate::textured_strip_proof::TexturedStrip {
             screen,
             uv,
@@ -2657,6 +2718,23 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 indirect_buffer.base,
                 indirect_buffer.dwords
             );
+        }
+        // A two-triangle list that is one textured quad goes through the textured-quad path.
+        if draw.primitive_type == 4 && draw.index_count == 6 {
+            return match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => {
+                    eprintln!("Vulkan guest draw rejected: textured quad list: {error:?}");
+                    GpuDrawSubmissionOutcome::Rejected(error)
+                }
+            };
         }
         if draw.primitive_type == 4 {
             let typed = match self.snapshot_and_preflight_indirect_triangle(

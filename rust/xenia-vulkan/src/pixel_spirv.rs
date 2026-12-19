@@ -212,7 +212,16 @@ pub fn is_interpolator0_texture_ps(microcode: &[u32]) -> bool {
         0x0000_0000,
         0x0000_0000,
     ];
-    microcode == TEXTURE_PS.as_slice()
+    // Word 11 is the final alloc/exec-end control-flow word: the XSDK uses `E2000000`, Yu-Gi-Oh!
+    // `E1000100` (same sample-and-export program; only the alloc size field differs).
+    microcode.len() == TEXTURE_PS.len()
+        && microcode
+            .iter()
+            .zip(TEXTURE_PS.iter())
+            .enumerate()
+            .all(|(index, (got, want))| {
+                got == want || (index == 11 && matches!(*got, 0xE100_0100 | 0xE200_0000))
+            })
 }
 
 /// CPU reference for the *already accepted* one-ADD guest PS subset.
@@ -244,6 +253,36 @@ pub fn reference_pixel_add_export_rgba8(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_texture_ps_matcher_accepts_both_alloc_sizes_and_nothing_else() {
+        let mut ps = vec![
+            0x0001_1002,
+            0x0000_1200,
+            0xC400_0000,
+            0x0000_1003,
+            0x0000_2200,
+            0x0000_0000,
+            0x1008_0001,
+            0x1F1F_F688,
+            0x0000_4000,
+            0xC80F_8000,
+            0x0000_0000,
+            0xE200_0000,
+            0,
+            0,
+            0,
+        ];
+        assert!(is_interpolator0_texture_ps(&ps));
+        ps[11] = 0xE100_0100; // Yu-Gi-Oh!'s final alloc word
+        assert!(is_interpolator0_texture_ps(&ps));
+        ps[11] = 0xE300_0000;
+        assert!(!is_interpolator0_texture_ps(&ps));
+        ps[11] = 0xE200_0000;
+        ps[9] ^= 1; // a different ALU/fetch word is a different program
+        assert!(!is_interpolator0_texture_ps(&ps));
+        assert!(!is_interpolator0_texture_ps(&ps[..14]));
+    }
+
     #[test]
     fn the_homebrew_passthrough_shader_is_recognized_exactly_and_translates() {
         let ps = [
