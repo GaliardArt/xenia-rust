@@ -224,6 +224,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_deterministic = false;
             let mut diagnostic_all_cpus = false;
             let mut press_back_at: Option<usize> = None;
+            // Button mask injected at `press_back_at` (default XINPUT_GAMEPAD_BACK).
+            let mut press_mask: u16 = 0x0020;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
             let mut content_dir: Option<String> = None;
@@ -272,6 +274,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .map_err(|_| bad())?;
                         }
                         xex_keys.push(key);
+                    }
+                    "--diagnostic-press-mask" => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing button mask")
+                        })?;
+                        press_mask = u16::from_str_radix(value.trim_start_matches("0x"), 16)
+                            .map_err(|_| {
+                                io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "invalid hexadecimal button mask",
+                                )
+                            })?;
                     }
                     "--diagnostic-press-back-at" if press_back_at.is_none() => {
                         let value = args.next().ok_or_else(|| {
@@ -608,11 +622,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                     };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if press_back_at.is_some_and(|at| quanta_completed >= at) {
-                    // XINPUT_GAMEPAD_BACK, injected once at a fixed instruction count.
-                    runtime.set_gamepad_buttons(Some(0x0020));
-                    println!(
-                        "probe-title: injected gamepad BACK at instructions={quanta_completed}"
-                    );
+                    // Buttons (default XINPUT_GAMEPAD_BACK), injected once at a fixed instruction count.
+                    runtime.set_gamepad_buttons(Some(press_mask));
+                    if press_mask == 0x0020 {
+                        println!(
+                            "probe-title: injected gamepad BACK at instructions={quanta_completed}"
+                        );
+                    } else {
+                        println!(
+                            "probe-title: injected gamepad buttons {press_mask:#06x} at instructions={quanta_completed}"
+                        );
+                    }
                     press_back_at = None;
                 }
                 if quanta_completed >= next_progress {
