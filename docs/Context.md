@@ -103,7 +103,7 @@ Status consolidado no Tracker em 2026-12-17:
 | M2 — Xenos/SPIR-V | Tradução VS/PS reais e diferencial CPU×GPU para o homebrew observado | **CONCLUÍDO para o XEX observado** |
 | M3 — Pixels guest | Draw guest autêntico, RT, Vulkan, EDRAM, resolve/readback e writeback | **CONCLUÍDO** (ver TRACKER) |
 | M4 — Frame | Primeiro frame guest apresentado/capturado em GPU física Linux | **CONCLUÍDO para XE_SWAP da fixture RECTANGLE_LIST na RX 580** |
-| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | **CONCLUÍDO** sob o critério trocado (aceito pelo usuário: "siga o que achar melhor, vc tem liberdade", 2026-12-19): runtime multi-thread contínuo e determinístico em XEX reais, sem inanição; P02–P09 seguem como backlog |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | **CONCLUÍDO** sob o critério trocado (aprovado pelo usuário: "Pode marcar como concluído, vc que tá no comando", 2026-12-19): runtime multi-thread contínuo e determinístico em XEX reais, sem inanição; P02–P09 seguem como backlog |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **CONCLUÍDO** sob o critério trocado: XEX1/patch recusados; áudio real do anarch360 verificado (12.288 samples não nulos, checksum determinístico) |
 | M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **CONCLUÍDO** pelo critério trocado pelo usuário (TRACKER, "M7 — critério trocado"); a divergência de tempo dos frames 150–180 fica em M8 |
 | M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **CONCLUÍDO** pelo critério revisado (TRACKER, "M8 — critério revisado") |
@@ -113,7 +113,7 @@ Status consolidado no Tracker em 2026-12-17:
 O Tracker mantém **2/36 aceitos: P01 e P25**. O placar é deliberadamente conservador:
 - P01 aceito: bootstrap MSR/FPU/VMX com prova negativa.
 - P25 aceito: bootstrap Vulkan, clear/readback offscreen inicial e build Linux, infraestrutura somente.
-- P02–P24, P26–P36 permanecem desmarcados, mesmo quando existem subfunções implementadas/testadas. Não alterar sem aceite integral.
+- P02–P09 estão SUBSTITUÍDOS (`[~]`) pelo critério do M5 aprovado pelo usuário em 2026-12-19; P10–P24, P26–P36 permanecem desmarcados, mesmo quando existem subfunções implementadas/testadas.
 
 Categorias:
 - P01–P09: CPU, kernel e runtime.
