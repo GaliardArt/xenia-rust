@@ -103,7 +103,7 @@ Status consolidado no Tracker em 2026-12-17:
 | M2 — Xenos/SPIR-V | Tradução VS/PS reais e diferencial CPU×GPU para o homebrew observado | **CONCLUÍDO para o XEX observado** |
 | M3 — Pixels guest | Draw guest autêntico, RT, Vulkan, EDRAM, resolve/readback e writeback | **CONCLUÍDO** (ver TRACKER) |
 | M4 — Frame | Primeiro frame guest apresentado/capturado em GPU física Linux | **CONCLUÍDO para XE_SWAP da fixture RECTANGLE_LIST na RX 580** |
-| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções, temporização | **EM ANDAMENTO** — anarch360 roda do boot à jogabilidade; escalonamento com threads de afinidade única e workers que giram (Yu-Gi-Oh!) ainda trava (TRACKER, M9) |
+| M5 — CPU/kernel | Runtime contínuo, traps, callbacks, exceções e temporização do XEX real | **CONCLUÍDO** sob o critério trocado: runtime multi-thread contínuo e determinístico em XEX reais, sem inanição; P02–P09 seguem como backlog |
 | M6 — Serviços | Loader, memória, VFS/NT I/O e serviços mínimos reais | **CONCLUÍDO** sob o critério trocado: XEX1/patch recusados; áudio real do anarch360 verificado (12.288 samples não nulos, checksum determinístico) |
 | M7 — Diferencial | Diferenças bloqueadoras CPU/kernel/loader/GPU contra Canary | **CONCLUÍDO** pelo critério trocado pelo usuário (TRACKER, "M7 — critério trocado"); a divergência de tempo dos frames 150–180 fica em M8 |
 | M8 — Boot Linux | Homebrew sem bypass, menu/loop, frame e trace | **CONCLUÍDO** pelo critério revisado (TRACKER, "M8 — critério revisado") |

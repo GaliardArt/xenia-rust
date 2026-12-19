@@ -24282,6 +24282,54 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
+    fn cooperative_alertable_wait_returns_user_apc_instead_of_retrying() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel.set_cooperative_waits(true);
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0xC000),
+                0x200,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        let call = |name: &str, arguments: &[u64]| {
+            call_export(&kernel, process_id, thread_id, name, arguments)
+        };
+        assert_eq!(
+            call("KeInitializeEvent", &[0xC000, 0, 0]),
+            STATUS_SUCCESS as u32 as u64
+        );
+        // Not signaled and no APC: an infinite alertable wait does not block the host, it
+        // asks to be retried.
+        assert_eq!(
+            call("KeWaitForSingleObject", &[0xC000, 0, 1, 1, 0]),
+            STATUS_TIMEOUT as u32 as u64
+        );
+        assert!(kernel.cooperative.take_retry(thread_id));
+        // A user APC queued meanwhile interrupts the next retry with STATUS_USER_APC.
+        assert_eq!(
+            call(
+                "KeInitializeApc",
+                &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700]
+            ),
+            STATUS_SUCCESS as u32 as u64
+        );
+        assert_eq!(call("KeInsertQueueApc", &[0x9000, 0x1122, 0x3344, 0]), 1);
+        assert_eq!(
+            call("KeWaitForSingleObject", &[0xC000, 0, 1, 1, 0]),
+            STATUS_USER_APC as u32 as u64
+        );
+        assert!(
+            !kernel.cooperative.take_retry(thread_id),
+            "an interrupted wait is finished, not retried"
+        );
+    }
+
+    #[test]
     fn alertable_guest_wait_returns_user_apc_for_pending_user_apc() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         kernel
