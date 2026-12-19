@@ -22,6 +22,7 @@ pub mod stfs;
 pub mod vfs;
 pub mod xex;
 pub mod xex_crypto;
+pub mod xiso;
 
 pub use address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 pub use cpu::{

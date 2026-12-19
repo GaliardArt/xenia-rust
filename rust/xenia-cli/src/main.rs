@@ -44,8 +44,58 @@ fn main() {
     }
 }
 
+/// Retail XEX keys the user keeps outside the repository: one 32-hex-digit key per line in
+/// `$XENIA_KEYS` or `~/.config/xenia-rust/xex-keys.txt` (`#` starts a comment).
+fn user_xex_keys() -> Vec<String> {
+    let path = env::var_os("XENIA_KEYS")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".config/xenia-rust/xex-keys.txt"))
+        });
+    let Some(text) = path.and_then(|path| fs::read_to_string(path).ok()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim().to_owned())
+        .filter(|line| line.len() == 32 && line.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// `xenia-rust run TITLE [options]` opens a title the way a user would: a XEX, or an STFS
+/// package (XBLA / Games on Demand). It is `probe-title` with the settings a real run needs
+/// (all six CPUs, Vulkan, display interrupts, no practical instruction limit) and the keys
+/// from the user's key file; the options after the title are passed through.
+fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
+    if arguments.first().map(String::as_str) != Some("run") {
+        return arguments;
+    }
+    let mut out = vec!["probe-title".to_owned()];
+    out.extend(arguments.into_iter().skip(1).take(1));
+    out.extend(
+        [
+            "--diagnostic-all-cpus",
+            "--diagnostic-gpu-vulkan",
+            "--diagnostic-display-interrupts",
+            "--diagnostic-audio-callbacks",
+        ]
+        .map(str::to_owned),
+    );
+    let extra: Vec<String> = env::args().skip(3).collect();
+    if !extra.iter().any(|a| a == "--diagnostic-instruction-limit") {
+        out.push("--diagnostic-instruction-limit".to_owned());
+        out.push("100000000000".to_owned());
+    }
+    for key in user_xex_keys() {
+        out.push("--xex-key".to_owned());
+        out.push(key);
+    }
+    out.extend(extra);
+    out
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = launcher_arguments(env::args().skip(1).collect()).into_iter();
     match args.next().as_deref() {
         Some("probe-vulkan") => {
             if args.next().is_some() {
@@ -383,10 +433,52 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            let raw = fs::read(&path)?;
+            let mut stfs_files: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut iso_skipped = 0_usize;
+            let mut raw = Vec::new();
+            {
+                use std::io::Read;
+                let mut head = [0_u8; 4];
+                let mut file = fs::File::open(&path)?;
+                let got = file.read(&mut head)?;
+                let is_package = matches!(&head[..got], b"LIVE" | b"PIRS" | b"CON ");
+                let is_xex = &head[..got] == b"XEX2";
+                if !is_package && !is_xex && got == 4 {
+                    // A disc image (XISO / GDFX): only the directory tree and the files that
+                    // fit the VFS are read; `default.xex` is the title.
+                    if let Ok(mut iso) =
+                        xenia_core::xiso::Xiso::open(io::BufReader::new(fs::File::open(&path)?))
+                    {
+                        let files: Vec<_> = iso.files().into_iter().cloned().collect();
+                        for entry in files {
+                            if entry.length > 16 * 1024 * 1024 {
+                                iso_skipped += 1;
+                                continue;
+                            }
+                            let bytes =
+                                iso.read_range(entry.offset, entry.length).map_err(|e| {
+                                    io::Error::new(ErrorKind::InvalidData, format!("XISO: {e:?}"))
+                                })?;
+                            stfs_files.push((
+                                format!("game:\\{}", entry.path.to_ascii_lowercase()),
+                                bytes,
+                            ));
+                        }
+                        let xex = iso.read_file("default.xex").map_err(|e| {
+                            io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!("XISO default.xex: {e:?}"),
+                            )
+                        })?;
+                        raw = xex;
+                    }
+                }
+            }
+            if raw.is_empty() {
+                raw = fs::read(&path)?;
+            }
             // A retail XBLA / Games on Demand package (STFS) is accepted in place of the XEX:
             // its `default.xex` is the title and its files are mounted at `game:\`.
-            let mut stfs_files: Vec<(String, Vec<u8>)> = Vec::new();
             let bytes = if matches!(raw.get(..4), Some(b"LIVE" | b"PIRS" | b"CON ")) {
                 let stfs_error = |error: xenia_core::stfs::StfsError| {
                     io::Error::new(ErrorKind::InvalidData, format!("STFS package: {error:?}"))
@@ -477,7 +569,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                             )
                         })?;
                 }
-                println!("probe-title: mounted {count} file(s) from the STFS package at game:\\");
+                println!("probe-title: mounted {count} file(s) from the package/disc at game:\\");
+                if iso_skipped > 0 {
+                    println!(
+                        "probe-title: {iso_skipped} disc file(s) over 16 MiB were NOT mounted (the VFS holds files in memory)"
+                    );
+                }
             }
             if let Some(directory) = &game_dir {
                 let mounted = mount_game_directory(&runtime, std::path::Path::new(directory))?;
