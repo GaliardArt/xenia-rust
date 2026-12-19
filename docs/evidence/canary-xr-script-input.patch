@@ -1,0 +1,38 @@
+diff --git a/src/xenia/kernel/xam/xam_input.cc b/src/xenia/kernel/xam/xam_input.cc
+index b8b4f0916..97260f156 100644
+--- a/src/xenia/kernel/xam/xam_input.cc
++++ b/src/xenia/kernel/xam/xam_input.cc
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -151,6 +153,27 @@ dword_result_t XamInputGetState_entry(dword_t user_index, dword_t flags,
+     }
+   }
+ 
++  {
++    // XRDBG: poll-indexed scripted input shared with the Rust emulator
++    // (--diagnostic-input-script): poll n (1-based) holds `mask` when
++    // n >= start and (n - start) % period < on. XR_SCRIPT=start,on,period,hexmask.
++    static const char* script = std::getenv("XR_SCRIPT");
++    static uint32_t polls = 0;
++    if (script && user_index == 0 && input_state) {
++      uint32_t start = 0, on = 0, period = 0, mask = 0;
++      if (std::sscanf(script, "%u,%u,%u,%x", &start, &on, &period, &mask) ==
++          4) {
++        ++polls;
++        const bool held =
++            period != 0 && polls >= start && (polls - start) % period < on;
++        std::memset(reinterpret_cast<void*>(input_state.host_address()), 0, sizeof(X_INPUT_STATE));
++        input_state->packet_number = polls;
++        input_state->gamepad.buttons = held ? mask : 0;
++        result = X_ERROR_SUCCESS;
++      }
++    }
++  }
++
+   if (input_state && result == X_ERROR_SUCCESS) {
+     if (auto patch = kernel_state()->xmp_volume_patch()) {
+       patch->OnInputPoll(input_state->packet_number);

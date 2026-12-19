@@ -5224,6 +5224,14 @@ impl KernelRuntime {
         Ok(())
     }
 
+    /// Connects controller 0 and drives it from a diagnostic script indexed by poll count.
+    pub fn set_gamepad_poll_script(&self, script: crate::input::PollScript) {
+        self.gamepad
+            .lock()
+            .expect("gamepad poisoned")
+            .set_poll_script(script);
+    }
+
     /// Connects controller 0 with the given button mask (`None` disconnects it).
     pub fn set_gamepad_buttons(&self, buttons: Option<u16>) {
         match buttons {
@@ -6680,8 +6688,8 @@ impl KernelRuntime {
         let gamepad = self.gamepad.clone();
         let input_processes = self.processes.clone();
         let input_get_state: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let state = pad.state();
+            let mut pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let state = pad.poll_state();
             drop(pad);
             let (Some((packet, input)), Some(0)) = (state, arguments.first().copied()) else {
                 return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));

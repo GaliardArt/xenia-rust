@@ -47,8 +47,31 @@ pub struct Keystroke {
     pub flags: u16,
 }
 
+/// Diagnostic input driven by the number of `XamInputGetState` polls instead of wall-clock or
+/// instruction counts, so two emulators given the same script see identical input: poll `n`
+/// (1-based) reports `mask` held when `n >= start` and `(n - start) % period < on`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PollScript {
+    pub start: u32,
+    pub on: u32,
+    pub period: u32,
+    pub mask: u16,
+}
+
+impl PollScript {
+    pub fn buttons_at(&self, poll: u32) -> u16 {
+        if self.period != 0 && poll >= self.start && (poll - self.start) % self.period < self.on {
+            self.mask
+        } else {
+            0
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Gamepad {
+    script: Option<PollScript>,
+    polls: u32,
     connected: bool,
     packet: u32,
     input: PadInput,
@@ -97,6 +120,26 @@ impl Gamepad {
 
     pub fn state(&self) -> Option<(u32, PadInput)> {
         self.connected.then_some((self.packet, self.input))
+    }
+
+    /// Installs a poll-indexed diagnostic script and connects the pad.
+    pub fn set_poll_script(&mut self, script: PollScript) {
+        self.script = Some(script);
+        self.polls = 0;
+        self.update(PadInput::default());
+    }
+
+    /// The state a `XamInputGetState` call reports: counts the poll and applies the script.
+    pub fn poll_state(&mut self) -> Option<(u32, PadInput)> {
+        if let Some(script) = self.script {
+            self.polls += 1;
+            let buttons = script.buttons_at(self.polls);
+            self.update(PadInput {
+                buttons,
+                ..PadInput::default()
+            });
+        }
+        self.state()
     }
 
     pub fn next_keystroke(&mut self) -> Option<Keystroke> {
@@ -156,6 +199,24 @@ pub fn encode_keystroke(keystroke: Keystroke, user_index: u8) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_script_holds_the_mask_for_on_polls_every_period() {
+        let script = PollScript {
+            start: 3,
+            on: 2,
+            period: 5,
+            mask: 0x8000,
+        };
+        let held: Vec<u16> = (1..=11).map(|poll| script.buttons_at(poll)).collect();
+        assert_eq!(held, [0, 0, 0x8000, 0x8000, 0, 0, 0, 0x8000, 0x8000, 0, 0]);
+        let mut pad = Gamepad::default();
+        pad.set_poll_script(script);
+        let seen: Vec<u16> = (0..5)
+            .map(|_| pad.poll_state().unwrap().1.buttons)
+            .collect();
+        assert_eq!(seen, [0, 0, 0x8000, 0x8000, 0]);
+    }
 
     #[test]
     fn packets_advance_only_on_change_and_edges_queue_as_keystrokes() {

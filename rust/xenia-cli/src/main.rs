@@ -231,6 +231,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // When set, the injected buttons toggle pressed/released every N instructions
             // after the first press (to step through screens that need repeated presses).
             let mut pulse_every: Option<usize> = None;
+            let mut poll_script: Option<xenia_core::input::PollScript> = None;
             let mut pulse_next: Option<(usize, bool)> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
@@ -280,6 +281,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .map_err(|_| bad())?;
                         }
                         xex_keys.push(key);
+                    }
+                    "--diagnostic-input-script" => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing START,ON,PERIOD,MASK")
+                        })?;
+                        let bad = || {
+                            io::Error::new(
+                                ErrorKind::InvalidInput,
+                                "--diagnostic-input-script expects START,ON,PERIOD,HEXMASK",
+                            )
+                        };
+                        let parts: Vec<&str> = value.split(',').collect();
+                        let [start, on, period, mask] = parts[..] else {
+                            return Err(bad().into());
+                        };
+                        poll_script = Some(xenia_core::input::PollScript {
+                            start: start.parse().map_err(|_| bad())?,
+                            on: on.parse().map_err(|_| bad())?,
+                            period: period.parse().map_err(|_| bad())?,
+                            mask: u16::from_str_radix(mask.trim_start_matches("0x"), 16)
+                                .map_err(|_| bad())?,
+                        });
                     }
                     "--diagnostic-pulse-every" => {
                         let value = args.next().ok_or_else(|| {
@@ -422,6 +445,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             if press_back_at.is_some() {
                 // Controller 0 present with no buttons until the scripted press.
                 runtime.set_gamepad_buttons(Some(0));
+            }
+            if let Some(script) = poll_script {
+                runtime.set_gamepad_poll_script(script);
             }
             if diagnostic_gpu_present && !diagnostic_gpu_vulkan {
                 return Err(io::Error::new(
@@ -604,6 +630,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             // event loop or a claim that the title reached its main menu.
             let mut quanta_completed = 1_usize;
             let mut next_progress = 100_000_usize;
+            // Viewing aid: XENIA_PROBE_SWAP_DIR=dir and XENIA_PROBE_SWAP_RANGE=lo,hi write the frame
+            // of every XE_SWAP whose 1-based count is in [lo, hi] as dir/swap_N.ppm, sampled
+            // every ~1M instructions (a swap period is ~16-45M, so none is missed).
+            let swap_dump = std::env::var("XENIA_PROBE_SWAP_DIR").ok().and_then(|dir| {
+                let range = std::env::var("XENIA_PROBE_SWAP_RANGE").ok()?;
+                let (lo, hi) = range.split_once(',')?;
+                Some((dir, lo.parse::<u64>().ok()?, hi.parse::<u64>().ok()?))
+            });
+            let mut swap_dump_next = 0_usize;
+            let mut swap_dumped_count = 0_u64;
             println!("probe-title: diagnostic instruction budget={instruction_limit}");
             println!("probe-title: quantum policy single_step_startup=100000 batch_budget=8192");
             let mut stop_reason = "instruction_limit";
@@ -675,6 +711,39 @@ fn run() -> Result<(), Box<dyn Error>> {
                         "probe-title: released gamepad buttons at instructions={quanta_completed}"
                     );
                     release_at = None;
+                }
+                if let Some((dir, lo, hi)) = swap_dump.as_ref()
+                    && quanta_completed >= swap_dump_next
+                {
+                    swap_dump_next = quanta_completed + 1_000_000;
+                    let progress = runtime.guest_gpu_state().command_progress();
+                    let count = progress.observed_swap_requests_total;
+                    if count != swap_dumped_count && (*lo..=*hi).contains(&count) {
+                        swap_dumped_count = count;
+                        if let Some(request) = progress.last_swap_request {
+                            let read_word = |physical: u32| {
+                                physical.checked_add(0xA000_0000).and_then(|address| {
+                                    runtime
+                                        .processes
+                                        .read_memory(boot.process_id, GuestAddress(address))
+                                        .ok()
+                                })
+                            };
+                            if let Ok(frame) =
+                                xenia_core::read_guest_swap_frame_rgba8(&request, read_word)
+                            {
+                                let mut ppm =
+                                    format!("P6\n{} {}\n255\n", frame.width, frame.height)
+                                        .into_bytes();
+                                for pixel in frame.pixels_rgba8.chunks_exact(4) {
+                                    ppm.extend_from_slice(&pixel[..3]);
+                                }
+                                let _ = fs::write(format!("{dir}/swap_{count}.ppm"), ppm);
+                            }
+                        }
+                    } else if count != swap_dumped_count && count > *hi {
+                        swap_dumped_count = count;
+                    }
                 }
                 if quanta_completed >= next_progress {
                     println!(
