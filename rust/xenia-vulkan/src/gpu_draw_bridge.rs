@@ -1143,6 +1143,207 @@ impl SynchronizedVulkanDrawBackend {
         Ok(())
     }
 
+    /// A textured triangle-strip draw (a homebrew's full-screen quad) onto the render target
+    /// that earlier draws already own in EDRAM. Every input comes from guest state: the vertex
+    /// data and the texture are read from guest memory, the shaders from the guest's microcode,
+    /// and the result is accepted only when every pixel matches an independent reference
+    /// ([`crate::textured_strip_proof`]). EDRAM then owns exactly the pixels the strip wrote.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_textured_strip(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::xenos_texture::{apply_fetch_swizzle, decode_2d_fetch, untile_8888};
+        let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
+        if draw.primitive_type != 6
+            || draw.index_count != 4
+            || indices != [0, 1, 2, 3]
+            || draw.index_source != xenia_core::gpu::GpuDrawIndexSource::AutoIndex
+        {
+            return Err(reject("strip-primitive"));
+        }
+        if registers.get(RB_MODECONTROL).copied() != Some(4)
+            || registers
+                .get(crate::pm4_raster_state::PA_CL_VTE_CNTL)
+                .copied()
+                != Some(0x43f)
+        {
+            return Err(reject("strip-state"));
+        }
+        if !crate::pixel_spirv::is_interpolator0_texture_ps(pixel_microcode) {
+            return Err(reject("strip-pixel-shader"));
+        }
+        self.refuse_depth_read(registers)?;
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let Some(binding) = binding.as_ref() else {
+            return Err(reject("strip-no-target"));
+        };
+        let (width, height) = (binding.width, binding.height);
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| reject("strip-target"))?;
+        if target != binding.target
+            || decode_guest_render_target_extent_estimated(registers, None)
+                .map_err(|_| reject("strip-extent"))?
+                != (width, height)
+        {
+            return Err(reject("strip-target-mismatch"));
+        }
+        let raster = decode_supported_raster_subset(registers, width, height)
+            .map_err(|_| reject("strip-raster"))?;
+        if decode_rt0_color_write_mask(registers).map_err(|_| reject("strip-color-mask"))? != 0xf {
+            return Err(reject("strip-color-mask-value"));
+        }
+        let vertex =
+            crate::xenos_translator::translate_vertex_shader_with(vertex_microcode, raster.flip_y)
+                .map_err(|_| reject("strip-vertex-translation"))?;
+        let pixel = crate::xenos_translator::translate_pixel_shader(pixel_microcode)
+            .map_err(|_| reject("strip-pixel-translation"))?;
+        if pixel.textures.len() != 1
+            || pixel.interpolators != [0]
+            || !vertex.interpolators.contains(&0)
+            || vertex.fetches.is_empty()
+        {
+            return Err(reject("strip-shader-interface"));
+        }
+        let register = |index: usize| registers.get(index).copied().unwrap_or(0);
+        let stream = crate::guest_translated_draw::build_vertex_stream(
+            &vertex.fetches,
+            &register,
+            4,
+            &|address| memory.read_u32_be(address).ok(),
+        )
+        .map_err(|_| reject("strip-vertex-stream"))?;
+        // The texture: fetch constant -> guest memory -> untiled texels -> swizzled RGBA8.
+        let at = 0x4800 + pixel.textures[0].fetch_constant_slot as usize * 6;
+        let fetch = decode_2d_fetch([register(at), register(at + 1), register(at + 2)])
+            .map_err(|_| reject("strip-texture-fetch"))?;
+        let rows = fetch.height.div_ceil(32) * 32;
+        let byte_count = u64::from(rows) * u64::from(fetch.pitch_blocks) * 4;
+        if byte_count == 0 || byte_count > 64 * 1024 * 1024 {
+            return Err(reject("strip-texture-size"));
+        }
+        let mut guest_bytes = Vec::with_capacity(byte_count as usize);
+        for word in 0..(byte_count / 4) as u32 {
+            let value = memory
+                .read_u32_be(fetch.base_address + word * 4)
+                .map_err(|_| reject("strip-texture-memory"))?;
+            guest_bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        let texels =
+            untile_8888(&fetch, &guest_bytes).map_err(|_| reject("strip-texture-decode"))?;
+        let rgba = apply_fetch_swizzle(&texels, register(at + 3))
+            .map_err(|_| reject("strip-texture-swizzle"))?;
+        let texture = crate::sampled_texture::SampledTexture {
+            width: fetch.width,
+            height: fetch.height,
+            rgba8: &rgba,
+        };
+        // The reference geometry: the guest vertex shader's own outputs through the guest
+        // viewport registers, independent of how the host maps them.
+        let plan = crate::draw_resources::prepare_draw_resources(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+        )
+        .map_err(|_| reject("strip-draw-resources"))?;
+        let mut physical = |address| memory.read_u32_be(address).ok();
+        let evaluated = crate::vertex_shader_reference::evaluate_vertex_shader_reference(
+            vertex_microcode,
+            &plan,
+            &mut physical,
+        )
+        .map_err(|_| reject("strip-vertex-reference"))?;
+        if evaluated.len() != 4 {
+            return Err(reject("strip-vertex-count"));
+        }
+        let float = |index: usize| f64::from(f32::from_bits(register(index)));
+        let (scale_x, offset_x) = (
+            float(crate::pm4_raster_state::PA_CL_VPORT_XSCALE),
+            float(crate::pm4_raster_state::PA_CL_VPORT_XOFFSET),
+        );
+        let (scale_y, offset_y) = (
+            float(crate::pm4_raster_state::PA_CL_VPORT_YSCALE),
+            float(crate::pm4_raster_state::PA_CL_VPORT_YOFFSET),
+        );
+        let mut screen = [[0.0_f64; 2]; 4];
+        let mut uv = [[0.0_f64; 2]; 4];
+        for (index, vertex_result) in evaluated.iter().enumerate() {
+            let position = vertex_result.exports.slots[62].ok_or(reject("strip-no-position"))?;
+            let coordinate = vertex_result.exports.slots[0].ok_or(reject("strip-no-uv"))?;
+            // `w = 1` is what makes the UV interpolation affine and the XY transform exact.
+            if position[3] != 1.0 || !position.iter().chain(&coordinate).all(|v| v.is_finite()) {
+                return Err(reject("strip-position"));
+            }
+            screen[index] = [
+                f64::from(position[0]) * scale_x + offset_x,
+                f64::from(position[1]) * scale_y + offset_y,
+            ];
+            uv[index] = [f64::from(coordinate[0]), f64::from(coordinate[1])];
+        }
+        let strip = crate::textured_strip_proof::TexturedStrip {
+            screen,
+            uv,
+            texture: &texture,
+            width,
+            height,
+        };
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        renderer
+            .create_offscreen_target(width, height)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer
+            .clear_offscreen_target([0.125, 0.25, 0.375, 0.5])
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer
+            .draw_translated_guest_textured_diagnostic(
+                &vertex.spirv,
+                &pixel.spirv,
+                &stream,
+                vertex.fetches.len() * 16,
+                ash::vk::PrimitiveTopology::TRIANGLE_STRIP,
+                4,
+                &texture,
+                Some(raster),
+            )
+            .map_err(|_| reject("strip-vulkan-submit"))?;
+        let readback = renderer
+            .read_offscreen_rgba8()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        const CLEAR_SENTINEL: [u8; 4] = [32, 64, 96, 128];
+        let covered = crate::textured_strip_proof::verify_textured_strip_readback(
+            &strip,
+            CLEAR_SENTINEL,
+            &readback,
+        )
+        .map_err(|_| reject("strip-readback-proof"))?;
+        let next = edram
+            .staged_merge_covered(target, width, height, &readback, &covered)
+            .map_err(|_| reject("strip-edram-stage"))?;
+        *edram = next;
+        Ok(())
+    }
+
     /// Report of the last guest resolve published to memory. Evidence only.
     pub fn last_resolve_report(&self) -> Option<crate::guest_resolve::ResolveReport> {
         self.last_resolve_report
@@ -2314,6 +2515,20 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         }
         if let Err(error) = self.refuse_depth_read(registers) {
             return GpuDrawSubmissionOutcome::Rejected(error);
+        }
+        // A textured full-screen strip onto the target earlier draws own (see the function).
+        if draw.primitive_type == 6 {
+            return match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
         }
         // A point that can write nothing (see the function for the exact proof).
         if draw.primitive_type == 1

@@ -49,6 +49,7 @@ pub mod shader_addressing;
 pub mod shader_exports;
 pub mod shader_loop;
 pub mod spirv_validation;
+pub mod textured_strip_proof;
 mod vertex_buffer;
 pub mod vertex_fetch;
 pub mod vertex_fetch_spirv;

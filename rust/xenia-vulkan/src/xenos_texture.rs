@@ -32,6 +32,7 @@ pub enum TextureError {
     UnsupportedEndian(u32),
     PitchTooSmall,
     SourceTooShort { need: usize, have: usize },
+    UnsupportedSwizzle(u32),
 }
 
 /// Decode the first three dwords of a 2D texture fetch constant (the ones `anarch360`'s draw
@@ -102,9 +103,54 @@ pub fn untile_8888(fetch: &Texture2dFetch, memory: &[u8]) -> Result<Vec<[u8; 4]>
     Ok(out)
 }
 
+/// Apply the fetch constant's destination swizzle (dword 3, bits 1..12: x, y, z, w as 3-bit
+/// selectors) to texels given as `[x, y, z, w]` components, producing tightly packed RGBA8.
+/// Selectors 0..=3 pick a component, 4 is constant 0 and 5 is constant 1; anything else is
+/// refused (`Canary`'s `xe_gpu_texture_fetch_t::swizzle`).
+pub fn apply_fetch_swizzle(texels: &[[u8; 4]], dword3: u32) -> Result<Vec<u8>, TextureError> {
+    let selectors: [u32; 4] = std::array::from_fn(|lane| (dword3 >> (1 + 3 * lane)) & 7);
+    if selectors.iter().any(|selector| *selector > 5) {
+        return Err(TextureError::UnsupportedSwizzle(dword3));
+    }
+    let mut out = Vec::with_capacity(texels.len() * 4);
+    for texel in texels {
+        for selector in selectors {
+            out.push(match selector {
+                0..=3 => texel[selector as usize],
+                4 => 0,
+                _ => 255,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fetch_swizzle_reorders_components_and_supplies_constants() {
+        // anarch360's fetch constant: x=2, y=1, z=0, w=constant 1 (dword 3 = 0x01001414).
+        let texels = [[10_u8, 20, 30, 40]];
+        assert_eq!(
+            apply_fetch_swizzle(&texels, 0x0100_1414),
+            Ok(vec![30, 20, 10, 255])
+        );
+        // x=0, y=1, z=2, w=constant 1; and constant 0 in the red lane.
+        assert_eq!(
+            apply_fetch_swizzle(&texels, 0b101_010_001_000 << 1),
+            Ok(vec![10, 20, 30, 255])
+        );
+        assert_eq!(
+            apply_fetch_swizzle(&texels, 0b000_000_000_100 << 1),
+            Ok(vec![0, 10, 10, 10])
+        );
+        assert_eq!(
+            apply_fetch_swizzle(&texels, 0b110 << 1),
+            Err(TextureError::UnsupportedSwizzle(0b110 << 1))
+        );
+    }
 
     #[test]
     fn tiled_offsets_match_values_computed_from_canarys_algorithm() {

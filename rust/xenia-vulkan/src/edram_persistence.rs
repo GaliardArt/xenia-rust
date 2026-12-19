@@ -136,15 +136,32 @@ impl PersistentEdramRgba8 {
         pixels: &[u8],
         covered: &[bool],
     ) -> Result<Self, PersistentEdramError> {
+        if self.generation != 0 {
+            return Err(PersistentEdramError::UnverifiedReadback);
+        }
+        self.staged_merge_covered(target, width, height, pixels, covered)
+    }
+
+    /// Prepare a later draw: the samples in `covered` take the verified `pixels`; every other
+    /// sample, present or absent, is left exactly as it is. The caller must have proven the
+    /// covered set from geometry and every covered pixel from an independent reference.
+    pub(crate) fn staged_merge_covered(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        covered: &[bool],
+    ) -> Result<Self, PersistentEdramError> {
         let count = width as usize * height as usize;
-        if self.generation != 0
-            || pixels.len() != count * 4
+        if pixels.len() != count * 4
             || covered.len() != count
             || !covered.iter().any(|written| *written)
         {
             return Err(PersistentEdramError::UnverifiedReadback);
         }
         let mut next = self.clone();
+        let mut written = std::collections::BTreeSet::new();
         for y in 0..height {
             for x in 0..width {
                 let index = y as usize * width as usize + x as usize;
@@ -154,16 +171,20 @@ impl PersistentEdramRgba8 {
                 let offset = target
                     .sample_offset(x, y)
                     .map_err(PersistentEdramError::Edram)?;
-                let sample: [u8; 4] = pixels[index * 4..index * 4 + 4]
-                    .try_into()
-                    .expect("RGBA8 pixel");
-                if next.samples.insert(offset, sample).is_some() {
+                if !written.insert(offset) {
                     // Two covered pixels sharing an EDRAM sample would be ambiguous.
                     return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
                 }
+                let sample: [u8; 4] = pixels[index * 4..index * 4 + 4]
+                    .try_into()
+                    .expect("RGBA8 pixel");
+                next.samples.insert(offset, sample);
             }
         }
-        next.generation = 1;
+        next.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(PersistentEdramError::InvalidDestination)?;
         Ok(next)
     }
 

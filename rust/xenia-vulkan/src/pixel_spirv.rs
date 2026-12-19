@@ -190,6 +190,31 @@ pub fn is_interpolator0_passthrough_ps(microcode: &[u32]) -> bool {
     microcode == PASSTHROUGH_PS.as_slice()
 }
 
+/// The pixel shader of a homebrew's textured full-screen quad: one `tfetch2D` of interpolator 0
+/// (`r0.xy`, texture 0) and one ALU instruction writing it to color 0. As for the shaders above
+/// the whole microcode is matched, which is what lets the raster proof use the closed-form
+/// reference "nearest texel of the interpolated UV" without claiming general pixel shaders.
+pub fn is_interpolator0_texture_ps(microcode: &[u32]) -> bool {
+    const TEXTURE_PS: [u32; 15] = [
+        0x0001_1002,
+        0x0000_1200,
+        0xC400_0000,
+        0x0000_1003,
+        0x0000_2200,
+        0x0000_0000,
+        0x1008_0001,
+        0x1F1F_F688,
+        0x0000_4000,
+        0xC80F_8000,
+        0x0000_0000,
+        0xE200_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    microcode == TEXTURE_PS.as_slice()
+}
+
 /// CPU reference for the *already accepted* one-ADD guest PS subset.
 /// This does not read Vulkan pixels, and never accepts host-supplied samples.
 /// Restrict the reference to exactly representable UNORM8 endpoints to avoid
