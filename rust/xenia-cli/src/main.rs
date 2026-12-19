@@ -2159,6 +2159,30 @@ fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
             }
+            {
+                let (submitted, dropped) = runtime.audio_frame_counts();
+                if submitted + dropped > 0 {
+                    // FNV-1a over the little-endian bits of every queued PCM sample: a
+                    // deterministic fingerprint of what the title asked to play.
+                    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+                    let mut samples = 0_u64;
+                    let mut nonzero = 0_u64;
+                    let mut peak = 0.0_f32;
+                    for frame in runtime.take_audio_frames() {
+                        for sample in frame {
+                            for byte in sample.to_bits().to_le_bytes() {
+                                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                            }
+                            samples += 1;
+                            nonzero += u64::from(sample != 0.0);
+                            peak = peak.max(sample.abs());
+                        }
+                    }
+                    println!(
+                        "probe-title: audio submitted_frames={submitted} dropped_frames={dropped} queued_samples={samples} nonzero_samples={nonzero} peak={peak} fnv1a64=0x{hash:016X}"
+                    );
+                }
+            }
             if std::env::var_os("XENIA_PROBE_SYSCALL_COUNTS").is_some() {
                 let mut counts: Vec<_> = syscall_counts.iter().collect();
                 counts.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
