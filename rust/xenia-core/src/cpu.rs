@@ -3507,6 +3507,20 @@ impl PpcInterpreter {
                             self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
+                    // sradi (XS-form, XO 413): the shift amount is RB's field with the
+                    // sixth bit in instruction bit 1.
+                    826 | 827 => {
+                        let source = self.state.gpr[rt_rs] as i64;
+                        let shift = (rb as u32) | (((instruction >> 1) & 1) << 5);
+                        let value = (source >> shift) as u64;
+                        let discarded =
+                            shift != 0 && (source as u64) & (u64::MAX >> (64 - shift)) != 0;
+                        self.set_carry(source < 0 && discarded);
+                        self.state.gpr[ra] = value;
+                        if record {
+                            self.set_cr_field(0, (value as i64).cmp(&0));
+                        }
+                    }
                     26 | 58 | 954 | 922 | 986 => {
                         let source = self.state.gpr[rt_rs];
                         let value = match extended_opcode {
@@ -13451,6 +13465,29 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.gpr[8], 0xE000_0000_0000_0001);
         assert_ne!(cpu.state.xer & (1 << 29), 0);
+    }
+
+    #[test]
+    fn sradi_shifts_arithmetically_with_a_six_bit_amount_and_sets_carry() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        // sradi r11,r11,10 as the D3D timer code encodes it (0x7D6B5674), then sradi by 40
+        // (sh5 set: instruction bit 1).
+        put_instruction(&mut memory, 0x1000, 0x7D6B_5674);
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (11 << 21) | (12 << 16) | (8 << 11) | (413 << 2) | (1 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[11] = 0xFFFF_FFFF_FFFF_FC01;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[11], 0xFFFF_FFFF_FFFF_FFFF);
+        assert_ne!(cpu.state.xer & (1 << 29), 0);
+        cpu.state.gpr[11] = 0x0000_1234_5678_0000;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[12], 0x0000_1234_5678_0000_u64 >> 40);
+        assert_eq!(cpu.state.xer & (1 << 29), 0);
     }
 
     #[test]

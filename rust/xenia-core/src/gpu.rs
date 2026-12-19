@@ -2007,7 +2007,11 @@ impl GuestGpuState {
         let registers = self.registers.lock().expect("GPU registers poisoned");
         let display_read_value = if length == 4 && offset % 4 == 0 {
             let index = offset / 4;
-            let stored = registers.get(index).copied().unwrap_or(0);
+            let mut stored = registers.get(index).copied().unwrap_or(0);
+            if index == 0x1951 && !self.display_hle_profile_enabled.load(Ordering::Acquire) {
+                // D1MODE_VBLANK_VLINE_STATUS: Canary reports "vblank" on every read.
+                stored = 1;
+            }
             if index == XSDK_CRTC_VBLANK_LINE_COUNTER_REGISTER
                 && self.display_hle_profile_enabled.load(Ordering::Acquire)
             {

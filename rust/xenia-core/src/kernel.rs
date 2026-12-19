@@ -1083,7 +1083,9 @@ impl GuestThread {
         let context = PpcState {
             pc: start_address,
             gpr,
-            msr: PPC_MSR_FP | PPC_MSR_VP,
+            // Title threads run with external interrupts enabled (Canary: msr 0x9030); the
+            // D3D critical sections clear and restore EE with mtmsrd.
+            msr: PPC_MSR_FP | PPC_MSR_VP | crate::cpu::PPC_MSR_EE,
             ..PpcState::default()
         };
         Ok(Self {
@@ -5041,9 +5043,31 @@ impl KernelRuntime {
     /// (as the XSDK's on_interrupt expects). At most one is pending at a time,
     /// so a slow guest sees fewer interrupts instead of a growing backlog.
     fn raise_display_interrupt(&self, hardware_thread: u8) -> Result<(), KernelError> {
-        if !self.display_interrupts_enabled.load(Ordering::Acquire)
-            || !self.gpu.display_profile_enabled()
-        {
+        if !self.display_interrupts_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !self.gpu.display_profile_enabled() {
+            // No XSDK display profile: a plain title. Canary's vblank thread marks the
+            // counter and dispatches callback(source 0, cpu 2) once per 60 Hz frame; the
+            // D3D interrupt handler flushes its deferred ring submissions from there.
+            let frame = (self.interrupt_clock_ticks() as u128 * 60
+                / self.clock.tick_frequency as u128) as u64;
+            if frame <= self.display_interrupt_half_frame.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let backlog = self
+                .pending_graphics_interrupts
+                .lock()
+                .map_err(|_| KernelError::InvalidParameter)?
+                .len();
+            if backlog > 0 {
+                return Ok(());
+            }
+            self.gpu.set_vblank_counter(frame as u32);
+            if self.queue_graphics_interrupt(0, 2)? {
+                self.display_interrupt_half_frame
+                    .store(frame, Ordering::Release);
+            }
             return Ok(());
         }
         let half_frame =
@@ -12394,7 +12418,12 @@ impl KernelRuntime {
             .map_err(|_| KernelError::InvalidParameter)?
             .contains_key(&process_id);
         if !terminating {
-            let pending_interrupt = {
+            // The graphics interrupt is an external interrupt: a thread inside an mtmsrd
+            // critical section (EE clear) must not take it, or the handler would spin on the
+            // spin lock that very thread holds.
+            let pending_interrupt = if interpreter.state.msr & crate::cpu::PPC_MSR_EE == 0 {
+                None
+            } else {
                 let mut pending = self
                     .pending_graphics_interrupts
                     .lock()
@@ -21796,6 +21825,7 @@ mod guest_apc_dpc_export_tests {
         let kpcr_address =
             GuestAddress(kernel.scheduler.load_context(thread_id).unwrap().gpr[13] as u32);
         let mut interpreter = PpcInterpreter::default();
+        interpreter.state.msr |= crate::cpu::PPC_MSR_EE;
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
         interpreter.state.gpr[10] = 0xCAFE;
@@ -21891,6 +21921,7 @@ mod guest_apc_dpc_export_tests {
         kernel.scheduler.make_ready(thread_id).unwrap();
         assert_eq!(kernel.schedule_next(2).unwrap(), Some(thread_id));
         let mut interpreter = PpcInterpreter::default();
+        interpreter.state.msr |= crate::cpu::PPC_MSR_EE;
         interpreter.state.pc = 0x1000;
         interpreter.state.lr = 0x2000;
 
