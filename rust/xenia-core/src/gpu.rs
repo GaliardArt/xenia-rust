@@ -3819,12 +3819,12 @@ mod tests {
     fn scratch_writeback_needs_the_umsk_bit() {
         let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         registers[GPU_SCRATCH_ADDR] = 0x1FCA_7000;
-        registers[GPU_SCRATCH_REG0 + 3] = 0xBADF_00D;
+        registers[GPU_SCRATCH_REG0 + 3] = 0x0BAD_F00D;
         assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3), None);
         registers[GPU_SCRATCH_UMSK] = 1 << 3;
         assert_eq!(
             scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3),
-            Some((0x1FCA_700C, 0xBADF_00D))
+            Some((0x1FCA_700C, 0x0BAD_F00D))
         );
         assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 8), None);
         assert_eq!(scratch_writeback(&registers, 0x100), None);
