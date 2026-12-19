@@ -504,6 +504,16 @@ pub struct PpcInterpreter {
     last_step_was_isync: bool,
 }
 
+/// Carry out of bit 31 of `a + b + carry_in`, using only the low words.
+///
+/// Xbox 360 titles run in 32-bit mode: Canary derives XER[CA] for the add/subtract-carrying
+/// family from the low 32 bits (`SubDidCarry` / `AddWithCarryDidCarry` in ppc_emit_alu.cc), even
+/// though the results are full 64-bit. The D3D runtime of real titles relies on this, e.g. the
+/// `sub; subfic 0; subfe` idiom as an equality test on a value whose upper word is not canonical.
+fn carry_out_of_low_word(a: u64, b: u64, carry_in: u64) -> bool {
+    ((a as u32 as u64) + (b as u32 as u64) + carry_in) >> 32 != 0
+}
+
 impl PpcInterpreter {
     /// Decodes the four architecturally distinct MSR[FE0:FE1] modes.
     pub fn fp_exception_mode(&self) -> PpcFpExceptionMode {
@@ -2129,17 +2139,17 @@ impl PpcInterpreter {
             8 => {
                 let base = self.state.gpr[ra];
                 let minuend = immediate as u64;
-                let (value, borrow) = minuend.overflowing_sub(base);
+                let value = minuend.wrapping_sub(base);
                 self.state.gpr[rt_rs] = value;
-                self.set_carry(!borrow);
+                self.set_carry(carry_out_of_low_word(!base, minuend, 1));
                 self.state.pc = next_pc;
             }
             // addic/addic. RT,RA,SI — add immediate and set carry.
             12 | 13 => {
                 let base = self.state.gpr[ra];
-                let (value, carry) = base.overflowing_add(immediate as u64);
+                let value = base.wrapping_add(immediate as u64);
                 self.state.gpr[rt_rs] = value;
-                self.set_carry(carry);
+                self.set_carry(carry_out_of_low_word(base, immediate as u64, 0));
                 if opcode == 13 {
                     self.set_cr_field(0, (value as i64).cmp(&0));
                 }
@@ -2782,10 +2792,13 @@ impl PpcInterpreter {
                                 } else {
                                     0
                                 };
-                                let (partial, c1) = left.overflowing_add(right);
-                                let (value, c2) = partial.overflowing_add(carry_in);
+                                let value = left.wrapping_add(right).wrapping_add(carry_in);
                                 let overflow = ((!(left ^ right) & (left ^ value)) >> 63) != 0;
-                                (value, c1 || c2, overflow)
+                                (
+                                    value,
+                                    carry_out_of_low_word(left, right, carry_in),
+                                    overflow,
+                                )
                             }
                             40 | 8 | 136 => {
                                 let borrow_in = if xo == 136 && self.state.xer & (1 << 29) == 0 {
@@ -2793,10 +2806,13 @@ impl PpcInterpreter {
                                 } else {
                                     0_u64
                                 };
-                                let (partial, b1) = right.overflowing_sub(left);
-                                let (value, b2) = partial.overflowing_sub(borrow_in);
+                                let value = right.wrapping_sub(left).wrapping_sub(borrow_in);
                                 let overflow = (((right ^ left) & (right ^ value)) >> 63) != 0;
-                                (value, !(b1 || b2), overflow)
+                                (
+                                    value,
+                                    carry_out_of_low_word(!left, right, 1 - borrow_in),
+                                    overflow,
+                                )
                             }
                             _ => unreachable!(),
                         };
@@ -2821,13 +2837,13 @@ impl PpcInterpreter {
                         };
                         let minus_one = matches!(xo, 232 | 234);
                         let second = if minus_one { u64::MAX } else { 0 };
-                        let (partial, carry_a) = addend.overflowing_add(second);
-                        let (value, carry_b) = partial.overflowing_add(carry_in);
+                        let value = addend.wrapping_add(second).wrapping_add(carry_in);
+                        let carry_32 = carry_out_of_low_word(addend, second, carry_in);
                         let signed_base = addend as i64 as i128;
                         let signed_second = if minus_one { -1_i128 } else { 0_i128 };
                         let signed_result = signed_base + signed_second + carry_in as i128;
                         self.state.gpr[rt_rs] = value;
-                        self.set_carry(carry_a || carry_b);
+                        self.set_carry(carry_32);
                         if oe {
                             self.update_overflow(
                                 signed_result < i64::MIN as i128
@@ -10129,6 +10145,42 @@ mod tests {
 
         assert_eq!(cpu.state.gpr[5], 0);
         assert_eq!(cpu.state.cr[0] & 0x0E, 0b0010);
+    }
+
+    #[test]
+    fn carry_comes_from_the_low_word_like_canary() {
+        // The D3D runtime tests `x == 0xFFFF0000` as sub; subfic r,r,0; subfe r,r,r on a
+        // value whose upper word is 1 after the 64-bit sub. Canary derives CA from the low
+        // 32 bits, so the test must read "equal" (CA = 1) and yield zero.
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        // subfic r11,r11,0 ; subfe r11,r11,r11
+        put_instruction(&mut memory, 0x1000, (8 << 26) | (11 << 21) | (11 << 16));
+        put_instruction(
+            &mut memory,
+            0x1004,
+            (31 << 26) | (11 << 21) | (11 << 16) | (11 << 11) | (136 << 1),
+        );
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[11] = 0x1_0000_0000;
+        cpu.step(&mut memory).unwrap();
+        assert_ne!(
+            cpu.state.xer & (1 << 29),
+            0,
+            "subfic carry from the low word"
+        );
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.gpr[11], 0);
+
+        // addic: carry out of bit 31 only, whatever the upper word holds.
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+        put_instruction(&mut memory, 0x1000, (12 << 26) | (4 << 21) | (3 << 16) | 1);
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 0x0000_0001_FFFF_FFFF;
+        cpu.step(&mut memory).unwrap();
+        assert_ne!(cpu.state.xer & (1 << 29), 0);
+        assert_eq!(cpu.state.gpr[4], 0x2_0000_0000);
     }
 
     #[test]

@@ -4473,6 +4473,8 @@ pub struct KernelRuntime {
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
+    /// Optional-header table of the title XEX, read by RtlImageXexHeaderField.
+    title_xex_headers: Arc<Mutex<Vec<crate::xex::XexOptionalHeader>>>,
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
@@ -4792,6 +4794,7 @@ impl KernelRuntime {
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
+            title_xex_headers: Arc::new(Mutex::new(Vec::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
             guest_ticks: virtual_ticks,
             deterministic_interrupts: virtual_enabled,
@@ -10071,6 +10074,32 @@ impl KernelRuntime {
             set_base_priority,
         )?;
 
+        // RtlImageXexHeaderField(header, key): Canary's UserModule::GetOptHeader. Keys whose low
+        // byte is 0 or 1 carry their value inline; an absent key yields 0. Keys that carry a
+        // pointer into the header are not served (the header is not mapped into guest memory),
+        // so they also yield 0 instead of an error code the title would take for a value.
+        let title_headers = self.title_xex_headers.clone();
+        let image_xex_header_field: KernelCall = Arc::new(move |arguments| {
+            if arguments.first().copied().unwrap_or(0) as u32 == 0 {
+                return Ok(0);
+            }
+            let key = arguments.get(1).copied().unwrap_or(0) as u32;
+            if key & 0xFF > 1 {
+                return Ok(0);
+            }
+            let headers = title_headers.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+            Ok(headers
+                .iter()
+                .find(|header| header.key == key)
+                .map_or(0, |header| u64::from(header.value)))
+        });
+        self.exports.bind_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("RtlImageXexHeaderField".to_owned()),
+            image_xex_header_field,
+        )?;
+
         let bindings = self.guest_objects.clone();
         let processes = self.processes.clone();
         let set_disable_boost: ContextualKernelCall = Arc::new(move |context, arguments| {
@@ -11116,6 +11145,10 @@ impl KernelRuntime {
             }
         };
 
+        *self
+            .title_xex_headers
+            .lock()
+            .expect("title xex headers poisoned") = loaded.header.optional_headers.clone();
         // XEX optional header 0x00020200 is the title's default stack size.
         // Previous bootstrap forced 64 KiB for every title, causing genuine
         // homebrew startup to overflow at the bottom of the mapped stack.
