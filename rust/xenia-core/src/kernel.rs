@@ -2245,6 +2245,8 @@ struct PendingGraphicsInterrupt {
     user_data: u32,
     source: u32,
     target_cpu: u8,
+    /// When set, only this guest thread takes the interrupt (the audio thread).
+    target_thread: Option<ThreadId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4835,6 +4837,8 @@ pub struct KernelRuntime {
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
     idle_retry_streak: Arc<AtomicU32>,
+    /// The guest thread that carries the audio frame callbacks (0 until a client registers).
+    audio_thread: Arc<AtomicU32>,
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
@@ -5158,6 +5162,7 @@ impl KernelRuntime {
             title_xex_headers: Arc::new(Mutex::new(Vec::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
+            audio_thread: Arc::new(AtomicU32::new(0)),
             guest_ticks: virtual_ticks,
             deterministic_interrupts: virtual_enabled,
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
@@ -5615,7 +5620,15 @@ impl KernelRuntime {
                 callback: client.callback,
                 user_data: 0,
                 source: client.context_address,
-                target_cpu: hardware_thread,
+                target_thread: Some(self.audio_thread.load(Ordering::Acquire))
+                    .filter(|id| *id != 0),
+                target_cpu: self
+                    .scheduler
+                    .thread(self.audio_thread.load(Ordering::Acquire))
+                    .filter(|thread| thread.state != GuestThreadState::Terminated)
+                    .map_or(hardware_thread, |thread| {
+                        thread.affinity_mask.trailing_zeros() as u8
+                    }),
             });
         }
         Ok(())
@@ -7061,6 +7074,10 @@ impl KernelRuntime {
 
         let audio = self.audio.clone();
         let audio_processes = self.processes.clone();
+        let audio_exports = self.exports.clone();
+        let audio_modules = self.modules.clone();
+        let audio_thread = self.audio_thread.clone();
+        let audio_enabled = self.audio_callbacks_enabled.clone();
         let register_client: ContextualKernelCall = Arc::new(move |context, arguments| {
             let callback = arguments.first().copied().unwrap_or(0) as u32;
             let output = arguments.get(1).copied().unwrap_or(0) as u32;
@@ -7093,6 +7110,55 @@ impl KernelRuntime {
             audio_processes
                 .write_memory(context.process_id, GuestAddress(output), handle)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            // The title's frame callback blocks until the game's mixer has a frame ready, and
+            // it expects to do that on the console's audio system thread. Run it on a guest
+            // thread of its own (parked in an idle loop between requests) rather than
+            // interrupting a game thread, which the blocked callback would deadlock.
+            if audio_enabled.load(Ordering::Acquire) && audio_thread.load(Ordering::Acquire) == 0 {
+                const AUDIO_THREAD_FLAGS: u32 = 1 << 29; // pinned to hardware thread 5.
+                let idle = audio_processes
+                    .allocate_shared_kernel_memory(16, 16, MemoryPermissions::READ_WRITE_EXECUTE)
+                    .map_err(kernel_error_status)?;
+                let mut code = Vec::with_capacity(16);
+                for word in [0x4800_0000_u32, 0x6000_0000, 0x6000_0000, 0x6000_0000] {
+                    code.extend_from_slice(&word.to_be_bytes()); // `b .`
+                }
+                audio_processes
+                    .write_shared_kernel_bytes(idle, &code)
+                    .map_err(kernel_error_status)?;
+                let id_slot = audio_processes
+                    .allocate_shared_kernel_memory(16, 16, MemoryPermissions::READ_WRITE)
+                    .map_err(kernel_error_status)?;
+                let create = audio_modules
+                    .resolve(
+                        "xboxkrnl.exe",
+                        &KernelImportSymbol::Name("ExCreateThread".to_owned()),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let status = audio_exports.dispatch_syscall_with_context(
+                    context,
+                    create.syscall_id,
+                    &[
+                        0,
+                        0x10000,
+                        u64::from(id_slot.0),
+                        0,
+                        u64::from(idle.0),
+                        0,
+                        u64::from(AUDIO_THREAD_FLAGS),
+                    ],
+                )?;
+                if status == 0 {
+                    let id = audio_processes
+                        .read_guest_bytes(context.process_id, id_slot, 4)
+                        .or_else(|_| audio_processes.read_shared_kernel_bytes(id_slot, 4))
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    audio_thread.store(
+                        u32::from_be_bytes([id[0], id[1], id[2], id[3]]),
+                        Ordering::Release,
+                    );
+                }
+            }
             Ok(crate::apu::X_E_SUCCESS)
         });
         self.exports.bind_contextual_export(
@@ -13293,6 +13359,7 @@ impl KernelRuntime {
                 user_data: callback.argument,
                 source,
                 target_cpu,
+                target_thread: None,
             });
         Ok(true)
     }
@@ -13341,7 +13408,9 @@ impl KernelRuntime {
                     .lock()
                     .map_err(|_| KernelError::InvalidParameter)?;
                 let index = pending.iter().position(|event| {
-                    event.process_id == process_id && event.target_cpu == hardware_thread
+                    event.process_id == process_id
+                        && event.target_cpu == hardware_thread
+                        && event.target_thread.is_none_or(|target| target == thread_id)
                 });
                 index.and_then(|index| pending.remove(index))
             };
@@ -14440,7 +14509,9 @@ impl KernelRuntime {
         };
         match step_result {
             Ok(()) => {
-                self.idle_retry_streak.store(0, Ordering::Relaxed);
+                if thread_id != self.audio_thread.load(Ordering::Relaxed) {
+                    self.idle_retry_streak.store(0, Ordering::Relaxed);
+                }
                 self.scheduler
                     .save_interpreter_state(thread_id, interpreter)
                     .map_err(KernelExecutionError::Kernel)
@@ -23109,6 +23180,50 @@ mod guest_apc_dpc_export_tests {
         kernel.guest_ticks.fetch_add(1, Ordering::AcqRel);
         kernel.raise_audio_callbacks(2).unwrap();
         assert_eq!(queued(), 1);
+    }
+
+    #[test]
+    fn audio_frame_requests_run_on_a_dedicated_thread_pinned_to_cpu_5() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        for (base, permissions) in [
+            (0x31_0000, MemoryPermissions::READ_WRITE),
+            (0x32_0000, MemoryPermissions::READ_EXECUTE),
+        ] {
+            kernel
+                .processes
+                .map_memory(process_id, GuestAddress(base), 0x1000, permissions)
+                .unwrap();
+        }
+        let mut registration = Vec::new();
+        registration.extend_from_slice(&0x32_0000_u32.to_be_bytes());
+        registration.extend_from_slice(&0xC0DE_F00D_u32.to_be_bytes());
+        kernel
+            .processes
+            .write_guest_bytes(process_id, GuestAddress(0x31_0000), &registration)
+            .unwrap();
+        kernel.set_audio_callbacks_enabled(true);
+        assert_eq!(
+            call_export_result(
+                &kernel,
+                process_id,
+                thread_id,
+                "XAudioRegisterRenderDriverClient",
+                &[0x31_0000, 0x31_0100],
+            ),
+            Ok(0)
+        );
+        let audio_thread = kernel.audio_thread.load(Ordering::Acquire);
+        assert_ne!(
+            audio_thread, 0,
+            "registering a client creates the audio thread"
+        );
+        let thread = kernel.scheduler.thread(audio_thread).unwrap();
+        assert_eq!(thread.affinity_mask, 1 << 5);
+        kernel.raise_audio_callbacks(2).unwrap();
+        let queued = kernel.pending_graphics_interrupts.lock().unwrap().clone();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].target_thread, Some(audio_thread));
+        assert_eq!(queued[0].target_cpu, 5);
     }
 
     #[test]
