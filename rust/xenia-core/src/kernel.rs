@@ -4623,12 +4623,54 @@ impl Drop for KernelClockWorker {
 /// scratch values (the D3D handshake relies on that) without a wall-clock dependency.
 const COMMAND_PROCESSOR_POLL_QUANTA: u64 = 32;
 
+/// System modules a title can ask `XexLoadImage` for, with the opaque handles it gets back.
+const SYSTEM_MODULE_HANDLES: [(&str, u32); 2] =
+    [("xam.xex", 0xF801_0001), ("xboxkrnl.exe", 0xF801_0002)];
+const STATUS_NO_SUCH_FILE_ERROR: NtStatus = 0xC000_000Fu32 as i32;
+const STATUS_DRIVER_ENTRYPOINT_NOT_FOUND: NtStatus = 0xC000_0139u32 as i32;
+const STATUS_INVALID_HANDLE_VALUE: NtStatus = 0xC000_0008u32 as i32;
+
+/// Executable stubs `XexGetProcedureAddress` hands out: `sc; blr` in kernel memory, one per
+/// export, resolved by program counter like the thunks of the static import table.
+#[derive(Default)]
+struct DynamicThunks {
+    by_export: HashMap<(&'static str, u16), u32>,
+    by_pc: HashMap<u32, (String, u16, u32, bool)>,
+}
+
+/// The emulated network stack is offline: no host sockets exist. This holds the last WSA error
+/// (Canary keeps it per guest thread; one value is enough while no socket call can succeed), the
+/// XNetStartup parameters `XNetGetOpt(1)` returns, and the state of the `XNetRandom` generator.
+#[derive(Default)]
+struct NetState {
+    last_error: u32,
+    startup_params: Vec<u8>,
+    random: u64,
+}
+
+const WSAENOTSOCK: u32 = 10038;
+const WSAEINVAL: u32 = 10022;
+const WSAEMSGSIZE: u32 = 10040;
+const WSAENETDOWN: u32 = 10050;
+const XNET_STARTUP_PARAMS_SIZE: usize = 0xC;
+
+/// What the host's syscall resolver needs for a dynamic thunk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DynamicThunkTarget {
+    pub library_name: String,
+    pub ordinal: u16,
+    pub syscall_id: u32,
+    pub implemented: bool,
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
     _clock_worker: Arc<KernelClockWorker>,
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     io_apc_slots: Arc<Mutex<IoApcSlots>>,
+    dynamic_thunks: Arc<Mutex<DynamicThunks>>,
+    net_state: Arc<Mutex<NetState>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
@@ -4952,6 +4994,8 @@ impl KernelRuntime {
             _clock_worker: clock_worker,
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
             io_apc_slots: Arc::new(Mutex::new(IoApcSlots::default())),
+            dynamic_thunks: Arc::new(Mutex::new(DynamicThunks::default())),
+            net_state: Arc::new(Mutex::new(NetState::default())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
@@ -5253,6 +5297,22 @@ impl KernelRuntime {
                 .store(half_frame, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// The export a dynamic thunk (from `XexGetProcedureAddress`) at `pc` stands for.
+    pub fn dynamic_thunk_target(&self, pc: u32) -> Option<DynamicThunkTarget> {
+        let thunks = self.dynamic_thunks.lock().ok()?;
+        thunks
+            .by_pc
+            .get(&pc)
+            .map(
+                |(library, ordinal, syscall_id, implemented)| DynamicThunkTarget {
+                    library_name: library.clone(),
+                    ordinal: *ordinal,
+                    syscall_id: *syscall_id,
+                    implemented: *implemented,
+                },
+            )
     }
 
     /// Diagnostic: guest `mftb` advances `step` ticks per controller poll (see the input module).
@@ -8892,6 +8952,377 @@ impl KernelRuntime {
             )
         };
         // No system-flags header in the XEX means no executable privilege is granted.
+        // Stubs whose Canary bodies are a constant or a single out-parameter write, bound with
+        // the same results (xam_info.cc, xam_voice.cc, xam_session.cc, xboxkrnl_usbcam.cc,
+        // xboxkrnl_crypt.cc, xam_net.cc, xboxkrnl_io.cc).
+        let xam_bind = |name: &str, call: ContextualKernelCall| {
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                call,
+            )
+        };
+        for (name, value) in [
+            ("XamGetSystemVersion", 0_u64),
+            ("XamVoiceHeadsetPresent", 0),
+            ("XamVoiceClose", 0),
+            ("XamVoiceSubmitPacket", 0x8007_00AA),
+            ("NetDll_XNetRegisterKey", 0),
+            ("NetDll_XNetXnAddrToInAddr", 1),
+            ("NetDll_XNetInAddrToXnAddr", 1),
+            // X_ERROR_FUNCTION_FAILED.
+            ("NetDll_XNetQosListen", 0x65B),
+        ] {
+            xam_bind(name, Arc::new(move |_, _| Ok(value)))?;
+        }
+        bind("XeCryptBnQwBeSigVerify", Arc::new(|_, _| Ok(1)))?;
+        // XUsbCamState::CamNotConnected.
+        bind("XUsbcamGetState", Arc::new(|_, _| Ok(0)))?;
+        bind("DbgBreakPoint", Arc::new(|_, _| Ok(0)))?;
+        let processes = self.processes.clone();
+        xam_bind(
+            "XamVoiceCreate",
+            Arc::new(move |context, arguments| {
+                // The out pointer is nulled, then access is denied: no headset.
+                let out = arguments.get(2).copied().unwrap_or(0) as u32;
+                if out != 0 {
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(out), &[0; 4])
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(5)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        xam_bind(
+            "XamSessionCreateHandle",
+            Arc::new(move |context, arguments| {
+                let out = arguments.first().copied().unwrap_or(0) as u32;
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(out),
+                        &0xCAFE_DEAD_u32.to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        xam_bind(
+            "XamSessionRefObjByHandle",
+            Arc::new(move |context, arguments| {
+                // Canary hands back 0xDEADF00D so a title does not crash on a null object.
+                let out = arguments.get(1).copied().unwrap_or(0) as u32;
+                processes
+                    .write_guest_bytes(
+                        context.process_id,
+                        GuestAddress(out),
+                        &0xDEAD_F00D_u32.to_be_bytes(),
+                    )
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        xam_bind(
+            "XamUserGetDeviceContext",
+            Arc::new(move |context, arguments| {
+                // Titles mask the result; on failure they assume zero, so zero it and fail.
+                let out = arguments.get(2).copied().unwrap_or(0) as u32;
+                if out != 0 {
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(out), &[0; 4])
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0x65B)
+            }),
+        )?;
+        let processes = self.processes.clone();
+        bind(
+            "NtFlushBuffersFile",
+            Arc::new(move |context, arguments| {
+                let status_block = arguments.get(1).copied().unwrap_or(0) as u32;
+                if status_block != 0 {
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(status_block), &[0; 8])
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+        // Offline network: WSAStartup/XNetStartup succeed as in Canary, but no socket can be
+        // created (there are no host sockets), so every socket call reports the failure a title
+        // sees without a network.
+        let processes = self.processes.clone();
+        xam_bind(
+            "NetDll_WSAStartup",
+            Arc::new(move |context, arguments| {
+                let version = arguments.get(1).copied().unwrap_or(0) as u16;
+                let data = arguments.get(2).copied().unwrap_or(0) as u32;
+                if data != 0 {
+                    let mut wsa = [0_u8; 0x190];
+                    wsa[0..2].copy_from_slice(&version.to_be_bytes());
+                    wsa[2..4].copy_from_slice(&0x0202_u16.to_be_bytes());
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(data), &wsa)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+        for name in ["NetDll_WSACleanup", "NetDll_XNetCleanup"] {
+            xam_bind(name, Arc::new(|_, _| Ok(0)))?;
+        }
+        let net = self.net_state.clone();
+        let processes = self.processes.clone();
+        xam_bind(
+            "NetDll_XNetStartup",
+            Arc::new(move |context, arguments| {
+                let params = arguments.get(1).copied().unwrap_or(0) as u32;
+                if params != 0 {
+                    let bytes = processes
+                        .read_guest_bytes(
+                            context.process_id,
+                            GuestAddress(params),
+                            XNET_STARTUP_PARAMS_SIZE,
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    net.lock()
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?
+                        .startup_params = bytes;
+                }
+                Ok(0)
+            }),
+        )?;
+        let net = self.net_state.clone();
+        let processes = self.processes.clone();
+        xam_bind(
+            "NetDll_XNetGetOpt",
+            Arc::new(move |context, arguments| {
+                let option = arguments.get(1).copied().unwrap_or(0) as u32;
+                let buffer = arguments.get(2).copied().unwrap_or(0) as u32;
+                let size_pointer = arguments.get(3).copied().unwrap_or(0) as u32;
+                if option != 1 {
+                    return Ok(u64::from(WSAEINVAL));
+                }
+                let size = processes
+                    .read_guest_bytes(context.process_id, GuestAddress(size_pointer), 4)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let size =
+                    u32::from_be_bytes(size.try_into().map_err(|_| STATUS_INVALID_PARAMETER)?);
+                if (size as usize) < XNET_STARTUP_PARAMS_SIZE {
+                    processes
+                        .write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(size_pointer),
+                            &(XNET_STARTUP_PARAMS_SIZE as u32).to_be_bytes(),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    return Ok(u64::from(WSAEMSGSIZE));
+                }
+                let mut params = net
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .startup_params
+                    .clone();
+                params.resize(XNET_STARTUP_PARAMS_SIZE, 0);
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(buffer), &params)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let net = self.net_state.clone();
+        let processes = self.processes.clone();
+        xam_bind(
+            "NetDll_XNetRandom",
+            Arc::new(move |context, arguments| {
+                let buffer = arguments.get(1).copied().unwrap_or(0) as u32;
+                let length = arguments.get(2).copied().unwrap_or(0) as usize;
+                if buffer == 0 || length == 0 {
+                    return Ok(0);
+                }
+                // Canary uses a host random device; a fixed-seed xorshift keeps runs repeatable.
+                let mut state = net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if state.random == 0 {
+                    state.random = 0x9E37_79B9_7F4A_7C15;
+                }
+                let mut bytes = Vec::with_capacity(length);
+                while bytes.len() < length {
+                    state.random ^= state.random << 13;
+                    state.random ^= state.random >> 7;
+                    state.random ^= state.random << 17;
+                    bytes.push((state.random >> 24) as u8);
+                }
+                drop(state);
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        let net = self.net_state.clone();
+        xam_bind(
+            "NetDll_socket",
+            Arc::new(move |_, _| {
+                net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error = WSAENETDOWN;
+                Ok(0xFFFF_FFFF)
+            }),
+        )?;
+        for name in [
+            "NetDll_closesocket",
+            "NetDll_ioctlsocket",
+            "NetDll_setsockopt",
+            "NetDll_getsockopt",
+            "NetDll_bind",
+            "NetDll_select",
+            "NetDll_recvfrom",
+            "NetDll_send",
+            "NetDll_WSASendTo",
+        ] {
+            let net = self.net_state.clone();
+            xam_bind(
+                name,
+                Arc::new(move |_, _| {
+                    net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error = WSAENOTSOCK;
+                    Ok(0xFFFF_FFFF)
+                }),
+            )?;
+        }
+        let net = self.net_state.clone();
+        xam_bind(
+            "NetDll_WSAGetLastError",
+            Arc::new(move |_, _| {
+                Ok(u64::from(
+                    net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error,
+                ))
+            }),
+        )?;
+        // XexLoadImage / XexGetProcedureAddress / XexUnloadImage for the two system modules
+        // (Canary resolves them to the kernel modules it already holds); any other image would
+        // have to be loaded from the VFS, which this runtime does not do, so it is refused.
+        let processes = self.processes.clone();
+        bind(
+            "XexLoadImage",
+            Arc::new(move |context, arguments| {
+                let name_pointer = arguments.first().copied().unwrap_or(0) as u32;
+                let handle_out = arguments.get(3).copied().unwrap_or(0) as u32;
+                let name = read_guest_c_string(&processes, context.process_id, name_pointer, 260)?
+                    .to_ascii_lowercase();
+                let Some((_, handle)) = SYSTEM_MODULE_HANDLES
+                    .iter()
+                    .find(|(module, _)| *module == name)
+                else {
+                    return Ok(STATUS_NO_SUCH_FILE_ERROR as u32 as u64);
+                };
+                if handle_out != 0 {
+                    processes
+                        .write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(handle_out),
+                            &handle.to_be_bytes(),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+        bind(
+            "XexUnloadImage",
+            Arc::new(|_, arguments| {
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                if SYSTEM_MODULE_HANDLES
+                    .iter()
+                    .any(|(_, value)| *value == handle)
+                {
+                    Ok(0)
+                } else {
+                    Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64)
+                }
+            }),
+        )?;
+        let processes = self.processes.clone();
+        let modules = self.modules.clone();
+        let thunks = self.dynamic_thunks.clone();
+        bind(
+            "XexGetProcedureAddress",
+            Arc::new(move |context, arguments| {
+                let handle = arguments.first().copied().unwrap_or(0) as u32;
+                let selector = arguments.get(1).copied().unwrap_or(0) as u32;
+                let out = arguments.get(2).copied().unwrap_or(0) as u32;
+                let Some((library, _)) = SYSTEM_MODULE_HANDLES
+                    .iter()
+                    .find(|(_, value)| *value == handle)
+                    .map(|(module, value)| (*module, *value))
+                else {
+                    return Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64);
+                };
+                // A value below 0x10000 is an ordinal, otherwise a pointer to the export name.
+                let symbol = if selector < 0x1_0000 {
+                    KernelImportSymbol::Ordinal(selector as u16)
+                } else {
+                    KernelImportSymbol::Name(read_guest_c_string(
+                        &processes,
+                        context.process_id,
+                        selector,
+                        128,
+                    )?)
+                };
+                let Ok(export) = modules.resolve(library, &symbol) else {
+                    return Ok(STATUS_DRIVER_ENTRYPOINT_NOT_FOUND as u32 as u64);
+                };
+                let address = if export.kind == KernelExportKind::Variable {
+                    match modules.resolve_variable_address(library, export.ordinal) {
+                        Ok(address) => address,
+                        Err(_) => return Ok(STATUS_DRIVER_ENTRYPOINT_NOT_FOUND as u32 as u64),
+                    }
+                } else {
+                    let mut table = thunks.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    let key = (library, export.ordinal);
+                    if let Some(address) = table.by_export.get(&key) {
+                        *address
+                    } else {
+                        let block = processes
+                            .allocate_shared_kernel_memory(
+                                16,
+                                16,
+                                MemoryPermissions::READ_WRITE_EXECUTE,
+                            )
+                            .map_err(kernel_error_status)?;
+                        let mut code = Vec::with_capacity(16);
+                        for word in [0x4400_0042_u32, 0x4E80_0020, 0x6000_0000, 0x6000_0000] {
+                            code.extend_from_slice(&word.to_be_bytes());
+                        }
+                        processes
+                            .write_shared_kernel_bytes(block, &code)
+                            .map_err(kernel_error_status)?;
+                        table.by_export.insert(key, block.0);
+                        table.by_pc.insert(
+                            block.0,
+                            (
+                                library.to_owned(),
+                                export.ordinal,
+                                export.syscall_id,
+                                export.implemented,
+                            ),
+                        );
+                        block.0
+                    }
+                };
+                if out != 0 {
+                    processes
+                        .write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(out),
+                            &address.to_be_bytes(),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
         bind("XexCheckExecutablePrivilege", Arc::new(|_, _| Ok(0)))?;
         bind("DbgPrint", Arc::new(|_, _| Ok(0)))?;
         // Void or status-only calls with nothing to do in this emulation. The title-terminate
@@ -23995,6 +24426,139 @@ mod guest_apc_dpc_export_tests {
         };
         assert_eq!(xam("XGetAVPack"), Ok(8));
         assert_eq!(xam("XGetGameRegion"), Ok(0x00FF));
+    }
+
+    #[test]
+    fn xex_load_image_and_get_procedure_address_resolve_system_module_exports() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let context = KernelCallContext {
+            process_id,
+            thread_id,
+        };
+        let call = |library: &str, name: &str, arguments: &[u64]| {
+            let descriptor = kernel
+                .modules
+                .resolve(library, &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            kernel
+                .exports
+                .dispatch_syscall_with_context(context, descriptor.syscall_id, arguments)
+        };
+        let word = |address: u32| {
+            u32::from_be_bytes(
+                kernel
+                    .processes
+                    .read_guest_bytes(process_id, GuestAddress(address), 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let put = |address: u32, bytes: &[u8]| {
+            kernel
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap()
+        };
+        // 0x8000.. is the thread block mapped by the helper; use its free tail for scratch.
+        put(0x8400, b"XAM.xex\0");
+        put(0x8440, b"other.xex\0");
+        assert_eq!(
+            call("xboxkrnl.exe", "XexLoadImage", &[0x8400, 8, 0, 0x8500]),
+            Ok(0)
+        );
+        let handle = word(0x8500);
+        assert_eq!(handle, 0xF801_0001);
+        // An image that is not a system module is refused, not faked.
+        assert_eq!(
+            call("xboxkrnl.exe", "XexLoadImage", &[0x8440, 8, 0, 0x8504]),
+            Ok(STATUS_NO_SUCH_FILE_ERROR as u32 as u64)
+        );
+        // By ordinal: a function gets an executable `sc; blr` thunk, stable across calls.
+        assert_eq!(
+            call(
+                "xboxkrnl.exe",
+                "XexGetProcedureAddress",
+                &[u64::from(handle), 0x0001, 0x8510]
+            ),
+            Ok(0)
+        );
+        let thunk = word(0x8510);
+        assert!(thunk >= 0x8000_0000);
+        let target = kernel
+            .dynamic_thunk_target(thunk)
+            .expect("thunk registered");
+        assert_eq!(
+            (target.library_name.as_str(), target.ordinal),
+            ("xam.xex", 1)
+        );
+        assert_eq!(
+            call(
+                "xboxkrnl.exe",
+                "XexGetProcedureAddress",
+                &[u64::from(handle), 0x0001, 0x8514]
+            ),
+            Ok(0)
+        );
+        assert_eq!(word(0x8514), thunk);
+        let code = kernel
+            .processes
+            .read_shared_kernel_bytes(GuestAddress(thunk), 8)
+            .unwrap();
+        assert_eq!(code, [0x44, 0, 0, 0x42, 0x4E, 0x80, 0, 0x20]);
+        // An unknown ordinal and a bad handle report the console's statuses.
+        assert_eq!(
+            call(
+                "xboxkrnl.exe",
+                "XexGetProcedureAddress",
+                &[u64::from(handle), 0xFFFF, 0x8518]
+            ),
+            Ok(STATUS_DRIVER_ENTRYPOINT_NOT_FOUND as u32 as u64)
+        );
+        assert_eq!(
+            call("xboxkrnl.exe", "XexGetProcedureAddress", &[1, 1, 0x8518]),
+            Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64)
+        );
+        assert_eq!(
+            call("xboxkrnl.exe", "XexUnloadImage", &[u64::from(handle)]),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn offline_network_stack_starts_up_but_cannot_open_sockets() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let context = KernelCallContext {
+            process_id,
+            thread_id,
+        };
+        let call = |name: &str, arguments: &[u64]| {
+            let descriptor = kernel
+                .modules
+                .resolve("xam.xex", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            kernel
+                .exports
+                .dispatch_syscall_with_context(context, descriptor.syscall_id, arguments)
+        };
+        assert_eq!(call("NetDll_WSAStartup", &[1, 0x0202, 0x8400]), Ok(0));
+        let version = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x8400), 4)
+            .unwrap();
+        assert_eq!(version, [0x02, 0x02, 0x02, 0x02]);
+        assert_eq!(call("NetDll_XNetStartup", &[1, 0]), Ok(0));
+        assert_eq!(call("NetDll_socket", &[1, 2, 2, 17]), Ok(0xFFFF_FFFF));
+        assert_eq!(call("NetDll_WSAGetLastError", &[]), Ok(10050));
+        assert_eq!(call("NetDll_bind", &[1, 0x8400, 16]), Ok(0xFFFF_FFFF));
+        assert_eq!(call("NetDll_WSAGetLastError", &[]), Ok(10038));
+        // XNetRandom fills the buffer and repeats from run to run.
+        assert_eq!(call("NetDll_XNetRandom", &[1, 0x8500, 8]), Ok(0));
+        let first = kernel
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(0x8500), 8)
+            .unwrap();
+        assert_ne!(first, [0; 8]);
     }
 
     #[test]

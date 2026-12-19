@@ -392,6 +392,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .into());
             }
             let mut image = load_xex2_image_with_keys(&bytes, &xex_keys)?;
+            if let Ok(path) = std::env::var("XENIA_PROBE_DUMP_IMAGE") {
+                // Analysis aid: the decoded PE image (load base 0x82000000), for disassembly.
+                fs::write(path, &image.image)?;
+            }
             if skip_xsdk_sbrk_log {
                 // Diagnostic experiment only. The public xsdk sbrk.c logs
                 // after reserve but before initializing heap_base; vsnprintf
@@ -652,6 +656,20 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("probe-title: quantum policy single_step_startup=100000 batch_budget=8192");
             let mut stop_reason = "instruction_limit";
             let mut seen_syscalls = BTreeSet::new();
+            // Analysis aid: XENIA_PROBE_TRACE_ORDINAL=0x00FD,20 prints the arguments of the first 20
+            // xboxkrnl calls of that ordinal.
+            let trace_ordinal: Option<(u16, usize)> = std::env::var("XENIA_PROBE_TRACE_ORDINAL")
+                .ok()
+                .and_then(|value| {
+                    let (ordinal, limit) = value.split_once(',')?;
+                    Some((
+                        u16::from_str_radix(ordinal.trim_start_matches("0x"), 16).ok()?,
+                        limit.parse().ok()?,
+                    ))
+                });
+            let mut trace_ordinal_shown = 0_usize;
+            let mut syscall_counts: std::collections::BTreeMap<(String, u16), u64> =
+                std::collections::BTreeMap::new();
             let mut seen_syscall_results = BTreeSet::new();
             let mut allocation_calls = 0_usize;
             let mut trace_after_reserve = 0_usize;
@@ -1017,6 +1035,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(import) = boot.imports.iter().find(|import| {
                             import.record_address == pc && import.variable_address.is_none()
                         }) {
+                            if let Some((wanted, limit)) = &trace_ordinal
+                                && import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
+                                && import.ordinal == *wanted
+                                && trace_ordinal_shown < *limit
+                            {
+                                trace_ordinal_shown += 1;
+                                println!(
+                                    "probe-title: trace ordinal=0x{:04X} pc=0x{pc:08X} lr=0x{:08X} r3-r7={:X?}",
+                                    import.ordinal,
+                                    call_lr as u32,
+                                    &call_registers[3..8]
+                                );
+                            }
+                            *syscall_counts
+                                .entry((import.library_name.clone(), import.ordinal))
+                                .or_insert(0) += 1;
                             if seen_syscalls.insert((import.library_name.clone(), import.ordinal)) {
                                 println!(
                                     "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
@@ -1114,6 +1148,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                             return Ok(import.syscall_id);
                         }
                     }
+                    if level == 2
+                        && let Some(target) = runtime.dynamic_thunk_target(pc)
+                    {
+                        completed_syscall = Some((target.library_name.clone(), target.ordinal));
+                        if !target.implemented {
+                            println!(
+                                "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X} (via XexGetProcedureAddress)",
+                                target.library_name, target.ordinal
+                            );
+                            return Err(STATUS_NOT_SUPPORTED);
+                        }
+                        return Ok(target.syscall_id);
+                    }
                     println!("probe-title: unresolved syscall at pc=0x{pc:08X}, level={level}");
                     Err(STATUS_NOT_SUPPORTED)
                 };
@@ -1195,6 +1242,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                             interpreter.state.gpr[3],
                             interpreter.state.gpr[4],
                         );
+                        // The text r3 points at, when it is a readable C string (what a blocked
+                        // path/name import was asked for).
+                        {
+                            let start = interpreter.state.gpr[3] as u32;
+                            let mut text = Vec::new();
+                            for offset in 0..96_u32 {
+                                match runtime.processes.read_guest_bytes(
+                                    boot.process_id,
+                                    GuestAddress(start.wrapping_add(offset)),
+                                    1,
+                                ) {
+                                    Ok(byte) if byte[0] != 0 => text.push(byte[0]),
+                                    _ => break,
+                                }
+                            }
+                            if !text.is_empty() {
+                                println!(
+                                    "probe-title: error r3 string={:?}",
+                                    String::from_utf8_lossy(&text)
+                                );
+                            }
+                        }
                         for (trace_pc, trace_sp, trace_lr) in &recent_steps {
                             let instruction = runtime
                                 .processes
@@ -2084,6 +2153,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                         thread.active_cpu,
                         thread.start_address,
                         thread.context.gpr[3] as u32,
+                    );
+                }
+            }
+            if std::env::var_os("XENIA_PROBE_SYSCALL_COUNTS").is_some() {
+                let mut counts: Vec<_> = syscall_counts.iter().collect();
+                counts.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+                for ((library, ordinal), count) in counts.iter().take(25) {
+                    println!(
+                        "probe-title: syscall count {library} ordinal=0x{ordinal:04X} calls={count}"
                     );
                 }
             }
