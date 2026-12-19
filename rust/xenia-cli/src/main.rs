@@ -228,6 +228,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut press_mask: u16 = 0x0020;
             // Instruction count at which the injected buttons are released again (optional).
             let mut release_at: Option<usize> = None;
+            // When set, the injected buttons toggle pressed/released every N instructions
+            // after the first press (to step through screens that need repeated presses).
+            let mut pulse_every: Option<usize> = None;
+            let mut pulse_next: Option<(usize, bool)> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
             let mut content_dir: Option<String> = None;
@@ -276,6 +280,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .map_err(|_| bad())?;
                         }
                         xex_keys.push(key);
+                    }
+                    "--diagnostic-pulse-every" => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing instruction count")
+                        })?;
+                        pulse_every =
+                            Some(value.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(
+                                || io::Error::new(ErrorKind::InvalidInput, "invalid pulse period"),
+                            )?);
                     }
                     "--diagnostic-release-at" => {
                         let value = args.next().ok_or_else(|| {
@@ -644,6 +657,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                         );
                     }
                     press_back_at = None;
+                }
+                if let Some(period) = pulse_every
+                    && press_back_at.is_none()
+                {
+                    let (next, pressed) =
+                        *pulse_next.get_or_insert((quanta_completed + period, true));
+                    if quanta_completed >= next {
+                        let now_pressed = !pressed;
+                        runtime.set_gamepad_buttons(Some(if now_pressed { press_mask } else { 0 }));
+                        pulse_next = Some((next + period, now_pressed));
+                    }
                 }
                 if release_at.is_some_and(|at| quanta_completed >= at && press_back_at.is_none()) {
                     runtime.set_gamepad_buttons(Some(0));
