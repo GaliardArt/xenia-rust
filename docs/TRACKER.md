@@ -1136,3 +1136,11 @@ Estado: M3 e M4 CONCLUÍDO; M5, M6, M7, M8 EM ANDAMENTO; M9 BLOQUEADO. Sem frame
 3. `VdSwap` exigia que o buffer de 64 dwords estivesse dentro do ring primário; o D3D do anarch360 o reserva dentro de um indirect buffer (`0xA0012D90`…), como o Canary aceita. Agora exige apenas região GPU-visível (`0xA0000000..0xB0000000`), alinhada e gravável.
 
 Ainda aberto: `presentation accepted=0` — os 12 swaps são observados mas nenhum chega à apresentação, e não há comparação de frame com o Canary. M7/M8 seguem EM ANDAMENTO.
+
+**Atualização 5 — primeiro frame real do Rust (anarch360), comparado ao Canary.** Com `XE_SWAP requests_observed=12` e a apresentação aceita (`presentation accepted=12 failures=0`) após aceitar qualquer seletor de swizzle da fetch constant do frontbuffer (`0x1414` = B,G,R,1; antes só `0x0688`/`0x060A` eram aceitos), o Rust produz o menu do anarch360 (1920×1080). Evidência reproduzível:
+
+- `XENIA_PROBE_SWAP_PPM=out.ppm target/release/xenia-rust probe-title anarch360.xex --xex-key 0…0 --diagnostic-all-cpus --diagnostic-gpu-vulkan --diagnostic-display-interrupts --diagnostic-instruction-limit 200000000` grava o último frame pedido pelo guest.
+- `python3 -I scripts/compare_anarch_frame.py out.ppm canary.png canary.xtr` aplica a rampa de gama de 256 entradas do trace do Canary (`(v*255+511)//1023`) e compara por faixa.
+- Resultado contra o frame 120 do Canary: **linhas 540–1080 (o menu inteiro) 100,000% idênticas** (0 pixels diferentes, também contra os frames 30/300/600); linhas 0–96 idênticas após um deslocamento horizontal de 76 px. O restante do topo é um fundo com paralaxe em fase de animação diferente (o Rust parou no 12º swap; o Canary no 120º), então ele não é comparável pixel a pixel sem o mesmo instante.
+
+Não afirmado: igualdade do frame completo, nem execução contínua além de 12 swaps em 200M instruções (o ritmo de swaps cai depois disso; não foi investigado). M7 continua EM ANDAMENTO até o Rust e o Canary serem comparados no mesmo instante da animação.

@@ -117,16 +117,17 @@ pub fn read_guest_swap_frame_rgba8(
             let word =
                 read_physical(address).ok_or(GuestSwapFrameError::MissingPhysicalWord(address))?;
             let pixel = apply_xenos_endian(word, fetch.endianness).to_be_bytes();
-            match fetch.swizzle {
-                0x0688 => pixels_rgba8.extend_from_slice(&pixel),
-                0x060a => {
-                    pixels_rgba8.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                }
-                _ => {
-                    return Err(GuestSwapFrameError::Descriptor(
-                        GpuSwapTextureFetchError::UnsupportedSwizzle,
-                    ));
-                }
+            for component in 0..4 {
+                pixels_rgba8.push(match (fetch.swizzle >> (3 * component)) & 7 {
+                    channel @ 0..=3 => pixel[usize::from(channel)],
+                    4 => 0,
+                    5 => 0xff,
+                    _ => {
+                        return Err(GuestSwapFrameError::Descriptor(
+                            GpuSwapTextureFetchError::UnsupportedSwizzle,
+                        ));
+                    }
+                });
             }
         }
     }
@@ -240,6 +241,32 @@ mod tests {
     }
 
     #[test]
+    fn constant_one_and_zero_selectors_fill_components_like_the_title_fetch_constant() {
+        // anarch360's frontbuffer fetch constant: dword3 = 0x1414 -> x=Z, y=Y, z=X, w=constant 1.
+        let mut request = request(2, 1, 32, 0);
+        let fetch = request.texture_fetch.as_mut().unwrap();
+        fetch[0] |= 1 << 31;
+        fetch[2] = 0x1fff;
+        fetch[3] = 0x0000_1414;
+        let memory = BTreeMap::from([(0x1000, 0x1122_3344), (0x1004, 0x5566_7788)]);
+        let frame =
+            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
+        assert_eq!(
+            frame.pixels_rgba8,
+            [0x33, 0x22, 0x11, 0xff, 0x77, 0x66, 0x55, 0xff]
+        );
+
+        // x=X, y=0, z=Y, w=1.
+        request.texture_fetch.as_mut().unwrap()[3] = ((4 << 3) | (1 << 6) | (5 << 9)) << 1;
+        let frame =
+            read_guest_swap_frame_rgba8(&request, |address| memory.get(&address).copied()).unwrap();
+        assert_eq!(
+            frame.pixels_rgba8,
+            [0x11, 0x00, 0x22, 0xff, 0x55, 0x00, 0x66, 0xff]
+        );
+    }
+
+    #[test]
     fn tiled_2d_offsets_match_canary_address_decomposition() {
         assert_eq!(xenos_tiled_2d_offset(0, 0, 32), Some(0));
         assert_eq!(xenos_tiled_2d_offset(1, 0, 32), Some(4));
@@ -319,8 +346,9 @@ mod tests {
             Err(GuestSwapFrameError::UnsupportedTextureFormat)
         );
 
+        // Selector 6 is reserved; a plain all-X mapping (0) is a legal swizzle.
         let mut swizzled = request(1, 1, 64, 0);
-        swizzled.texture_fetch.as_mut().unwrap()[3] = 0;
+        swizzled.texture_fetch.as_mut().unwrap()[3] = 6 << 1;
         assert_eq!(
             decode_gpu_swap_texture_fetch(&swizzled),
             Err(GpuSwapTextureFetchError::UnsupportedSwizzle)

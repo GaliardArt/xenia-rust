@@ -1343,6 +1343,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                         request.width,
                         request.height
                     );
+                    // Viewing aid: the frame the guest asked to swap in, decoded exactly as
+                    // the presenter decodes it.
+                    if let Ok(path) = std::env::var("XENIA_PROBE_SWAP_PPM") {
+                        match xenia_core::read_guest_swap_frame_rgba8(&request, read_phys_word) {
+                            Ok(frame) => {
+                                let mut ppm =
+                                    format!("P6\n{} {}\n255\n", frame.width, frame.height)
+                                        .into_bytes();
+                                for pixel in frame.pixels_rgba8.chunks_exact(4) {
+                                    ppm.extend_from_slice(&pixel[..3]);
+                                }
+                                let _ = fs::write(&path, ppm);
+                            }
+                            Err(error) => {
+                                println!("probe-title: gpu XE_SWAP frame unreadable: {error:?}");
+                            }
+                        }
+                    }
                 }
                 println!(
                     "probe-title: gpu indirect context_available={:?} base={:?} dwords={:?} indirect_position={:?} indirect_header={:?}",
@@ -1635,16 +1653,26 @@ fn run() -> Result<(), Box<dyn Error>> {
                             if let Ok(path) = std::env::var("XENIA_PROBE_FRAME_PPM") {
                                 // Viewing aid only: untile with the production
                                 // surface addressing; correctness is proven by tests.
+                                // XENIA_PROBE_FRAME_SIZE=WxH overrides the 1280x720 default.
+                                let (frame_width, frame_height) =
+                                    std::env::var("XENIA_PROBE_FRAME_SIZE")
+                                        .ok()
+                                        .and_then(|value| {
+                                            let (w, h) = value.split_once('x')?;
+                                            Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                                        })
+                                        .unwrap_or((1280, 720));
                                 let surface = xenia_vulkan::guest_color_target::GuestColorSurface {
                                     physical_base: report.destination_base,
-                                    width: 1280,
-                                    height: 720,
-                                    pitch_bytes: 1280 * 4,
+                                    width: frame_width,
+                                    height: frame_height,
+                                    pitch_bytes: frame_width.next_multiple_of(32) * 4,
                                     layout: xenia_vulkan::guest_color_target::GuestColorLayout::TiledBgra8,
                                 };
-                                let mut ppm = b"P6\n1280 720\n255\n".to_vec();
-                                for y in 0..720_u32 {
-                                    for x in 0..1280_u32 {
+                                let mut ppm =
+                                    format!("P6\n{frame_width} {frame_height}\n255\n").into_bytes();
+                                for y in 0..frame_height {
+                                    for x in 0..frame_width {
                                         let word =
                                             read_phys_word(surface.pixel_address(x, y) as u32)
                                                 .unwrap_or(0);

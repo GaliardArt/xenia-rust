@@ -218,7 +218,9 @@ pub fn decode_gpu_swap_texture_fetch(
         return Err(GpuSwapTextureFetchError::UnsupportedNumberFormat);
     }
     let swizzle = ((words[3] >> 1) & 0x0fff) as u16;
-    if !matches!(swizzle, 0x0688 | 0x060a) {
+    // Each 3-bit selector is a source channel (0..=3), constant zero (4) or constant one (5);
+    // 6 and 7 are reserved.
+    if (0..4).any(|component| (swizzle >> (3 * component)) & 7 > 5) {
         return Err(GpuSwapTextureFetchError::UnsupportedSwizzle);
     }
     if words[3] & (0x3f << 13) != 0 {
