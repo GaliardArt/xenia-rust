@@ -1864,6 +1864,27 @@ impl ProcessTable {
             .to_vec())
     }
 
+    /// Re-evaluates a command-processor wait (WAIT_REG_MEM) that the guest's CPU threads may
+    /// have satisfied by plain memory stores, which raise no MMIO kick.
+    pub fn poll_parked_command_processor(&self, process_id: u32) {
+        if !self.gpu_mmio.has_parked_wait() {
+            return;
+        }
+        const CP_RB_WPTR_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4;
+        let Ok(index) = self.gpu_mmio.read_mmio_bytes(CP_RB_WPTR_ADDRESS, 4) else {
+            return;
+        };
+        let write_index = u32::from_be_bytes(index.try_into().expect("four-byte GPU register"));
+        let mut inner = self.inner.lock().expect("process table poisoned");
+        let Some(process) = inner.processes.get_mut(&process_id) else {
+            return;
+        };
+        let mut memory =
+            crate::physical_memory::GuestPhysicalMemory::new(&mut process.address_space);
+        self.gpu_mmio
+            .execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
+    }
+
     pub fn write_guest_bytes(
         &self,
         process_id: u32,
@@ -4465,6 +4486,11 @@ impl Drop for KernelClockWorker {
     }
 }
 
+/// A parked command-processor wait is polled once per this many guest quanta. Real hardware
+/// polls continuously; the interval leaves the CPU threads time to observe intermediate
+/// scratch values (the D3D handshake relies on that) without a wall-clock dependency.
+const COMMAND_PROCESSOR_POLL_QUANTA: u64 = 32;
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
@@ -4473,6 +4499,7 @@ pub struct KernelRuntime {
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
+    command_processor_poll_quanta: Arc<AtomicU64>,
     /// Optional-header table of the title XEX, read by RtlImageXexHeaderField.
     title_xex_headers: Arc<Mutex<Vec<crate::xex::XexOptionalHeader>>>,
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
@@ -4794,6 +4821,7 @@ impl KernelRuntime {
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
+            command_processor_poll_quanta: Arc::new(AtomicU64::new(0)),
             title_xex_headers: Arc::new(Mutex::new(Vec::new())),
             time_base_credit: Arc::new(AtomicU64::new(0)),
             guest_ticks: virtual_ticks,
@@ -5031,6 +5059,7 @@ impl KernelRuntime {
         if backlog > 0 {
             return Ok(());
         }
+        self.gpu.set_vblank_counter((half_frame / 2) as u32);
         self.gpu.set_vblank_interrupt_status(half_frame % 2 == 0);
         if self.queue_graphics_interrupt(0, u32::from(hardware_thread))? {
             self.display_interrupt_half_frame
@@ -13204,6 +13233,17 @@ impl KernelRuntime {
         }
         self.refresh_ke_timestamp_bundle()
             .map_err(KernelExecutionError::Kernel)?;
+        if self
+            .command_processor_poll_quanta
+            .fetch_add(1, Ordering::Relaxed)
+            % COMMAND_PROCESSOR_POLL_QUANTA
+            == 0
+        {
+            if let Some(interrupt) = self.gpu.snapshot().interrupt {
+                self.processes
+                    .poll_parked_command_processor(interrupt.process_id);
+            }
+        }
         self.raise_command_processor_interrupts()
             .map_err(KernelExecutionError::Kernel)?;
         self.raise_display_interrupt(hardware_thread)

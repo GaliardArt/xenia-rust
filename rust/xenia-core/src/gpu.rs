@@ -473,6 +473,9 @@ struct PreparedIndirectSegment {
     bin_writes: Vec<(u8, u32)>,
     /// PM4_INTERRUPT CPU masks, raised only when the list commits.
     interrupts: Vec<u32>,
+    /// EVENT_WRITE_SHD counter stores: (index into `physical`, endian flags); the word is
+    /// filled with the live vblank counter when the segment commits.
+    counter_writes: Vec<(usize, u32)>,
     /// A WAIT_REG_MEM that does not hold yet: (offset dwords, header, words). Everything
     /// before it is complete and commits; the list resumes at the wait.
     wait: Option<(u32, u32, Vec<u32>)>,
@@ -575,6 +578,7 @@ where
         nested: None,
         bin_writes: Vec::new(),
         interrupts: Vec::new(),
+        counter_writes: Vec::new(),
         wait: None,
     };
     let mut register_values = register_snapshot.to_vec();
@@ -833,16 +837,82 @@ where
                 }
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x45,
+                predicated: false,
+            } if args.len() == 6 => {
+                // COND_WRITE: poll a register or memory word, and when the condition holds
+                // write a register or memory word (Canary ExecutePacketType3_COND_WRITE).
+                let (wait_info, poll, reference, mask, target, data) =
+                    (args[0], args[1], args[2], args[3], args[4], args[5]);
+                let unsupported = |words: Vec<u32>| IndirectDecodeFailure::Unsupported {
+                    offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                    header: Some(packet.header),
+                    words,
+                };
+                let value = if wait_info & 0x10 != 0 {
+                    let physical = poll & !3;
+                    if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
+                        return Err(IndirectDecodeFailure::Physical(physical));
+                    }
+                    let guest_word = match prepared
+                        .physical
+                        .iter()
+                        .rev()
+                        .find(|(address, _)| *address == physical)
+                    {
+                        Some((_, word)) => *word,
+                        None => read_physical(physical)
+                            .ok_or(IndirectDecodeFailure::Physical(physical))?,
+                    };
+                    xenos_gpu_swap32(guest_word.swap_bytes(), poll & 3)
+                } else {
+                    let register = poll as usize;
+                    if register >= XENON_GPU_REGISTER_COUNT {
+                        return Err(unsupported(words));
+                    }
+                    register_values[register]
+                };
+                if gpu_wait_condition(value & mask, reference, wait_info) {
+                    if wait_info & 0x100 != 0 {
+                        let physical = target & !3;
+                        if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
+                            return Err(IndirectDecodeFailure::Physical(physical));
+                        }
+                        prepared
+                            .physical
+                            .push((physical, event_word_for_guest_memory(data, target & 3)));
+                    } else {
+                        let register = target as usize;
+                        if register >= XENON_GPU_REGISTER_COUNT {
+                            return Err(unsupported(words));
+                        }
+                        prepared.registers.push((register, data));
+                        register_values[register] = data;
+                        if let Some(write) = scratch_writeback(&register_values, register) {
+                            prepared.physical.push(write);
+                        }
+                    }
+                }
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x58,
                 predicated: false,
-            } if args.len() == 3 && args[0] & 0x8000_0000 == 0 => {
+            } if args.len() == 3 => {
                 let physical = args[1] & !3;
                 if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                     return Err(IndirectDecodeFailure::Physical(physical));
                 }
-                prepared
-                    .physical
-                    .push((physical, event_word_for_guest_memory(args[2], args[1] & 3)));
+                if args[0] & 0x8000_0000 != 0 {
+                    // The vblank counter, sampled when the segment commits.
+                    prepared
+                        .counter_writes
+                        .push((prepared.physical.len(), args[1] & 3));
+                    prepared.physical.push((physical, 0));
+                } else {
+                    prepared
+                        .physical
+                        .push((physical, event_word_for_guest_memory(args[2], args[1] & 3)));
+                }
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Command {
@@ -1538,6 +1608,8 @@ pub struct GuestGpuState {
     /// Scratch-register write-backs caused by CPU MMIO writes; the command processor, which
     /// owns the physical-memory access, stores them the next time it runs.
     pending_scratch_writes: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// Canary's `counter_`: vblanks since start, stored by EVENT_WRITE_SHD with bit 31.
+    vblank_counter: Arc<AtomicU64>,
     // Enabled only by KernelRuntime's explicit XSDK display compatibility profile.
     display_hle_profile_enabled: Arc<AtomicBool>,
     display_mmio_observations: Arc<Mutex<Vec<DisplayMmioObservation>>>,
@@ -1665,6 +1737,12 @@ impl GuestGpuState {
     /// Whether the explicit XSDK display profile (CRTC/vblank model) is active.
     pub fn display_profile_enabled(&self) -> bool {
         self.display_hle_profile_enabled.load(Ordering::Acquire)
+    }
+
+    /// Publishes Canary's vblank counter (60 Hz since start) for EVENT_WRITE_SHD.
+    pub fn set_vblank_counter(&self, value: u32) {
+        self.vblank_counter
+            .store(u64::from(value), Ordering::Release);
     }
 
     /// Latches bit 0 (vblank) of the display interrupt status register that the
@@ -2106,6 +2184,17 @@ impl GuestGpuState {
             update_frequency_dwords: (1_u32 << block_size_log2) >> 2,
         });
         Ok(())
+    }
+
+    /// Whether the command processor is spinning on a WAIT_REG_MEM inside an indirect list.
+    /// Hardware polls such a wait continuously; the host does it from the scheduler.
+    pub fn has_parked_wait(&self) -> bool {
+        let engine = self.command_engine.lock().expect("GPU processor poisoned");
+        engine.indirect_resume.is_some()
+            && matches!(
+                engine.progress.stalled,
+                Some(GpuCommandBlocker::WaitConditionNotMet { .. })
+            )
     }
 
     /// Drains the CPU masks of the PM4_INTERRUPT packets the command processor has executed.
@@ -2903,6 +2992,11 @@ impl GuestGpuState {
                             break;
                         }
 
+                        let counter = self.vblank_counter.load(Ordering::Acquire) as u32;
+                        for (slot, endian) in std::mem::take(&mut prepared.counter_writes) {
+                            prepared.physical[slot].1 =
+                                event_word_for_guest_memory(counter, endian);
+                        }
                         if !prepared.physical.is_empty()
                             && context
                                 .borrow_mut()
@@ -3070,17 +3164,22 @@ impl GuestGpuState {
                 GpuPm4PacketKind::Command {
                     opcode: 0x58,
                     predicated: false,
-                } if arguments.len() == 3 && arguments[0] & 0x8000_0000 == 0 => {
+                } if arguments.len() == 3 => {
                     // Canary EVENT_WRITE_SHD writes a physical word after
-                    // earlier GPU work has completed. GPU counter writes
-                    // (initiator bit 31) remain unsupported until a faithful
-                    // counter exists. The payload address's low two bits are
-                    // Xenos endianness flags, not part of the physical offset.
+                    // earlier GPU work has completed: the payload, or with
+                    // initiator bit 31 the vblank counter. The payload address's
+                    // low two bits are Xenos endianness flags, not part of the
+                    // physical offset.
                     let physical = arguments[1] & !3;
+                    let value = if arguments[0] & 0x8000_0000 != 0 {
+                        self.vblank_counter.load(Ordering::Acquire) as u32
+                    } else {
+                        arguments[2]
+                    };
                     if physical > 0x1FFF_FFFF
                         || !write_physical(
                             physical,
-                            event_word_for_guest_memory(arguments[2], arguments[1] & 3),
+                            event_word_for_guest_memory(value, arguments[1] & 3),
                         )
                     {
                         engine.progress.stalled =
@@ -3671,6 +3770,49 @@ mod tests {
         let (offset, header, _) = prepared.wait.clone().unwrap();
         assert_eq!((offset, header), (10, 0xC004_3C00));
         assert_eq!(prepared.next_offset, 10);
+    }
+
+    #[test]
+    fn cond_write_and_counter_event_write_take_effect_in_an_indirect_list() {
+        let base = 0x0002_0000;
+        // COND_WRITE: register 0x100 (== 0 under mask) then write 7 to register 0x101.
+        // A second one whose condition fails writes nothing. EVENT_WRITE_SHD with bit 31 stores
+        // the vblank counter slot (filled at commit).
+        let words = [
+            0xC005_4500,
+            0x0000_0003,
+            0x0000_0100,
+            0,
+            0xFFFF_FFFF,
+            0x0000_0101,
+            7,
+            0xC005_4500,
+            0x0000_0003,
+            0x0000_0100,
+            9,
+            0xFFFF_FFFF,
+            0x0000_0102,
+            8,
+            0xC002_5800,
+            0x8000_0003,
+            0x0000_2040,
+            0xDEAD_BEEF,
+        ];
+        let snapshot = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        let prepared = prepare_indirect_list(
+            base,
+            words.len() as u32,
+            0,
+            &mut |address| words.get(((address - base) / 4) as usize).copied(),
+            &snapshot,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(prepared.registers, [(0x101, 7)]);
+        assert_eq!(prepared.counter_writes, [(0, 0)]);
+        assert_eq!(prepared.physical.len(), 1);
+        assert_eq!(prepared.physical[0].0, 0x2040);
     }
 
     #[test]
@@ -4989,23 +5131,26 @@ mod tests {
     }
 
     #[test]
-    fn pm4_event_counter_mode_never_writes_an_unimplemented_counter() {
+    fn pm4_event_counter_mode_writes_the_published_vblank_counter() {
         let gpu = GuestGpuState::default();
         gpu.initialize_ring(0, 12).unwrap();
-        let ring = [0xC002_5800, 0x8000_0003, 0x0001_0022, 5];
+        gpu.set_vblank_counter(0x12);
+        // Counter mode ignores the payload word.
+        let ring = [0xC002_5800, 0x8000_0003, 0x0001_0020, 5];
+        let mut written = Vec::new();
         let progress = gpu.execute_known_pm4_prefix(
             ring.len() as u32,
             |physical| ring.get((physical / 4) as usize).copied(),
-            |_, _| panic!("unimplemented GPU counter must never produce writeback"),
+            |physical, word| {
+                written.push((physical, word));
+                true
+            },
         );
-        assert_eq!(progress.read_index, 0);
-        assert_eq!(progress.event_writes, 0);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.event_writes, 1);
         assert_eq!(
-            progress.stalled,
-            Some(GpuCommandBlocker::UnsupportedPacket {
-                read_index: 0,
-                header: ring[0],
-            })
+            written[0],
+            (0x0001_0020, event_word_for_guest_memory(0x12, 0))
         );
     }
 

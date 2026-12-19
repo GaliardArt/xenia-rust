@@ -53,6 +53,8 @@ pub struct GuestResolvePlan {
     /// `RB_COLOR_CLEAR` interpreted as the EDRAM k_8_8_8_8 dword: R in the
     /// low byte, A in the high byte.
     pub clear_rgba: [u8; 4],
+    /// The resolve also clears the color range (RB_COPY_CONTROL bit 8).
+    pub color_clear: bool,
     pub depth_clear: bool,
 }
 
@@ -100,16 +102,16 @@ pub fn decode_resolve_plan(
         | COLOR_CLEAR
         | DEPTH_CLEAR
         | (COPY_COMMAND_MASK << COPY_COMMAND_SHIFT);
-    // RT0, sample 0, kConvert with a color clear; nothing else is modelled.
+    // RT0, sample 0, kConvert, with or without the color clear; nothing else is modelled.
     if control & !known != 0
         || control & (COPY_SRC_SELECT_MASK | COPY_SAMPLE_SELECT_MASK) != 0
         || command != COPY_COMMAND_CONVERT
-        || control & COLOR_CLEAR == 0
     {
         return Err(ResolveError::UnsupportedControl(control));
     }
+    let color_clear = control & COLOR_CLEAR != 0;
     let (color, color_lo) = (registers[RB_COLOR_CLEAR], registers[RB_COLOR_CLEAR_LO]);
-    if color != color_lo {
+    if color_clear && color != color_lo {
         return Err(ResolveError::ClearColorMismatch { color, color_lo });
     }
     let surface = decode_copy_destination_layout(registers, width, height)
@@ -118,7 +120,12 @@ pub fn decode_resolve_plan(
         surface,
         width,
         height,
-        clear_rgba: color.to_le_bytes(),
+        clear_rgba: if color_clear {
+            color.to_le_bytes()
+        } else {
+            [0; 4]
+        },
+        color_clear,
         depth_clear: control & DEPTH_CLEAR != 0,
     })
 }
@@ -155,9 +162,14 @@ impl GuestResolvePlan {
                 writes.push((address, value));
             }
         }
-        let next_edram = edram
-            .staged_color_clear(target, self.width, self.height, self.clear_rgba)
-            .map_err(ResolveError::Source)?;
+        let next_edram = if self.color_clear {
+            edram
+                .staged_color_clear(target, self.width, self.height, self.clear_rgba)
+                .map_err(ResolveError::Source)?
+        } else {
+            // A resolve without a clear leaves EDRAM exactly as it was.
+            edram.clone()
+        };
         Ok(StagedResolve {
             writes,
             next_edram,
@@ -310,15 +322,14 @@ pub(crate) mod tests {
             with(RB_MODECONTROL, 4),
             Err(ResolveError::NotCopyMode(4))
         ));
-        // kConstant instead of kConvert; no color clear; depth source; MSAA sample.
+        // kConstant instead of kConvert; depth source; MSAA sample.
         assert!(matches!(
             with(RB_COPY_CONTROL, 0x0020_0300),
             Err(ResolveError::UnsupportedControl(_))
         ));
-        assert!(matches!(
-            with(RB_COPY_CONTROL, 0x0010_0200),
-            Err(ResolveError::UnsupportedControl(_))
-        ));
+        // Without the color clear the resolve is valid and leaves EDRAM untouched.
+        let no_clear = with(RB_COPY_CONTROL, 0x0010_0200).unwrap();
+        assert!(!no_clear.color_clear && no_clear.clear_rgba == [0; 4]);
         assert!(matches!(
             with(RB_COPY_CONTROL, 0x0010_0304),
             Err(ResolveError::UnsupportedControl(_))

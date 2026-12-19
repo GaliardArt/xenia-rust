@@ -129,6 +129,17 @@ struct GuestRenderTargetBinding {
     last_resolved_physical: Option<Vec<u8>>,
 }
 
+/// Canary only writes the render targets the pixel shader exports to
+/// (`RB_COLOR_MASK & writes_color_targets`). The recognised guest pixel shaders export color 0
+/// and nothing else, so the mask bits of RT1..3 cannot reach any target.
+fn normalize_color_mask_to_shader_exports(registers: &mut [u32], pixel_microcode: &[u32]) {
+    if crate::pixel_spirv::is_interpolator0_passthrough_ps(pixel_microcode)
+        || crate::pixel_spirv::is_interpolator0_texture_ps(pixel_microcode)
+    {
+        registers[RB_COLOR_MASK] &= 0xf;
+    }
+}
+
 pub struct SynchronizedVulkanDrawBackend {
     // Serialize physical-coherence validation, GPU work and EDRAM commit.
     transaction: Mutex<()>,
@@ -827,9 +838,10 @@ impl SynchronizedVulkanDrawBackend {
         let mut raster_regs = registers.to_vec();
         raster_regs[0x231c] = 0;
         raster_regs[0x231d] = 0;
+        normalize_color_mask_to_shader_exports(&mut raster_regs, pixel_microcode);
         let raster = decode_supported_raster_subset(&raster_regs, width, height)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-raster"))?;
-        if decode_rt0_color_write_mask(registers)
+        if decode_rt0_color_write_mask(&raster_regs)
             .map_err(|_| GpuDrawBackendError::UnsupportedStateAt("rect-list-update-color-mask"))?
             != 0xf
         {
@@ -1359,6 +1371,128 @@ impl SynchronizedVulkanDrawBackend {
     /// batch; the staged EDRAM clear is installed only after they land. The
     /// parent INDIRECT_BUFFER keeps ownership of RPTR and fences.
     #[allow(clippy::too_many_arguments)]
+    /// A COPY-mode RECTANGLE_LIST that resolves the bound guest render target, in full, to
+    /// guest memory (kConvert, no clears), as anarch360 does before its swap. The EDRAM
+    /// contents are whatever the verified draws left there; nothing is invented.
+    fn execute_indirect_plain_resolve(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::guest_resolve::{ResolveReport, decode_resolve_plan};
+        let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
+        if draw.primitive_type != 8
+            || draw.index_count != 3
+            || indices != [0, 1, 2]
+            || registers
+                .get(crate::pm4_raster_state::PA_CL_VTE_CNTL)
+                .copied()
+                != Some(0x300)
+        {
+            return Err(reject("plain-resolve-primitive"));
+        }
+        let _transaction = self
+            .transaction
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let binding = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?
+            .clone()
+            .ok_or(reject("plain-resolve-no-target"))?;
+        let (width, height) = (binding.width, binding.height);
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| reject("plain-resolve-edram-target"))?;
+        if target != binding.target {
+            return Err(reject("plain-resolve-target-mismatch"));
+        }
+        // The rectangle is the guest vertex shader's own output (window coordinates).
+        let plan_resources = crate::draw_resources::prepare_draw_resources(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+        )
+        .map_err(|_| reject("plain-resolve-resources"))?;
+        let mut physical = |address| memory.read_u32_be(address).ok();
+        let evaluated = crate::vertex_shader_reference::evaluate_vertex_shader_reference(
+            vertex_microcode,
+            &plan_resources,
+            &mut physical,
+        )
+        .map_err(|_| reject("plain-resolve-vertices"))?;
+        if evaluated.len() != 3 {
+            return Err(reject("plain-resolve-vertex-count"));
+        }
+        let mut vertices = [0.0_f32; 6];
+        for (index, vertex) in evaluated.iter().enumerate() {
+            let position = vertex
+                .exports
+                .slots
+                .get(62)
+                .copied()
+                .flatten()
+                .ok_or(reject("plain-resolve-position"))?;
+            vertices[index * 2] = position[0];
+            vertices[index * 2 + 1] = position[1];
+        }
+        let rect = crate::guest_rt_evidence::canary_resolve_rect(registers, vertices)
+            .map_err(|_| reject("plain-resolve-rect"))?;
+        if (rect.x0, rect.y0, rect.x1, rect.y1) != (0, 0, width as i32, height as i32) {
+            return Err(reject("plain-resolve-rect-coverage"));
+        }
+        let plan = decode_resolve_plan(registers, width, height)
+            .map_err(|_| reject("plain-resolve-plan"))?;
+        if plan.color_clear || plan.depth_clear {
+            return Err(reject("plain-resolve-clear"));
+        }
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let staged = plan
+            .stage(&edram, target)
+            .map_err(|_| reject("plain-resolve-stage"))?;
+        let addresses: Vec<u32> = staged.writes.iter().map(|(address, _)| *address).collect();
+        memory
+            .validate_u32_be_batch_writable(&addresses)
+            .map_err(|_| reject("plain-resolve-destination-not-writable"))?;
+        memory
+            .write_u32_be_batch_atomic(&staged.writes)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        let report = ResolveReport {
+            destination_base: plan.surface.physical_base,
+            footprint_end: plan.surface.footprint_end(),
+            pixels: staged.writes.len() as u64,
+            destination_hash: staged.destination_hash,
+            clear_rgba: plan.clear_rgba,
+            depth_clear_unmodelled: false,
+            edram_generation: staged.next_edram.generation(),
+        };
+        *edram = staged.next_edram;
+        *self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(GuestRenderTargetBinding {
+            target,
+            width,
+            height,
+            surface: Some(plan.surface),
+            last_resolved_physical: Some(staged.resolved_rgba),
+        });
+        *self
+            .last_resolve_report
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)? = Some(report);
+        Ok(())
+    }
+
     fn execute_indirect_resolve(
         &self,
         draw: &GpuDrawCommand,
@@ -1419,6 +1553,9 @@ impl SynchronizedVulkanDrawBackend {
         }
         let plan =
             decode_resolve_plan(registers, width, height).map_err(|_| reject("resolve-plan"))?;
+        if !plan.color_clear {
+            return Err(reject("resolve-no-clear"));
+        }
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| reject("resolve-edram-target"))?;
         let footprint = plan.surface.footprint_end();
@@ -2556,6 +2693,26 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             return match self.execute_indirect_resolve(
                 draw,
                 vertex_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // A full-surface COPY-mode resolve with no clears (kConvert), of a bound target.
+        if draw.primitive_type == 8
+            && registers.get(RB_MODECONTROL).copied() == Some(6)
+            && registers
+                .get(crate::edram_persistence::RB_COPY_CONTROL)
+                .copied()
+                == Some(0x0010_0000)
+        {
+            return match self.execute_indirect_plain_resolve(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
                 indices,
                 registers,
                 memory,
