@@ -226,6 +226,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut press_back_at: Option<usize> = None;
             // Button mask injected at `press_back_at` (default XINPUT_GAMEPAD_BACK).
             let mut press_mask: u16 = 0x0020;
+            // Instruction count at which the injected buttons are released again (optional).
+            let mut release_at: Option<usize> = None;
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
             let mut content_dir: Option<String> = None;
@@ -274,6 +276,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .map_err(|_| bad())?;
                         }
                         xex_keys.push(key);
+                    }
+                    "--diagnostic-release-at" => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing instruction count")
+                        })?;
+                        release_at = Some(value.parse::<usize>().map_err(|_| {
+                            io::Error::new(ErrorKind::InvalidInput, "invalid instruction count")
+                        })?);
                     }
                     "--diagnostic-press-mask" => {
                         let value = args.next().ok_or_else(|| {
@@ -634,6 +644,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                         );
                     }
                     press_back_at = None;
+                }
+                if release_at.is_some_and(|at| quanta_completed >= at && press_back_at.is_none()) {
+                    runtime.set_gamepad_buttons(Some(0));
+                    println!(
+                        "probe-title: released gamepad buttons at instructions={quanta_completed}"
+                    );
+                    release_at = None;
                 }
                 if quanta_completed >= next_progress {
                     println!(
