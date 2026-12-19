@@ -3353,6 +3353,136 @@ fn update_guest_event_at(
     Ok(previous)
 }
 
+/// KAPC images for I/O completion routines queued by NtReadFile/NtWriteFile. The guest APC
+/// dispatcher reads the KAPC back from guest memory, so each queued completion needs a real
+/// 40-byte image; slots are recycled once the APC has been dispatched.
+#[derive(Default)]
+struct IoApcSlots {
+    free: Vec<(u32, u32)>,
+    owned: std::collections::HashSet<(u32, u32)>,
+}
+
+const STATUS_INSUFFICIENT_RESOURCES: NtStatus = 0xC000_009Au32 as i32;
+const IO_APC_SLOT_SIZE: u32 = 64;
+const IO_APC_SLOTS_PER_PAGE: u32 = 4096 / IO_APC_SLOT_SIZE;
+const IO_APC_SLOT_LIMIT: usize = 4096;
+
+impl IoApcSlots {
+    fn take(&mut self, processes: &ProcessTable, process_id: u32) -> Result<u32, NtStatus> {
+        if let Some(index) = self.free.iter().position(|(owner, _)| *owner == process_id) {
+            return Ok(self.free.swap_remove(index).1);
+        }
+        if self.owned.len() + IO_APC_SLOTS_PER_PAGE as usize > IO_APC_SLOT_LIMIT {
+            return Err(STATUS_INSUFFICIENT_RESOURCES);
+        }
+        let base = processes
+            .allocate_memory(process_id, None, 4096, 4096, MemoryPermissions::READ_WRITE)
+            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        for slot in 0..IO_APC_SLOTS_PER_PAGE {
+            self.owned
+                .insert((process_id, base.0 + slot * IO_APC_SLOT_SIZE));
+        }
+        for slot in 1..IO_APC_SLOTS_PER_PAGE {
+            self.free
+                .push((process_id, base.0 + slot * IO_APC_SLOT_SIZE));
+        }
+        Ok(base.0)
+    }
+
+    fn release(&mut self, process_id: u32, address: u32) {
+        let key = (process_id, address);
+        if self.owned.contains(&key) && !self.free.contains(&key) {
+            self.free.push(key);
+        }
+    }
+}
+
+/// Queues the completion routine of a finished NtReadFile/NtWriteFile on the calling thread,
+/// as Canary does: `routine(context, io_status_block, 0)`, only when a context was supplied.
+#[allow(clippy::too_many_arguments)]
+fn queue_io_completion_apc(
+    processes: &ProcessTable,
+    scheduler: &GuestScheduler,
+    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    slots: &Mutex<IoApcSlots>,
+    objects: &ObjectTable,
+    context: KernelCallContext,
+    routine: u32,
+    apc_context: u32,
+    status_pointer: u32,
+) -> Result<(), NtStatus> {
+    let routine = routine & !1;
+    if routine == 0 || apc_context == 0 {
+        return Ok(());
+    }
+    let thread_address = bindings
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .values()
+        .find(|binding| {
+            binding.process_id == context.process_id && binding.thread_id == Some(context.thread_id)
+        })
+        .map(|binding| binding.address.0)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let address = slots
+        .lock()
+        .map_err(|_| STATUS_NOT_SUPPORTED)?
+        .take(processes, context.process_id)?;
+    let image = GuestApc {
+        object_type: GuestObjectType::Apc as u16,
+        processor_mode: 1,
+        enqueued: 1,
+        thread: thread_address,
+        list_entry: GuestListEntry {
+            forward: address + 8,
+            backward: address + 8,
+        },
+        kernel_routine: APC_DUMMY_KERNEL_ROUTINE,
+        rundown_routine: 0,
+        normal_routine: routine,
+        normal_context: apc_context,
+        argument1: status_pointer,
+        argument2: 0,
+    };
+    let release = |slots: &Mutex<IoApcSlots>| {
+        if let Ok(mut slots) = slots.lock() {
+            slots.release(context.process_id, address);
+        }
+    };
+    if processes
+        .write_guest_bytes(context.process_id, GuestAddress(address), &image.encode())
+        .is_err()
+    {
+        release(slots);
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let queued = KernelApc {
+        apc_address: address,
+        thread_id: context.thread_id,
+        kernel_routine: APC_DUMMY_KERNEL_ROUTINE,
+        rundown_routine: 0,
+        normal_routine: routine,
+        normal_context: apc_context,
+        argument1: status_pointer,
+        argument2: 0,
+        processor_mode: 1,
+    };
+    match scheduler.insert_apc(queued) {
+        Ok(true) => {
+            objects.notify_waiters();
+            Ok(())
+        }
+        Ok(false) => {
+            release(slots);
+            Ok(())
+        }
+        Err(error) => {
+            release(slots);
+            Err(kernel_error_status(error))
+        }
+    }
+}
+
 fn guest_object_binding_at(
     bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_id: u32,
@@ -4498,6 +4628,7 @@ pub struct KernelRuntime {
     clock: Arc<KernelClock>,
     _clock_worker: Arc<KernelClockWorker>,
     callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
+    io_apc_slots: Arc<Mutex<IoApcSlots>>,
     pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
@@ -4820,6 +4951,7 @@ impl KernelRuntime {
             clock,
             _clock_worker: clock_worker,
             callback_frames: Arc::new(Mutex::new(HashMap::new())),
+            io_apc_slots: Arc::new(Mutex::new(IoApcSlots::default())),
             pending_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
@@ -7659,6 +7791,9 @@ impl KernelRuntime {
         let vfs = self.vfs.clone();
         let processes = self.processes.clone();
         let objects = self.objects.clone();
+        let io_scheduler = self.scheduler.clone();
+        let io_bindings = self.guest_objects.clone();
+        let io_slots = self.io_apc_slots.clone();
         let read_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -7669,11 +7804,6 @@ impl KernelRuntime {
             let length = arguments[6] as usize;
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
-            }
-            // An APC completion routine would need queued delivery to the caller; refuse it
-            // rather than complete the I/O and silently never run the routine.
-            if arguments[2] != 0 {
-                return Err(STATUS_NOT_SUPPORTED);
             }
             let event = arguments[1] as u32;
             let offset =
@@ -7694,6 +7824,17 @@ impl KernelRuntime {
                     if event != 0 {
                         objects.set_event(event).map_err(kernel_error_status)?;
                     }
+                    queue_io_completion_apc(
+                        &processes,
+                        &io_scheduler,
+                        &io_bindings,
+                        &io_slots,
+                        &objects,
+                        context,
+                        arguments[2] as u32,
+                        arguments[3] as u32,
+                        status_pointer,
+                    )?;
                     Ok(0)
                 }
                 Err(status) => {
@@ -7718,6 +7859,9 @@ impl KernelRuntime {
         let vfs = self.vfs.clone();
         let processes = self.processes.clone();
         let objects = self.objects.clone();
+        let io_scheduler = self.scheduler.clone();
+        let io_bindings = self.guest_objects.clone();
+        let io_slots = self.io_apc_slots.clone();
         let write_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -7728,11 +7872,6 @@ impl KernelRuntime {
             let length = arguments[6] as usize;
             if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
                 return Err(STATUS_INVALID_PARAMETER);
-            }
-            // An APC completion routine would need queued delivery to the caller; refuse it
-            // rather than complete the I/O and silently never run the routine.
-            if arguments[2] != 0 {
-                return Err(STATUS_NOT_SUPPORTED);
             }
             let event = arguments[1] as u32;
             let offset =
@@ -7751,6 +7890,17 @@ impl KernelRuntime {
             if event != 0 {
                 objects.set_event(event).map_err(kernel_error_status)?;
             }
+            queue_io_completion_apc(
+                &processes,
+                &io_scheduler,
+                &io_bindings,
+                &io_slots,
+                &objects,
+                context,
+                arguments[2] as u32,
+                arguments[3] as u32,
+                status_pointer,
+            )?;
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -12739,6 +12889,13 @@ impl KernelRuntime {
             return Err(KernelError::InvalidParameter);
         }
         let previous_irql = self.current_irql(thread_id);
+        if apc.kernel_routine == APC_DUMMY_KERNEL_ROUTINE
+            && let Ok(mut slots) = self.io_apc_slots.lock()
+        {
+            // The image has been consumed; a host-queued I/O completion APC owns its slot only
+            // until it is dispatched. `release` ignores addresses the pool never handed out.
+            slots.release(process_id, apc.apc_address);
+        }
         if apc.kernel_routine != 0 && apc.kernel_routine != APC_DUMMY_KERNEL_ROUTINE {
             let stack_top = interpreter.state.gpr[1] as u32;
             let Some(stack_address) = stack_top.checked_sub(16) else {
@@ -14927,12 +15084,13 @@ mod tests {
             Ok(0)
         );
         assert_eq!(runtime.objects.signal_state(event), Ok(1));
+        // Like Canary, a completion routine without an APC context queues nothing.
         assert_eq!(
             call(
                 "NtReadFile",
                 &[handle, 0, 0x8200_0000, 0, 0x2140, 0x2400, 2, 0]
             ),
-            Err(STATUS_NOT_SUPPORTED)
+            Ok(0)
         );
         assert_eq!(call("NtClose", &[handle]), Ok(0));
     }
@@ -23581,6 +23739,137 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(interpreter.state.pc, 0x1004);
         assert_eq!(interpreter.state.gpr[3], 5);
         assert_eq!(kernel.current_irql(thread_id), 0);
+    }
+
+    #[test]
+    fn nt_read_and_write_file_queue_the_completion_routine_as_an_apc_on_the_calling_thread() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x2000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(thread_id));
+        kernel
+            .mount_guest_virtual_file("game:\\media\\data.bin", (0..100).collect())
+            .unwrap();
+        let name = b"game:\\media\\data.bin";
+        let mut attributes = [0_u8; 12];
+        attributes[4..8].copy_from_slice(&0x2120u32.to_be_bytes());
+        let mut ansi = [0_u8; 8];
+        ansi[..2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        ansi[2..4].copy_from_slice(&((name.len() + 1) as u16).to_be_bytes());
+        ansi[4..8].copy_from_slice(&0x2200u32.to_be_bytes());
+        for (address, bytes) in [
+            (0x2100, attributes.as_slice()),
+            (0x2120, ansi.as_slice()),
+            (0x2200, name.as_slice()),
+        ] {
+            kernel
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap();
+        }
+        call_export(
+            &kernel,
+            process_id,
+            thread_id,
+            "NtCreateFile",
+            &[0x2150, 0xC000_0000, 0x2100, 0x2140, 0, 0x80, 3, 1],
+        );
+        let handle = u64::from(
+            kernel
+                .processes
+                .read_memory(process_id, GuestAddress(0x2150))
+                .unwrap(),
+        );
+
+        // The low bit of the routine is a flag and is masked off, as in Canary.
+        call_export(
+            &kernel,
+            process_id,
+            thread_id,
+            "NtReadFile",
+            &[handle, 0, 0x8200_0001, 0x1234, 0x2140, 0x2400, 4, 0],
+        );
+        let queued = kernel.scheduler.queued_apcs(thread_id).unwrap();
+        assert_eq!(queued.len(), 1);
+        let apc = queued[0];
+        assert_eq!(
+            (
+                apc.normal_routine,
+                apc.normal_context,
+                apc.argument1,
+                apc.argument2,
+                apc.kernel_routine,
+                apc.processor_mode,
+            ),
+            (0x8200_0000, 0x1234, 0x2140, 0, APC_DUMMY_KERNEL_ROUTINE, 1)
+        );
+        let image = GuestApc::decode(
+            &kernel
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(apc.apc_address),
+                    crate::kernel_abi::GUEST_APC_SIZE,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(image.object_type, GuestObjectType::Apc as u16);
+        assert_eq!(image.enqueued, 1);
+        assert_eq!(image.thread, 0x8000);
+
+        // Writes behave the same way; no context means no APC.
+        call_export(
+            &kernel,
+            process_id,
+            thread_id,
+            "NtWriteFile",
+            &[handle, 0, 0x8200_0000, 0x5678, 0x2140, 0x2400, 4, 0],
+        );
+        call_export(
+            &kernel,
+            process_id,
+            thread_id,
+            "NtWriteFile",
+            &[handle, 0, 0x8200_0000, 0, 0x2140, 0x2400, 4, 0],
+        );
+        assert_eq!(kernel.scheduler.queued_apcs(thread_id).unwrap().len(), 2);
+
+        // Dispatch runs routine(context, io_status_block, 0) and recycles the slots.
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = 0x1000;
+        interpreter.state.gpr[1] = 0x32000;
+        assert!(
+            kernel
+                .dispatch_next_apc(&mut interpreter, thread_id)
+                .unwrap()
+        );
+        assert_eq!(interpreter.state.pc, 0x8200_0000);
+        assert_eq!(
+            (
+                interpreter.state.gpr[3],
+                interpreter.state.gpr[4],
+                interpreter.state.gpr[5]
+            ),
+            (0x1234, 0x2140, 0)
+        );
+        assert!(
+            kernel
+                .io_apc_slots
+                .lock()
+                .unwrap()
+                .free
+                .iter()
+                .any(|(_, address)| *address == apc.apc_address)
+        );
     }
 
     #[test]
