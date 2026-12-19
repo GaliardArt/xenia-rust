@@ -383,7 +383,25 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            let bytes = fs::read(&path)?;
+            let raw = fs::read(&path)?;
+            // A retail XBLA / Games on Demand package (STFS) is accepted in place of the XEX:
+            // its `default.xex` is the title and its files are mounted at `game:\`.
+            let mut stfs_files: Vec<(String, Vec<u8>)> = Vec::new();
+            let bytes = if matches!(raw.get(..4), Some(b"LIVE" | b"PIRS" | b"CON ")) {
+                let stfs_error = |error: xenia_core::stfs::StfsError| {
+                    io::Error::new(ErrorKind::InvalidData, format!("STFS package: {error:?}"))
+                };
+                let package = xenia_core::stfs::StfsPackage::parse(&raw).map_err(stfs_error)?;
+                for (relative, index) in package.files() {
+                    stfs_files.push((
+                        format!("game:\\{relative}"),
+                        package.read_entry(index).map_err(stfs_error)?,
+                    ));
+                }
+                package.read_file("default.xex").map_err(stfs_error)?
+            } else {
+                raw
+            };
             if bytes.len() > 64 * 1024 * 1024 {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -446,6 +464,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                     snapshot.packages.len(),
                     snapshot.files.len()
                 );
+            }
+            if !stfs_files.is_empty() {
+                let count = stfs_files.len();
+                for (guest_path, contents) in stfs_files {
+                    runtime
+                        .mount_guest_virtual_file(&guest_path, contents)
+                        .map_err(|status| {
+                            io::Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("cannot mount {guest_path}: status 0x{status:08X}"),
+                            )
+                        })?;
+                }
+                println!("probe-title: mounted {count} file(s) from the STFS package at game:\\");
             }
             if let Some(directory) = &game_dir {
                 let mounted = mount_game_directory(&runtime, std::path::Path::new(directory))?;

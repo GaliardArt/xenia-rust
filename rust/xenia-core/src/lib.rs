@@ -18,6 +18,7 @@ pub mod memory;
 pub mod pe;
 pub mod physical_memory;
 pub mod security;
+pub mod stfs;
 pub mod vfs;
 pub mod xex;
 pub mod xex_crypto;
