@@ -170,7 +170,7 @@ pub fn stage_guest_color_resolve(
     if samples[0].x == samples[1].x && samples[0].y == samples[1].y {
         return Err(GuestColorResolveError::DuplicateSamplePosition);
     }
-    if samples[0].rgba == samples[1].rgba {
+    if samples[0].rgba == samples[1].rgba && !crate::gpu_draw_bridge::lenient_approximations() {
         return Err(GuestColorResolveError::IdenticalSampleColors);
     }
     for sample in samples {

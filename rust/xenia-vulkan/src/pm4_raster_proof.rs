@@ -793,6 +793,8 @@ pub fn verify_guest_rectangle_list_update_readback(
     let quads = rectangle_quads(prepared, raster, width, height)?;
     let mut foreground = None;
     let mut background = None;
+    let mut any_inside: Option<PixelSample> = None;
+    let mut second_inside: Option<PixelSample> = None;
     for y in 0..height {
         for x in 0..width {
             let in_scissor = x >= raster.x
@@ -827,6 +829,22 @@ pub fn verify_guest_rectangle_list_update_readback(
             } else if coverage == RectanglePixelReference::Outside {
                 background.get_or_insert(sample);
             }
+            if matches!(coverage, RectanglePixelReference::Inside(_)) {
+                if any_inside.is_none() {
+                    any_inside = Some(sample);
+                } else if second_inside.is_none() {
+                    second_inside = Some(sample);
+                }
+            }
+        }
+    }
+    if crate::gpu_draw_bridge::lenient_approximations() {
+        // Lenient launcher: a draw that covers the whole target, or repaints the colour already
+        // there (a full-screen clear over a clear), has no distinguishable foreground and
+        // background. Every pixel was still checked against the reference above; the two samples
+        // only feed the report, so two covered pixels at different positions serve (identical colors are accepted only in lenient mode).
+        if let (Some(first), Some(second)) = (any_inside, second_inside) {
+            return Ok([foreground.unwrap_or(first), background.unwrap_or(second)]);
         }
     }
     let foreground = foreground.ok_or(RectangleListRasterProofError::InsufficientCoverage)?;

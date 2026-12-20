@@ -264,7 +264,9 @@ impl PersistentEdramRgba8 {
         pixels: &[u8],
         proof: [PixelSample; 2],
     ) -> Result<u64, PersistentEdramError> {
-        if proof[0].x == proof[1].x && proof[0].y == proof[1].y || proof[0].rgba == proof[1].rgba {
+        if proof[0].x == proof[1].x && proof[0].y == proof[1].y
+            || (proof[0].rgba == proof[1].rgba && !crate::gpu_draw_bridge::lenient_approximations())
+        {
             return Err(PersistentEdramError::UnverifiedReadback);
         }
         for sample in proof {
@@ -532,7 +534,7 @@ fn writeback_guest_resolve_inner<M: AtomicGuestColorMemory>(
     // that the batch will commit. Forged/stale sample proofs fail closed.
     let samples = resolve.verified_samples;
     if (samples[0].x == samples[1].x && samples[0].y == samples[1].y)
-        || samples[0].rgba == samples[1].rgba
+        || (samples[0].rgba == samples[1].rgba && !crate::gpu_draw_bridge::lenient_approximations())
     {
         return Err(PersistentEdramError::UnverifiedReadback);
     }

@@ -49,7 +49,7 @@ pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, 
     let color = *registers
         .get(RB_COLOR_INFO)
         .ok_or(EdramColorError::MissingRegister)?;
-    let pitch = surface & 0x3fff;
+    let mut pitch = surface & 0x3fff;
     let msaa = (surface >> 16) & 3;
     if pitch == 0 {
         return Err(EdramColorError::InvalidSurfacePitch);
@@ -58,6 +58,11 @@ pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, 
     // pixel at the surface's own size); the EDRAM image stays internally consistent.
     if msaa != 0 && !crate::gpu_draw_bridge::lenient_approximations() {
         return Err(EdramColorError::UnsupportedMsaa);
+    }
+    // 4x MSAA stores two samples per pixel horizontally, so the pitch in samples doubles; the
+    // lenient 1x approximation then covers the same sample grid (e.g. 640 -> 1280 wide).
+    if msaa == 2 {
+        pitch *= 2;
     }
     let format = ((color >> 16) & 0xf) as u8;
     // k_8_8_8_8 only; reject gamma, 64bpp, packed formats and others.

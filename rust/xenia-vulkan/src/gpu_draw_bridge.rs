@@ -2539,7 +2539,19 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                 "swap-frame-surface-mismatch",
             ));
         }
-        if frame.pixels_rgba8 != expected {
+        // The scanout format ignores alpha (X8R8G8B8); the lenient launcher's approximations
+        // (never-written EDRAM read as transparent black) can leave alpha unspecified, so only
+        // the colour channels are compared there.
+        let frames_equal = if lenient_approximations() {
+            frame
+                .pixels_rgba8
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(4))
+                .all(|(a, b)| a[..3] == b[..3])
+        } else {
+            frame.pixels_rgba8 == expected
+        };
+        if !frames_equal {
             let first_mismatch = frame
                 .pixels_rgba8
                 .iter()
