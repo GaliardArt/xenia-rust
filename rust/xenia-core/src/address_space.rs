@@ -728,18 +728,28 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Regions are kept sorted by start and never overlap, so the candidate is the last region
+    /// starting at or before `address`.
+    fn region_index(&self, address: GuestAddress) -> Option<usize> {
+        let value = u64::from(address.0);
+        let after = self
+            .regions
+            .partition_point(|region| region.start() <= value);
+        let index = after.checked_sub(1)?;
+        self.regions[index].contains(address).then_some(index)
+    }
+
     fn find_region(&self, address: GuestAddress) -> Result<&Region, AddressSpaceError> {
-        self.regions
-            .iter()
-            .find(|region| region.contains(address))
+        self.region_index(address)
+            .map(|index| &self.regions[index])
             .ok_or(AddressSpaceError::UnmappedAddress)
     }
 
     fn find_region_mut(&mut self, address: GuestAddress) -> Result<&mut Region, AddressSpaceError> {
-        self.regions
-            .iter_mut()
-            .find(|region| region.contains(address))
-            .ok_or(AddressSpaceError::UnmappedAddress)
+        let index = self
+            .region_index(address)
+            .ok_or(AddressSpaceError::UnmappedAddress)?;
+        Ok(&mut self.regions[index])
     }
 }
 

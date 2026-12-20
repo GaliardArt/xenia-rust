@@ -1850,9 +1850,11 @@ impl ProcessTable {
             .processes
             .get(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
-        if process.address_space.query_region(address).is_ok() {
-            return GuestMemoryAccess::fetch_u32_be(&process.address_space, address)
-                .map_err(KernelError::AddressSpace);
+        match GuestMemoryAccess::fetch_u32_be(&process.address_space, address) {
+            Ok(word) => return Ok(word),
+            // Only an address outside the process falls through to the shared kernel space.
+            Err(crate::address_space::AddressSpaceError::UnmappedAddress) => {}
+            Err(error) => return Err(KernelError::AddressSpace(error)),
         }
         drop(inner);
         let shared = self
@@ -2254,6 +2256,9 @@ struct GuestMemoryFault {
     address: GuestAddress,
     access: PpcMemoryAccess,
 }
+
+/// Instructions a quiet thread may run back to back between full per-step checks.
+const PLAIN_BATCH_INSTRUCTIONS: usize = 128;
 
 struct FaultTrackingMemory<'a, M> {
     inner: &'a mut M,
@@ -14469,7 +14474,8 @@ impl KernelRuntime {
         let mut executed = 0;
         let mut step_error = None;
         let quantum_started = Instant::now();
-        for _ in 0..instruction_budget {
+        let mut next_clock_check = 1_usize;
+        while executed < instruction_budget {
             let Some((state, active_cpu)) = self.scheduler.state_and_cpu(thread_id) else {
                 break;
             };
@@ -14483,12 +14489,39 @@ impl KernelRuntime {
                 break;
             }
             executed += 1;
+            // After a full step, run ordinary instructions in a lean batch when nothing is
+            // pending. Deterministic mode keeps the exact per-instruction interrupt points.
+            if !self.deterministic_interrupts.load(Ordering::Acquire)
+                && !self.has_active_callback(thread_id)
+                && executed < instruction_budget
+                && quantum_started.elapsed() < quantum_duration
+            {
+                let limit = (instruction_budget - executed).min(PLAIN_BATCH_INSTRUCTIONS);
+                let (done, error) = self.run_plain_batch(
+                    interpreter,
+                    &mut memory,
+                    thread_id,
+                    limit,
+                    &mut resolve_syscall,
+                );
+                executed += done;
+                if let Some(error) = error {
+                    step_error = Some(error);
+                    break;
+                }
+            }
             // A host-time cutoff would make the quantum boundaries (and so the
             // interrupt points) depend on the machine; skip it in deterministic mode.
-            if !self.deterministic_interrupts.load(Ordering::Acquire)
+            // The clock is read every 64 instructions: reading it per instruction cost more
+            // than many of the instructions themselves.
+            if executed >= next_clock_check
+                && !self.deterministic_interrupts.load(Ordering::Acquire)
                 && quantum_started.elapsed() >= quantum_duration
             {
                 break;
+            }
+            if executed >= next_clock_check {
+                next_clock_check = executed + 64;
             }
         }
         self.guest_ticks
@@ -14650,6 +14683,94 @@ impl KernelRuntime {
             let step_result = interpreter.step(&mut tracked_memory);
             (step_result, tracked_memory.fault())
         };
+        self.finish_step(
+            interpreter,
+            thread_id,
+            step_result,
+            memory_fault,
+            &mut resolve_syscall,
+        )
+    }
+
+    /// Runs plain instructions back to back after a full [`Self::step_guest_thread`] found the
+    /// thread quiet (no callback frame, nothing pending). The per-instruction bookkeeping of the
+    /// full step (APC/DPC/timer/rundown checks and the scheduler context save) cannot change
+    /// while a cooperative quantum executes ordinary instructions on one host thread; any trap,
+    /// fault or exception ends the batch and goes through the same completion path as the full
+    /// step. Returns the instructions completed and, if one ended in an error, that error.
+    fn run_plain_batch<M, F>(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        memory: &mut M,
+        thread_id: ThreadId,
+        limit: usize,
+        resolve_syscall: &mut F,
+    ) -> (usize, Option<KernelExecutionError>)
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+        F: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
+        let mut done = 0;
+        while done < limit {
+            if interpreter.state.pc == THREAD_EXIT_TRAMPOLINE {
+                break;
+            }
+            memory.set_instruction_pc(interpreter.state.pc);
+            let (step_result, memory_fault) = {
+                let mut tracked_memory = FaultTrackingMemory::new(memory);
+                let step_result = interpreter.step(&mut tracked_memory);
+                (step_result, tracked_memory.fault())
+            };
+            if step_result.is_ok() {
+                done += 1;
+                continue;
+            }
+            // Publish the context the full path expects, then complete the failed step.
+            if let Err(error) = self
+                .scheduler
+                .save_interpreter_state(thread_id, interpreter)
+            {
+                return (done, Some(KernelExecutionError::Kernel(error)));
+            }
+            return match self.finish_step(
+                interpreter,
+                thread_id,
+                step_result,
+                memory_fault,
+                resolve_syscall,
+            ) {
+                Ok(()) => (done + 1, None),
+                Err(error) => (done, Some(error)),
+            };
+        }
+        if done > 0 {
+            if thread_id != self.audio_thread.load(Ordering::Relaxed) {
+                self.idle_retry_streak.store(0, Ordering::Relaxed);
+            }
+            if let Err(error) = self
+                .scheduler
+                .save_interpreter_state(thread_id, interpreter)
+            {
+                return (done, Some(KernelExecutionError::Kernel(error)));
+            }
+        }
+        (done, None)
+    }
+
+    /// Completes one interpreter step: saves the context and routes traps, faults and pending
+    /// exceptions.
+    fn finish_step<F>(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+        step_result: Result<(), PpcError>,
+        memory_fault: Option<GuestMemoryFault>,
+        resolve_syscall: &mut F,
+    ) -> Result<(), KernelExecutionError>
+    where
+        F: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
         match step_result {
             Ok(()) => {
                 if thread_id != self.audio_thread.load(Ordering::Relaxed) {
