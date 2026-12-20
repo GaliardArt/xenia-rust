@@ -8,7 +8,6 @@ use crate::guest_color_target::{
     GuestColorResolveError, GuestColorSurface, PixelSample, StagedGuestColorResolve,
     stage_guest_color_resolve, validate_guest_color_surface,
 };
-use std::collections::BTreeMap;
 
 pub const RB_SURFACE_INFO: usize = 0x2000;
 pub const RB_COLOR_INFO: usize = 0x2001;
@@ -133,6 +132,113 @@ pub fn validate_edram_target_extent(
     Ok(target)
 }
 
+const SAMPLES_PER_TILE: usize = (EDRAM_TILE_WIDTH * EDRAM_TILE_HEIGHT) as usize;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SampleTile {
+    values: Box<[[u8; 4]; SAMPLES_PER_TILE]>,
+    present: [u64; SAMPLES_PER_TILE.div_ceil(64)],
+    count: u32,
+}
+
+impl SampleTile {
+    fn new() -> Self {
+        Self {
+            values: Box::new([[0; 4]; SAMPLES_PER_TILE]),
+            present: [0; SAMPLES_PER_TILE.div_ceil(64)],
+            count: 0,
+        }
+    }
+}
+
+/// Sparse EDRAM sample storage keyed by byte offset (a multiple of 4), one lazily allocated
+/// block per 80x16 tile. A drop-in for the `BTreeMap<u32, [u8; 4]>` it replaces: the tree made a
+/// 1280x720 frame cost millions of node operations.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SampleMap {
+    tiles: Vec<Option<SampleTile>>,
+    len: usize,
+}
+
+impl std::fmt::Debug for SampleMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SampleMap({} samples)", self.len)
+    }
+}
+
+impl SampleMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn split(offset: u32) -> (usize, usize) {
+        (
+            (offset / EDRAM_TILE_BYTES) as usize,
+            ((offset % EDRAM_TILE_BYTES) / 4) as usize,
+        )
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, offset: &u32) -> Option<&[u8; 4]> {
+        let (tile, index) = Self::split(*offset);
+        let tile = self.tiles.get(tile)?.as_ref()?;
+        (tile.present[index / 64] >> (index % 64) & 1 != 0).then(|| &tile.values[index])
+    }
+
+    pub fn contains_key(&self, offset: &u32) -> bool {
+        self.get(offset).is_some()
+    }
+
+    /// Stores a sample and returns the one it replaced, like `BTreeMap::insert`.
+    pub fn insert(&mut self, offset: u32, value: [u8; 4]) -> Option<[u8; 4]> {
+        let (tile, index) = Self::split(offset);
+        if self.tiles.len() <= tile {
+            self.tiles.resize_with(tile + 1, || None);
+        }
+        let block = self.tiles[tile].get_or_insert_with(SampleTile::new);
+        let bit = 1_u64 << (index % 64);
+        let was_present = block.present[index / 64] & bit != 0;
+        let old = was_present.then(|| block.values[index]);
+        block.values[index] = value;
+        block.present[index / 64] |= bit;
+        if !was_present {
+            block.count += 1;
+            self.len += 1;
+        }
+        old
+    }
+
+    /// Merges `other` into `self`; its samples replace equal offsets.
+    pub fn extend(&mut self, other: SampleMap) {
+        for (tile_index, tile) in other.tiles.iter().enumerate() {
+            let Some(tile) = tile else { continue };
+            for index in 0..SAMPLES_PER_TILE {
+                if tile.present[index / 64] >> (index % 64) & 1 != 0 {
+                    self.insert(
+                        tile_index as u32 * EDRAM_TILE_BYTES + index as u32 * 4,
+                        tile.values[index],
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Index<&u32> for SampleMap {
+    type Output = [u8; 4];
+
+    fn index(&self, offset: &u32) -> &[u8; 4] {
+        self.get(offset).expect("sample present")
+    }
+}
+
 /// A sparse, fully bounded EDRAM tile image staged from RGBA8 readback.
 /// Entries have EDRAM byte offsets, not guest physical addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +246,7 @@ pub struct EdramTileImage {
     pub target: EdramColorTarget,
     pub width: u32,
     pub height: u32,
-    pub samples: BTreeMap<u32, [u8; 4]>,
+    pub samples: SampleMap,
 }
 
 pub fn stage_edram_tile_image(
@@ -158,7 +264,7 @@ pub fn stage_edram_tile_image(
     }
     // A wrapped tile that aliases an earlier pixel makes this source
     // representation ambiguous: reject rather than silently overwrite.
-    let mut samples = BTreeMap::new();
+    let mut samples = SampleMap::new();
     for y in 0..height {
         for x in 0..width {
             let offset = target.sample_offset(x, y)?;

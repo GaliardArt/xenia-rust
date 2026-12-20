@@ -1891,11 +1891,10 @@ impl ProcessTable {
                 .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
         }
         if process.address_space.query_region(address).is_ok() {
-            return Ok(process
+            return process
                 .address_space
-                .read_bytes(address, size)
-                .map_err(KernelError::AddressSpace)?
-                .to_vec());
+                .read_bytes_spanning(address, size)
+                .map_err(KernelError::AddressSpace);
         }
         drop(inner);
         let shared = self
@@ -2255,6 +2254,12 @@ struct PendingGraphicsInterrupt {
 struct GuestMemoryFault {
     address: GuestAddress,
     access: PpcMemoryAccess,
+}
+
+/// `XENIA_PROBE_TRACE_CALLS` prints every kernel call (thread, id, caller, arguments, result).
+fn trace_calls_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("XENIA_PROBE_TRACE_CALLS").is_some())
 }
 
 /// Instructions a quiet thread may run back to back between full per-step checks.
@@ -7906,8 +7911,10 @@ impl KernelRuntime {
             notify_get_next,
         )?;
 
-        // XamContentGetLicenseMask(mask*, overlapped*): Canary grants mask 0 with success
-        // (its `license_mask` default) for titles it boots directly.
+        // XamContentGetLicenseMask(mask*, overlapped*): Canary's default `license_mask` is 0
+        // (trial); it offers "license_mask = 1" to run XBLA trial titles in full mode. XBLA
+        // titles quit to the dashboard after their logo on a trial license, so grant bit 0
+        // (purchased), the documented Canary full-mode setting.
         let license_processes = self.processes.clone();
         let license_objects = self.objects.clone();
         let license_mask: ContextualKernelCall = Arc::new(move |context, arguments| {
@@ -7917,7 +7924,7 @@ impl KernelRuntime {
                 return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
             }
             license_processes
-                .write_guest_bytes(context.process_id, GuestAddress(mask), &0_u32.to_be_bytes())
+                .write_guest_bytes(context.process_id, GuestAddress(mask), &1_u32.to_be_bytes())
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             if overlapped == 0 {
                 return Ok(0);
@@ -8188,14 +8195,27 @@ impl KernelRuntime {
             if handle_pointer == 0 || io_status_pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let trace_files = std::env::var_os("XENIA_PROBE_TRACE_FILES").is_some();
             let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
                 .and_then(|name| {
-                    vfs.open(
+                    let opened = vfs.open(
                         context.process_id,
                         &name,
                         arguments[1] as u32,
                         arguments[7] as u32,
-                    )
+                    );
+                    if trace_files {
+                        eprintln!(
+                            "probe-title: file open {name:?} access=0x{:X} options=0x{:X} -> {}",
+                            arguments[1] as u32,
+                            arguments[7] as u32,
+                            match &opened {
+                                Ok(_) => "ok".to_owned(),
+                                Err(status) => format!("status 0x{:08X}", *status as u32),
+                            }
+                        );
+                    }
+                    opened
                 });
             match result {
                 Ok(opened) => {
@@ -8364,7 +8384,8 @@ impl KernelRuntime {
             let status_pointer = arguments[4] as u32;
             let buffer = arguments[5] as u32;
             let length = arguments[6] as usize;
-            if status_pointer == 0 || (buffer == 0 && length != 0) || length > 16 * 1024 * 1024 {
+            // A title may ask for more than the file holds (the read is clamped to the file size).
+            if status_pointer == 0 || (buffer == 0 && length != 0) || length > 0x2000_0000 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let event = arguments[1] as u32;
@@ -8374,7 +8395,16 @@ impl KernelRuntime {
                 Ok(bytes) => {
                     processes
                         .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                        .map_err(|error| {
+                            if trace_calls_enabled() {
+                                eprintln!(
+                                    "NtReadFile: guest buffer 0x{buffer:08X} len {} not writable: {error:?}; region={:?}",
+                                    bytes.len(),
+                                    processes.query_memory(context.process_id, GuestAddress(buffer))
+                                );
+                            }
+                            STATUS_INVALID_PARAMETER
+                        })?;
                     write_file_io_status(
                         &processes,
                         context.process_id,
@@ -13258,7 +13288,24 @@ impl KernelRuntime {
                 .map_err(kernel_error_status)?;
             return Ok(());
         } else {
+            let trace = trace_calls_enabled();
+            let before = trace.then(|| context.gpr);
             self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+            if let Some(r) = before {
+                eprintln!(
+                    "call-trace thread={thread_id} id={syscall_id} lr=0x{:08X} args=[{:X},{:X},{:X},{:X},{:X},{:X},{:X},{:X}] -> {:X}",
+                    context.lr as u32,
+                    r[3],
+                    r[4],
+                    r[5],
+                    r[6],
+                    r[7],
+                    r[8],
+                    r[9],
+                    r[10],
+                    context.gpr[3]
+                );
+            }
         }
         context.pc = return_pc;
         if self.scheduler.thread(thread_id).is_some() {

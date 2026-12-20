@@ -79,6 +79,7 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
             "--diagnostic-gpu-present",
             "--diagnostic-display-interrupts",
             "--lenient-edram",
+            "--virtual-gamepad",
         ]
         .map(str::to_owned),
     );
@@ -271,6 +272,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_gpu_vulkan = false;
             let mut diagnostic_gpu_present = false;
             let mut diagnostic_display_interrupts = false;
+            let mut virtual_gamepad = false;
             let mut diagnostic_audio_callbacks = false;
             let mut diagnostic_deterministic = false;
             let mut diagnostic_all_cpus = false;
@@ -306,6 +308,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--lenient-edram" => {
                         xenia_vulkan::gpu_draw_bridge::set_lenient_unwritten_edram_resolve(true);
+                    }
+                    "--virtual-gamepad" => {
+                        virtual_gamepad = true;
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
@@ -586,8 +591,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: mounted {mounted} file(s) from the host directory at game:\\ (read-only copy)"
                 );
             }
-            if press_back_at.is_some() {
-                // Controller 0 present with no buttons until the scripted press.
+            if press_back_at.is_some() || virtual_gamepad {
+                // Controller 0 present with no buttons (until the scripted press, if any). Titles
+                // that find no pad connected stop at a "reconnect controller" screen or quit.
                 runtime.set_gamepad_buttons(Some(0));
             }
             if let Some(script) = poll_script {
@@ -1196,8 +1202,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 .or_insert(0) += 1;
                             if seen_syscalls.insert((import.library_name.clone(), import.ordinal)) {
                                 println!(
-                                    "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}",
-                                    import.library_name, import.ordinal, import.implemented
+                                    "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}, id={}",
+                                    import.library_name,
+                                    import.ordinal,
+                                    import.implemented,
+                                    import.syscall_id
                                 );
                                 if quantum_budget == 1 {
                                     println!(
@@ -1283,9 +1292,33 @@ fn run() -> Result<(), Box<dyn Error>> {
                             completed_syscall = Some((import.library_name.clone(), import.ordinal));
                             if !import.implemented {
                                 println!(
-                                    "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X}",
-                                    import.library_name, import.ordinal
+                                    "probe-title: blocked by unimplemented guest export: {} ordinal=0x{:04X} lr=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X}",
+                                    import.library_name,
+                                    import.ordinal,
+                                    call_lr as u32,
+                                    call_registers[3] as u32,
+                                    call_registers[4] as u32,
+                                    call_registers[5] as u32
                                 );
+                                if let Some(bytes) =
+                                    [96_usize, 32, 8, 4].into_iter().find_map(|length| {
+                                        runtime
+                                            .processes
+                                            .read_guest_bytes(
+                                                boot.process_id,
+                                                GuestAddress(call_registers[3] as u32),
+                                                length,
+                                            )
+                                            .ok()
+                                    })
+                                {
+                                    let text: String = bytes
+                                        .iter()
+                                        .take_while(|byte| **byte != 0)
+                                        .map(|byte| char::from(*byte))
+                                        .collect();
+                                    println!("probe-title: first argument as C string: {text:?}");
+                                }
                                 return Err(STATUS_NOT_SUPPORTED);
                             }
                             return Ok(import.syscall_id);
@@ -2287,7 +2320,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             for thread_id in boot.main_thread_id..boot.main_thread_id + 64 {
                 if let Some(thread) = runtime.scheduler.thread(thread_id) {
                     println!(
-                        "probe-title: guest thread id={} state={:?} pc=0x{:08X} priority={} affinity=0x{:X} cpu={} entry=0x{:08X} r3=0x{:08X}",
+                        "probe-title: guest thread id={} state={:?} pc=0x{:08X} priority={} affinity=0x{:X} cpu={} entry=0x{:08X} r3=0x{:08X} r4=0x{:08X} lr=0x{:08X}",
                         thread.id,
                         thread.state,
                         thread.context.pc,
@@ -2296,6 +2329,39 @@ fn run() -> Result<(), Box<dyn Error>> {
                         thread.active_cpu,
                         thread.start_address,
                         thread.context.gpr[3] as u32,
+                        thread.context.gpr[4] as u32,
+                        thread.context.lr as u32,
+                    );
+                    // Xbox 360 ABI back chain: *(sp) is the caller's sp and the caller's return
+                    // address sits at (caller sp - 8).
+                    let mut sp = thread.context.gpr[1] as u32;
+                    let mut chain = Vec::new();
+                    for _ in 0..10 {
+                        let read_word = |address: u32| {
+                            runtime
+                                .processes
+                                .read_guest_bytes(boot.process_id, GuestAddress(address), 4)
+                                .ok()
+                                .map(|bytes| u32::from_be_bytes(bytes[..4].try_into().unwrap()))
+                        };
+                        let Some(back) = read_word(sp) else { break };
+                        if back <= sp || back == 0 {
+                            break;
+                        }
+                        let Some(ret) = read_word(back.wrapping_sub(8)) else {
+                            break;
+                        };
+                        chain.push(format!("0x{ret:08X}"));
+                        sp = back;
+                    }
+                    println!("probe-title:   return chain {}", chain.join(" <- "));
+                    println!(
+                        "probe-title:   srr0=0x{:08X} srr1=0x{:08X} dar=0x{:08X} dsisr=0x{:08X} ctr=0x{:08X}",
+                        thread.context.srr0,
+                        thread.context.srr1,
+                        thread.context.dar,
+                        thread.context.dsisr,
+                        thread.context.ctr
                     );
                 }
             }
@@ -2321,6 +2387,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
             }
+            println!(
+                "probe-title: last interpreter srr0=0x{:08X} srr1=0x{:08X} lr=0x{:08X} ctr=0x{:08X} dar=0x{:08X} dsisr=0x{:08X}",
+                interpreter.state.srr0,
+                interpreter.state.srr1,
+                interpreter.state.lr,
+                interpreter.state.ctr,
+                interpreter.state.dar,
+                interpreter.state.dsisr
+            );
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,

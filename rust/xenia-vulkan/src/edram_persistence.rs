@@ -10,7 +10,6 @@ use crate::edram_tiled::{
 use crate::guest_color_target::{
     GuestColorLayout, GuestColorSurface, GuestColorWrite, PixelSample, StagedGuestColorResolve,
 };
-use std::collections::BTreeMap;
 
 pub const RB_COPY_CONTROL: usize = 0x2318;
 pub const RB_COPY_DEST_BASE: usize = 0x2319;
@@ -32,7 +31,7 @@ pub enum PersistentEdramError {
 
 #[derive(Clone, Debug, Default)]
 pub struct PersistentEdramRgba8 {
-    samples: BTreeMap<u32, [u8; 4]>,
+    samples: crate::edram_tiled::SampleMap,
     generation: u64,
 }
 
@@ -161,7 +160,7 @@ impl PersistentEdramRgba8 {
             return Err(PersistentEdramError::UnverifiedReadback);
         }
         let mut next = self.clone();
-        let mut written = std::collections::BTreeSet::new();
+        let mut written = vec![0_u64; (10 * 1024 * 1024 / 4_usize).div_ceil(64)];
         for y in 0..height {
             for x in 0..width {
                 let index = y as usize * width as usize + x as usize;
@@ -171,7 +170,10 @@ impl PersistentEdramRgba8 {
                 let offset = target
                     .sample_offset(x, y)
                     .map_err(PersistentEdramError::Edram)?;
-                if !written.insert(offset) {
+                let bit = (offset / 4) as usize;
+                let seen = written[bit / 64] >> (bit % 64) & 1 != 0;
+                written[bit / 64] |= 1 << (bit % 64);
+                if seen {
                     // Two covered pixels sharing an EDRAM sample would be ambiguous.
                     return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
                 }
@@ -235,15 +237,18 @@ impl PersistentEdramRgba8 {
         let capacity = usize::try_from(u64::from(width) * u64::from(height) * 4)
             .map_err(|_| PersistentEdramError::Edram(EdramColorError::InvalidExtent))?;
         let mut pixels = Vec::with_capacity(capacity);
-        let mut seen = std::collections::BTreeSet::new();
+        // One bit per 4-byte sample of the 10 MiB EDRAM detects an aliased offset.
+        let mut seen = vec![0_u64; (10 * 1024 * 1024 / 4_usize).div_ceil(64)];
         for y in 0..height {
             for x in 0..width {
                 let offset = target
                     .sample_offset(x, y)
                     .map_err(PersistentEdramError::Edram)?;
-                if !seen.insert(offset) {
+                let bit = (offset / 4) as usize;
+                if seen[bit / 64] >> (bit % 64) & 1 != 0 {
                     return Err(PersistentEdramError::Edram(EdramColorError::AliasingTiles));
                 }
+                seen[bit / 64] |= 1 << (bit % 64);
                 let sample = self
                     .samples
                     .get(&offset)
@@ -299,7 +304,7 @@ impl PersistentEdramRgba8 {
         destination: GuestColorSurface,
         proof: [PixelSample; 2],
     ) -> Result<StagedGuestColorResolve, PersistentEdramError> {
-        let mut samples = BTreeMap::new();
+        let mut samples = crate::edram_tiled::SampleMap::new();
         for y in 0..destination.height {
             for x in 0..destination.width {
                 let offset = target
@@ -575,7 +580,7 @@ mod tests {
 
     #[derive(Default)]
     struct Memory {
-        words: BTreeMap<u32, u32>,
+        words: std::collections::BTreeMap<u32, u32>,
         reject: bool,
     }
     impl AtomicGuestColorMemory for Memory {

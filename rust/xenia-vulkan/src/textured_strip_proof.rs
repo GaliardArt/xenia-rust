@@ -81,9 +81,44 @@ pub fn reference_textured_strip_cells(
 /// A reference pixel as `(texel if covered, outer-edge tie)`.
 pub type StripPixel = (Option<[u8; 4]>, bool);
 
+/// The legal texels of one pixel: at most four (a 2x2 neighborhood), stored inline so a frame of
+/// pixels allocates nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Candidates {
+    items: [[u8; 4]; 4],
+    len: u8,
+}
+
+impl Candidates {
+    pub fn push(&mut self, color: [u8; 4]) {
+        self.items[usize::from(self.len)] = color;
+        self.len += 1;
+    }
+
+    pub fn contains(&self, color: &[u8; 4]) -> bool {
+        self.iter().any(|item| item == color)
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn first(&self) -> Option<&[u8; 4]> {
+        self.iter().next()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8; 4]> {
+        self.items[..usize::from(self.len)].iter()
+    }
+}
+
 /// One pixel of the reference: the texels the sampler may legally return (empty = not covered).
 pub struct StripCell {
-    pub candidates: Vec<[u8; 4]>,
+    pub candidates: Candidates,
     pub tie: bool,
 }
 
@@ -138,7 +173,7 @@ pub fn reference_textured_strip_candidates(
                         Some((0, bary))
                     } else if tolerate_ties {
                         out.push(StripCell {
-                            candidates: Vec::new(),
+                            candidates: Candidates::default(),
                             tie: true,
                         });
                         continue;
@@ -149,7 +184,7 @@ pub fn reference_textured_strip_candidates(
                 (None, 0) => None,
                 (None, _) if tolerate_ties => {
                     out.push(StripCell {
-                        candidates: Vec::new(),
+                        candidates: Candidates::default(),
                         tie: true,
                     });
                     continue;
@@ -158,7 +193,7 @@ pub fn reference_textured_strip_candidates(
             };
             let Some((index, bary)) = chosen else {
                 out.push(StripCell {
-                    candidates: Vec::new(),
+                    candidates: Candidates::default(),
                     tie: false,
                 });
                 continue;
@@ -190,7 +225,7 @@ pub fn reference_textured_strip_candidates(
                 let at = (ty * texture.width as usize + tx) * 4;
                 texture.rgba8[at..at + 4].try_into().expect("RGBA8 texel")
             };
-            let mut candidates: Vec<[u8; 4]> = Vec::new();
+            let mut candidates = Candidates::default();
             for tx in &options[0] {
                 for ty in &options[1] {
                     let color = texel_at(*tx, *ty);

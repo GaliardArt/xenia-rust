@@ -493,16 +493,65 @@ impl GuestAddressSpace {
         address: GuestAddress,
         bytes: &[u8],
     ) -> Result<(), AddressSpaceError> {
-        let region = self.find_region_mut(address)?;
-        if !region.permissions.write {
-            return Err(AddressSpaceError::PermissionDenied);
+        // Adjacent committed regions are one contiguous range to the guest (a loader's 64 KiB
+        // allocations back to back), so a buffer may span them. Every piece is checked before
+        // the first byte is written.
+        let mut pieces = Vec::new();
+        let mut cursor = u64::from(address.0);
+        let end = cursor + bytes.len() as u64;
+        while cursor < end {
+            let at = GuestAddress(cursor as u32);
+            let index = self
+                .region_index(at)
+                .ok_or(AddressSpaceError::UnmappedAddress)?;
+            let region = &self.regions[index];
+            if !region.permissions.write || region.memory.is_none() {
+                return Err(AddressSpaceError::PermissionDenied);
+            }
+            let piece_end = end.min(region.end());
+            pieces.push((index, cursor, piece_end));
+            cursor = piece_end;
         }
-        region
-            .memory
-            .as_mut()
-            .ok_or(AddressSpaceError::PermissionDenied)?
-            .write_bytes(address, bytes)?;
+        let start = u64::from(address.0);
+        for (index, from, to) in pieces {
+            self.regions[index]
+                .memory
+                .as_mut()
+                .expect("checked committed backing")
+                .write_bytes(
+                    GuestAddress(from as u32),
+                    &bytes[(from - start) as usize..(to - start) as usize],
+                )?;
+        }
         Ok(())
+    }
+
+    /// Copies `size` bytes that may span adjacent readable regions.
+    pub fn read_bytes_spanning(
+        &self,
+        address: GuestAddress,
+        size: usize,
+    ) -> Result<Vec<u8>, AddressSpaceError> {
+        let mut out = Vec::with_capacity(size);
+        let mut cursor = u64::from(address.0);
+        let end = cursor + size as u64;
+        while cursor < end {
+            let at = GuestAddress(cursor as u32);
+            let region = self.find_region(at)?;
+            if !region.permissions.read {
+                return Err(AddressSpaceError::PermissionDenied);
+            }
+            let piece_end = end.min(region.end());
+            out.extend_from_slice(
+                region
+                    .memory
+                    .as_ref()
+                    .ok_or(AddressSpaceError::PermissionDenied)?
+                    .read_bytes(at, (piece_end - cursor) as usize)?,
+            );
+            cursor = piece_end;
+        }
+        Ok(out)
     }
 
     /// Atomically writes a batch of big-endian guest words to mapped memory.
@@ -521,9 +570,7 @@ impl GuestAddressSpace {
             .iter()
             .map(|&(address, value)| {
                 let region_index = self
-                    .regions
-                    .iter()
-                    .position(|region| region.contains(address))
+                    .region_index(address)
                     .expect("preflight verified region");
                 (region_index, address, value)
             })
@@ -548,16 +595,21 @@ impl GuestAddressSpace {
         &self,
         addresses: &[GuestAddress],
     ) -> Result<(), AddressSpaceError> {
-        let mut seen = std::collections::BTreeSet::new();
+        // Duplicates are found by sorting a copy; a tree set made large frame resolves cost
+        // millions of node operations.
+        let mut sorted: Vec<u32> = Vec::with_capacity(addresses.len());
         for &address in addresses {
-            if address.0 & 3 != 0 || !seen.insert(address.0) {
+            if address.0 & 3 != 0 {
                 return Err(AddressSpaceError::AddressRangeOverflow);
             }
-            let region = self
-                .regions
-                .iter()
-                .find(|region| region.contains(address))
-                .ok_or(AddressSpaceError::UnmappedAddress)?;
+            sorted.push(address.0);
+        }
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        for &address in addresses {
+            let region = self.find_region(address)?;
             if !region.permissions.write {
                 return Err(AddressSpaceError::PermissionDenied);
             }
