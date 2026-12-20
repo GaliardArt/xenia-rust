@@ -69,7 +69,7 @@ pub fn reference_textured_strip(
 pub fn reference_textured_strip_cells(
     strip: &TexturedStrip<'_>,
     tolerate_ties: bool,
-) -> Result<Vec<(Option<[u8; 4]>, bool)>, TexturedStripProofError> {
+) -> Result<Vec<StripPixel>, TexturedStripProofError> {
     reference_textured_strip_candidates(strip, tolerate_ties, false).map(|cells| {
         cells
             .into_iter()
@@ -77,6 +77,9 @@ pub fn reference_textured_strip_cells(
             .collect()
     })
 }
+
+/// A reference pixel as `(texel if covered, outer-edge tie)`.
+pub type StripPixel = (Option<[u8; 4]>, bool);
 
 /// One pixel of the reference: the texels the sampler may legally return (empty = not covered).
 pub struct StripCell {
