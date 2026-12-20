@@ -137,9 +137,10 @@ pub fn decode_8888_linear(
 }
 
 /// Bytes of guest memory a linear (untiled) DXT1 texture occupies: `ceil(height/4)` rows of
-/// `pitch_blocks` 8-byte blocks.
+/// `pitch / 4` 8-byte blocks (the fetch constant's pitch field counts texels, so a linear block
+/// format advances `pitch / 4` blocks per row).
 pub fn linear_dxt1_byte_count(fetch: &Texture2dFetch) -> u64 {
-    u64::from(fetch.height.div_ceil(4)) * u64::from(fetch.pitch_blocks) * 8
+    u64::from(fetch.height.div_ceil(4)) * u64::from(fetch.pitch_blocks / 4) * 8
 }
 
 /// Decode a linear `k_DXT1` texture (8-in-16 endian: each pair of guest bytes is swapped back to
@@ -160,7 +161,8 @@ pub fn decode_dxt1_linear(
         return Err(TextureError::UnsupportedEndian(fetch.endian));
     }
     let blocks_x = fetch.width.div_ceil(4);
-    if fetch.pitch_blocks < blocks_x {
+    let row_blocks = fetch.pitch_blocks / 4;
+    if row_blocks < blocks_x {
         return Err(TextureError::PitchTooSmall);
     }
     let expand = |c: u16| -> [u8; 3] {
@@ -178,7 +180,7 @@ pub fn decode_dxt1_linear(
     let mut out = vec![[0_u8; 4]; (fetch.width * fetch.height) as usize];
     for by in 0..fetch.height.div_ceil(4) {
         for bx in 0..blocks_x {
-            let offset = ((by * fetch.pitch_blocks + bx) * 8) as usize;
+            let offset = ((by * row_blocks + bx) * 8) as usize;
             let raw = memory
                 .get(offset..offset + 8)
                 .ok_or(TextureError::SourceTooShort {
