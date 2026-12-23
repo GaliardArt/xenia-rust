@@ -6483,6 +6483,20 @@ impl KernelRuntime {
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
         });
+        // xam's XGetVideoMode is the same query (Canary forwards it to VdQueryVideoMode), and
+        // XGetVideoCapabilities reports no stereoscopic modes.
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XGetVideoMode".to_owned()),
+            query_video_mode.clone(),
+        )?;
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XGetVideoCapabilities".to_owned()),
+            Arc::new(|_, _| Ok(0)),
+        )?;
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -7946,6 +7960,78 @@ impl KernelRuntime {
             &KernelImportSymbol::Name("XamContentGetLicenseMask".to_owned()),
             license_mask,
         )?;
+
+        // XamShowMessageBoxUI / XamShowMessageBoxUIEx: with no UI to show, behave like Canary's
+        // headless mode: report the focused button as pressed, finish through the overlapped
+        // when one is given, and record the text so a title's complaint is visible in the log.
+        for (name, ex) in [
+            ("XamShowMessageBoxUI", false),
+            ("XamShowMessageBoxUIEx", true),
+        ] {
+            let processes = self.processes.clone();
+            let objects = self.objects.clone();
+            let message_box: ContextualKernelCall = Arc::new(move |context, arguments| {
+                let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
+                let (title, text) = (argument(1), argument(2));
+                let (active_button, result_pointer) =
+                    (argument(5), if ex { argument(8) } else { argument(7) });
+                let overlapped = if ex { argument(9) } else { argument(8) };
+                let read_wide = |address: u32| -> String {
+                    if address == 0 {
+                        return String::new();
+                    }
+                    let mut units = Vec::new();
+                    while units.len() < 512 {
+                        let Ok(bytes) = processes.read_guest_bytes(
+                            context.process_id,
+                            GuestAddress(address + units.len() as u32 * 2),
+                            2,
+                        ) else {
+                            break;
+                        };
+                        let unit = u16::from_be_bytes([bytes[0], bytes[1]]);
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
+                    }
+                    String::from_utf16_lossy(&units)
+                };
+                eprintln!(
+                    "probe-title: message box (auto-answered, button {active_button}): \"{}\" / \"{}\"",
+                    read_wide(title),
+                    read_wide(text)
+                );
+                if result_pointer != 0 {
+                    processes
+                        .write_guest_bytes(
+                            context.process_id,
+                            GuestAddress(result_pointer),
+                            &active_button.to_be_bytes(),
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                if overlapped == 0 {
+                    return Ok(0);
+                }
+                complete_xam_overlapped(
+                    &processes,
+                    &objects,
+                    context.process_id,
+                    overlapped,
+                    0,
+                    0,
+                    0,
+                )?;
+                Ok(ERROR_IO_PENDING)
+            });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                message_box,
+            )?;
+        }
 
         let vfs = self.vfs.clone();
         let objects = self.objects.clone();
@@ -9629,6 +9715,72 @@ impl KernelRuntime {
                 Ok(0)
             }),
         )?;
+        // XexGetModuleHandle: an empty name is the running title, whose handle is a small
+        // loader-entry block (dll/image base at +0x18/+0x1C, size at +0x20, entry at +0x3C, as
+        // in Canary's X_LDR_DATA_TABLE_ENTRY); the two system modules reuse their image handles.
+        let processes = self.processes.clone();
+        let title_entries: Arc<Mutex<HashMap<u32, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+        bind(
+            "XexGetModuleHandle",
+            Arc::new(move |context, arguments| {
+                const ERROR_NOT_FOUND: u64 = 0x490;
+                let name_pointer = arguments.first().copied().unwrap_or(0) as u32;
+                let out = arguments.get(1).copied().unwrap_or(0) as u32;
+                if out == 0 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let name = if name_pointer == 0 {
+                    String::new()
+                } else {
+                    read_guest_c_string(&processes, context.process_id, name_pointer, 260)?
+                        .to_ascii_lowercase()
+                };
+                let handle = if name.is_empty() {
+                    let mut entries = title_entries.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    if let Some(entry) = entries.get(&context.process_id) {
+                        *entry
+                    } else {
+                        let process = processes
+                            .process(context.process_id)
+                            .ok_or(STATUS_INVALID_PARAMETER)?;
+                        let block = processes
+                            .allocate_shared_kernel_memory(0x68, 16, MemoryPermissions::READ_WRITE)
+                            .map_err(kernel_error_status)?;
+                        let mut bytes = [0_u8; 0x68];
+                        let mut put = |offset: usize, value: u32| {
+                            bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+                        };
+                        put(0x18, process.image_base);
+                        put(0x1C, process.image_base);
+                        put(0x3C, process.entry_point);
+                        put(0x40, 1);
+                        processes
+                            .write_shared_kernel_bytes(block, &bytes)
+                            .map_err(kernel_error_status)?;
+                        entries.insert(context.process_id, block.0);
+                        block.0
+                    }
+                } else if let Some((_, handle)) = SYSTEM_MODULE_HANDLES
+                    .iter()
+                    .find(|(module, _)| *module == name)
+                {
+                    *handle
+                } else {
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(out), &[0; 4])
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    return Ok(ERROR_NOT_FOUND);
+                };
+                processes
+                    .write_guest_bytes(context.process_id, GuestAddress(out), &handle.to_be_bytes())
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                Ok(0)
+            }),
+        )?;
+        // XexGetModuleSection looks a name up in the XEX resource table (header key 0x2FF),
+        // which the loader does not keep; every section is reported as not found, which is what
+        // Canary answers for a module without resources.
+        bind("XexGetModuleSection", Arc::new(|_, _| Ok(0xC000_0225)))?;
         bind(
             "XexUnloadImage",
             Arc::new(|_, arguments| {
@@ -9734,6 +9886,11 @@ impl KernelRuntime {
             "KeUnlockL2",
             "RtlFreeAnsiString",
             "KiApcNormalRoutineNop",
+            // File-system cache sizing hints; Canary stubs both as success.
+            // Void call that re-protects a sub-range; protections are not enforced per page here.
+            "MmSetAddressProtect",
+            "FscGetCacheElementCount",
+            "FscSetCacheElementCount",
             // EDRAM training is a hardware step; the emulated EDRAM needs none.
             "VdRetrainEDRAM",
             "VdRetrainEDRAMWorker",
@@ -13101,20 +13258,17 @@ impl KernelRuntime {
             .ok_or(STATUS_INVALID_HANDLE)
             .and_then(|process_id| {
                 let mut arguments = context.gpr[3..11].to_vec();
-                let is_vd_swap = self
-                    .modules
-                    .resolve(
-                        "xboxkrnl.exe",
-                        &KernelImportSymbol::Name("VdSwap".to_owned()),
-                    )
-                    .is_ok_and(|export| export.syscall_id == syscall_id);
-                let is_content_create_ex = self
-                    .modules
-                    .resolve(
-                        "xam.xex",
-                        &KernelImportSymbol::Name("XamContentCreateEx".to_owned()),
-                    )
-                    .is_ok_and(|export| export.syscall_id == syscall_id);
+                let is_export = |library: &str, name: &str| {
+                    self.modules
+                        .resolve(library, &KernelImportSymbol::Name(name.to_owned()))
+                        .is_ok_and(|export| export.syscall_id == syscall_id)
+                };
+                // Calls whose last two arguments sit in 8-byte stack slots (r1 + 0x54, +0x5C).
+                let is_vd_swap = is_export("xboxkrnl.exe", "VdSwap")
+                    || is_export("xam.xex", "XamShowMessageBoxUIEx");
+                // Calls with a ninth argument in the first stack slot.
+                let is_content_create_ex = is_export("xam.xex", "XamContentCreateEx")
+                    || is_export("xam.xex", "XamShowMessageBoxUI");
                 if is_content_create_ex {
                     // The ninth argument (the XAM_OVERLAPPED*) is the first stack slot.
                     let stack_address = (context.gpr[1] as u32)
@@ -25305,6 +25459,97 @@ mod guest_apc_dpc_export_tests {
         );
         assert_eq!(
             call("xboxkrnl.exe", "XexUnloadImage", &[u64::from(handle)]),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn module_handle_video_mode_and_message_box_exports_follow_canary() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        let context = KernelCallContext {
+            process_id,
+            thread_id,
+        };
+        let call = |library: &str, name: &str, arguments: &[u64]| {
+            let descriptor = kernel
+                .modules
+                .resolve(library, &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            kernel
+                .exports
+                .dispatch_syscall_with_context(context, descriptor.syscall_id, arguments)
+        };
+        let word = |address: u32| {
+            u32::from_be_bytes(
+                kernel
+                    .processes
+                    .read_guest_bytes(process_id, GuestAddress(address), 4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let put = |address: u32, bytes: &[u8]| {
+            kernel
+                .processes
+                .write_guest_bytes(process_id, GuestAddress(address), bytes)
+                .unwrap()
+        };
+        // XexGetModuleHandle: an empty name is the title and stays the same block; a system
+        // module gives its image handle; anything else is ERROR_NOT_FOUND with a zero handle.
+        put(0x8600, b"xam.xex\0");
+        put(0x8620, b"nothing.xex\0");
+        put(0x8700, &[0xFF; 4]);
+        assert_eq!(
+            call("xboxkrnl.exe", "XexGetModuleHandle", &[0, 0x8700]),
+            Ok(0)
+        );
+        let title = word(0x8700);
+        assert!(title >= 0x8000_0000);
+        assert_eq!(
+            call("xboxkrnl.exe", "XexGetModuleHandle", &[0, 0x8704]),
+            Ok(0)
+        );
+        assert_eq!(word(0x8704), title);
+        assert_eq!(
+            call("xboxkrnl.exe", "XexGetModuleHandle", &[0x8600, 0x8708]),
+            Ok(0)
+        );
+        assert_eq!(word(0x8708), 0xF801_0001);
+        put(0x870C, &[0xFF; 4]);
+        assert_eq!(
+            call("xboxkrnl.exe", "XexGetModuleHandle", &[0x8620, 0x870C]),
+            Ok(0x490)
+        );
+        assert_eq!(word(0x870C), 0);
+        // XGetVideoMode is VdQueryVideoMode; no stereoscopic capabilities.
+        put(0x8800, &[0; 48]);
+        assert_eq!(call("xam.xex", "XGetVideoMode", &[0x8800]), Ok(0));
+        assert_ne!(word(0x8800), 0);
+        assert_eq!(call("xam.xex", "XGetVideoCapabilities", &[]), Ok(0));
+        // XamShowMessageBoxUI answers with the focused button and returns synchronously
+        // without an overlapped.
+        let wide = |text: &str| -> Vec<u8> {
+            text.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_be_bytes)
+                .collect()
+        };
+        put(0x8900, &wide("Title"));
+        put(0x8940, &wide("Body"));
+        put(0x8A00, &[0xFF; 4]);
+        assert_eq!(
+            call(
+                "xam.xex",
+                "XamShowMessageBoxUI",
+                &[0, 0x8900, 0x8940, 0, 0, 2, 0, 0x8A00, 0]
+            ),
+            Ok(0)
+        );
+        assert_eq!(word(0x8A00), 2);
+        // FscSetCacheElementCount is a stub that succeeds.
+        assert_eq!(
+            call("xboxkrnl.exe", "FscSetCacheElementCount", &[0, 256]),
             Ok(0)
         );
     }

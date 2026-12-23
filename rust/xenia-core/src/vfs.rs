@@ -89,6 +89,13 @@ impl GuestVfs {
         let path = path.replace('/', "\\").to_ascii_lowercase();
         let canonical = if let Some(relative) = path.strip_prefix("game:\\") {
             format!("game:\\{relative}")
+        } else if let Some(relative) = path
+            .strip_prefix("d:\\")
+            .or_else(|| path.strip_prefix("\\device\\cdrom0\\"))
+        {
+            // The title's own disc: retail code names it D: (or the Cdrom0 device) where
+            // homebrew says game:, and both are the same mount.
+            format!("game:\\{relative}")
         } else if let Some(relative) = path.strip_prefix("cache:\\") {
             format!("cache:\\{relative}")
         } else if let Some(relative) = path.strip_prefix("\\device\\harddisk0\\partition1\\") {
@@ -863,6 +870,25 @@ mod tests {
         );
         assert!(wildcard_matches("a?c*", "abcdef"));
         assert!(!wildcard_matches("a?c", "abcd"));
+    }
+
+    #[test]
+    fn the_disc_is_reachable_as_d_and_cdrom0_as_well_as_game() {
+        let vfs = GuestVfs::default();
+        vfs.mount_file("game:\\RoboGame\\Config.ini", b"cfg".to_vec())
+            .unwrap();
+        for name in [
+            "D:\\RoboGame\\Config.ini",
+            "d:\\robogame\\config.ini",
+            "\\Device\\Cdrom0\\RoboGame\\Config.ini",
+        ] {
+            let file = vfs.open(1, name, GENERIC_READ, FILE_OPEN).unwrap();
+            assert_eq!(vfs.read_at(1, file.handle, Some(0), 3).unwrap(), b"cfg");
+        }
+        assert_eq!(
+            vfs.open(1, "e:\\RoboGame\\Config.ini", GENERIC_READ, FILE_OPEN),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        );
     }
 
     #[test]

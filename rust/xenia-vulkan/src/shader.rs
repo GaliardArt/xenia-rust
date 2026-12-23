@@ -623,6 +623,20 @@ pub struct ShaderInspectionIr {
 /// its first dword, as in Canary's VertexFetchInstruction layout.
 ///
 /// No ALU or fetch operation is executed or translated by this function.
+/// Whether the shader allocates export space for memory (`ALLOC` type 3, Canary's
+/// `AllocType::kMemory`). Without such an allocation a Xenos shader can only export to the
+/// position, point-size and interpolator/color registers, so it cannot write guest memory.
+pub fn shader_allocates_memory_export(
+    stage: ShaderStage,
+    microcode: &[u32],
+) -> Result<bool, ShaderDecodeError> {
+    let control_flow = decode_control_flow(stage, microcode)?;
+    Ok(control_flow
+        .instructions
+        .iter()
+        .any(|cf| cf.opcode == CfOpcode::Alloc && (cf.raw >> 41) & 3 == 3))
+}
+
 pub fn decode_shader_inspection_ir(
     stage: ShaderStage,
     microcode: &[u32],
@@ -680,6 +694,21 @@ mod tests {
             ((a >> 32) as u32 & 0xFFFF) | ((b as u32 & 0xFFFF) << 16),
             (b >> 16) as u32,
         ]
+    }
+
+    #[test]
+    fn memory_export_allocation_is_found_by_alloc_type() {
+        // ALLOC (opcode 12) in the high nibble of the 16-bit upper half; type in bits 9-10.
+        let alloc = |kind: u64| (12_u64 << 44) | (kind << 41) | 1;
+        let exec_end = 2_u64 << 44; // EXEC_END with no clauses
+        for (kind, expected) in [(0_u64, false), (1, false), (2, false), (3, true)] {
+            let words = pack(alloc(kind), exec_end);
+            assert_eq!(
+                shader_allocates_memory_export(ShaderStage::Vertex, &words),
+                Ok(expected),
+                "alloc type {kind}"
+            );
+        }
     }
 
     #[test]

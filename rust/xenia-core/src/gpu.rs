@@ -785,7 +785,7 @@ where
                 let reference = args[2];
                 let mask = args[3];
                 let value = if wait_info & 0x10 != 0 {
-                    let physical = location & !3;
+                    let physical = location & !3 & 0x1FFF_FFFF;
                     if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                         return Err(IndirectDecodeFailure::Physical(physical));
                     }
@@ -852,7 +852,7 @@ where
                     words,
                 };
                 let value = if wait_info & 0x10 != 0 {
-                    let physical = poll & !3;
+                    let physical = poll & !3 & 0x1FFF_FFFF;
                     if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                         return Err(IndirectDecodeFailure::Physical(physical));
                     }
@@ -876,7 +876,7 @@ where
                 };
                 if gpu_wait_condition(value & mask, reference, wait_info) {
                     if wait_info & 0x100 != 0 {
-                        let physical = target & !3;
+                        let physical = target & !3 & 0x1FFF_FFFF;
                         if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                             return Err(IndirectDecodeFailure::Physical(physical));
                         }
@@ -900,7 +900,7 @@ where
                 opcode: 0x58,
                 predicated: false,
             } if args.len() == 3 => {
-                let physical = args[1] & !3;
+                let physical = args[1] & !3 & 0x1FFF_FFFF;
                 if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 4 {
                     return Err(IndirectDecodeFailure::Physical(physical));
                 }
@@ -1130,8 +1130,10 @@ fn scratch_writeback(registers: &[u32], register: usize) -> Option<(u32, u32)> {
     if index >= GPU_SCRATCH_REG_COUNT || registers[GPU_SCRATCH_UMSK] & (1 << index) == 0 {
         return None;
     }
+    // Canary's TranslatePhysical keeps the low 29 bits: a title may program SCRATCH_ADDR with
+    // a 0xA/0xC-based alias of the physical page. The masked address is still range-checked.
     Some((
-        registers[GPU_SCRATCH_ADDR].wrapping_add(index as u32 * 4),
+        registers[GPU_SCRATCH_ADDR].wrapping_add(index as u32 * 4) & 0x1FFF_FFFF,
         registers[register],
     ))
 }
@@ -2583,7 +2585,8 @@ impl GuestGpuState {
                     let reference = arguments[2];
                     let mask = arguments[3];
                     let value = if wait_info & 0x10 != 0 {
-                        let physical = location & !3;
+                        // Canary translates with TranslatePhysical, which keeps the low 29 bits.
+                        let physical = location & !3 & 0x1FFF_FFFF;
                         if physical > 0x1FFF_FFFF {
                             engine.progress.stalled =
                                 Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
@@ -3176,7 +3179,7 @@ impl GuestGpuState {
                     // initiator bit 31 the vblank counter. The payload address's
                     // low two bits are Xenos endianness flags, not part of the
                     // physical offset.
-                    let physical = arguments[1] & !3;
+                    let physical = arguments[1] & !3 & 0x1FFF_FFFF;
                     let value = if arguments[0] & 0x8000_0000 != 0 {
                         self.vblank_counter.load(Ordering::Acquire) as u32
                     } else {
@@ -3834,6 +3837,18 @@ mod tests {
         );
         assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 8), None);
         assert_eq!(scratch_writeback(&registers, 0x100), None);
+    }
+
+    #[test]
+    fn scratch_writeback_keeps_the_low_29_bits_like_translate_physical() {
+        let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
+        registers[GPU_SCRATCH_UMSK] = 1;
+        registers[GPU_SCRATCH_ADDR] = 0xC000_0100;
+        registers[GPU_SCRATCH_REG0] = 7;
+        assert_eq!(
+            scratch_writeback(&registers, GPU_SCRATCH_REG0),
+            Some((0x0000_0100, 7))
+        );
     }
 
     #[test]

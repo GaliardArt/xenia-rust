@@ -1073,8 +1073,7 @@ impl SynchronizedVulkanDrawBackend {
 
     /// A single-point draw in color/depth mode that can write nothing: no color channel
     /// enabled (`RB_COLOR_MASK`), no depth or stencil test/write (`RB_DEPTHCONTROL` zero),
-    /// and shaders that the translator accepts, which limits their exports to position,
-    /// interpolators and color 0, so there is no memory export. It is retired without any
+    /// and shaders with no memory-export allocation (see `shader_allocates_memory_export`). It is retired without any
     /// GPU work. It is NOT a rasterized point and NOT an initial EDRAM overwrite: any state
     /// that could make it write rejects it as `UnsupportedPrimitive`, as before.
     fn execute_indirect_inert_point_noop(
@@ -1090,15 +1089,30 @@ impl SynchronizedVulkanDrawBackend {
             return Err(unsupported);
         }
         let register = |index: usize| registers.get(index).copied();
+        let trace = std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some();
         if register(RB_MODECONTROL) != Some(4)
             || register(crate::pm4_raster_state::RB_COLOR_MASK) != Some(0)
             || register(crate::pm4_raster_state::RB_DEPTHCONTROL) != Some(0)
         {
+            if trace {
+                eprintln!(
+                    "inert point rejected: modecontrol={:?} color_mask={:?} depthcontrol={:?}",
+                    register(RB_MODECONTROL),
+                    register(crate::pm4_raster_state::RB_COLOR_MASK),
+                    register(crate::pm4_raster_state::RB_DEPTHCONTROL)
+                );
+            }
             return Err(unsupported);
         }
-        if crate::xenos_translator::translate_vertex_shader(vertex_microcode).is_err()
-            || crate::xenos_translator::translate_pixel_shader(pixel_microcode).is_err()
-        {
+        // The shaders only need to be provably unable to write memory: the draw has no color or
+        // depth effect, so their ALU (constants, transforms) does not matter here.
+        use crate::shader::{ShaderStage, shader_allocates_memory_export};
+        let vertex = shader_allocates_memory_export(ShaderStage::Vertex, vertex_microcode);
+        let pixel = shader_allocates_memory_export(ShaderStage::Pixel, pixel_microcode);
+        if vertex != Ok(false) || pixel != Ok(false) {
+            if trace {
+                eprintln!("inert point rejected: memory export vertex {vertex:?}, pixel {pixel:?}");
+            }
             return Err(unsupported);
         }
         self.inert_point_draws
