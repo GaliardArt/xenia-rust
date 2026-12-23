@@ -1828,6 +1828,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                         .indirect_header
                         .map(|value| format!("0x{value:08X}")),
                 );
+                if progress.indirect_words.is_empty()
+                    && let Some(base) = progress.indirect_base
+                {
+                    // The decoder stopped without naming a packet: show the buffer's head.
+                    let head: Vec<String> = (0..24_u32)
+                        .map(|n| {
+                            read_phys_word(base.wrapping_add(n * 4))
+                                .map_or("--------".to_owned(), |word| format!("{word:08X}"))
+                        })
+                        .collect();
+                    println!(
+                        "probe-title: gpu indirect head at 0x{base:08X}: {}",
+                        head.join(" ")
+                    );
+                }
                 for (offset, word) in progress.indirect_words.iter().enumerate() {
                     let physical = progress
                         .indirect_base

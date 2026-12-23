@@ -534,9 +534,10 @@ fn prepare_indirect_list_with_bins<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    // Canary's length field has 20 bits. Bound our supported subset to
-    // prevent enormous allocations on malformed guest PM4.
-    if base & 3 != 0 || count == 0 || count > 4096 || cursor > count {
+    // Canary's length field has 20 bits, which is also this decoder's bound (packets are read
+    // one at a time, so a long buffer allocates nothing up front). A real title's per-frame
+    // draw list is a few thousand dwords (RoboBlitz: 4471).
+    if base & 3 != 0 || count == 0 || count > 0x000F_FFFF || cursor > count {
         return Err(IndirectDecodeFailure::Unsupported {
             offset_dwords: None,
             header: None,

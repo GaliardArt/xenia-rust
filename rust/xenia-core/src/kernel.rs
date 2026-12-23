@@ -9533,6 +9533,66 @@ impl KernelRuntime {
         // XUsbCamState::CamNotConnected.
         bind("XUsbcamGetState", Arc::new(|_, _| Ok(0)))?;
         bind("DbgBreakPoint", Arc::new(|_, _| Ok(0)))?;
+        // Singly linked lists (`X_SLIST_HEADER`: next u32, depth u16, sequence u16, big-endian;
+        // an entry's first word is its next pointer), as in Canary's xboxkrnl_threading.cc.
+        // Guest threads run one at a time on the host, so each call is already atomic.
+        for (name, kind) in [
+            ("InterlockedPushEntrySList", 0_u8),
+            ("InterlockedPopEntrySList", 1),
+            ("InterlockedFlushSList", 2),
+        ] {
+            let processes = self.processes.clone();
+            bind(
+                name,
+                Arc::new(move |context, arguments| {
+                    let header = GuestAddress(arguments.first().copied().unwrap_or(0) as u32);
+                    let raw = processes
+                        .read_guest_bytes(context.process_id, header, 8)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    let next = u32::from_be_bytes(raw[0..4].try_into().unwrap());
+                    let depth = u16::from_be_bytes(raw[4..6].try_into().unwrap());
+                    let sequence = u16::from_be_bytes(raw[6..8].try_into().unwrap());
+                    let write = |next: u32, depth: u16, sequence: u16| {
+                        let mut out = [0_u8; 8];
+                        out[0..4].copy_from_slice(&next.to_be_bytes());
+                        out[4..6].copy_from_slice(&depth.to_be_bytes());
+                        out[6..8].copy_from_slice(&sequence.to_be_bytes());
+                        processes
+                            .write_guest_bytes(context.process_id, header, &out)
+                            .map_err(|_| STATUS_INVALID_PARAMETER)
+                    };
+                    match kind {
+                        0 => {
+                            let entry = arguments.get(1).copied().unwrap_or(0) as u32;
+                            processes
+                                .write_guest_bytes(
+                                    context.process_id,
+                                    GuestAddress(entry),
+                                    &next.to_be_bytes(),
+                                )
+                                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                            write(entry, depth.wrapping_add(1), sequence.wrapping_add(1))?;
+                            Ok(u64::from(next))
+                        }
+                        1 => {
+                            if next == 0 {
+                                return Ok(0);
+                            }
+                            let following = processes
+                                .read_guest_bytes(context.process_id, GuestAddress(next), 4)
+                                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                            let following = u32::from_be_bytes(following.try_into().unwrap());
+                            write(following, depth.wrapping_sub(1), sequence)?;
+                            Ok(u64::from(next))
+                        }
+                        _ => {
+                            write(0, 0, 0)?;
+                            Ok(u64::from(next))
+                        }
+                    }
+                }),
+            )?;
+        }
         let processes = self.processes.clone();
         xam_bind(
             "XamVoiceCreate",
@@ -20259,6 +20319,75 @@ mod tests {
             guest_ppc_pointer(0x0000_0001_8239_CEB4),
             Err(STATUS_INVALID_PARAMETER)
         );
+    }
+
+    #[test]
+    fn interlocked_slist_push_pop_and_flush_follow_canary() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0x9000),
+                GUEST_KTHREAD_SIZE,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .processes
+            .map_memory(
+                process,
+                GuestAddress(0xA000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(920, 8, 0x3F),
+            )
+            .unwrap();
+        let invoke = |name: &str, first: u64, second: u64| -> u64 {
+            let descriptor = kernel
+                .modules
+                .resolve("xboxkrnl.exe", &KernelImportSymbol::Name(name.to_owned()))
+                .unwrap();
+            assert!(descriptor.implemented);
+            let mut state = PpcState::default();
+            state.gpr[3] = first;
+            state.gpr[4] = second;
+            kernel.dispatch_ppc_syscall_for_thread(&mut state, 920, descriptor.syscall_id);
+            state.gpr[3]
+        };
+        let header = |kernel: &KernelRuntime| {
+            kernel
+                .processes
+                .read_guest_bytes(process, GuestAddress(0xA000), 8)
+                .unwrap()
+        };
+        // Empty list: pop returns null and changes nothing.
+        assert_eq!(invoke("InterlockedPopEntrySList", 0xA000, 0), 0);
+        assert_eq!(header(&kernel), [0; 8]);
+        // Push 0xA100 then 0xA200: each returns the previous head; the entry links to it.
+        assert_eq!(invoke("InterlockedPushEntrySList", 0xA000, 0xA100), 0);
+        assert_eq!(invoke("InterlockedPushEntrySList", 0xA000, 0xA200), 0xA100);
+        assert_eq!(header(&kernel), [0, 0, 0xA2, 0x00, 0, 2, 0, 2]);
+        let entry = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xA200), 4)
+            .unwrap();
+        assert_eq!(entry, 0xA100_u32.to_be_bytes());
+        // Pop returns the head (LIFO), lowers the depth and keeps the sequence.
+        assert_eq!(invoke("InterlockedPopEntrySList", 0xA000, 0), 0xA200);
+        assert_eq!(header(&kernel), [0, 0, 0xA1, 0x00, 0, 1, 0, 2]);
+        // Flush returns the whole chain's head and empties the header.
+        assert_eq!(invoke("InterlockedFlushSList", 0xA000, 0), 0xA100);
+        assert_eq!(header(&kernel), [0; 8]);
     }
 
     #[test]
