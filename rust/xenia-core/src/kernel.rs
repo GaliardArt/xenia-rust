@@ -8002,6 +8002,93 @@ impl KernelRuntime {
             license_mask,
         )?;
 
+        // XamUserReadProfileSettings(title, user, xuid_count, xuids*, setting_count, ids*,
+        // buffer_size*, buffer*, overlapped*): Canary's size negotiation and layout (an 8-byte
+        // header, then 40-byte `X_USER_PROFILE_SETTING`s, then variable data). No profile values
+        // are stored, so every requested setting is returned as "not set" (source 0, zeroed
+        // data), which titles treat as "use the default".
+        let profile_processes = self.processes.clone();
+        let profile_objects = self.objects.clone();
+        let read_profile_settings: ContextualKernelCall = Arc::new(move |context, arguments| {
+            const SETTING_SIZE: u32 = 40;
+            const HEADER_SIZE: u32 = 8;
+            const ERROR_INSUFFICIENT_BUFFER: u64 = 0x7A;
+            let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
+            let (xuid_count, xuids, setting_count) = (argument(2), argument(3), argument(4));
+            let (ids, size_pointer, buffer, overlapped) =
+                (argument(5), argument(6), argument(7), argument(8));
+            if !(1..=32).contains(&setting_count) || size_pointer == 0 {
+                return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
+            }
+            let pid = context.process_id;
+            let buffer_size = profile_processes
+                .read_memory(pid, GuestAddress(size_pointer))
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if buffer_size != 0 && buffer == 0 {
+                return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
+            }
+            let raw_ids = profile_processes
+                .read_guest_bytes(pid, GuestAddress(ids), setting_count as usize * 4)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let setting_ids: Vec<u32> = raw_ids
+                .chunks_exact(4)
+                .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+                .collect();
+            let (mut header_size, mut data_size) = (0_u32, 0_u32);
+            for id in &setting_ids {
+                header_size += SETTING_SIZE;
+                // Key layout: id 16 bits, size 12 bits, type 4 bits; WSTRING (4) and BINARY (6)
+                // carry `size` bytes of extra data.
+                if matches!(id >> 28, 4 | 6) {
+                    data_size += (id >> 16) & 0xFFF;
+                }
+            }
+            if xuids != 0 {
+                header_size = header_size.saturating_mul(xuid_count);
+                data_size = data_size.saturating_mul(xuid_count);
+            }
+            let needed = header_size
+                .saturating_add(HEADER_SIZE)
+                .saturating_add(data_size);
+            if buffer == 0 || buffer_size < needed {
+                if buffer_size == 0 {
+                    profile_processes
+                        .write_guest_bytes(pid, GuestAddress(size_pointer), &needed.to_be_bytes())
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                return Ok(ERROR_INSUFFICIENT_BUFFER);
+            }
+            let mut block = vec![0_u8; (HEADER_SIZE + setting_count * SETTING_SIZE) as usize];
+            block[0..4].copy_from_slice(&setting_count.to_be_bytes());
+            block[4..8].copy_from_slice(&(buffer + HEADER_SIZE).to_be_bytes());
+            for (index, id) in setting_ids.iter().enumerate() {
+                let at = (HEADER_SIZE + index as u32 * SETTING_SIZE) as usize;
+                block[at + 8..at + 12].copy_from_slice(&id.to_be_bytes());
+            }
+            profile_processes
+                .write_guest_bytes(pid, GuestAddress(buffer), &block)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if overlapped == 0 {
+                return Ok(0);
+            }
+            complete_xam_overlapped(
+                &profile_processes,
+                &profile_objects,
+                pid,
+                overlapped,
+                0,
+                0,
+                0,
+            )?;
+            Ok(ERROR_IO_PENDING)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamUserReadProfileSettings".to_owned()),
+            read_profile_settings,
+        )?;
+
         // XamShowMessageBoxUI / XamShowMessageBoxUIEx: with no UI to show, behave like Canary's
         // headless mode: report the focused button as pressed, finish through the overlapped
         // when one is given, and record the text so a title's complaint is visible in the log.
@@ -13395,7 +13482,8 @@ impl KernelRuntime {
                     || is_export("xam.xex", "XamShowMessageBoxUIEx");
                 // Calls with a ninth argument in the first stack slot.
                 let is_content_create_ex = is_export("xam.xex", "XamContentCreateEx")
-                    || is_export("xam.xex", "XamShowMessageBoxUI");
+                    || is_export("xam.xex", "XamShowMessageBoxUI")
+                    || is_export("xam.xex", "XamUserReadProfileSettings");
                 if is_content_create_ex {
                     // The ninth argument (the XAM_OVERLAPPED*) is the first stack slot.
                     let stack_address = (context.gpr[1] as u32)
@@ -20319,6 +20407,91 @@ mod tests {
             guest_ppc_pointer(0x0000_0001_8239_CEB4),
             Err(STATUS_INVALID_PARAMETER)
         );
+    }
+
+    #[test]
+    fn profile_settings_report_the_needed_size_then_fill_unset_entries() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        for base in [0x9000_u32, 0xA000] {
+            kernel
+                .processes
+                .map_memory(
+                    process,
+                    GuestAddress(base),
+                    if base == 0x9000 {
+                        GUEST_KTHREAD_SIZE
+                    } else {
+                        0x2000
+                    },
+                    MemoryPermissions::READ_WRITE,
+                )
+                .unwrap();
+        }
+        kernel
+            .create_thread_at(
+                process,
+                GuestAddress(0x9000),
+                scheduler_thread(921, 8, 0x3F),
+            )
+            .unwrap();
+        let write = |address: u32, bytes: &[u8]| {
+            kernel
+                .processes
+                .write_guest_bytes(process, GuestAddress(address), bytes)
+                .unwrap()
+        };
+        // Two settings: an INT32 (type 1, size 4) and a WSTRING (type 4, size 0x20).
+        write(0xA100, &0x1004_0001_u32.to_be_bytes());
+        write(0xA104, &0x4020_0002_u32.to_be_bytes());
+        let call = |buffer: u32| -> u64 {
+            let descriptor = kernel
+                .modules
+                .resolve(
+                    "xam.xex",
+                    &KernelImportSymbol::Name("XamUserReadProfileSettings".to_owned()),
+                )
+                .unwrap();
+            assert!(descriptor.implemented);
+            let mut state = PpcState::default();
+            state.gpr[3] = 0x584107E5; // title
+            state.gpr[4] = 0; // user
+            state.gpr[5] = 0; // xuid count
+            state.gpr[6] = 0; // xuids
+            state.gpr[7] = 2; // setting count
+            state.gpr[8] = 0xA100; // setting ids
+            state.gpr[9] = 0xA000; // buffer size*
+            state.gpr[10] = u64::from(buffer);
+            state.gpr[1] = 0xA800;
+            write(0xA800 + 0x54, &0_u32.to_be_bytes()); // no overlapped
+            kernel.dispatch_ppc_syscall_for_thread(&mut state, 921, descriptor.syscall_id);
+            state.gpr[3]
+        };
+        write(0xA000, &0_u32.to_be_bytes());
+        // Size query: 8 (header) + 2 * 40 (settings) + 0x20 (the WSTRING's data).
+        assert_eq!(call(0), 0x7A);
+        let needed = kernel
+            .processes
+            .read_memory(process, GuestAddress(0xA000))
+            .unwrap();
+        assert_eq!(needed, 8 + 80 + 0x20);
+        // A large enough buffer is filled: count, pointer to the first entry, ids, zero data.
+        write(0xA000, &needed.to_be_bytes());
+        assert_eq!(call(0xB000 - 0x400), 0);
+        let filled = kernel
+            .processes
+            .read_guest_bytes(process, GuestAddress(0xB000 - 0x400), 8 + 80)
+            .unwrap();
+        assert_eq!(&filled[0..4], &2_u32.to_be_bytes());
+        assert_eq!(&filled[4..8], &(0xB000_u32 - 0x400 + 8).to_be_bytes());
+        assert_eq!(&filled[8 + 8..8 + 12], &0x1004_0001_u32.to_be_bytes());
+        assert_eq!(
+            &filled[8 + 40 + 8..8 + 40 + 12],
+            &0x4020_0002_u32.to_be_bytes()
+        );
+        assert_eq!(&filled[8..12], &[0; 4], "source 0: not set");
     }
 
     #[test]
