@@ -212,15 +212,18 @@ pub fn is_interpolator0_texture_ps(microcode: &[u32]) -> bool {
         0x0000_0000,
         0x0000_0000,
     ];
-    // Word 11 is the final alloc/exec-end control-flow word: the XSDK uses `E2000000`, Yu-Gi-Oh!
-    // `E1000100` (same sample-and-export program; only the alloc size field differs).
+    // Word 11 is the third dword of the ALU instruction (`max r0, r0`): the XSDK uses
+    // `E2000000`, Yu-Gi-Oh! `E1000100` (only the unused alloc-size-like bits differ), and
+    // RoboBlitz `C2000000`, which clears bit 29 (`src3_sel`), an operand the two-operand MAX
+    // never reads.
     microcode.len() == TEXTURE_PS.len()
         && microcode
             .iter()
             .zip(TEXTURE_PS.iter())
             .enumerate()
             .all(|(index, (got, want))| {
-                got == want || (index == 11 && matches!(*got, 0xE100_0100 | 0xE200_0000))
+                got == want
+                    || (index == 11 && matches!(*got, 0xE100_0100 | 0xE200_0000 | 0xC200_0000))
             })
 }
 
@@ -275,7 +278,11 @@ mod tests {
         assert!(is_interpolator0_texture_ps(&ps));
         ps[11] = 0xE100_0100; // Yu-Gi-Oh!'s final alloc word
         assert!(is_interpolator0_texture_ps(&ps));
+        ps[11] = 0xC200_0000; // RoboBlitz: src3_sel cleared, an operand MAX never reads
+        assert!(is_interpolator0_texture_ps(&ps));
         ps[11] = 0xE300_0000;
+        assert!(!is_interpolator0_texture_ps(&ps));
+        ps[11] = 0xC300_0000; // a different vector opcode is not the same program
         assert!(!is_interpolator0_texture_ps(&ps));
         ps[11] = 0xE200_0000;
         ps[9] ^= 1; // a different ALU/fetch word is a different program

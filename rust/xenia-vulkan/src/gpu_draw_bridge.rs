@@ -1214,7 +1214,12 @@ impl SynchronizedVulkanDrawBackend {
         // (checked below once the guest vertex shader's outputs are known).
         let list_quad =
             draw.primitive_type == 4 && draw.index_count == 6 && indices == [0, 1, 2, 3, 4, 5];
+        // QUAD_LIST (13) with one quad: vertices 0..3 go around the perimeter, so the same
+        // pixels as the strip order [0, 1, 3, 2].
+        let quad_list =
+            draw.primitive_type == 13 && draw.index_count == 4 && indices == [0, 1, 2, 3];
         if !(list_quad
+            || quad_list
             || draw.primitive_type == 6 && draw.index_count == 4 && indices == [0, 1, 2, 3])
             || draw.index_source != xenia_core::gpu::GpuDrawIndexSource::AutoIndex
         {
@@ -1241,15 +1246,33 @@ impl SynchronizedVulkanDrawBackend {
             .guest_render_target
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let Some(existing) = binding_guard.as_ref() else {
-            return Err(reject("strip-no-target"));
-        };
-        let (mut width, mut height) = (existing.width, existing.height);
+        let lenient = LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed);
         let wanted = decode_guest_render_target_extent_estimated(registers, None)
             .map_err(|_| reject("strip-extent"))?;
-        if wanted != (width, height)
-            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let (mut width, mut height) = match binding_guard.as_ref() {
+            Some(existing) => (existing.width, existing.height),
+            // `--lenient-edram` only: no earlier draw bound a target (this quad is the first
+            // color draw), so the registers' own extent defines it over empty EDRAM.
+            None if lenient => {
+                let fresh = validate_edram_target_extent(registers, wanted.0, wanted.1)
+                    .map_err(|_| reject("strip-target"))?;
+                *self
+                    .edram
+                    .lock()
+                    .map_err(|_| GpuDrawBackendError::DeviceLost)? =
+                    PersistentEdramRgba8::default();
+                *binding_guard = Some(GuestRenderTargetBinding {
+                    target: fresh,
+                    width: wanted.0,
+                    height: wanted.1,
+                    surface: None,
+                    last_resolved_physical: None,
+                });
+                wanted
+            }
+            None => return Err(reject("strip-no-target")),
+        };
+        if wanted != (width, height) && lenient {
             // The title reconfigured the render target (another size/pitch over the same EDRAM,
             // after a surface this backend only approximates, see `--lenient-edram`). The old
             // tiles do not describe the new geometry, so they are discarded rather than
@@ -1283,17 +1306,39 @@ impl SynchronizedVulkanDrawBackend {
             .copied()
             == Some(0x0706_0706)
             && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed);
+        // Face culling (PA_SU_SC_MODE_CNTL bits 0 cull-front, 1 cull-back, 2 front-face-CW) is
+        // decided below from the quad's actual orientation, so the raster subset is decoded
+        // with those bits cleared.
+        let cull_bits = registers[crate::pm4_raster_state::PA_SU_SC_MODE_CNTL] & 0x7;
         let normalized_registers;
-        let raster_registers = if blend_alpha {
+        let raster_registers = if blend_alpha || cull_bits != 0 {
             let mut copy = registers.to_vec();
-            copy[crate::pm4_raster_state::RB_BLENDCONTROL0] = 0x0001_0001;
+            if blend_alpha {
+                copy[crate::pm4_raster_state::RB_BLENDCONTROL0] = 0x0001_0001;
+            }
+            copy[crate::pm4_raster_state::PA_SU_SC_MODE_CNTL] &= !0x7;
             normalized_registers = copy;
             normalized_registers.as_slice()
         } else {
             registers
         };
-        let raster = decode_supported_raster_subset(raster_registers, width, height)
-            .map_err(|_| reject("strip-raster"))?;
+        let raster = decode_supported_raster_subset(raster_registers, width, height).map_err(
+            |error| {
+                if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                    eprintln!(
+                        "strip raster state not modelled: {error:?} clip=0x{:X} sc_mode=0x{:X} window_offset=0x{:X} vport=[{:X},{:X},{:X},{:X}]",
+                        registers[crate::pm4_raster_state::PA_CL_CLIP_CNTL],
+                        registers[crate::pm4_raster_state::PA_SU_SC_MODE_CNTL],
+                        registers[crate::pm4_raster_state::PA_SC_WINDOW_OFFSET],
+                        registers[crate::pm4_raster_state::PA_CL_VPORT_XSCALE],
+                        registers[crate::pm4_raster_state::PA_CL_VPORT_XOFFSET],
+                        registers[crate::pm4_raster_state::PA_CL_VPORT_YSCALE],
+                        registers[crate::pm4_raster_state::PA_CL_VPORT_YOFFSET],
+                    );
+                }
+                reject("strip-raster")
+            },
+        )?;
         if decode_rt0_color_write_mask(registers).map_err(|_| reject("strip-color-mask"))? != 0xf {
             return Err(reject("strip-color-mask-value"));
         }
@@ -1421,12 +1466,36 @@ impl SynchronizedVulkanDrawBackend {
                 .find(|b| shared.iter().all(|(_, sb)| sb != b))
                 .ok_or(reject("strip-list-not-a-quad"))?;
             [unique_a, shared[0].0, shared[1].0, unique_b]
+        } else if quad_list {
+            [0, 1, 3, 2]
         } else {
             [0, 1, 2, 3]
         };
         for (slot, source) in order.iter().enumerate() {
             screen[slot] = all_screen[*source];
             uv[slot] = all_uv[*source];
+        }
+        if cull_bits & 0b11 != 0 {
+            // Shoelace area of the quad's perimeter (strip slots 0, 1, 3, 2) in window
+            // coordinates (y down): positive is clockwise on screen.
+            let ring = [screen[0], screen[1], screen[3], screen[2]];
+            let area: f64 = (0..4)
+                .map(|i| {
+                    let (a, b) = (ring[i], ring[(i + 1) % 4]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum();
+            let clockwise = area > 0.0;
+            let front = clockwise == (cull_bits & 0b100 != 0);
+            let culled = if front {
+                cull_bits & 0b01 != 0
+            } else {
+                cull_bits & 0b10 != 0
+            };
+            if area == 0.0 || culled {
+                // A culled (or degenerate) quad writes nothing.
+                return Ok(());
+            }
         }
         let record = vertex.fetches.len() * 16;
         let stream: Vec<u8> = order
@@ -1628,9 +1697,20 @@ impl SynchronizedVulkanDrawBackend {
             .edram
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
-        let staged = plan
-            .stage(&edram, target)
-            .map_err(|_| reject("plain-resolve-stage"))?;
+        let staged = match plan.stage(&edram, target) {
+            Ok(staged) => staged,
+            Err(_)
+                if LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                // `--lenient-edram` only: tiles no draw wrote read as transparent black.
+                let filled = edram
+                    .with_unwritten_as_transparent_black(target, width, height)
+                    .map_err(|_| reject("plain-resolve-stage"))?;
+                plan.stage(&filled, target)
+                    .map_err(|_| reject("plain-resolve-stage"))?
+            }
+            Err(_) => return Err(reject("plain-resolve-stage")),
+        };
         let addresses: Vec<u32> = staged.writes.iter().map(|(address, _)| *address).collect();
         memory
             .validate_u32_be_batch_writable(&addresses)
@@ -2823,6 +2903,31 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     GpuDrawSubmissionOutcome::Rejected(error)
                 }
             };
+        }
+        // One textured QUAD_LIST quad (e.g. a splash screen). Anything this path cannot prove
+        // falls through to the generic handling below.
+        if draw.primitive_type == 13 {
+            match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => return GpuDrawSubmissionOutcome::Completed,
+                Err(error) => {
+                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                        eprintln!(
+                            "indirect quad list not taken by the textured quad path: {error:?}"
+                        );
+                        eprintln!(
+                            "  vs={:08X?}\n  ps={:08X?}",
+                            vertex_microcode, pixel_microcode
+                        );
+                    }
+                }
+            }
         }
         if draw.primitive_type == 4 {
             let typed = match self.snapshot_and_preflight_indirect_triangle(

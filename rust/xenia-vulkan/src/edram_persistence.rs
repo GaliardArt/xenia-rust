@@ -213,6 +213,29 @@ impl PersistentEdramRgba8 {
         Ok((present, u64::from(width) * u64::from(height)))
     }
 
+    /// A copy in which every visible sample of `target` that was never written reads as
+    /// transparent black. Hardware leaves such EDRAM undefined; this exists only for the
+    /// opt-in `--lenient-edram` approximation and never touches samples that were written.
+    pub fn with_unwritten_as_transparent_black(
+        &self,
+        target: EdramColorTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, PersistentEdramError> {
+        let mut filled = self.clone();
+        for y in 0..height {
+            for x in 0..width {
+                let offset = target
+                    .sample_offset(x, y)
+                    .map_err(PersistentEdramError::Edram)?;
+                if !filled.samples.contains_key(&offset) {
+                    filled.samples.insert(offset, [0, 0, 0, 0]);
+                }
+            }
+        }
+        Ok(filled)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
