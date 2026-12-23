@@ -65,8 +65,20 @@ pub fn build_vertex_stream(
     vertex_count: u32,
     read_word: &dyn Fn(u32) -> Option<u32>,
 ) -> Result<Vec<u8>, StreamError> {
-    let mut stream = Vec::with_capacity(vertex_count as usize * fetches.len() * 16);
-    for vertex in 0..vertex_count {
+    let indices: Vec<u32> = (0..vertex_count).collect();
+    build_vertex_stream_indexed(fetches, registers, &indices, read_word)
+}
+
+/// Like [`build_vertex_stream`], but the vertices are the given hardware vertex indices, in
+/// order (an index buffer's values, or the expansion of a primitive type into triangles).
+pub fn build_vertex_stream_indexed(
+    fetches: &[VertexFetchBinding],
+    registers: &dyn Fn(usize) -> u32,
+    vertex_indices: &[u32],
+    read_word: &dyn Fn(u32) -> Option<u32>,
+) -> Result<Vec<u8>, StreamError> {
+    let mut stream = Vec::with_capacity(vertex_indices.len() * fetches.len() * 16);
+    for &vertex in vertex_indices {
         for fetch in fetches {
             let at = FETCH_CONSTANT_BASE
                 + (fetch.fetch_constant_slot / 3) as usize * 6

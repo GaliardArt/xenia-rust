@@ -116,6 +116,108 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// A PM4 render target must have an established guest-side initial content
 /// state. Diagnostic draws cannot create this binding or enable retire.
 /// Opt-in: skip (instead of rejecting) a resolve whose EDRAM source was never written.
+/// The triangle list (as hardware vertex indices) a primitive type's index list expands to:
+/// lists as they are, fans and strips unrolled (strips keep their winding), quad lists as two
+/// triangles per quad. `None` for primitive types this path does not model.
+fn triangle_vertex_indices(primitive_type: u8, indices: &[u32]) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    match primitive_type {
+        4 => out.extend_from_slice(&indices[..indices.len() / 3 * 3]),
+        5 => {
+            for pair in indices.windows(2).skip(0) {
+                out.extend_from_slice(&[indices[0], pair[0], pair[1]]);
+            }
+            // The first window repeats the hub; drop the degenerate (hub, hub, i1) triangle.
+            if indices.len() >= 3 {
+                out.drain(0..3);
+            } else {
+                out.clear();
+            }
+        }
+        6 => {
+            for (i, window) in indices.windows(3).enumerate() {
+                if i % 2 == 0 {
+                    out.extend_from_slice(window);
+                } else {
+                    out.extend_from_slice(&[window[1], window[0], window[2]]);
+                }
+            }
+        }
+        13 => {
+            for quad in indices.chunks_exact(4) {
+                out.extend_from_slice(&[quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Viewport, scissor and culling taken straight from the registers, clamped to the target. The
+/// proven paths use the stricter decoder; this one only exists for the general lenient path.
+fn lenient_raster_state(
+    registers: &[u32],
+    width: u32,
+    height: u32,
+) -> crate::pm4_raster_state::SupportedRasterSubset {
+    use crate::pm4_raster_state as raster;
+    let register = |index: usize| registers.get(index).copied().unwrap_or(0);
+    let float = |index: usize| f32::from_bits(register(index));
+    let (mut vx, mut vy, mut vw, mut vh, mut flip_y) = (0_u32, 0_u32, width, height, false);
+    if register(raster::PA_CL_VTE_CNTL) & 0xF == 0xF {
+        let (xs, xo, ys, yo) = (
+            float(raster::PA_CL_VPORT_XSCALE),
+            float(raster::PA_CL_VPORT_XOFFSET),
+            float(raster::PA_CL_VPORT_YSCALE),
+            float(raster::PA_CL_VPORT_YOFFSET),
+        );
+        let x0 = xo - xs;
+        let y0 = if ys < 0.0 { yo + ys } else { yo - ys };
+        let (w, h) = (2.0 * xs, 2.0 * ys.abs());
+        if [xs, xo, ys, yo, x0, y0, w, h].iter().all(|v| v.is_finite())
+            && w >= 1.0
+            && h >= 1.0
+            && x0 >= 0.0
+            && y0 >= 0.0
+            && x0 + w <= width as f32
+            && y0 + h <= height as f32
+        {
+            (vx, vy, vw, vh, flip_y) = (x0 as u32, y0 as u32, w as u32, h as u32, ys < 0.0);
+        }
+    }
+    let (tl, br) = (
+        register(raster::PA_SC_WINDOW_SCISSOR_TL),
+        register(raster::PA_SC_WINDOW_SCISSOR_BR),
+    );
+    let (mut x, mut y, mut right, mut bottom) = (0_u32, 0_u32, width, height);
+    if br != 0 {
+        let (l, t, r, b) = (
+            tl & 0x3FFF,
+            (tl >> 16) & 0x3FFF,
+            br & 0x3FFF,
+            (br >> 16) & 0x3FFF,
+        );
+        if r > l && b > t {
+            (x, y, right, bottom) = (l.min(width), t.min(height), r.min(width), b.min(height));
+        }
+    }
+    let mode = register(raster::PA_SU_SC_MODE_CNTL);
+    raster::SupportedRasterSubset {
+        x,
+        y,
+        width: right.saturating_sub(x).max(1),
+        height: bottom.saturating_sub(y).max(1),
+        viewport_x: vx,
+        viewport_y: vy,
+        viewport_width: vw,
+        viewport_height: vh,
+        flip_y,
+        cull_front: mode & 1 != 0,
+        cull_back: mode & 2 != 0,
+        front_clockwise: mode & 4 != 0,
+    }
+}
+
 static UNMODELLED_DRAWS_SKIPPED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static LENIENT_UNWRITTEN_EDRAM_RESOLVE: std::sync::atomic::AtomicBool =
@@ -1584,6 +1686,214 @@ impl SynchronizedVulkanDrawBackend {
         Ok(())
     }
 
+    /// The `--lenient-edram` general guest-draw path: any triangle list / fan / strip or quad
+    /// list whose shaders the translator accepts is drawn with its real vertex data, constants,
+    /// textures and alpha blend over the target's current EDRAM contents, and the whole result is
+    /// merged back. Unlike the strip path there is no per-pixel proof, so this is an
+    /// approximation (no depth, no MSAA, a fixed sampler) and must stay opt-in. The caller holds
+    /// the transaction lock.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_lenient_general_draw(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+    ) -> Result<(), GpuDrawBackendError> {
+        use crate::xenos_texture::{apply_fetch_swizzle, decode_2d_fetch, untile_8888};
+        let reject = |label: &'static str| GpuDrawBackendError::UnsupportedStateAt(label);
+        if !LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(reject("general-not-lenient"));
+        }
+        let register = |index: usize| registers.get(index).copied().unwrap_or(0);
+        if register(RB_MODECONTROL) != 4 {
+            return Err(reject("general-modecontrol"));
+        }
+        // A draw that writes no color channel changes nothing this backend tracks.
+        if register(crate::pm4_raster_state::RB_COLOR_MASK) & 0xF == 0 {
+            return Ok(());
+        }
+        let triangles = triangle_vertex_indices(draw.primitive_type, indices)
+            .ok_or(reject("general-primitive"))?;
+        if triangles.is_empty() {
+            return Ok(());
+        }
+        let wanted = decode_guest_render_target_extent_estimated(registers, None)
+            .map_err(|_| reject("general-extent"))?;
+        let (width, height) = wanted;
+        let target = validate_edram_target_extent(registers, width, height)
+            .map_err(|_| reject("general-target"))?;
+        let raster = lenient_raster_state(registers, width, height);
+        let vertex =
+            crate::xenos_translator::translate_vertex_shader_with(vertex_microcode, raster.flip_y)
+                .map_err(|error| {
+                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                        eprintln!("general path: vertex shader: {error:?}");
+                    }
+                    reject("general-vertex-translation")
+                })?;
+        let pixel =
+            crate::xenos_translator::translate_pixel_shader(pixel_microcode).map_err(|error| {
+                if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                    eprintln!("general path: pixel shader: {error:?}");
+                }
+                reject("general-pixel-translation")
+            })?;
+        if pixel
+            .interpolators
+            .iter()
+            .any(|interpolator| !vertex.interpolators.contains(interpolator))
+            || vertex.fetches.is_empty()
+        {
+            return Err(reject("general-shader-interface"));
+        }
+        let stream = crate::guest_translated_draw::build_vertex_stream_indexed(
+            &vertex.fetches,
+            &register,
+            &triangles,
+            &|address| memory.read_u32_be(address).ok(),
+        )
+        .map_err(|_| reject("general-vertex-stream"))?;
+        // Textures: texture fetch constant -> guest memory -> swizzled RGBA8.
+        let mut decoded: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        for (position, texture) in pixel.textures.iter().enumerate() {
+            if texture.binding as usize != position {
+                return Err(reject("general-texture-binding"));
+            }
+            let at = 0x4800 + texture.fetch_constant_slot as usize * 6;
+            let fetch = decode_2d_fetch([register(at), register(at + 1), register(at + 2)])
+                .map_err(|_| reject("general-texture-fetch"))?;
+            let dxt1 = fetch.format == crate::xenos_texture::FORMAT_DXT1;
+            let linear_8888 = !fetch.tiled && fetch.format == crate::xenos_texture::FORMAT_8_8_8_8;
+            let tiled_8888 = fetch.tiled && fetch.format == crate::xenos_texture::FORMAT_8_8_8_8;
+            if !(dxt1 || linear_8888 || tiled_8888) {
+                if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                    eprintln!(
+                        "general path: texture format {} tiled={} {}x{}",
+                        fetch.format, fetch.tiled, fetch.width, fetch.height
+                    );
+                }
+                return Err(reject("general-texture-format"));
+            }
+            let byte_count = if dxt1 {
+                crate::xenos_texture::linear_dxt1_byte_count(&fetch)
+            } else if linear_8888 {
+                u64::from(fetch.height) * u64::from(fetch.pitch_blocks) * 4
+            } else {
+                u64::from(fetch.height.div_ceil(32) * 32) * u64::from(fetch.pitch_blocks) * 4
+            };
+            if byte_count == 0 || byte_count > 64 * 1024 * 1024 {
+                return Err(reject("general-texture-size"));
+            }
+            let mut guest_bytes = Vec::with_capacity(byte_count as usize);
+            for word in 0..byte_count.div_ceil(4) as u32 {
+                let value = memory
+                    .read_u32_be(fetch.base_address + word * 4)
+                    .map_err(|_| reject("general-texture-memory"))?;
+                guest_bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            let texels = if dxt1 {
+                crate::xenos_texture::decode_dxt1_linear(&fetch, &guest_bytes)
+            } else if linear_8888 {
+                crate::xenos_texture::decode_8888_linear(&fetch, &guest_bytes)
+            } else {
+                untile_8888(&fetch, &guest_bytes)
+            }
+            .map_err(|_| reject("general-texture-decode"))?;
+            let rgba = apply_fetch_swizzle(&texels, register(at + 3))
+                .map_err(|_| reject("general-texture-swizzle"))?;
+            decoded.push((fetch.width, fetch.height, rgba));
+        }
+        let textures: Vec<crate::sampled_texture::SampledTexture<'_>> = decoded
+            .iter()
+            .map(|(w, h, rgba)| crate::sampled_texture::SampledTexture {
+                width: *w,
+                height: *h,
+                rgba8: rgba,
+            })
+            .collect();
+        // Float constants: vertex 0x4000.., pixel 0x4400.. (256 vec4 each).
+        let (vertex_constants, pixel_constants): (Vec<f32>, Vec<f32>) = (
+            (0..1024)
+                .map(|i| f32::from_bits(register(0x4000 + i)))
+                .collect(),
+            (0..1024)
+                .map(|i| f32::from_bits(register(0x4400 + i)))
+                .collect(),
+        );
+        let constants = (vertex.uses_float_constants || pixel.uses_float_constants).then_some(
+            crate::sampled_texture::FloatConstantBlocks {
+                vertex: &vertex_constants,
+                pixel: &pixel_constants,
+            },
+        );
+        let blend_alpha = register(crate::pm4_raster_state::RB_BLENDCONTROL0) == 0x0706_0706;
+        // The target: keep the bound one when it still describes this surface, else start over.
+        let mut binding_guard = self
+            .guest_render_target
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let reuse = binding_guard.as_ref().is_some_and(|existing| {
+            (existing.width, existing.height) == (width, height) && existing.target == target
+        });
+        let mut edram = self
+            .edram
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        if !reuse {
+            *edram = PersistentEdramRgba8::default();
+            *binding_guard = Some(GuestRenderTargetBinding {
+                target,
+                width,
+                height,
+                surface: None,
+                last_resolved_physical: None,
+            });
+        }
+        let previous = edram
+            .with_unwritten_as_transparent_black(target, width, height)
+            .and_then(|filled| filled.read_visible_rgba8(target, width, height))
+            .map_err(|_| reject("general-edram-read"))?;
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        renderer
+            .create_offscreen_target(width, height)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer
+            .upload_offscreen_rgba8(&previous)
+            .map_err(|_| GpuDrawBackendError::ResourceUnavailable)?;
+        renderer.set_alpha_blend(blend_alpha);
+        let drawn = renderer.draw_translated_guest_general_diagnostic(
+            &vertex.spirv,
+            &pixel.spirv,
+            &stream,
+            vertex.fetches.len() * 16,
+            triangles.len() as u32,
+            &textures,
+            constants,
+            Some(raster),
+        );
+        renderer.set_alpha_blend(false);
+        drawn.map_err(|error| {
+            if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                eprintln!("general path: Vulkan submit: {error:?}");
+            }
+            reject("general-vulkan-submit")
+        })?;
+        let readback = renderer
+            .read_offscreen_rgba8()
+            .map_err(|_| GpuDrawBackendError::DeviceLost)?;
+        let covered = vec![true; width as usize * height as usize];
+        *edram = edram
+            .staged_merge_covered(target, width, height, &readback, &covered)
+            .map_err(|_| reject("general-edram-stage"))?;
+        Ok(())
+    }
+
     /// Report of the last guest resolve published to memory. Evidence only.
     pub fn last_resolve_report(&self) -> Option<crate::guest_resolve::ResolveReport> {
         self.last_resolve_report
@@ -2873,161 +3183,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         indirect_buffer: GpuIndirectBufferSource,
     ) -> GpuDrawSubmissionOutcome {
-        // Triangle lists inside a guest INDIRECT_BUFFER must first become a
-        // typed, sourced snapshot (M3.5). Every parameter the later stages use
-        // is then read from that snapshot, never from host defaults. Other
-        // primitives keep their existing path.
-        if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
-            eprintln!(
-                "indirect draw: {draw:?} vs_dwords={} ps_dwords={} indices={} ib=0x{:08X}+{}",
-                vertex_microcode.len(),
-                pixel_microcode.len(),
-                indices.len(),
-                indirect_buffer.base,
-                indirect_buffer.dwords
-            );
-        }
-        // A two-triangle list that is one textured quad goes through the textured-quad path.
-        if draw.primitive_type == 4 && draw.index_count == 6 {
-            return match self.execute_indirect_textured_strip(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-            ) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => {
-                    eprintln!("Vulkan guest draw rejected: textured quad list: {error:?}");
-                    GpuDrawSubmissionOutcome::Rejected(error)
-                }
-            };
-        }
-        // One textured QUAD_LIST quad (e.g. a splash screen). Anything this path cannot prove
-        // falls through to the generic handling below.
-        if draw.primitive_type == 13 {
-            match self.execute_indirect_textured_strip(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-            ) {
-                Ok(()) => return GpuDrawSubmissionOutcome::Completed,
-                Err(error) => {
-                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
-                        eprintln!(
-                            "indirect quad list not taken by the textured quad path: {error:?}"
-                        );
-                        eprintln!(
-                            "  vs={:08X?}\n  ps={:08X?}",
-                            vertex_microcode, pixel_microcode
-                        );
-                    }
-                }
-            }
-        }
-        if draw.primitive_type == 4 {
-            let typed = match self.snapshot_and_preflight_indirect_triangle(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                registers,
-                memory,
-                snapshot,
-                indirect_buffer,
-            ) {
-                Ok(typed) => typed,
-                Err(error) => return GpuDrawSubmissionOutcome::Rejected(error),
-            };
-            // The draw's effect is the persistent EDRAM only; publishing pixels
-            // to guest memory is the later resolve, which stays fail-closed.
-            return match self.draw_indirect_triangle_through_edram(&typed) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
-            };
-        }
-        // Depth-only RECTANGLE_LIST whose depth state can write nothing (M3.6.5).
-        if draw.primitive_type == 8 && registers.get(RB_MODECONTROL).copied() == Some(5) {
-            return match self.execute_indirect_depth_only_noop(draw, indices, registers) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
-            };
-        }
-        if let Err(error) = self.refuse_depth_read(registers) {
-            return GpuDrawSubmissionOutcome::Rejected(error);
-        }
-        // A textured full-screen strip onto the target earlier draws own (see the function).
-        if draw.primitive_type == 6 {
-            return match self.execute_indirect_textured_strip(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-            ) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
-            };
-        }
-        // A point that can write nothing (see the function for the exact proof).
-        if draw.primitive_type == 1
-            && self
-                .execute_indirect_inert_point_noop(
-                    draw,
-                    vertex_microcode,
-                    pixel_microcode,
-                    indices,
-                    registers,
-                )
-                .is_ok()
-        {
-            return GpuDrawSubmissionOutcome::Completed;
-        }
-        // The guest's resolve of that triangle: COPY mode, kConvert + clears.
-        if draw.primitive_type == 8
-            && registers.get(RB_MODECONTROL).copied() == Some(6)
-            && registers
-                .get(crate::edram_persistence::RB_COPY_CONTROL)
-                .copied()
-                == Some(0x0010_0300)
-            && self.last_indirect_snapshot_fingerprint().is_some()
-        {
-            return match self.execute_indirect_resolve(
-                draw,
-                vertex_microcode,
-                indices,
-                registers,
-                memory,
-            ) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
-            };
-        }
-        // A full-surface COPY-mode resolve with no clears (kConvert), of a bound target.
-        if draw.primitive_type == 8
-            && registers.get(RB_MODECONTROL).copied() == Some(6)
-            && registers
-                .get(crate::edram_persistence::RB_COPY_CONTROL)
-                .copied()
-                == Some(0x0010_0000)
-        {
-            return match self.execute_indirect_plain_resolve(
-                draw,
-                vertex_microcode,
-                pixel_microcode,
-                indices,
-                registers,
-                memory,
-            ) {
-                Ok(()) => GpuDrawSubmissionOutcome::Completed,
-                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
-            };
-        }
-        match self.execute_draw_with_physical_memory(
+        let outcome = self.execute_indirect_draw_strict(
             draw,
             vertex_microcode,
             pixel_microcode,
@@ -3035,10 +3191,36 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             registers,
             memory,
             snapshot,
-        ) {
-            Ok(()) => GpuDrawSubmissionOutcome::Completed,
-            Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            indirect_buffer,
+        );
+        // `--lenient-edram` only: a triangle/strip/fan/quad draw the proven paths refuse is
+        // retried on the general path (no per-pixel proof) before the stream is allowed to go on.
+        if let GpuDrawSubmissionOutcome::Rejected(_) = &outcome
+            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(draw.primitive_type, 4 | 5 | 6 | 13)
+            && registers.get(RB_MODECONTROL).copied() == Some(4)
+        {
+            let Ok(_transaction) = self.transaction.lock() else {
+                return outcome;
+            };
+            return match self.execute_lenient_general_draw(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => {
+                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                        eprintln!("general draw path refused: {error:?}");
+                    }
+                    outcome
+                }
+            };
         }
+        outcome
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3136,6 +3318,25 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .offscreen_target_extent();
         let Some((width, height)) = host_target else {
             if LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
+                if matches!(draw.primitive_type, 4 | 5 | 6 | 13)
+                    && registers.get(RB_MODECONTROL).copied() == Some(4)
+                {
+                    match self.execute_lenient_general_draw(
+                        draw,
+                        vertex_microcode,
+                        pixel_microcode,
+                        indices,
+                        registers,
+                        memory,
+                    ) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                                eprintln!("general draw path refused: {error:?}");
+                            }
+                        }
+                    }
+                }
                 // `--lenient-edram` only: a draw this backend has no execution path for is
                 // counted and skipped so the command stream keeps running (the frame will lack
                 // its pixels). Without the flag the draw stays a fail-closed rejection.
@@ -3539,6 +3740,188 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         )
         .map_err(map_preflight_error)?;
         Err(GpuDrawBackendError::UnsupportedState)
+    }
+}
+
+impl SynchronizedVulkanDrawBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_draw_strict(
+        &self,
+        draw: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        memory: &mut GuestPhysicalMemory<'_>,
+        snapshot: &GuestGpuSnapshot,
+        indirect_buffer: GpuIndirectBufferSource,
+    ) -> GpuDrawSubmissionOutcome {
+        // Triangle lists inside a guest INDIRECT_BUFFER must first become a
+        // typed, sourced snapshot (M3.5). Every parameter the later stages use
+        // is then read from that snapshot, never from host defaults. Other
+        // primitives keep their existing path.
+        if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+            eprintln!(
+                "indirect draw: {draw:?} vs_dwords={} ps_dwords={} indices={} ib=0x{:08X}+{}",
+                vertex_microcode.len(),
+                pixel_microcode.len(),
+                indices.len(),
+                indirect_buffer.base,
+                indirect_buffer.dwords
+            );
+        }
+        // A two-triangle list that is one textured quad goes through the textured-quad path.
+        if draw.primitive_type == 4 && draw.index_count == 6 {
+            return match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => {
+                    eprintln!("Vulkan guest draw rejected: textured quad list: {error:?}");
+                    GpuDrawSubmissionOutcome::Rejected(error)
+                }
+            };
+        }
+        // One textured QUAD_LIST quad (e.g. a splash screen). Anything this path cannot prove
+        // falls through to the generic handling below.
+        if draw.primitive_type == 13 {
+            match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => return GpuDrawSubmissionOutcome::Completed,
+                Err(error) => {
+                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                        eprintln!(
+                            "indirect quad list not taken by the textured quad path: {error:?}"
+                        );
+                        eprintln!(
+                            "  vs={:08X?}\n  ps={:08X?}",
+                            vertex_microcode, pixel_microcode
+                        );
+                    }
+                }
+            }
+        }
+        if draw.primitive_type == 4 {
+            let typed = match self.snapshot_and_preflight_indirect_triangle(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                registers,
+                memory,
+                snapshot,
+                indirect_buffer,
+            ) {
+                Ok(typed) => typed,
+                Err(error) => return GpuDrawSubmissionOutcome::Rejected(error),
+            };
+            // The draw's effect is the persistent EDRAM only; publishing pixels
+            // to guest memory is the later resolve, which stays fail-closed.
+            return match self.draw_indirect_triangle_through_edram(&typed) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // Depth-only RECTANGLE_LIST whose depth state can write nothing (M3.6.5).
+        if draw.primitive_type == 8 && registers.get(RB_MODECONTROL).copied() == Some(5) {
+            return match self.execute_indirect_depth_only_noop(draw, indices, registers) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        if let Err(error) = self.refuse_depth_read(registers) {
+            return GpuDrawSubmissionOutcome::Rejected(error);
+        }
+        // A textured full-screen strip onto the target earlier draws own (see the function).
+        if draw.primitive_type == 6 {
+            return match self.execute_indirect_textured_strip(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // A point that can write nothing (see the function for the exact proof).
+        if draw.primitive_type == 1
+            && self
+                .execute_indirect_inert_point_noop(
+                    draw,
+                    vertex_microcode,
+                    pixel_microcode,
+                    indices,
+                    registers,
+                )
+                .is_ok()
+        {
+            return GpuDrawSubmissionOutcome::Completed;
+        }
+        // The guest's resolve of that triangle: COPY mode, kConvert + clears.
+        if draw.primitive_type == 8
+            && registers.get(RB_MODECONTROL).copied() == Some(6)
+            && registers
+                .get(crate::edram_persistence::RB_COPY_CONTROL)
+                .copied()
+                == Some(0x0010_0300)
+            && self.last_indirect_snapshot_fingerprint().is_some()
+        {
+            return match self.execute_indirect_resolve(
+                draw,
+                vertex_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        // A full-surface COPY-mode resolve with no clears (kConvert), of a bound target.
+        if draw.primitive_type == 8
+            && registers.get(RB_MODECONTROL).copied() == Some(6)
+            && registers
+                .get(crate::edram_persistence::RB_COPY_CONTROL)
+                .copied()
+                == Some(0x0010_0000)
+        {
+            return match self.execute_indirect_plain_resolve(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => GpuDrawSubmissionOutcome::Completed,
+                Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+            };
+        }
+        match self.execute_draw_with_physical_memory(
+            draw,
+            vertex_microcode,
+            pixel_microcode,
+            indices,
+            registers,
+            memory,
+            snapshot,
+        ) {
+            Ok(()) => GpuDrawSubmissionOutcome::Completed,
+            Err(error) => GpuDrawSubmissionOutcome::Rejected(error),
+        }
     }
 }
 
