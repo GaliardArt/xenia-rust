@@ -6963,6 +6963,12 @@ impl KernelRuntime {
                     if unit < 256 { unit as u8 } else { b'?' }
                 })
                 .collect::<Vec<u8>>();
+            if narrow.contains(&b'?') && trace_calls_enabled() {
+                eprintln!(
+                    "probe-title: lossy RtlUnicodeToMultiByteN on thread {:?} (source 0x{source:08X}, {copy_len} units): {:02X?}",
+                    context.thread_id, wide
+                );
+            }
             processes
                 .write_guest_bytes(context.process_id, GuestAddress(destination), &narrow)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -8290,7 +8296,7 @@ impl KernelRuntime {
                         arguments[1] as u32,
                         arguments[7] as u32,
                     );
-                    if trace_files {
+                    if trace_files || opened.is_err() {
                         eprintln!(
                             "probe-title: file open {name:?} access=0x{:X} options=0x{:X} -> {}",
                             arguments[1] as u32,
@@ -8516,6 +8522,12 @@ impl KernelRuntime {
                     Ok(0)
                 }
                 Err(status) => {
+                    {
+                        eprintln!(
+                            "probe-title: NtReadFile failed: handle 0x{handle:08X} offset {offset:?} length {length} -> status 0x{:08X}",
+                            status as u32
+                        );
+                    }
                     write_file_io_status(
                         &processes,
                         context.process_id,
@@ -8718,6 +8730,10 @@ impl KernelRuntime {
                     Ok(0)
                 }
                 Err(status) => {
+                    eprintln!(
+                        "probe-title: NtSetInformationFile failed: handle 0x{handle:08X} class {class} length {length} -> status 0x{:08X}",
+                        status as u32
+                    );
                     write_file_io_status(
                         &processes,
                         context.process_id,
@@ -14570,11 +14586,20 @@ impl KernelRuntime {
         R: FnMut(u32, u8) -> Result<u32, NtStatus>,
         P: FnMut(ThreadId) -> Result<M, KernelExecutionError>,
     {
+        // XENIA_PROBE_FIXED_QUANTA=1 drops the wall-clock bound so a quantum ends only by
+        // instruction count: with deterministic interrupts, runs become reproducible.
+        static FIXED_QUANTA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fixed =
+            *FIXED_QUANTA.get_or_init(|| std::env::var_os("XENIA_PROBE_FIXED_QUANTA").is_some());
         self.run_next_guest_quantum_timed(
             hardware_thread,
             interpreter,
             instruction_budget,
-            Duration::from_millis(10),
+            if fixed {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_millis(10)
+            },
             memory_for_thread,
             resolve_syscall,
         )

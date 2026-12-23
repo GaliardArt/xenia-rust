@@ -3000,6 +3000,26 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?;
 
+        if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+            let r = |index: usize| registers.get(index).copied().unwrap_or(0);
+            eprintln!(
+                "indirect draw fell through to the diagnostic target: prim={} modecontrol={} color_mask=0x{:X} depthcontrol=0x{:X} surface_info=0x{:X} color_info=0x{:X} copy_control=0x{:X} blend0=0x{:X} colorcontrol=0x{:X}",
+                draw.primitive_type,
+                r(RB_MODECONTROL),
+                r(crate::pm4_raster_state::RB_COLOR_MASK),
+                r(crate::pm4_raster_state::RB_DEPTHCONTROL),
+                r(crate::edram_tiled::RB_SURFACE_INFO),
+                r(crate::edram_tiled::RB_COLOR_INFO),
+                r(crate::edram_persistence::RB_COPY_CONTROL),
+                r(crate::pm4_raster_state::RB_BLENDCONTROL0),
+                r(crate::pm4_raster_state::RB_COLORCONTROL),
+            );
+            eprintln!(
+                "  vertex shader: {:?}\n  pixel shader: {:?}",
+                crate::xenos_translator::translate_vertex_shader(vertex_microcode).err(),
+                crate::xenos_translator::translate_pixel_shader(pixel_microcode).err()
+            );
+        }
         // Other primitive types retain the existing diagnostic-only path.
         // Never treat the host-only diagnostic framebuffer as guest EDRAM.
         let (width, height) = self

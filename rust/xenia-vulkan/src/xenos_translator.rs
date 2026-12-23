@@ -177,6 +177,10 @@ struct Register {
 struct FullFetch {
     slot: u32,
     stride: u32,
+    /// The address the full fetch computed is still the one a following mini fetch reuses.
+    /// Canary stores it when the full fetch runs, so the full fetch may write its own index
+    /// register; an ALU write to r0 in between ends the group (not modelled, so rejected).
+    address_latched: bool,
 }
 
 struct Translator {
@@ -414,9 +418,10 @@ impl Translator {
             let full = self
                 .last_full_fetch
                 .ok_or(TranslateError::UnsupportedFetch("mini-without-full"))?;
-            // The mini fetch reads the same index register again; if the full fetch
-            // overwrote it, the address would depend on a value this subset does not model.
-            if !self.index_valid {
+            // The full fetch latched its address (Canary keeps it for the following mini
+            // fetches), so overwriting r0 with the fetched data is fine; an ALU write to r0
+            // before the mini fetch is not modelled.
+            if !full.address_latched {
                 return Err(TranslateError::UnsupportedFetch("mini-index-overwritten"));
             }
             (full.slot, full.stride)
@@ -504,7 +509,11 @@ impl Translator {
             self.index_valid = false;
         }
         if mini == 0 {
-            self.last_full_fetch = Some(FullFetch { slot, stride });
+            self.last_full_fetch = Some(FullFetch {
+                slot,
+                stride,
+                address_latched: true,
+            });
         }
         self.fetches.push(VertexFetchBinding {
             location,
@@ -823,6 +832,9 @@ impl Translator {
         };
         if register == 0 {
             self.index_valid = false;
+            if let Some(full) = self.last_full_fetch.as_mut() {
+                full.address_latched = false;
+            }
         }
     }
 
@@ -1106,10 +1118,13 @@ mod tests {
         assert_eq!((full.offset_dwords, mini.offset_dwords), (0, 4));
         assert_eq!(full.stride_dwords, 6);
         assert_eq!((full.components, mini.components), (4, 2));
-        // A mini fetch is not allowed to read an index register the full fetch overwrote.
+        // The full fetch may write its own index register: the mini fetch reuses the address
+        // the full fetch latched (Canary stores it for the following vfetch_mini).
         let mut clobbered = ANARCH_QUAD_VS;
         clobbered[9] &= !(0x3F << 12); // full fetch now writes r0
-        assert_eq!(
+        // (The edited shader's later ALU reads the register the full fetch no longer writes, so
+        // it still fails, but no longer in the fetch stage.)
+        assert_ne!(
             translate_vertex_shader(&clobbered),
             Err(TranslateError::UnsupportedFetch("mini-index-overwritten"))
         );
