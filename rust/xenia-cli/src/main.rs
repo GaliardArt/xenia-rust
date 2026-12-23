@@ -1076,6 +1076,41 @@ fn run() -> Result<(), Box<dyn Error>> {
                         interpreter.state.ctr,
                         interpreter.state.lr
                     );
+                    {
+                        // Back-chain walk (PPC32 ABI: caller frame at *(sp), its saved LR at
+                        // *(caller_sp - 8)), so the failing call can be traced to its callers.
+                        let read = |address: u32| {
+                            runtime
+                                .processes
+                                .read_guest_bytes(boot.process_id, GuestAddress(address), 4)
+                                .ok()
+                                .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                        };
+                        let mut frame = interpreter.state.gpr[1] as u32;
+                        let mut chain = Vec::new();
+                        for _ in 0..12 {
+                            let Some(next) = read(frame) else { break };
+                            if next <= frame || next == 0 {
+                                break;
+                            }
+                            let Some(saved_lr) = read(next.wrapping_sub(8)) else {
+                                break;
+                            };
+                            chain.push(format!("0x{saved_lr:08X}"));
+                            frame = next;
+                        }
+                        println!(
+                            "probe-title: architectural exception call chain: {}",
+                            chain.join(" <- ")
+                        );
+                        println!(
+                            "probe-title: architectural exception dar region: {:?}",
+                            runtime.processes.query_memory(
+                                boot.process_id,
+                                GuestAddress(interpreter.state.dar as u32)
+                            )
+                        );
+                    }
                     if let Some(offset) = interpreter
                         .state
                         .srr0

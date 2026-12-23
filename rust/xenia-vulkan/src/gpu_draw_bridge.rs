@@ -116,6 +116,8 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// A PM4 render target must have an established guest-side initial content
 /// state. Diagnostic draws cannot create this binding or enable retire.
 /// Opt-in: skip (instead of rejecting) a resolve whose EDRAM source was never written.
+static UNMODELLED_DRAWS_SKIPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 static LENIENT_UNWRITTEN_EDRAM_RESOLVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -3022,14 +3024,33 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         }
         // Other primitive types retain the existing diagnostic-only path.
         // Never treat the host-only diagnostic framebuffer as guest EDRAM.
-        let (width, height) = self
+        let host_target = self
             .renderer
             .lock()
             .map_err(|_| GpuDrawBackendError::DeviceLost)?
-            .offscreen_target_extent()
-            .ok_or(GpuDrawBackendError::UnsupportedStateAt(
+            .offscreen_target_extent();
+        let Some((width, height)) = host_target else {
+            if LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
+                // `--lenient-edram` only: a draw this backend has no execution path for is
+                // counted and skipped so the command stream keeps running (the frame will lack
+                // its pixels). Without the flag the draw stays a fail-closed rejection.
+                let skipped =
+                    UNMODELLED_DRAWS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if skipped <= 16 || skipped.is_power_of_two() {
+                    eprintln!(
+                        "probe-title: lenient skip of unmodelled draw #{skipped}: prim={} indices={} vs_dwords={} ps_dwords={}",
+                        draw.primitive_type,
+                        indices.len(),
+                        vertex_microcode.len(),
+                        pixel_microcode.len(),
+                    );
+                }
+                return Ok(());
+            }
+            return Err(GpuDrawBackendError::UnsupportedStateAt(
                 "ib-draw-no-host-target",
-            ))?;
+            ));
+        };
         // Reject nonzero render-state values not yet translated into the
         // fixed Vulkan triangle pipeline. This is necessary but not sufficient
         // to demonstrate Xenos raster-state equivalence.

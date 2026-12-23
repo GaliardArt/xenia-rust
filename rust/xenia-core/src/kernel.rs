@@ -4962,6 +4962,41 @@ fn read_guest_ansi_string(
         .map_err(|_| 0xC000_0033_u32 as i32)
 }
 
+/// `XENIA_PROBE_TRACE_VM=1`: logs each virtual-memory call (pointer arguments dereferenced)
+/// and its status, for finding address-space bugs from a game's own allocator behaviour.
+fn trace_vm_call(
+    name: &'static str,
+    processes: ProcessTable,
+    inner: ContextualKernelCall,
+) -> ContextualKernelCall {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENIA_PROBE_TRACE_VM").is_some()) {
+        return inner;
+    }
+    Arc::new(move |context, arguments| {
+        let flags = (
+            arguments.get(2).copied().unwrap_or(0),
+            arguments.get(3).copied().unwrap_or(0),
+        );
+        let result = inner(context, arguments);
+        let read = |index: usize| {
+            arguments.get(index).and_then(|pointer| {
+                processes
+                    .read_memory(context.process_id, GuestAddress(*pointer as u32))
+                    .ok()
+            })
+        };
+        eprintln!(
+            "probe-title: vm {name} base={:X?} size={:X?} arg2/3={:X?} thread-pc-lr unknown -> {:?}",
+            read(0),
+            read(1),
+            flags,
+            result
+        );
+        result
+    })
+}
+
 /// NtReadFile/NtWriteFile ByteOffset: a null pointer or -1 means "use the
 /// handle position"; anything else is an explicit big-endian file offset.
 fn read_file_byte_offset(
@@ -9062,7 +9097,11 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("NtAllocateVirtualMemory".to_owned()),
-            allocate_virtual_memory,
+            trace_vm_call(
+                "NtAllocateVirtualMemory",
+                self.processes.clone(),
+                allocate_virtual_memory,
+            ),
         )?;
 
         let processes = self.processes.clone();
@@ -9165,7 +9204,11 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("NtFreeVirtualMemory".to_owned()),
-            free_virtual_memory,
+            trace_vm_call(
+                "NtFreeVirtualMemory",
+                self.processes.clone(),
+                free_virtual_memory,
+            ),
         )?;
 
         let processes = self.processes.clone();
@@ -9369,6 +9412,7 @@ impl KernelRuntime {
             let processes = processes.clone();
             let lock = lock.clone();
             let bindings = self.guest_objects.clone();
+            let coop = self.cooperative.clone();
             let call: ContextualKernelCall = Arc::new(move |context, arguments| {
                 let address = critical_section_address(arguments)?;
                 let _guard = lock.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
@@ -9422,6 +9466,13 @@ impl KernelRuntime {
                     next[0x18..0x1C].copy_from_slice(&owner.to_be_bytes());
                 } else if kind == 1 {
                     return Ok(0); // Try-enter reports contention without mutation.
+                } else if coop.active() {
+                    // Held by another guest thread: this thread retries the call at its next
+                    // quantum instead of entering without the lock. RtlEnterCriticalSection
+                    // returns nothing the title checks, so reporting an error here would let
+                    // two threads run inside the section (heap corruption in the title).
+                    coop.request_retry(context.thread_id);
+                    return Ok(0);
                 } else {
                     // Waiting requires a true guest scheduler suspension/resume.
                     // Never block the host worker or claim a lock not acquired.
