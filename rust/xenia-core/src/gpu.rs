@@ -53,6 +53,35 @@ pub enum GpuPm4DecodeError {
     },
 }
 
+/// `XENIA_DUMP_SHADERS=1`: prints every distinct uploaded shader once as
+/// `shader-dump stage=<vertex|pixel> dwords=N hex...` (analysis aid for the shader translator).
+fn dump_shader_if_requested(stage: GpuShaderStage, microcode: &[u32]) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static SEEN: OnceLock<Mutex<HashSet<Vec<u32>>>> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("XENIA_DUMP_SHADERS").is_some()) {
+        return;
+    }
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut seen = seen.lock().expect("shader dump set poisoned");
+    let mut key = microcode.to_vec();
+    key.push(matches!(stage, GpuShaderStage::Pixel) as u32);
+    if seen.insert(key) {
+        let words: Vec<String> = microcode.iter().map(|word| format!("{word:08X}")).collect();
+        eprintln!(
+            "shader-dump stage={} dwords={} {}",
+            if matches!(stage, GpuShaderStage::Pixel) {
+                "pixel"
+            } else {
+                "vertex"
+            },
+            microcode.len(),
+            words.join(" ")
+        );
+    }
+}
+
 /// A GPU command must not be silently skipped when its behavior is unknown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GpuCommandBlocker {
@@ -2516,6 +2545,7 @@ impl GuestGpuState {
                             engine.progress.pixel_shader_dwords = code.len();
                         }
                     }
+                    dump_shader_if_requested(stage, &code);
                     uploaded_shader = Some(GpuShaderUpload {
                         stage,
                         ring_physical_base: ring.physical_base,
@@ -2552,6 +2582,7 @@ impl GuestGpuState {
                         engine.progress.pixel_shader_dwords = size;
                         GpuShaderStage::Pixel
                     };
+                    dump_shader_if_requested(stage, &code);
                     uploaded_shader = Some(GpuShaderUpload {
                         stage,
                         ring_physical_base: ring.physical_base,
@@ -3042,6 +3073,7 @@ impl GuestGpuState {
                                     engine.progress.pixel_shader_dwords = microcode.len();
                                 }
                             }
+                            dump_shader_if_requested(stage, &microcode);
                             let upload = GpuShaderUpload {
                                 stage,
                                 ring_physical_base: ring.physical_base,

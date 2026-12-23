@@ -684,6 +684,7 @@ impl VulkanBackend {
             vertex_stride,
             attribute_count,
             draw_ranges,
+            &[],
             None,
         )
     }
@@ -720,7 +721,46 @@ impl VulkanBackend {
             stride_bytes,
             stride_bytes / 16,
             std::slice::from_ref(&range),
-            Some(texture),
+            std::slice::from_ref(texture),
+            None,
+        )
+    }
+
+    /// Diagnostic draw of an interleaved `vec4`-per-attribute vertex stream as a triangle list
+    /// with any number of sampled textures (descriptor set 0, binding = index) and optional
+    /// float-constant blocks (bindings 16/17). Used by the `--lenient-edram` general guest-draw
+    /// path, whose result is read back as the guest target's new contents (no per-pixel proof).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_translated_guest_general_diagnostic(
+        &mut self,
+        vertex_words: &[u32],
+        pixel_words: &[u32],
+        stream: &[u8],
+        stride_bytes: usize,
+        vertex_count: u32,
+        textures: &[crate::sampled_texture::SampledTexture<'_>],
+        constants: Option<crate::sampled_texture::FloatConstantBlocks<'_>>,
+        guest_raster: Option<crate::pm4_raster_state::SupportedRasterSubset>,
+    ) -> Result<(), DiagnosticDrawError> {
+        if stride_bytes == 0 || stride_bytes % 16 != 0 {
+            return Err(DiagnosticDrawError::InvalidPreparation);
+        }
+        self.upload_interleaved_vertex_bytes(stream, stride_bytes)
+            .map_err(DiagnosticDrawError::Upload)?;
+        let range = 0..vertex_count;
+        let preserve = true;
+        self.draw_uploaded_with_texture(
+            vertex_words,
+            pixel_words,
+            preserve,
+            vk::ColorComponentFlags::RGBA,
+            guest_raster,
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            stride_bytes,
+            stride_bytes / 16,
+            std::slice::from_ref(&range),
+            textures,
+            constants,
         )
     }
 
@@ -736,14 +776,16 @@ impl VulkanBackend {
         vertex_stride: usize,
         attribute_count: usize,
         draw_ranges: &[Range<u32>],
-        texture: Option<&crate::sampled_texture::SampledTexture<'_>>,
+        textures: &[crate::sampled_texture::SampledTexture<'_>],
+        constants: Option<crate::sampled_texture::FloatConstantBlocks<'_>>,
     ) -> Result<(), DiagnosticDrawError> {
-        let texture_resources = match texture {
-            Some(texture) => Some(
-                self.create_texture_resources(texture)
+        let texture_resources = if textures.is_empty() && constants.is_none() {
+            None
+        } else {
+            Some(
+                self.create_draw_resources(textures, constants)
                     .map_err(DiagnosticDrawError::Texture)?,
-            ),
-            None => None,
+            )
         };
         let buffer = self
             .vertex_position_buffer
@@ -971,30 +1013,37 @@ impl VulkanBackend {
             }
             .map_err(DiagnosticDrawError::CommandBegin)?;
             if let Some(resources) = &texture_resources {
-                // The host wrote the linear image in PREINITIALIZED; make it readable.
-                let to_shader = vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .old_layout(vk::ImageLayout::PREINITIALIZED)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(resources.image)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1),
-                    );
+                // The host wrote the linear images in PREINITIALIZED; make them readable.
+                let to_shader: Vec<vk::ImageMemoryBarrier> = resources
+                    .images
+                    .iter()
+                    .map(|texture| {
+                        vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::PREINITIALIZED)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(texture.image)
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .level_count(1)
+                                    .layer_count(1),
+                            )
+                    })
+                    .collect();
                 unsafe {
                     device.cmd_pipeline_barrier(
                         objects.command,
                         vk::PipelineStageFlags::HOST,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::VERTEX_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
-                        &[to_shader],
+                        &to_shader,
                     );
                 }
             }

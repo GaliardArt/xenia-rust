@@ -76,6 +76,9 @@ pub struct TranslatedVertexShader {
     pub fetches: Vec<VertexFetchBinding>,
     /// Interpolator indices the shader exports, ascending.
     pub interpolators: Vec<u32>,
+    /// The shader reads float constants: a uniform block of 256 `vec4` at
+    /// [`VERTEX_CONSTANTS_BINDING`] (descriptor set 0) must be bound.
+    pub uses_float_constants: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +88,9 @@ pub struct TranslatedPixelShader {
     pub interpolators: Vec<u32>,
     /// 2D textures the shader samples, by descriptor binding (set 0).
     pub textures: Vec<TextureFetchBinding>,
+    /// The shader reads float constants: a uniform block of 256 `vec4` at
+    /// [`PIXEL_CONSTANTS_BINDING`] (descriptor set 0) must be bound.
+    pub uses_float_constants: bool,
 }
 
 /// One sampled 2D texture of a translated pixel shader.
@@ -95,6 +101,11 @@ pub struct TextureFetchBinding {
     /// Texture fetch constant slot (0..32).
     pub fetch_constant_slot: u32,
 }
+
+/// Descriptor set 0 bindings of the float-constant uniform blocks (texture bindings are small
+/// numbers from 0, so these never collide).
+pub const VERTEX_CONSTANTS_BINDING: u32 = 16;
+pub const PIXEL_CONSTANTS_BINDING: u32 = 17;
 
 pub fn translate_vertex_shader(
     microcode: &[u32],
@@ -140,6 +151,7 @@ pub fn translate_vertex_shader_with(
         spirv,
         fetches: t.fetches,
         interpolators,
+        uses_float_constants: t.constants_variable.is_some(),
     })
 }
 
@@ -159,11 +171,13 @@ pub fn translate_pixel_shader(microcode: &[u32]) -> Result<TranslatedPixelShader
     }
     let interpolators: Vec<u32> = t.inputs.keys().copied().collect();
     let textures = t.textures.clone();
+    let uses_float_constants = t.constants_variable.is_some();
     let spirv = t.finish_pixel();
     Ok(TranslatedPixelShader {
         spirv,
         interpolators,
         textures,
+        uses_float_constants,
     })
 }
 
@@ -218,6 +232,11 @@ struct Translator {
     t_v2: u32,
     t_sampled: u32,
     t_ptr_sampled: u32,
+    /// The float-constant uniform block, created on first use.
+    constants_variable: Option<u32>,
+    t_u32: u32,
+    t_ptr_uniform_v4: u32,
+    uint_constants: BTreeMap<u32, u32>,
 }
 
 fn op(out: &mut Vec<u32>, opcode: u32, operands: &[u32]) {
@@ -261,6 +280,10 @@ impl Translator {
             t_v2: 0,
             t_sampled: 0,
             t_ptr_sampled: 0,
+            constants_variable: None,
+            t_u32: 0,
+            t_ptr_uniform_v4: 0,
+            uint_constants: BTreeMap::new(),
         };
         t.t_void = t.id();
         t.t_fn = t.id();
@@ -332,6 +355,60 @@ impl Translator {
         let mut all = vec![glsl, instruction];
         all.extend_from_slice(operands);
         self.emit(12, ty, &all)
+    }
+
+    fn uint_const(&mut self, value: u32) -> u32 {
+        if let Some(&id) = self.uint_constants.get(&value) {
+            return id;
+        }
+        let id = self.id();
+        let ty = self.t_u32;
+        op(&mut self.types, 43, &[ty, id, value]);
+        self.uint_constants.insert(value, id);
+        id
+    }
+
+    /// Declares (once) `layout(set = 0, binding = N) uniform Block { vec4 c[256]; }` and returns
+    /// the variable.
+    fn constants_block(&mut self) -> u32 {
+        if let Some(variable) = self.constants_variable {
+            return variable;
+        }
+        let binding = match self.stage {
+            ShaderStage::Vertex => VERTEX_CONSTANTS_BINDING,
+            _ => PIXEL_CONSTANTS_BINDING,
+        };
+        self.t_u32 = self.id();
+        let t_u32 = self.t_u32;
+        op(&mut self.types, 21, &[t_u32, 32, 0]);
+        let length = self.uint_const(256);
+        let (array, block, ptr_block) = (self.id(), self.id(), self.id());
+        let v4 = self.t_v4;
+        op(&mut self.types, 28, &[array, v4, length]);
+        op(&mut self.decorations, 71, &[array, 6, 16]); // ArrayStride 16
+        op(&mut self.types, 30, &[block, array]);
+        op(&mut self.decorations, 71, &[block, 2]); // Block
+        op(&mut self.decorations, 72, &[block, 0, 35, 0]); // member 0 Offset 0
+        op(&mut self.types, 32, &[ptr_block, 2, block]);
+        self.t_ptr_uniform_v4 = self.id();
+        let ptr_v4 = self.t_ptr_uniform_v4;
+        op(&mut self.types, 32, &[ptr_v4, 2, v4]);
+        let variable = self.id();
+        op(&mut self.globals, 59, &[ptr_block, variable, 2]); // Uniform
+        op(&mut self.decorations, 71, &[variable, 34, 0]); // DescriptorSet 0
+        op(&mut self.decorations, 71, &[variable, 33, binding]); // Binding
+        self.constants_variable = Some(variable);
+        variable
+    }
+
+    /// Loads float constant `index` (0..=255) as a `vec4`.
+    fn load_float_constant(&mut self, index: u32) -> u32 {
+        let variable = self.constants_block();
+        let (zero, at) = (self.uint_const(0), self.uint_const(index));
+        let pointer_type = self.t_ptr_uniform_v4;
+        let pointer = self.emit(65, pointer_type, &[variable, zero, at]);
+        let ty = self.t_v4;
+        self.emit(61, ty, &[pointer])
     }
 
     fn input_variable(&mut self, location: u32) -> u32 {
@@ -755,23 +832,26 @@ impl Translator {
             })
             .collect();
         for (temp, source, operand_swizzle, operand_negate) in operands {
-            if temp == 0 {
-                return Err(TranslateError::UnsupportedAlu("constant-register-source"));
-            }
-            if source & 0x40 != 0 {
-                return Err(TranslateError::UnsupportedAlu("relative-source"));
-            }
-            if source & 0x80 != 0 {
-                return Err(TranslateError::UnsupportedAlu("absolute-source"));
-            }
             let lanes = swizzle_lanes(operand_swizzle);
-            let mut needed = 0_u8;
-            for (lane, source_lane) in lanes.iter().enumerate() {
-                if consumed & (1 << lane) != 0 {
-                    needed |= 1 << source_lane;
+            let register = if temp == 0 {
+                // A float constant: all 8 bits of the field index it (no relative addressing,
+                // which `const_relative` above already refuses).
+                self.load_float_constant(source)
+            } else {
+                if source & 0x40 != 0 {
+                    return Err(TranslateError::UnsupportedAlu("relative-source"));
                 }
-            }
-            let register = self.read_register(source & 0x3F, needed)?;
+                if source & 0x80 != 0 {
+                    return Err(TranslateError::UnsupportedAlu("absolute-source"));
+                }
+                let mut needed = 0_u8;
+                for (lane, source_lane) in lanes.iter().enumerate() {
+                    if consumed & (1 << lane) != 0 {
+                        needed |= 1 << source_lane;
+                    }
+                }
+                self.read_register(source & 0x3F, needed)?
+            };
             let mut value = if lanes == [0, 1, 2, 3] {
                 register
             } else {
@@ -985,6 +1065,38 @@ fn string_words(text: &str) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// Analysis aid, ignored by default: `XENIA_SHADER_FILE=<stderr log with shader-dump lines>
+    /// cargo test -p xenia-vulkan --lib translate_dumped_shaders -- --ignored --nocapture`
+    /// prints, per distinct dumped shader, whether the translator accepts it and why not.
+    #[test]
+    #[ignore]
+    fn translate_dumped_shaders() {
+        let Ok(path) = std::env::var("XENIA_SHADER_FILE") else {
+            return;
+        };
+        let text = std::fs::read(path).unwrap();
+        let text = String::from_utf8_lossy(&text);
+        for (number, line) in text
+            .lines()
+            .filter(|line| line.starts_with("shader-dump "))
+            .enumerate()
+        {
+            let mut parts = line.split_whitespace().skip(1);
+            let stage = parts.next().unwrap().trim_start_matches("stage=");
+            let _ = parts.next();
+            let words: Vec<u32> = parts.map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+            let outcome = if stage == "vertex" {
+                translate_vertex_shader(&words)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}"))
+            } else {
+                translate_pixel_shader(&words)
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}"))
+            };
+            println!("#{number} {stage} dwords={} -> {outcome:?}", words.len());
+        }
+    }
 
     use super::*;
     use crate::anarch_fixtures::{ANARCH_QUAD_PS, ANARCH_QUAD_VS};
@@ -1072,13 +1184,13 @@ mod tests {
             translate_vertex_shader(&scalar),
             Err(TranslateError::UnsupportedScalarOpcode(0))
         );
-        // Constant-register source.
+        // A constant-register source is read from the float-constant uniform block.
         let mut constant = VS;
         constant[23] &= !(1 << 31);
-        assert_eq!(
-            translate_vertex_shader(&constant),
-            Err(TranslateError::UnsupportedAlu("constant-register-source"))
-        );
+        let translated = translate_vertex_shader(&constant).unwrap();
+        assert!(translated.uses_float_constants);
+        validate(&translated.spirv);
+        assert!(!translate_vertex_shader(&VS).unwrap().uses_float_constants);
         // Relative source register.
         let mut relative = VS;
         relative[23] |= 0x40 << 16;
