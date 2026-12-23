@@ -81,7 +81,7 @@ jobs:
           XEX=m3-probe-input/upstream-xsdk/build/samples/triangle/triangle.xex
           VK_ICD_FILENAMES="$lvp_icd" xvfb-run -a -s "-screen 0 1280x720x24" \
             target/release/xenia-rust probe-title "$XEX" \
-              --diagnostic-instruction-limit 142200000 \
+              --diagnostic-instruction-limit 400000000 --diagnostic-stop-after-swap 100000 \
               --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop \
               > m3-window-probe.log 2>&1 || {
                 cat m3-window-probe.log
@@ -204,7 +204,7 @@ jobs:
           if target/release/xenia-rust probe-title triangle-encrypted.xex --xex-key ffeeddccbbaa99887766554433221100 --diagnostic-instruction-limit 1000 > m6-wrongkey.log 2>&1; then exit 1; fi
           grep -Fq 'no supplied XEX key decrypts the image' m6-wrongkey.log
           lvp_icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name '*lvp*.json' -print -quit)"
-          VK_ICD_FILENAMES="$lvp_icd" target/release/xenia-rust probe-title triangle-encrypted.xex --xex-key 00112233445566778899aabbccddeeff --diagnostic-instruction-limit 142200000 --diagnostic-gpu-vulkan > m6-encrypted.log 2>&1
+          VK_ICD_FILENAMES="$lvp_icd" target/release/xenia-rust probe-title triangle-encrypted.xex --xex-key 00112233445566778899aabbccddeeff --diagnostic-instruction-limit 400000000 --diagnostic-stop-after-swap 100000 --diagnostic-gpu-vulkan > m6-encrypted.log 2>&1
           # Same runner, same rasterizer: the encrypted copy must reproduce the plain run's frame and resolve.
           plain_frame="$(grep -a 'M3.6.9 framebuffer sha256=' m3-window-probe.log)"
           enc_frame="$(grep -a 'M3.6.9 framebuffer sha256=' m6-encrypted.log)"
@@ -230,7 +230,7 @@ jobs:
             printf 'vulkan_icd=%s\n' "${VK_ICD_FILENAMES:-not-set}"
             printf 'inspect_command=%s\n' 'target/release/xenia-rust inspect-xex XEX'
             printf 'display_command=%s\n' 'target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 5000000'
-            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 142200000 --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop'
+            printf 'gpu_command=%s\n' 'VK_ICD_FILENAMES=lavapipe xvfb-run target/release/xenia-rust probe-title XEX --diagnostic-instruction-limit 400000000 --diagnostic-stop-after-swap 100000 --diagnostic-gpu-vulkan --diagnostic-gpu-present --diagnostic-trace-hot-loop'
             printf 'quantum_policy=%s\n' 'single-step first 100,000 instructions; then batches of at most 8,192 instructions, preserving per-instruction trap dispatch'
             printf 'cpu_write_trace_policy=%s\n' 'first 32 plus rolling latest 96 periodic samples, one sample per 4,096 successful stores'
             printf 'hot_loop_trace_policy=%s\n' 'when two consecutive 100k progress checkpoints repeat PC and SP, print the PPC32 back-chain return addresses once per distinct chain (max 8) and capture one 128-instruction single-step window (max 4); no hard-coded guest PC'

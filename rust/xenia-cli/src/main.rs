@@ -292,6 +292,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut content_dir: Option<String> = None;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
+            // `--diagnostic-stop-after-swap N` ends the run N instructions after the first
+            // swap the command processor observed, so a bounded run lands after the frame
+            // however fast the interpreter is (a fixed instruction count does not).
+            let mut stop_after_swap: Option<usize> = None;
             while let Some(argument) = args.next() {
                 match argument.as_str() {
                     "--diagnostic-skip-xsdk-sbrk-log" if !skip_xsdk_sbrk_log => {
@@ -406,6 +410,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-all-cpus" if !diagnostic_all_cpus => {
                         diagnostic_all_cpus = true;
+                    }
+                    "--diagnostic-stop-after-swap" if stop_after_swap.is_none() => {
+                        let value = args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing stop-after-swap value")
+                        })?;
+                        stop_after_swap = Some(value.parse::<usize>().map_err(|_| {
+                            io::Error::new(ErrorKind::InvalidInput, "invalid stop-after-swap value")
+                        })?);
                     }
                     "--diagnostic-deterministic-interrupts" if !diagnostic_deterministic => {
                         diagnostic_deterministic = true;
@@ -840,7 +852,22 @@ fn run() -> Result<(), Box<dyn Error>> {
                 0x8238_D600,
             ];
             let mut reentry_hits = [0_usize; 5];
+            let mut swap_seen = false;
             while quanta_completed < instruction_limit {
+                if let Some(extra) = stop_after_swap
+                    && !swap_seen
+                    && runtime
+                        .guest_gpu_state()
+                        .command_progress()
+                        .observed_swap_requests_total
+                        > 0
+                {
+                    swap_seen = true;
+                    instruction_limit = instruction_limit.min(quanta_completed + extra);
+                    println!(
+                        "probe-title: first swap observed at instructions={quanta_completed}; stopping at {instruction_limit}"
+                    );
+                }
                 let quantum_budget =
                     if quanta_completed < 100_000 || (trace_hot_loop && hot_trace_remaining > 0) {
                         1
