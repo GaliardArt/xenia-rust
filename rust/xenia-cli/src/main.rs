@@ -1105,10 +1105,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         );
                         println!(
                             "probe-title: architectural exception dar region: {:?}",
-                            runtime.processes.query_memory(
-                                boot.process_id,
-                                GuestAddress(interpreter.state.dar as u32)
-                            )
+                            runtime
+                                .processes
+                                .query_memory(boot.process_id, GuestAddress(interpreter.state.dar))
                         );
                     }
                     if let Some(offset) = interpreter
