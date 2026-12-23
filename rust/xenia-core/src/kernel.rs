@@ -13443,7 +13443,7 @@ impl KernelRuntime {
             return Ok(());
         } else {
             let trace = trace_calls_enabled();
-            let before = trace.then(|| context.gpr);
+            let before = trace.then_some(context.gpr);
             self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
             if let Some(r) = before {
                 eprintln!(
