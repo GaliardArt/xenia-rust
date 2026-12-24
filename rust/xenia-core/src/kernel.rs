@@ -2294,6 +2294,17 @@ fn trace_pc_address() -> Option<u32> {
     })
 }
 
+fn trace_pc_every() -> u32 {
+    static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("XENIA_PROBE_TRACE_PC_EVERY")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(20_000)
+    })
+}
+
 fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
     let state = &interpreter.state;
     static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2301,9 +2312,9 @@ fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
         return;
     }
     let shown = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if shown < 10 || shown.is_multiple_of(20_000) {
+    if shown < 10 || shown.is_multiple_of(trace_pc_every()) {
         eprintln!(
-            "trace-pc #{shown} thread={thread_id} pc=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} f1={} f31={} lr=0x{:X} tb={}",
+            "trace-pc #{shown} thread={thread_id} pc=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} f1={} f31={} lr=0x{:X} tb={} r1=0x{:X} r13=0x{:X} r29=0x{:X} r31=0x{:X}",
             state.pc,
             state.gpr[3],
             state.gpr[4],
@@ -2312,7 +2323,11 @@ fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
             state.fpr[1],
             state.fpr[31],
             state.lr,
-            interpreter.time_base_value()
+            interpreter.time_base_value(),
+            state.gpr[1],
+            state.gpr[13],
+            state.gpr[29],
+            state.gpr[31]
         );
     }
 }
@@ -15226,6 +15241,9 @@ impl KernelRuntime {
         }
         self.guest_ticks
             .fetch_add(executed as u64, Ordering::AcqRel);
+        if executed > 0 {
+            self.advance_thread_run_counter(interpreter, thread_id, executed as u32);
+        }
         if !self.sticky_cpu.load(Ordering::Acquire)
             && self
                 .scheduler
@@ -15400,6 +15418,45 @@ impl KernelRuntime {
     /// while a cooperative quantum executes ordinary instructions on one host thread; any trap,
     /// fault or exception ends the batch and goes through the same completion path as the full
     /// step. Returns the instructions completed and, if one ended in an error, that error.
+    /// KTHREAD+0x58 counts the time the thread has run. Titles read it (through the KPCR's
+    /// current-thread pointer at r13+0x100) to time spin-waits: the Unreal Engine spin lock gives
+    /// up after 5000 units of it. Without a moving counter the render thread could spin forever
+    /// on a lock that the game thread only releases after the spin gives up.
+    fn advance_thread_run_counter(
+        &self,
+        interpreter: &PpcInterpreter,
+        thread_id: ThreadId,
+        executed: u32,
+    ) {
+        let Some(process_id) = self.processes.thread_owner(thread_id) else {
+            return;
+        };
+        let pcr = interpreter.state.gpr[13] as u32;
+        let read = |address: u32| -> Option<u32> {
+            let bytes = self
+                .processes
+                .read_guest_bytes(process_id, GuestAddress(address), 4)
+                .ok()?;
+            Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        };
+        let Some(kthread) = pcr.checked_add(0x100).and_then(read) else {
+            return;
+        };
+        let Some(counter_address) = kthread.checked_add(0x58) else {
+            return;
+        };
+        if kthread == 0 {
+            return;
+        }
+        if let Some(value) = read(counter_address) {
+            let _ = self.processes.write_memory(
+                process_id,
+                GuestAddress(counter_address),
+                value.wrapping_add(executed),
+            );
+        }
+    }
+
     fn run_plain_batch<M, F>(
         &self,
         interpreter: &mut PpcInterpreter,

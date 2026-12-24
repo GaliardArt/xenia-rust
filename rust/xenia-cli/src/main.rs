@@ -2490,6 +2490,33 @@ fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
             }
+            if let Ok(spec) = std::env::var("XENIA_PROBE_PEEK") {
+                // Analysis aid: `ADDR:WORDS,ADDR:WORDS` (hex) prints guest words at the stop.
+                for item in spec.split(',') {
+                    let mut parts = item.split(':');
+                    let address = parts.next().and_then(|text| {
+                        u32::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+                    });
+                    let words = parts.next().and_then(|text| text.parse::<u32>().ok());
+                    if let (Some(address), Some(words)) = (address, words) {
+                        let mut line = format!("probe-title: peek 0x{address:08X}:");
+                        for index in 0..words {
+                            match runtime.processes.read_guest_bytes(
+                                boot.process_id,
+                                GuestAddress(address + index * 4),
+                                4,
+                            ) {
+                                Ok(bytes) => line.push_str(&format!(
+                                    " {:08X}",
+                                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                                )),
+                                Err(_) => line.push_str(" ????????"),
+                            }
+                        }
+                        println!("{line}");
+                    }
+                }
+            }
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,
