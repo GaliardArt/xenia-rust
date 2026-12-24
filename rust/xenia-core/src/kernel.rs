@@ -14973,6 +14973,8 @@ impl KernelRuntime {
             .map_err(KernelExecutionError::Kernel)?;
             return Err(KernelExecutionError::Kernel(error));
         }
+        // One machine-wide guest clock for `mftb`, whichever hardware thread runs the quantum.
+        interpreter.set_time_base(self.guest_ticks.load(Ordering::Acquire));
         let mut memory = match memory_for_thread(thread_id) {
             Ok(memory) => memory,
             Err(error) => {

@@ -902,6 +902,13 @@ impl PpcInterpreter {
         }
     }
 
+    /// Sets the time base to the machine-wide guest time. Every hardware thread's `mftb` must
+    /// read the same clock; per-interpreter counters made time jump (and run backwards) whenever
+    /// a guest thread was rescheduled onto another hardware thread.
+    pub fn set_time_base(&mut self, ticks: u64) {
+        self.time_base = ticks;
+    }
+
     pub fn advance_time_base(&mut self, ticks: u64) {
         self.time_base = self.time_base.wrapping_add(ticks);
     }
