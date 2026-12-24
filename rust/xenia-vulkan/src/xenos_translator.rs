@@ -209,6 +209,7 @@ struct Translator {
     t_void: u32,
     t_fn: u32,
     t_f32: u32,
+    t_bvec4: u32,
     t_v4: u32,
     t_ptr_in: u32,
     t_ptr_out: u32,
@@ -257,6 +258,7 @@ impl Translator {
             t_void: 0,
             t_fn: 0,
             t_f32: 0,
+            t_bvec4: 0,
             t_v4: 0,
             t_ptr_in: 0,
             t_ptr_out: 0,
@@ -333,6 +335,46 @@ impl Translator {
         all.extend_from_slice(operands);
         op(&mut self.body, opcode, &all);
         result
+    }
+
+    fn bool_vec4(&mut self) -> u32 {
+        if self.t_bvec4 == 0 {
+            let boolean = self.id();
+            op(&mut self.types, 20, &[boolean]);
+            self.t_bvec4 = self.id();
+            let bvec4 = self.t_bvec4;
+            op(&mut self.types, 23, &[bvec4, boolean, 4]);
+        }
+        self.t_bvec4
+    }
+
+    /// `holds ? 1.0 : 0.0` per lane.
+    fn select_one_zero(&mut self, holds: u32) -> u32 {
+        let (zero, one) = (self.float_const(0.0), self.float_const(1.0));
+        let (zeros, ones) = (self.construct([zero; 4]), self.construct([one; 4]));
+        let ty = self.t_v4;
+        self.emit(169, ty, &[holds, ones, zeros])
+    }
+
+    /// The dot product of the first `lanes` components (plus the first lane of `addend`),
+    /// replicated into all four lanes, as DOT4 / DOT3 / DOT2ADD write it.
+    fn dot(&mut self, a: u32, b: u32, lanes: u32, addend: Option<u32>) -> u32 {
+        let ty = self.t_f32;
+        let mut sum: Option<u32> = None;
+        for lane in 0..lanes {
+            let (x, y) = (self.extract(a, lane), self.extract(b, lane));
+            let product = self.emit(133, ty, &[x, y]);
+            sum = Some(match sum {
+                Some(previous) => self.emit(129, ty, &[previous, product]),
+                None => product,
+            });
+        }
+        let mut total = sum.expect("at least one lane");
+        if let Some(addend) = addend {
+            let first = self.extract(addend, 0);
+            total = self.emit(129, ty, &[total, first]);
+        }
+        self.construct([total; 4])
     }
 
     fn extract(&mut self, vector: u32, lane: u32) -> u32 {
@@ -802,7 +844,9 @@ impl Translator {
             return Err(TranslateError::UnsupportedScalarOpcode(scalar_opcode));
         }
         let operand_count = match vector_opcode {
-            0..=3 => 2,
+            0..=7 | 15 | 16 => 2,
+            8..=10 => 1,
+            11..=14 | 17 => 3,
             other => return Err(TranslateError::UnsupportedVectorOpcode(other)),
         };
 
@@ -868,7 +912,34 @@ impl Translator {
             0 => self.emit(129, ty, &[values[0], values[1]]),
             1 => self.emit(133, ty, &[values[0], values[1]]),
             2 => self.ext(40, &[values[0], values[1]]),
-            _ => self.ext(37, &[values[0], values[1]]),
+            3 => self.ext(37, &[values[0], values[1]]),
+            // SETE / SETGT / SETGTE / SETNE: 1.0 where the comparison holds, else 0.0.
+            4..=7 => {
+                let compare = [180, 186, 190, 182][vector_opcode as usize - 4];
+                let flags = self.bool_vec4();
+                let holds = self.emit(compare, flags, &[values[0], values[1]]);
+                self.select_one_zero(holds)
+            }
+            8 => self.ext(10, &[values[0]]), // FRAC (Fract)
+            9 => self.ext(3, &[values[0]]),  // TRUNC
+            10 => self.ext(8, &[values[0]]), // FLOOR
+            11 => {
+                // MULADD: a * b + c
+                let product = self.emit(133, ty, &[values[0], values[1]]);
+                self.emit(129, ty, &[product, values[2]])
+            }
+            // CNDE / CNDGT / CNDGTE: src1 (==, >, >=) 0 ? src2 : src3.
+            12..=14 => {
+                let compare = [180, 186, 190][vector_opcode as usize - 12];
+                let zero = self.float_const(0.0);
+                let zeros = self.construct([zero; 4]);
+                let flags = self.bool_vec4();
+                let holds = self.emit(compare, flags, &[values[0], zeros]);
+                self.emit(169, ty, &[holds, values[1], values[2]])
+            }
+            15 => self.dot(values[0], values[1], 4, None),
+            16 => self.dot(values[0], values[1], 3, None),
+            _ => self.dot(values[0], values[1], 2, Some(values[2])),
         };
         if vector_clamp {
             let zero = self.float_const(0.0);
@@ -1168,14 +1239,25 @@ mod tests {
     }
 
     #[test]
+    fn every_supported_vector_opcode_translates_to_valid_spirv() {
+        for opcode in 0..=17_u32 {
+            let mut microcode = VS;
+            microcode[23] = (microcode[23] & !(0x1F << 24)) | (opcode << 24);
+            let translated = translate_vertex_shader(&microcode)
+                .unwrap_or_else(|error| panic!("vector opcode {opcode}: {error:?}"));
+            validate(&translated.spirv);
+        }
+    }
+
+    #[test]
     fn unsupported_instructions_are_rejected_by_name() {
-        // Vector opcode 4 (dp4-like family) is outside the subset.
+        // Vector opcode 18 (CUBE) is outside the subset.
         let mut mul_to_dot = VS;
         // Last ALU clause (words 21..24): d2 = 0xE2010100, opcode field = 2.
-        mul_to_dot[23] = (mul_to_dot[23] & !(0x1F << 24)) | (4 << 24);
+        mul_to_dot[23] = (mul_to_dot[23] & !(0x1F << 24)) | (18 << 24);
         assert_eq!(
             translate_vertex_shader(&mul_to_dot),
-            Err(TranslateError::UnsupportedVectorOpcode(4))
+            Err(TranslateError::UnsupportedVectorOpcode(18))
         );
         // A scalar opcode other than retain_prev.
         let mut scalar = VS;
