@@ -7007,6 +7007,23 @@ impl KernelRuntime {
             let bytes = processes
                 .read_guest_bytes(context.process_id, GuestAddress(source), copy_len as usize)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            if std::env::var_os("XENIA_PROBE_TRACE_MBTOWC").is_some() {
+                static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static SEEN: std::sync::Mutex<Option<std::collections::HashSet<Vec<u8>>>> =
+                    std::sync::Mutex::new(None);
+                let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let first_time = SEEN.lock().is_ok_and(|mut seen| {
+                    seen.get_or_insert_with(Default::default)
+                        .insert(bytes.clone())
+                });
+                if first_time || call % 200_000 == 0 {
+                    eprintln!(
+                        "mbtowc call #{call} thread={}: {:?}",
+                        context.thread_id,
+                        String::from_utf8_lossy(&bytes)
+                    );
+                }
+            }
             let wide = bytes
                 .iter()
                 .flat_map(|byte| [0, *byte])

@@ -2480,6 +2480,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 interpreter.state.dar,
                 interpreter.state.dsisr
             );
+            {
+                let ring = xenia_core::kernel::dump_pc_ring();
+                if !ring.is_empty() {
+                    let text: Vec<String> = ring.iter().map(|pc| format!("{pc:08X}")).collect();
+                    println!(
+                        "probe-title: pc ring at stop (oldest first): {}",
+                        text.join(" ")
+                    );
+                }
+            }
             println!(
                 "probe-title: bounded continuation; instructions={}, pc=0x{:08X}, sp=0x{:016X}, lowest_sp=0x{:016X}, reason={}",
                 quanta_completed,
