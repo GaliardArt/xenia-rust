@@ -2312,7 +2312,7 @@ fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
         return;
     }
     let shown = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if shown < 10 || shown.is_multiple_of(trace_pc_every()) {
+    if shown < 10 || shown % trace_pc_every() == 0 {
         eprintln!(
             "trace-pc #{shown} thread={thread_id} pc=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} f1={} f31={} lr=0x{:X} tb={} r1=0x{:X} r13=0x{:X} r29=0x{:X} r31=0x{:X}",
             state.pc,
