@@ -8564,16 +8564,28 @@ impl KernelRuntime {
         let vfs = self.vfs.clone();
         let objects = self.objects.clone();
         let guest_objects = self.guest_objects.clone();
+        let scheduler = self.scheduler.clone();
         let close_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             let handle = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
             if vfs.owns_handle(handle) {
                 vfs.close(context.process_id, handle)?;
             } else {
                 objects.close(handle).map_err(kernel_error_status)?;
-                guest_objects
-                    .lock()
-                    .map_err(|_| STATUS_NOT_SUPPORTED)?
-                    .remove(&handle);
+                let mut bindings = guest_objects.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+                // Closing a handle only drops that reference: a running thread's kernel object
+                // outlives its handle (the creator closes it right after creating the thread),
+                // and the critical-section owner identity is looked up through this binding.
+                let live_thread = bindings
+                    .get(&handle)
+                    .and_then(|binding| binding.thread_id)
+                    .is_some_and(|thread| {
+                        scheduler
+                            .state_and_cpu(thread)
+                            .is_some_and(|(state, _)| state != GuestThreadState::Terminated)
+                    });
+                if !live_thread {
+                    bindings.remove(&handle);
+                }
             }
             Ok(0)
         });
@@ -13657,7 +13669,12 @@ impl KernelRuntime {
                 .map_err(kernel_error_status)?;
             return Ok(());
         } else {
-            let trace = trace_calls_enabled();
+            // XENIA_PROBE_TRACE_CALLS=<thread id> limits the trace to one guest thread.
+            let trace = trace_calls_enabled()
+                && std::env::var("XENIA_PROBE_TRACE_CALLS")
+                    .ok()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .is_none_or(|only| only <= 1 || u64::from(only) == u64::from(thread_id));
             let before = trace.then_some(context.gpr);
             self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
             if let Some(r) = before {
