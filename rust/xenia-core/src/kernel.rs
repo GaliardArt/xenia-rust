@@ -3076,7 +3076,7 @@ impl GuestScheduler {
             .threads
             .get_mut(&id)
             .ok_or(KernelError::InvalidParameter)?;
-        thread.context = interpreter.state.clone();
+        thread.context.clone_from(&interpreter.state);
         thread.pending_exception = interpreter.pending_exception();
         Ok(())
     }

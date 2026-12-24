@@ -435,10 +435,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         let limit = value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction limit")
                         })?;
-                        if !(1..=12_000_000_000).contains(&limit) {
+                        if !(1..=200_000_000_000).contains(&limit) {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
-                                "instruction limit must be between 1 and 12000000000",
+                                "instruction limit must be between 1 and 200000000000",
                             )
                             .into());
                         }

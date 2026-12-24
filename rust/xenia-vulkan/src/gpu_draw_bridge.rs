@@ -119,6 +119,42 @@ pub struct GuestDrawReadbackRequest<'a> {
 /// The triangle list (as hardware vertex indices) a primitive type's index list expands to:
 /// lists as they are, fans and strips unrolled (strips keep their winding), quad lists as two
 /// triangles per quad. `None` for primitive types this path does not model.
+/// Rebuilds the vertex stream so each `RECT_FOURTH_VERTEX` slot holds `v1 - v0 + v2` of its
+/// rectangle (per float, all attributes). `fetched` holds the real vertices in order.
+fn expand_rectangle_fourth_vertices(
+    fetched: &[u8],
+    triangles: &[u32],
+    fetch_indices: &[u32],
+    stride: usize,
+) -> Vec<u8> {
+    if fetch_indices.len() == triangles.len() {
+        return fetched.to_vec();
+    }
+    let float = |vertex: usize, lane: usize| -> f32 {
+        let at = vertex * stride + lane * 4;
+        f32::from_le_bytes(fetched[at..at + 4].try_into().unwrap())
+    };
+    let mut out = Vec::with_capacity(triangles.len() * stride);
+    let mut real = 0_usize; // position in `fetched`
+    for triangle in triangles.chunks_exact(6) {
+        // Real vertices of this rectangle are the first five slots: v0 v1 v2 v2 v1.
+        let base = real;
+        for slot in 0..5 {
+            out.extend_from_slice(&fetched[(base + slot) * stride..(base + slot + 1) * stride]);
+        }
+        debug_assert_eq!(triangle[5], RECT_FOURTH_VERTEX);
+        for lane in 0..stride / 4 {
+            let value = float(base + 1, lane) - float(base, lane) + float(base + 2, lane);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        real += 5;
+    }
+    out
+}
+
+/// Marks the synthesized fourth vertex of a RECTANGLE_LIST in [`triangle_vertex_indices`].
+const RECT_FOURTH_VERTEX: u32 = u32::MAX;
+
 fn triangle_vertex_indices(primitive_type: u8, indices: &[u32]) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     match primitive_type {
@@ -136,6 +172,20 @@ fn triangle_vertex_indices(primitive_type: u8, indices: &[u32]) -> Option<Vec<u3
                 } else {
                     out.extend_from_slice(&[window[1], window[0], window[2]]);
                 }
+            }
+        }
+        8 => {
+            // Each rectangle is three vertices; the fourth (marked `RECT_FOURTH_VERTEX`) is
+            // synthesized from them (v1 - v0 + v2) once the vertex data is fetched.
+            for rect in indices.chunks_exact(3) {
+                out.extend_from_slice(&[
+                    rect[0],
+                    rect[1],
+                    rect[2],
+                    rect[2],
+                    rect[1],
+                    RECT_FOURTH_VERTEX,
+                ]);
             }
         }
         13 => {
@@ -1720,7 +1770,12 @@ impl SynchronizedVulkanDrawBackend {
         let (width, height) = wanted;
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| reject("general-target"))?;
-        let raster = lenient_raster_state(registers, width, height);
+        let mut raster = lenient_raster_state(registers, width, height);
+        if draw.primitive_type == 8 {
+            // Rectangles are never culled.
+            raster.cull_front = false;
+            raster.cull_back = false;
+        }
         let vertex =
             crate::xenos_translator::translate_vertex_shader_with(vertex_microcode, raster.flip_y)
                 .map_err(|error| {
@@ -1744,13 +1799,24 @@ impl SynchronizedVulkanDrawBackend {
         {
             return Err(reject("general-shader-interface"));
         }
-        let stream = crate::guest_translated_draw::build_vertex_stream_indexed(
+        let fetch_indices: Vec<u32> = triangles
+            .iter()
+            .copied()
+            .filter(|index| *index != RECT_FOURTH_VERTEX)
+            .collect();
+        let fetched = crate::guest_translated_draw::build_vertex_stream_indexed(
             &vertex.fetches,
             &register,
-            &triangles,
+            &fetch_indices,
             &|address| memory.read_u32_be(address).ok(),
         )
         .map_err(|_| reject("general-vertex-stream"))?;
+        let stream = expand_rectangle_fourth_vertices(
+            &fetched,
+            &triangles,
+            &fetch_indices,
+            vertex.fetches.len() * 16,
+        );
         // Textures: texture fetch constant -> guest memory -> swizzled RGBA8.
         let mut decoded: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         for (position, texture) in pixel.textures.iter().enumerate() {
@@ -3178,6 +3244,32 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         snapshot: &GuestGpuSnapshot,
         indirect_buffer: GpuIndirectBufferSource,
     ) -> GpuDrawSubmissionOutcome {
+        // XENIA_FORCE_GENERAL_DRAW=1 (with --lenient-edram) tries the general path first so its
+        // output can be compared with the proven paths on real game draws.
+        if std::env::var_os("XENIA_FORCE_GENERAL_DRAW").is_some()
+            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
+            && matches!(draw.primitive_type, 4 | 5 | 6 | 8 | 13)
+            && registers.get(RB_MODECONTROL).copied() == Some(4)
+            && let Ok(_transaction) = self.transaction.lock()
+        {
+            match self.execute_lenient_general_draw(
+                draw,
+                vertex_microcode,
+                pixel_microcode,
+                indices,
+                registers,
+                memory,
+            ) {
+                Ok(()) => {
+                    eprintln!(
+                        "forced general draw drawn (primitive {})",
+                        draw.primitive_type
+                    );
+                    return GpuDrawSubmissionOutcome::Completed;
+                }
+                Err(error) => eprintln!("forced general draw refused: {error:?}"),
+            }
+        }
         let outcome = self.execute_indirect_draw_strict(
             draw,
             vertex_microcode,
@@ -3192,7 +3284,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
         // retried on the general path (no per-pixel proof) before the stream is allowed to go on.
         if let GpuDrawSubmissionOutcome::Rejected(_) = &outcome
             && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
-            && matches!(draw.primitive_type, 4 | 5 | 6 | 13)
+            && matches!(draw.primitive_type, 4 | 5 | 6 | 8 | 13)
             && registers.get(RB_MODECONTROL).copied() == Some(4)
         {
             let Ok(_transaction) = self.transaction.lock() else {
@@ -3313,7 +3405,7 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             .offscreen_target_extent();
         let Some((width, height)) = host_target else {
             if LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
-                if matches!(draw.primitive_type, 4 | 5 | 6 | 13)
+                if matches!(draw.primitive_type, 4 | 5 | 6 | 8 | 13)
                     && registers.get(RB_MODECONTROL).copied() == Some(4)
                 {
                     match self.execute_lenient_general_draw(
