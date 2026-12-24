@@ -2257,6 +2257,49 @@ struct GuestMemoryFault {
 }
 
 /// `XENIA_PROBE_TRACE_CALLS` prints every kernel call (thread, id, caller, arguments, result).
+/// An `InvalidHandle` raised by the thread/process bookkeeping; prints where, with a backtrace,
+/// because it ends a guest run and the cause is otherwise invisible.
+fn invalid_handle(site: u32) -> KernelError {
+    eprintln!(
+        "invalid-handle at kernel.rs:{site}\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
+    KernelError::InvalidHandle
+}
+
+/// `XENIA_PROBE_PC_RING=<thread id>` keeps that thread's last executed program counters and
+/// [`dump_pc_ring`] prints them (used by the CLI when the guest dies).
+fn pc_ring_thread() -> Option<u32> {
+    static THREAD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *THREAD.get_or_init(|| {
+        std::env::var("XENIA_PROBE_PC_RING")
+            .ok()
+            .and_then(|value| value.parse().ok())
+    })
+}
+
+static PC_RING: std::sync::Mutex<std::collections::VecDeque<u32>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn pc_ring_push(thread_id: ThreadId, pc: u32) {
+    if pc_ring_thread().is_some_and(|only| u64::from(only) == u64::from(thread_id))
+        && let Ok(mut ring) = PC_RING.lock()
+    {
+        if ring.len() >= 600 {
+            ring.pop_front();
+        }
+        ring.push_back(pc);
+    }
+}
+
+/// The recorded program counters, oldest first (empty unless `XENIA_PROBE_PC_RING` is set).
+pub fn dump_pc_ring() -> Vec<u32> {
+    PC_RING
+        .lock()
+        .map(|ring| ring.iter().copied().collect())
+        .unwrap_or_default()
+}
+
 fn trace_calls_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("XENIA_PROBE_TRACE_CALLS").is_some())
@@ -3790,7 +3833,7 @@ fn terminate_guest_thread_for_runtime(
 ) -> Result<(), KernelError> {
     let process_id = processes
         .thread_owner(thread_id)
-        .ok_or(KernelError::InvalidHandle)?;
+        .ok_or_else(|| invalid_handle(3793))?;
     preflight_guest_thread_state_for(processes, bindings, thread_id)?;
     let thread_objects = bindings
         .lock()
@@ -3859,7 +3902,12 @@ fn terminate_guest_thread_for_runtime(
     }
     sync_guest_thread_state_for(processes, scheduler, bindings, thread_id)?;
     for (handle, binding) in thread_objects {
-        objects.terminate_thread_object(handle)?;
+        // The title may have closed its handle to this thread while it ran (the kernel object
+        // outlives the handle); the guest KTHREAD below is still signalled.
+        match objects.terminate_thread_object(handle) {
+            Ok(()) | Err(KernelError::InvalidHandle) => {}
+            Err(error) => return Err(error),
+        }
         let mut header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
         header.signal_state = 1;
         processes.write_dispatcher_header(binding.process_id, binding.address, header)?;
@@ -5958,7 +6006,7 @@ impl KernelRuntime {
         let pending_terminations = self.pending_terminations.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let kpcr_by_thread = self.kpcr_by_thread.clone();
-        let terminate_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
+        let terminate_thread_inner: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.is_empty() {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -6106,7 +6154,7 @@ impl KernelRuntime {
             &self.modules,
             "xboxkrnl.exe",
             &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
-            terminate_thread,
+            terminate_thread_inner,
         )?;
         Ok(())
     }
@@ -12416,7 +12464,7 @@ impl KernelRuntime {
             .expect("guest object bindings poisoned")
             .get(&handle)
             .copied()
-            .ok_or(KernelError::InvalidHandle)
+            .ok_or_else(|| invalid_handle(12419))
     }
 
     pub fn create_semaphore(
@@ -12665,7 +12713,7 @@ impl KernelRuntime {
                 .thread_owner(thread_id)
                 .is_some_and(|owner| owner != binding.process_id)
             {
-                return Err(KernelError::InvalidHandle);
+                return Err(invalid_handle(12668));
             }
             let header = self
                 .processes
@@ -13971,7 +14019,7 @@ impl KernelRuntime {
         let process_id = self
             .processes
             .thread_owner(thread_id)
-            .ok_or(KernelError::InvalidHandle)?;
+            .ok_or_else(|| invalid_handle(13974))?;
         let terminating = self
             .pending_process_terminations
             .lock()
@@ -14252,7 +14300,7 @@ impl KernelRuntime {
         let process_id = self
             .processes
             .thread_owner(thread_id)
-            .ok_or(KernelError::InvalidHandle)?;
+            .ok_or_else(|| invalid_handle(14255))?;
         let bytes = match self.processes.read_guest_bytes(
             process_id,
             GuestAddress(apc.apc_address),
@@ -14547,11 +14595,21 @@ impl KernelRuntime {
         Ok(true)
     }
 
+    /// A termination (ExTerminateThread with rundown work queued) is waiting for the full step
+    /// path to deliver it. The thread must not run ahead in a plain batch meanwhile: the call
+    /// never returns on hardware, so the code after it is not meant to execute.
+    fn has_pending_termination(&self, thread_id: ThreadId) -> bool {
+        self.pending_terminations
+            .lock()
+            .is_ok_and(|pending| pending.contains_key(&thread_id))
+    }
+
     fn begin_guest_thread_termination(
         &self,
         thread_id: ThreadId,
         status: NtStatus,
     ) -> Result<(), NtStatus> {
+        pc_ring_push(thread_id, 0xDEAD_0001);
         let process_id = self
             .processes
             .thread_owner(thread_id)
@@ -14636,6 +14694,7 @@ impl KernelRuntime {
                     .get(&thread_id)
                     .map(|termination| termination.status)
                     .ok_or(KernelExecutionError::Kernel(KernelError::InvalidParameter))?;
+                pc_ring_push(thread_id, 0xDEAD_0002);
                 self.terminate_thread(thread_id, status)
                     .map_err(KernelExecutionError::Kernel)?;
                 self.pending_terminations
@@ -14648,7 +14707,7 @@ impl KernelRuntime {
             let process_id = self
                 .processes
                 .thread_owner(thread_id)
-                .ok_or(KernelExecutionError::Kernel(KernelError::InvalidHandle))?;
+                .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(14651)))?;
             let thread_address = self
                 .guest_objects
                 .lock()
@@ -14935,6 +14994,15 @@ impl KernelRuntime {
             // pending. Deterministic mode keeps the exact per-instruction interrupt points.
             if !self.deterministic_interrupts.load(Ordering::Acquire)
                 && !self.has_active_callback(thread_id)
+                && !self.has_pending_termination(thread_id)
+                // The step above may have ended the thread (a delivered termination); a plain
+                // batch would then run the code after the never-returning ExTerminateThread.
+                && self
+                    .scheduler
+                    .state_and_cpu(thread_id)
+                    .is_some_and(|(state, cpu)| {
+                        state == GuestThreadState::Running && cpu == hardware_thread
+                    })
                 && executed < instruction_budget
                 && quantum_started.elapsed() < quantum_duration
             {
@@ -15011,7 +15079,7 @@ impl KernelRuntime {
                 let process_id = self
                     .processes
                     .thread_owner(thread_id)
-                    .ok_or(KernelExecutionError::Kernel(KernelError::InvalidHandle))?;
+                    .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?;
                 Ok(ProcessGuestMemory {
                     processes: &self.processes,
                     process_id,
@@ -15120,6 +15188,7 @@ impl KernelRuntime {
         }
 
         memory.set_instruction_pc(interpreter.state.pc);
+        pc_ring_push(thread_id, interpreter.state.pc);
         let (step_result, memory_fault) = {
             let mut tracked_memory = FaultTrackingMemory::new(memory);
             let step_result = interpreter.step(&mut tracked_memory);
@@ -15159,6 +15228,7 @@ impl KernelRuntime {
                 break;
             }
             memory.set_instruction_pc(interpreter.state.pc);
+            pc_ring_push(thread_id, interpreter.state.pc);
             let (step_result, memory_fault) = {
                 let mut tracked_memory = FaultTrackingMemory::new(memory);
                 let step_result = interpreter.step(&mut tracked_memory);

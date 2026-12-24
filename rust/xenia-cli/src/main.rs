@@ -1103,6 +1103,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                             "probe-title: architectural exception call chain: {}",
                             chain.join(" <- ")
                         );
+                        {
+                            let ring = xenia_core::kernel::dump_pc_ring();
+                            if !ring.is_empty() {
+                                let text: Vec<String> =
+                                    ring.iter().map(|pc| format!("{pc:08X}")).collect();
+                                println!("probe-title: pc ring (oldest first): {}", text.join(" "));
+                            }
+                        }
                         println!(
                             "probe-title: architectural exception dar region: {:?}",
                             runtime
