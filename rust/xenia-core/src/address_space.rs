@@ -111,6 +111,18 @@ impl Region {
 #[derive(Clone, Debug, Default)]
 pub struct GuestAddressSpace {
     regions: Vec<Region>,
+    /// Index of the region the last lookup hit; checked before the binary search. Only a hint:
+    /// it is validated against the region's bounds on every use.
+    last_region: LastRegion,
+}
+
+#[derive(Debug, Default)]
+struct LastRegion(std::sync::atomic::AtomicUsize);
+
+impl Clone for LastRegion {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl GuestAddressSpace {
@@ -783,12 +795,19 @@ impl GuestAddressSpace {
     /// Regions are kept sorted by start and never overlap, so the candidate is the last region
     /// starting at or before `address`.
     fn region_index(&self, address: GuestAddress) -> Option<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hint = self.last_region.0.load(Relaxed);
+        if self.regions.get(hint).is_some_and(|r| r.contains(address)) {
+            return Some(hint);
+        }
         let value = u64::from(address.0);
         let after = self
             .regions
             .partition_point(|region| region.start() <= value);
         let index = after.checked_sub(1)?;
-        self.regions[index].contains(address).then_some(index)
+        let hit = self.regions[index].contains(address).then_some(index)?;
+        self.last_region.0.store(hit, Relaxed);
+        Some(hit)
     }
 
     fn find_region(&self, address: GuestAddress) -> Result<&Region, AddressSpaceError> {
