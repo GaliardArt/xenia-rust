@@ -909,6 +909,10 @@ impl PpcInterpreter {
         self.time_base = ticks;
     }
 
+    pub fn time_base_value(&self) -> u64 {
+        self.time_base
+    }
+
     pub fn advance_time_base(&mut self, ticks: u64) {
         self.time_base = self.time_base.wrapping_add(ticks);
     }

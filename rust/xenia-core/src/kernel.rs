@@ -2269,6 +2269,54 @@ fn invalid_handle(site: u32) -> KernelError {
 
 /// `XENIA_PROBE_PC_RING=<thread id>` keeps that thread's last executed program counters and
 /// [`dump_pc_ring`] prints them (used by the CLI when the guest dies).
+/// `XENIA_PROBE_TRACE_PC=<hex address>` prints the registers the first 40 times any thread
+/// reaches that address (a call site whose float argument matters, for instance).
+fn trace_watched_handles() -> &'static [u32] {
+    static HANDLES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    HANDLES.get_or_init(|| {
+        std::env::var("XENIA_PROBE_TRACE_HANDLES")
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|item| u32::from_str_radix(item.trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn trace_pc_address() -> Option<u32> {
+    static ADDRESS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ADDRESS.get_or_init(|| {
+        std::env::var("XENIA_PROBE_TRACE_PC")
+            .ok()
+            .and_then(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+    })
+}
+
+fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
+    let state = &interpreter.state;
+    static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if trace_pc_address() != Some(state.pc) {
+        return;
+    }
+    let shown = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if shown < 10 || shown.is_multiple_of(20_000) {
+        eprintln!(
+            "trace-pc #{shown} thread={thread_id} pc=0x{:08X} r3=0x{:X} r4=0x{:X} r5=0x{:X} r6=0x{:X} f1={} f31={} lr=0x{:X} tb={}",
+            state.pc,
+            state.gpr[3],
+            state.gpr[4],
+            state.gpr[5],
+            state.gpr[6],
+            state.fpr[1],
+            state.fpr[31],
+            state.lr,
+            interpreter.time_base_value()
+        );
+    }
+}
+
 fn pc_ring_thread() -> Option<u32> {
     static THREAD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *THREAD.get_or_init(|| {
@@ -7526,6 +7574,91 @@ impl KernelRuntime {
             check_privilege,
         )?;
 
+        // XMA hardware decoder: there is no audio output yet, so a context is a zeroed 64-byte
+        // block the title can address, and every operation on it reports an idle decoder
+        // (buffers consumed, offsets zero) so titles never wait for data that nothing decodes.
+        let xma_processes = self.processes.clone();
+        let create_xma_context: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let output = arguments.first().copied().unwrap_or(0) as u32;
+            if output == 0 {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            let address = xma_processes
+                .allocate_shared_kernel_memory(64, 64, MemoryPermissions::READ_WRITE)
+                .map_err(|_| STATUS_NO_MEMORY)?;
+            xma_processes
+                .write_memory(context.process_id, GuestAddress(output), address.0)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            Ok(0)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xboxkrnl.exe",
+            &KernelImportSymbol::Name("XMACreateContext".to_owned()),
+            create_xma_context,
+        )?;
+        for name in [
+            "XMAInitializeContext",
+            "XMAReleaseContext",
+            "XMAEnableContext",
+            "XMADisableContext",
+            "XMAGetOutputBufferWriteOffset",
+            "XMASetOutputBufferReadOffset",
+            "XMAGetOutputBufferReadOffset",
+            "XMASetOutputBufferValid",
+            "XMAIsOutputBufferValid",
+            "XMASetInputBuffer0Valid",
+            "XMAIsInputBuffer0Valid",
+            "XMASetInputBuffer1Valid",
+            "XMAIsInputBuffer1Valid",
+            "XMASetInputBuffer0",
+            "XMASetInputBuffer1",
+            "XMAGetPacketMetadata",
+            "XMABlockWhileInUse",
+            "XMASetLoopData",
+            "XMASetInputBufferReadOffset",
+            "XMAGetInputBufferReadOffset",
+        ] {
+            let idle: ContextualKernelCall = Arc::new(|_, _| Ok(0));
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                idle,
+            )?;
+        }
+
+        // XMsgStartIORequest(Ex)(app, message, overlapped, buffer, length): the title talks to a
+        // XAM app (0xFB is XGI: user contexts, properties, achievements, sessions). There is no
+        // Live service here, so every request succeeds; with an overlapped it completes at once
+        // and the call reports ERROR_IO_PENDING, exactly as the reference does.
+        for name in ["XMsgStartIORequest", "XMsgStartIORequestEx"] {
+            let message_processes = self.processes.clone();
+            let message_objects = self.objects.clone();
+            let start_io_request: ContextualKernelCall = Arc::new(move |context, arguments| {
+                let overlapped = arguments.get(2).copied().unwrap_or(0) as u32;
+                if overlapped == 0 {
+                    return Ok(0);
+                }
+                complete_xam_overlapped(
+                    &message_processes,
+                    &message_objects,
+                    context.process_id,
+                    overlapped,
+                    0,
+                    0,
+                    0,
+                )?;
+                Ok(0x3E5) // ERROR_IO_PENDING
+            });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                start_io_request,
+            )?;
+        }
+
         let execution_info = self.execution_info_address.clone();
         let execution_processes = self.processes.clone();
         let get_execution_id: ContextualKernelCall = Arc::new(move |context, arguments| {
@@ -12099,9 +12232,11 @@ impl KernelRuntime {
             stall_execution,
         )?;
 
-        let clock = self.clock.clone();
+        // Titles measure time by reading `mftb` and dividing by this frequency, so it must be the
+        // time-base frequency (50 MHz on the console). Reporting the host tick rate (1 GHz on
+        // Linux) made every title's clock run 20 times slow: timed screens never finished.
         let query_performance_frequency: ContextualKernelCall =
-            Arc::new(move |_, _| Ok(clock.tick_frequency));
+            Arc::new(move |_, _| Ok(XENON_TIME_BASE_HZ));
         self.exports.bind_contextual_export(
             &self.modules,
             "xboxkrnl.exe",
@@ -13741,7 +13876,43 @@ impl KernelRuntime {
                     .and_then(|value| value.parse::<u32>().ok())
                     .is_none_or(|only| only <= 1 || u64::from(only) == u64::from(thread_id));
             let before = trace.then_some(context.gpr);
+            // XENIA_PROBE_TRACE_HANDLES=1000C,1000D prints NtSetEvent/NtWaitForSingleObjectEx
+            // calls on those handles, collapsing consecutive identical results per thread.
+            let watched = trace_watched_handles();
+            let watch_args = (!watched.is_empty()
+                && matches!(syscall_id, 65782 | 65789)
+                && watched.contains(&(context.gpr[3] as u32)))
+            .then_some((context.gpr[3], context.gpr[5], context.gpr[6]));
             self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+            if let Some((handle, a5, a6)) = watch_args {
+                static LAST: std::sync::Mutex<Vec<(u32, String)>> =
+                    std::sync::Mutex::new(Vec::new());
+                let line = format!(
+                    "handle-trace {} handle=0x{handle:X} r5=0x{a5:X} r6=0x{a6:X} -> 0x{:X}",
+                    if syscall_id == 65782 {
+                        "SetEvent"
+                    } else {
+                        "Wait"
+                    },
+                    context.gpr[3]
+                );
+                if let Ok(mut last) = LAST.lock() {
+                    let changed = match last.iter_mut().find(|(thread, _)| *thread == thread_id) {
+                        Some(entry) => {
+                            let changed = entry.1 != line;
+                            entry.1.clone_from(&line);
+                            changed
+                        }
+                        None => {
+                            last.push((thread_id, line.clone()));
+                            true
+                        }
+                    };
+                    if changed {
+                        eprintln!("thread={thread_id} lr=0x{:X} {line}", context.lr);
+                    }
+                }
+            }
             if let Some(r) = before {
                 eprintln!(
                     "call-trace thread={thread_id} id={syscall_id} lr=0x{:08X} args=[{:X},{:X},{:X},{:X},{:X},{:X},{:X},{:X}] -> {:X}",
@@ -15208,6 +15379,7 @@ impl KernelRuntime {
 
         memory.set_instruction_pc(interpreter.state.pc);
         pc_ring_push(thread_id, interpreter.state.pc);
+        trace_pc_hit(thread_id, interpreter);
         let (step_result, memory_fault) = {
             let mut tracked_memory = FaultTrackingMemory::new(memory);
             let step_result = interpreter.step(&mut tracked_memory);
@@ -15248,6 +15420,7 @@ impl KernelRuntime {
             }
             memory.set_instruction_pc(interpreter.state.pc);
             pc_ring_push(thread_id, interpreter.state.pc);
+            trace_pc_hit(thread_id, interpreter);
             let (step_result, memory_fault) = {
                 let mut tracked_memory = FaultTrackingMemory::new(memory);
                 let step_result = interpreter.step(&mut tracked_memory);
@@ -19950,7 +20123,7 @@ mod tests {
     }
 
     #[test]
-    fn kernel_runtime_reports_platform_guest_tick_frequency() {
+    fn kernel_runtime_reports_the_time_base_frequency() {
         let kernel = KernelRuntime::new().unwrap();
         let frequency = kernel
             .modules
@@ -19969,7 +20142,7 @@ mod tests {
             .unwrap();
         let mut context = PpcState::default();
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 927, frequency.syscall_id);
-        assert_eq!(context.gpr[3], DEFAULT_GUEST_TICK_FREQUENCY);
+        assert_eq!(context.gpr[3], XENON_TIME_BASE_HZ);
     }
 
     #[test]
@@ -21230,7 +21403,8 @@ mod tests {
 
         let mut context = PpcState::default();
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 1, frequency.syscall_id);
-        assert_eq!(context.gpr[3], 1_000_000_000);
+        // The performance frequency is the time base the title reads with mftb, not the tick rate.
+        assert_eq!(context.gpr[3], XENON_TIME_BASE_HZ);
 
         kernel.dispatch_ppc_syscall_for_thread(&mut context, 1, interrupt_time.syscall_id);
         let first = context.gpr[3];
@@ -23625,7 +23799,7 @@ mod interpreter_context_tests {
             .unwrap();
 
         assert_eq!(interpreter.state.pc, 0x1004);
-        assert_eq!(interpreter.state.gpr[3], DEFAULT_GUEST_TICK_FREQUENCY);
+        assert_eq!(interpreter.state.gpr[3], XENON_TIME_BASE_HZ);
         assert_eq!(kernel.scheduler.load_context(thread_id).unwrap().pc, 0x1004);
     }
 }

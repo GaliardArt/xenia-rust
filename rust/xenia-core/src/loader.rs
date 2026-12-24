@@ -1643,10 +1643,7 @@ mod tests {
             .unwrap();
         assert_eq!(syscall_quantum, Some((boot.main_thread_id, 1)));
         assert_eq!(interpreter.state.pc, entry + 8);
-        #[cfg(target_os = "linux")]
-        let expected_frequency = 1_000_000_000;
-        #[cfg(not(target_os = "linux"))]
-        let expected_frequency = 10_000_000;
+        let expected_frequency = 50_000_000;
         assert_eq!(interpreter.state.gpr[3], expected_frequency);
 
         // Attempt to read unmapped guest address zero. The CPU must preserve
@@ -1744,10 +1741,7 @@ mod tests {
                 .unwrap(),
             Some((boot.main_thread_id, 1))
         );
-        #[cfg(target_os = "linux")]
-        let expected_frequency = 1_000_000_000;
-        #[cfg(not(target_os = "linux"))]
-        let expected_frequency = 10_000_000;
+        let expected_frequency = 50_000_000;
         assert_eq!(cpu.state.gpr[3], expected_frequency);
         assert_eq!(cpu.state.pc, 0x8200_1004);
 
@@ -1834,10 +1828,7 @@ mod tests {
         };
         assert_eq!(step(&mut cpu, &mut thunk_resolver), Some((thread_id, 1)));
         assert_eq!(cpu.state.pc, entry + 4);
-        #[cfg(target_os = "linux")]
-        let expected_frequency = 1_000_000_000_u64;
-        #[cfg(not(target_os = "linux"))]
-        let expected_frequency = 10_000_000_u64;
+        let expected_frequency = 50_000_000_u64;
         assert_eq!(cpu.state.gpr[3], expected_frequency);
 
         assert_eq!(step(&mut cpu, &mut unsupported), Some((thread_id, 1)));
