@@ -124,14 +124,9 @@ fn triangle_vertex_indices(primitive_type: u8, indices: &[u32]) -> Option<Vec<u3
     match primitive_type {
         4 => out.extend_from_slice(&indices[..indices.len() / 3 * 3]),
         5 => {
-            for pair in indices.windows(2).skip(0) {
+            // Hub is the first index; the first window would repeat it, so skip it.
+            for pair in indices.windows(2).skip(1) {
                 out.extend_from_slice(&[indices[0], pair[0], pair[1]]);
-            }
-            // The first window repeats the hub; drop the degenerate (hub, hub, i1) triangle.
-            if indices.len() >= 3 {
-                out.drain(0..3);
-            } else {
-                out.clear();
             }
         }
         6 => {
@@ -3927,6 +3922,27 @@ impl SynchronizedVulkanDrawBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn primitive_types_expand_to_triangle_lists() {
+        assert_eq!(
+            triangle_vertex_indices(4, &[7, 8, 9, 1]),
+            Some(vec![7, 8, 9])
+        );
+        assert_eq!(
+            triangle_vertex_indices(5, &[0, 1, 2, 3]),
+            Some(vec![0, 1, 2, 0, 2, 3])
+        );
+        assert_eq!(
+            triangle_vertex_indices(6, &[0, 1, 2, 3]),
+            Some(vec![0, 1, 2, 2, 1, 3])
+        );
+        assert_eq!(
+            triangle_vertex_indices(13, &[0, 1, 2, 3]),
+            Some(vec![0, 1, 2, 0, 2, 3])
+        );
+        assert_eq!(triangle_vertex_indices(2, &[0, 1]), None);
+    }
+
     use super::*;
 
     #[test]
