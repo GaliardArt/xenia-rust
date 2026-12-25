@@ -784,6 +784,42 @@ where
                 prepared.shaders.push((stage, microcode));
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x2F,
+                predicated: false,
+            } if args.len() == 3 => {
+                // LOAD_ALU_CONSTANT (Canary ExecutePacketType3_LOAD_ALU_CONSTANT): copies
+                // `size` dwords of shader constants from guest physical memory into the
+                // constant register bank selected by the type (float 0x4000, fetch 0x4800,
+                // bool 0x4900, loop 0x4908).
+                let address = args[0] & 0x3FFF_FFFF;
+                let index = args[1] & 0x7FF;
+                let bank = (args[1] >> 16) & 0xFF;
+                let size = args[2] & 0xFFF;
+                let base_register = match bank {
+                    0 => 0x4000_u32,
+                    1 => 0x4800,
+                    2 => 0x4900,
+                    3 => 0x4908,
+                    _ => {
+                        return Err(IndirectDecodeFailure::Unsupported {
+                            offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                            header: Some(packet.header),
+                            words,
+                        });
+                    }
+                };
+                for dword in 0..size {
+                    let register = (base_register + index + dword) as usize;
+                    let physical = address.wrapping_add(dword * 4);
+                    let value =
+                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
+                    if register < register_values.len() {
+                        prepared.registers.push((register, value));
+                        register_values[register] = value;
+                    }
+                }
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x22 | 0x36,
                 predicated: false,
             } => {
