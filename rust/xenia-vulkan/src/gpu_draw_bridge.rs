@@ -2018,8 +2018,20 @@ impl SynchronizedVulkanDrawBackend {
             return Ok(());
         };
         let (width, height) = (binding.width, binding.height);
-        let target = validate_edram_target_extent(registers, width, height)
-            .map_err(|_| reject("plain-resolve-edram-target"))?;
+        let target = validate_edram_target_extent(registers, width, height).map_err(|error| {
+            eprintln!(
+                "xenia-vulkan: plain resolve rejected: {error:?} for {width}x{height}; RB_SURFACE_INFO=0x{:08X} RB_COLOR_INFO=0x{:08X}",
+                registers
+                    .get(crate::edram_tiled::RB_SURFACE_INFO)
+                    .copied()
+                    .unwrap_or(0),
+                registers
+                    .get(crate::edram_tiled::RB_COLOR_INFO)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            reject("plain-resolve-edram-target")
+        })?;
         if target != binding.target {
             return Err(reject("plain-resolve-target-mismatch"));
         }
@@ -2059,8 +2071,31 @@ impl SynchronizedVulkanDrawBackend {
         if (rect.x0, rect.y0, rect.x1, rect.y1) != (0, 0, width as i32, height as i32) {
             return Err(reject("plain-resolve-rect-coverage"));
         }
-        let plan = decode_resolve_plan(registers, width, height)
-            .map_err(|_| reject("plain-resolve-plan"))?;
+        let plan = decode_resolve_plan(registers, width, height).map_err(|error| {
+            eprintln!(
+                "xenia-vulkan: plain resolve plan rejected: {error:?}; RB_COPY_CONTROL=0x{:08X} RB_COPY_DEST_INFO=0x{:08X} RB_COPY_DEST_PITCH=0x{:08X} RB_COPY_DEST_BASE=0x{:08X} RB_COLOR_CLEAR=0x{:08X}",
+                registers.get(0x2318).copied().unwrap_or(0),
+                registers.get(0x231B).copied().unwrap_or(0),
+                registers.get(0x231A).copied().unwrap_or(0),
+                registers.get(0x2319).copied().unwrap_or(0),
+                registers.get(0x231D).copied().unwrap_or(0),
+            );
+            reject("plain-resolve-plan")
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                // EXPERIMENT (opt-in): a resolve into a format that is not modelled (the game's
+                // HDR target resolved to a 16-bit float texture) is skipped with the destination
+                // untouched, so the command processor keeps going instead of hanging the title's
+                // GPU-idle wait. Nothing is fabricated: the texture simply keeps its old bytes.
+                if LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("xenia-vulkan: resolve with an unmodelled destination skipped");
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         if plan.color_clear || plan.depth_clear {
             return Err(reject("plain-resolve-clear"));
         }
@@ -3306,6 +3341,20 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
                     outcome
                 }
             };
+        }
+        // `--lenient-edram` only: an EDRAM copy (rectangle list outside color-draw mode) that no
+        // proven path models is skipped, destination untouched, so the command processor keeps
+        // retiring the title's stream (it would otherwise hang the title's GPU-idle wait).
+        if let GpuDrawSubmissionOutcome::Rejected(error) = &outcome
+            && LENIENT_UNWRITTEN_EDRAM_RESOLVE.load(std::sync::atomic::Ordering::Relaxed)
+            && draw.primitive_type == 8
+            && registers.get(RB_MODECONTROL).copied() != Some(4)
+        {
+            eprintln!(
+                "xenia-vulkan: unmodelled EDRAM copy skipped (RB_MODECONTROL={:?}, {error:?})",
+                registers.get(RB_MODECONTROL)
+            );
+            return GpuDrawSubmissionOutcome::Completed;
         }
         outcome
     }

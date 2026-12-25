@@ -7589,6 +7589,137 @@ impl KernelRuntime {
             check_privilege,
         )?;
 
+        // The C string formatters. The `v` forms read their arguments from a guest `va_list`
+        // (an array of 8-byte big-endian slots); the variadic forms take them from the call's
+        // registers and stack (floating-point variadic arguments are not available to kernel
+        // calls here and read as zero).
+        struct GuestArguments<'a> {
+            processes: &'a ProcessTable,
+            process_id: u32,
+            registers: Vec<u64>,
+            next_register: usize,
+            list: Option<u32>,
+        }
+        impl GuestArguments<'_> {
+            fn next_slot(&mut self) -> u64 {
+                if let Some(list) = self.list {
+                    let value = self
+                        .processes
+                        .read_guest_bytes(self.process_id, GuestAddress(list), 8)
+                        .map(|bytes| u64::from_be_bytes(bytes.try_into().expect("eight bytes")))
+                        .unwrap_or(0);
+                    self.list = Some(list.wrapping_add(8));
+                    value
+                } else {
+                    let value = self.registers.get(self.next_register).copied().unwrap_or(0);
+                    self.next_register += 1;
+                    value
+                }
+            }
+        }
+        impl crate::guest_printf::PrintfArguments for GuestArguments<'_> {
+            fn next_integer(&mut self) -> u64 {
+                self.next_slot()
+            }
+            fn next_double(&mut self) -> f64 {
+                if self.list.is_some() {
+                    f64::from_bits(self.next_slot())
+                } else {
+                    0.0
+                }
+            }
+            fn narrow_string(&mut self, address: u32) -> Vec<u8> {
+                let mut out = Vec::new();
+                for offset in 0..0x10000_u32 {
+                    let Ok(byte) = self.processes.read_guest_bytes(
+                        self.process_id,
+                        GuestAddress(address.wrapping_add(offset)),
+                        1,
+                    ) else {
+                        break;
+                    };
+                    if byte[0] == 0 {
+                        break;
+                    }
+                    out.push(byte[0]);
+                }
+                out
+            }
+            fn wide_string(&mut self, address: u32) -> Vec<u16> {
+                let mut out = Vec::new();
+                for offset in 0..0x10000_u32 {
+                    let Ok(bytes) = self.processes.read_guest_bytes(
+                        self.process_id,
+                        GuestAddress(address.wrapping_add(offset * 2)),
+                        2,
+                    ) else {
+                        break;
+                    };
+                    let unit = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    if unit == 0 {
+                        break;
+                    }
+                    out.push(unit);
+                }
+                out
+            }
+        }
+        // (name, takes a size argument, arguments come from a va_list)
+        for (name, sized, from_list) in [
+            ("_vsnprintf", true, true),
+            ("vsprintf", false, true),
+            ("_snprintf", true, false),
+            ("sprintf", false, false),
+        ] {
+            let print_processes = self.processes.clone();
+            let format_call: ContextualKernelCall = Arc::new(move |context, arguments| {
+                let fixed = if sized { 3 } else { 2 };
+                let buffer = arguments.first().copied().unwrap_or(0) as u32;
+                let limit = if sized {
+                    Some(arguments.get(1).copied().unwrap_or(0) as u32 as usize)
+                } else {
+                    None
+                };
+                let format_address = arguments.get(fixed - 1).copied().unwrap_or(0) as u32;
+                let mut values = GuestArguments {
+                    processes: &print_processes,
+                    process_id: context.process_id,
+                    registers: arguments.iter().skip(fixed).copied().collect(),
+                    next_register: 0,
+                    list: from_list.then(|| arguments.get(fixed).copied().unwrap_or(0) as u32),
+                };
+                let format = crate::guest_printf::PrintfArguments::narrow_string(
+                    &mut values,
+                    format_address,
+                );
+                let mut text = crate::guest_printf::format_printf(&format, &mut values);
+                let length = text.len();
+                let mut result = length as i64;
+                if let Some(limit) = limit {
+                    if length < limit {
+                        text.push(0);
+                    } else {
+                        text.truncate(limit);
+                        result = -1;
+                    }
+                } else {
+                    text.push(0);
+                }
+                if buffer != 0 && !text.is_empty() {
+                    print_processes
+                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &text)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(result as u64)
+            });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xboxkrnl.exe",
+                &KernelImportSymbol::Name(name.to_owned()),
+                format_call,
+            )?;
+        }
+
         // XMA hardware decoder: there is no audio output yet, so a context is a zeroed 64-byte
         // block the title can address, and every operation on it reports an idle decoder
         // (buffers consumed, offsets zero) so titles never wait for data that nothing decodes.
@@ -13724,6 +13855,17 @@ impl KernelRuntime {
                         word.try_into().expect("four-byte stack argument"),
                     )));
                 }
+                if is_export("xboxkrnl.exe", "_snprintf") || is_export("xboxkrnl.exe", "sprintf") {
+                    // Variadic arguments beyond r10 live in 8-byte stack slots (low word at +4).
+                    for slot in 0..8_u32 {
+                        let address = (context.gpr[1] as u32).wrapping_add(0x50 + slot * 8);
+                        let word = self
+                            .processes
+                            .read_guest_bytes(process_id, GuestAddress(address), 8)
+                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                        arguments.push(u64::from_be_bytes(word.try_into().expect("eight bytes")));
+                    }
+                }
                 if is_vd_swap {
                     // VdSwap has ten 32-bit pointer arguments. Xenon PPC puts
                     // arguments 9 and 10 in 8-byte stack slots at r1 + 0x54.
@@ -15242,7 +15384,7 @@ impl KernelRuntime {
         self.guest_ticks
             .fetch_add(executed as u64, Ordering::AcqRel);
         if executed > 0 {
-            self.advance_thread_run_counter(interpreter, thread_id, executed as u32);
+            self.advance_thread_run_counter(interpreter, thread_id);
         }
         if !self.sticky_cpu.load(Ordering::Acquire)
             && self
@@ -15418,43 +15560,34 @@ impl KernelRuntime {
     /// while a cooperative quantum executes ordinary instructions on one host thread; any trap,
     /// fault or exception ends the batch and goes through the same completion path as the full
     /// step. Returns the instructions completed and, if one ended in an error, that error.
-    /// KTHREAD+0x58 counts the time the thread has run. Titles read it (through the KPCR's
-    /// current-thread pointer at r13+0x100) to time spin-waits: the Unreal Engine spin lock gives
-    /// up after 5000 units of it. Without a moving counter the render thread could spin forever
-    /// on a lock that the game thread only releases after the spin gives up.
-    fn advance_thread_run_counter(
-        &self,
-        interpreter: &PpcInterpreter,
-        thread_id: ThreadId,
-        executed: u32,
-    ) {
+    /// KTHREAD+0x58 is a millisecond clock the title reads (through the KPCR's current-thread
+    /// pointer at r13+0x100) to time its spin-waits: D3D gives the GPU 5000 of these (5 s) to
+    /// catch up before it reports a hang, and the Unreal Engine spin lock uses the same field.
+    /// Without a moving value those waits never time out; counting instructions made them time
+    /// out 50000 times too early.
+    fn advance_thread_run_counter(&self, interpreter: &PpcInterpreter, thread_id: ThreadId) {
         let Some(process_id) = self.processes.thread_owner(thread_id) else {
             return;
         };
         let pcr = interpreter.state.gpr[13] as u32;
-        let read = |address: u32| -> Option<u32> {
-            let bytes = self
-                .processes
-                .read_guest_bytes(process_id, GuestAddress(address), 4)
-                .ok()?;
-            Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        };
-        let Some(kthread) = pcr.checked_add(0x100).and_then(read) else {
+        let Some(pointer) = self
+            .processes
+            .read_guest_bytes(process_id, GuestAddress(pcr.wrapping_add(0x100)), 4)
+            .ok()
+        else {
             return;
         };
-        let Some(counter_address) = kthread.checked_add(0x58) else {
-            return;
-        };
+        let kthread = u32::from_be_bytes([pointer[0], pointer[1], pointer[2], pointer[3]]);
         if kthread == 0 {
             return;
         }
-        if let Some(value) = read(counter_address) {
-            let _ = self.processes.write_memory(
-                process_id,
-                GuestAddress(counter_address),
-                value.wrapping_add(executed),
-            );
-        }
+        let milliseconds =
+            (self.guest_ticks.load(Ordering::Acquire) / (XENON_TIME_BASE_HZ / 1000)) as u32;
+        let _ = self.processes.write_memory(
+            process_id,
+            GuestAddress(kthread.wrapping_add(0x58)),
+            milliseconds,
+        );
     }
 
     fn run_plain_batch<M, F>(

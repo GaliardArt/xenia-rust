@@ -63,10 +63,17 @@ pub fn decode_edram_color_target(registers: &[u32]) -> Result<EdramColorTarget, 
     if msaa == 2 {
         pitch *= 2;
     }
-    let format = ((color >> 16) & 0xf) as u8;
-    // k_8_8_8_8 only; reject gamma, 64bpp, packed formats and others.
+    let mut format = ((color >> 16) & 0xf) as u8;
+    // k_8_8_8_8 only; reject gamma, 64bpp, packed formats and others. EXPERIMENT: with the
+    // lenient launcher flag the other 32-bit-per-pixel formats (gamma 8888, 2_10_10_10 and its
+    // float variants) are approximated as plain 8888 of the same size: the picture is only
+    // approximately right, but the EDRAM layout and the resolve stay consistent.
     if format != 0 {
-        return Err(EdramColorError::UnsupportedFormat);
+        if crate::gpu_draw_bridge::lenient_approximations() && matches!(format, 1 | 2 | 3 | 8) {
+            format = 0;
+        } else {
+            return Err(EdramColorError::UnsupportedFormat);
+        }
     }
     // signed 6-bit exponent bias; any nonzero needs component conversion.
     if ((color >> 20) & 0x3f) != 0 {
