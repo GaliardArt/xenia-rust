@@ -1765,8 +1765,36 @@ impl SynchronizedVulkanDrawBackend {
         if triangles.is_empty() {
             return Ok(());
         }
-        let wanted = decode_guest_render_target_extent_estimated(registers, None)
-            .map_err(|_| reject("general-extent"))?;
+        let wanted = match decode_guest_render_target_extent_estimated(registers, None) {
+            Ok(extent) => extent,
+            Err(error) => {
+                // Lenient: take the surface pitch and the scissor bottom (or the copy
+                // destination height) when the strict viewport rules do not recognise the state.
+                let surface = register(crate::edram_tiled::RB_SURFACE_INFO);
+                let mut width = surface & 0x3fff;
+                if (surface >> 16) & 3 == 2 {
+                    width *= 2;
+                }
+                let scissor_bottom =
+                    (register(crate::pm4_raster_state::PA_SC_WINDOW_SCISSOR_BR) >> 16) & 0x3fff;
+                let copy_height = register(crate::edram_persistence::RB_COPY_DEST_PITCH) >> 16;
+                let height = if scissor_bottom != 0 {
+                    scissor_bottom
+                } else {
+                    copy_height
+                };
+                if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
+                    eprintln!(
+                        "general path: extent {error:?}; fallback {width}x{height} (VTE=0x{:X})",
+                        register(crate::pm4_raster_state::PA_CL_VTE_CNTL)
+                    );
+                }
+                if width == 0 || height == 0 || width > 4096 || height > 4096 {
+                    return Err(reject("general-extent"));
+                }
+                (width, height)
+            }
+        };
         let (width, height) = wanted;
         let target = validate_edram_target_extent(registers, width, height)
             .map_err(|_| reject("general-target"))?;
@@ -3335,10 +3363,11 @@ impl GpuDrawBackend for SynchronizedVulkanDrawBackend {
             ) {
                 Ok(()) => GpuDrawSubmissionOutcome::Completed,
                 Err(error) => {
-                    if std::env::var_os("XENIA_TRACE_INDIRECT_DRAWS").is_some() {
-                        eprintln!("general draw path refused: {error:?}");
-                    }
-                    outcome
+                    // Lenient: a draw nothing here can model is skipped (it leaves the EDRAM as
+                    // it was) rather than stalling the whole command stream, which would make
+                    // the title report a hung GPU.
+                    eprintln!("xenia-vulkan: draw skipped, no path models it: {error:?}");
+                    GpuDrawSubmissionOutcome::Completed
                 }
             };
         }

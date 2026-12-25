@@ -2664,9 +2664,19 @@ impl GuestGpuState {
                             // after the active renderer has established a
                             // device-memory dependency and completed prior
                             // queue work. Never clear the guest bit on failure.
-                            let coherent = backend
-                                .as_ref()
-                                .is_some_and(|backend| backend.make_coherent().is_ok());
+                            let coherent = match backend.as_ref() {
+                                Some(backend) => match backend.make_coherent() {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        eprintln!("gpu: MakeCoherent failed: {error:?}");
+                                        false
+                                    }
+                                },
+                                None => {
+                                    eprintln!("gpu: MakeCoherent without a draw backend");
+                                    false
+                                }
+                            };
                             if !coherent {
                                 engine.progress.stalled =
                                     Some(GpuCommandBlocker::UnsupportedPacket {
@@ -2729,6 +2739,14 @@ impl GuestGpuState {
                                 swap_requests: Vec::new(),
                             });
                     if resume.root_base != arguments[0] || resume.root_dwords != arguments[1] {
+                        eprintln!(
+                            "gpu: indirect buffer 0x{:08X}/{} arrived while 0x{:08X}/{} is unfinished (cursor {})",
+                            arguments[0],
+                            arguments[1],
+                            resume.root_base,
+                            resume.root_dwords,
+                            resume.cursor
+                        );
                         engine.indirect_resume = Some(resume);
                         engine.progress.stalled = Some(GpuCommandBlocker::UnsupportedPacket {
                             read_index: index,
