@@ -15301,8 +15301,6 @@ impl KernelRuntime {
             .map_err(KernelExecutionError::Kernel)?;
             return Err(KernelExecutionError::Kernel(error));
         }
-        // One machine-wide guest clock for `mftb`, whichever hardware thread runs the quantum.
-        interpreter.set_time_base(self.guest_ticks.load(Ordering::Acquire));
         let mut memory = match memory_for_thread(thread_id) {
             Ok(memory) => memory,
             Err(error) => {
@@ -15381,8 +15379,19 @@ impl KernelRuntime {
                 next_clock_check = executed + 64;
             }
         }
+        // The console runs six hardware threads in parallel; here they take turns, so the
+        // instructions of all threads together advance the machine clock only a fraction as fast.
+        // `XENIA_CLOCK_DIVISOR=N` (default 1) experiments with that fraction.
+        static DIVISOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let divisor = *DIVISOR.get_or_init(|| {
+            std::env::var("XENIA_CLOCK_DIVISOR")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(1)
+        });
         self.guest_ticks
-            .fetch_add(executed as u64, Ordering::AcqRel);
+            .fetch_add(executed as u64 / divisor, Ordering::AcqRel);
         if executed > 0 {
             self.advance_thread_run_counter(interpreter, thread_id);
         }
