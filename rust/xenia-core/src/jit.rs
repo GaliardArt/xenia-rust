@@ -3511,7 +3511,7 @@ mod tests {
                 for (field, bits) in cpu.state.cr.iter_mut().enumerate() {
                     *bits = ((variant as usize + field * 3) & 0xF) as u8;
                 }
-                cpu.state.vr[2] = std::array::from_fn(|index| (index as u8 + 1) * 0x1D);
+                cpu.state.vr[2] = std::array::from_fn(|index| (index as u8 + 1).wrapping_mul(0x1D));
                 cpu.state.vr[3] = [variant as u8; 16];
                 let mut reference = cpu.clone();
                 let mut expected = memory.clone();
