@@ -41,27 +41,20 @@ pub fn decode_vmx128_register_fields(instruction: u32) -> Vmx128RegisterFields {
     }
 }
 
-#[cfg(test)]
-fn round_shift_right_even(value: u32, shift: u32) -> u32 {
-    if shift == 0 {
-        return value;
-    }
-    if shift > 32 {
-        return 0;
-    }
-    if shift == 32 {
-        return u32::from(value > 0x8000_0000);
-    }
-
-    let truncated = value >> shift;
-    let remainder_mask = (1_u32 << shift) - 1;
-    let remainder = value & remainder_mask;
-    let halfway = 1_u32 << (shift - 1);
-    truncated + u32::from(remainder > halfway || (remainder == halfway && truncated & 1 != 0))
-}
-
 fn quiet_altivec_nan(value: f32) -> f32 {
     f32::from_bits(value.to_bits() | 0x0040_0000)
+}
+
+/// NaN results of the vector unit: the first NaN operand, quieted, or the positive default NaN
+/// (the host would generate a negative one).
+fn vector_result(value: f32, operands: [f32; 3]) -> f32 {
+    if !value.is_nan() {
+        return value;
+    }
+    operands
+        .into_iter()
+        .find(|operand| operand.is_nan())
+        .map_or(f32::NAN, quiet_altivec_nan)
 }
 
 fn altivec_fp_minmax(a: f32, b: f32, maximum: bool) -> f32 {
@@ -90,128 +83,52 @@ fn altivec_fp_minmax(a: f32, b: f32, maximum: bool) -> f32 {
 }
 
 fn flush_vscr_nj_denormal(value: f32, vscr: u32) -> f32 {
-    if vscr & (1 << 15) != 0 && value.is_subnormal() {
+    if vscr & (1 << 16) != 0 && value.is_subnormal() {
         f32::from_bits(value.to_bits() & 0x8000_0000)
     } else {
         value
     }
 }
 
-#[cfg(test)]
-fn f32_to_f16_bits(value: f32) -> u16 {
+/// Xenos half-floats have no infinity or NaN: exponent 31 is one more binade of numbers, and
+/// denormals are zero. Rounds to nearest, ties to even (Canary's `float_to_xenos_half`).
+pub(crate) fn f32_to_xenos_half(value: f32) -> u16 {
+    convert_to_xenos_half(value, true)
+}
+
+/// The two-component D3D pack truncates instead.
+fn f32_to_xenos_half_truncated(value: f32) -> u16 {
+    convert_to_xenos_half(value, false)
+}
+
+fn convert_to_xenos_half(value: f32, nearest: bool) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xFF) as i32;
-    let fraction = bits & 0x007F_FFFF;
-
-    if exponent == 0xFF {
-        if fraction == 0 {
-            return sign | 0x7C00;
-        }
-        // Preserve the most significant payload bits and always quiet a NaN.
-        let payload = ((fraction >> 13) as u16) | 0x0200;
-        return sign | 0x7C00 | payload;
-    }
-
-    let unbiased_exponent = if exponent == 0 { -126 } else { exponent - 127 };
-    let significand = if exponent == 0 {
-        fraction
+    let magnitude = bits & 0x7FFF_FFFF;
+    let half = if magnitude >= 0x47FF_E000 {
+        0x7FFF
+    } else if magnitude < 0x3880_0000 {
+        0
     } else {
-        fraction | 0x0080_0000
-    };
-
-    if unbiased_exponent > 15 {
-        return sign | 0x7C00;
-    }
-
-    if unbiased_exponent >= -14 {
-        let half_exponent = unbiased_exponent + 15;
-        let rounded_fraction = round_shift_right_even(fraction, 13);
-        let (half_exponent, half_fraction) = if rounded_fraction == 0x400 {
-            (half_exponent + 1, 0)
+        let rebased = magnitude - 0x3800_0000;
+        let bias = if nearest {
+            0xFFF + ((rebased >> 13) & 1)
         } else {
-            (half_exponent, rounded_fraction)
+            0
         };
-        if half_exponent >= 31 {
-            sign | 0x7C00
-        } else {
-            sign | ((half_exponent as u16) << 10) | (half_fraction as u16 & 0x03FF)
-        }
-    } else {
-        // Half subnormals are integer multiples of 2^-24. Round directly
-        // in that unit so ties at zero and at the normal/subnormal boundary
-        // obey the same round-to-nearest, ties-to-even rule.
-        let shift = (-unbiased_exponent - 1) as u32;
-        let rounded = round_shift_right_even(significand, shift);
-        if rounded >= 0x400 {
-            sign | 0x0400
-        } else {
-            sign | rounded as u16
-        }
-    }
-}
-fn f32_to_f16_bits_toward_zero(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xFF) as i32;
-    let fraction = bits & 0x007F_FFFF;
-
-    if exponent == 0xFF {
-        if fraction == 0 {
-            return sign | 0x7C00;
-        }
-        let payload = ((fraction >> 13) as u16) | 0x0200;
-        return sign | 0x7C00 | payload;
-    }
-
-    let unbiased_exponent = if exponent == 0 { -126 } else { exponent - 127 };
-    let significand = if exponent == 0 {
-        fraction
-    } else {
-        fraction | 0x0080_0000
+        (((rebased + bias) >> 13) & 0x7FFF) as u16
     };
-
-    if unbiased_exponent > 15 {
-        return sign | 0x7BFF;
-    }
-
-    if unbiased_exponent >= -14 {
-        let half_exponent = (unbiased_exponent + 15) as u16;
-        sign | (half_exponent << 10) | ((fraction >> 13) as u16)
-    } else {
-        let shift = (-unbiased_exponent - 1) as u32;
-        if shift >= 32 {
-            return sign;
-        }
-        let truncated = significand >> shift;
-        if truncated >= 0x400 {
-            sign | 0x0400
-        } else {
-            sign | truncated as u16
-        }
-    }
+    sign | half
 }
 
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits as u32) & 0x8000) << 16;
-    let exponent = ((bits >> 10) & 0x1F) as u32;
-    let mantissa = (bits & 0x03FF) as u32;
-    let output = match exponent {
-        0 if mantissa == 0 => sign,
-        0 => {
-            let mut normalized = mantissa;
-            let mut shift = 0;
-            while normalized & 0x0400 == 0 {
-                normalized <<= 1;
-                shift += 1;
-            }
-            let exp = 127 - 15 - shift + 1;
-            sign | (exp << 23) | ((normalized & 0x03FF) << 13)
-        }
-        31 => sign | 0x7F80_0000 | (mantissa << 13),
-        _ => sign | ((exponent + 112) << 23) | (mantissa << 13),
-    };
-    f32::from_bits(output)
+pub(crate) fn xenos_half_to_f32(bits: u16) -> f32 {
+    let sign = (u32::from(bits) & 0x8000) << 16;
+    let magnitude = u32::from(bits & 0x7FFF);
+    f32::from_bits(if magnitude < 0x400 {
+        sign
+    } else {
+        sign | ((magnitude << 13) + (112 << 23))
+    })
 }
 
 /// PowerPC MSR floating-point exception mode bits in Xenon's 64-bit MSR.
@@ -968,34 +885,6 @@ impl PpcInterpreter {
             || (to & 0x04 != 0 && unsigned_lhs == unsigned_rhs)
             || (to & 0x02 != 0 && unsigned_lhs < unsigned_rhs)
             || (to & 0x01 != 0 && unsigned_lhs > unsigned_rhs)
-    }
-
-    fn check_fp_single_load_alignment(
-        &mut self,
-        instruction_pc: u32,
-        effective_address: u32,
-    ) -> Result<(), PpcError> {
-        if effective_address & 3 != 0 && (effective_address & 0x1F) + 4 > 32 {
-            self.check_data_alignment(instruction_pc, effective_address, 4, PpcMemoryAccess::Read)?;
-        }
-        Ok(())
-    }
-
-    fn check_fp_store_alignment(
-        &mut self,
-        instruction_pc: u32,
-        effective_address: u32,
-        width: u32,
-    ) -> Result<(), PpcError> {
-        if effective_address & 3 != 0 && (effective_address & 0xFFF) + width > 0x1000 {
-            self.check_data_alignment(
-                instruction_pc,
-                effective_address,
-                4,
-                PpcMemoryAccess::Write,
-            )?;
-        }
-        Ok(())
     }
 
     fn check_data_alignment(
@@ -2180,7 +2069,7 @@ impl PpcInterpreter {
                 self.state.gpr[rt_rs] = value;
                 self.set_carry(carry_out_of_low_word(base, immediate as u64, 0));
                 if opcode == 13 {
-                    self.set_cr_field(0, (value as i64).cmp(&0));
+                    self.set_cr_field(0, (value as i32).cmp(&0));
                 }
                 self.state.pc = next_pc;
             }
@@ -2223,13 +2112,22 @@ impl PpcInterpreter {
                 };
                 let mask =
                     Self::rotate_mask32((instruction >> 6) & 0x1F, (instruction >> 1) & 0x1F);
-                let rotated = (self.state.gpr[rt_rs] as u32).rotate_left(shift);
+                // The rotated word is replicated in both halves, and a mask that wraps around
+                // (MB > ME) covers the whole upper half as well.
+                let word = u64::from((self.state.gpr[rt_rs] as u32).rotate_left(shift));
+                let rotated = word << 32 | word;
+                let mask = u64::from(mask)
+                    | if (instruction >> 6) & 0x1F > (instruction >> 1) & 0x1F {
+                        0xFFFF_FFFF_0000_0000
+                    } else {
+                        0
+                    };
                 let value = if opcode == 20 {
-                    ((self.state.gpr[ra] as u32) & !mask) | (rotated & mask)
+                    (self.state.gpr[ra] & !mask) | (rotated & mask)
                 } else {
                     rotated & mask
                 };
-                self.state.gpr[ra] = value as u64;
+                self.state.gpr[ra] = value;
                 // Rc is the lowest bit; bit 10 belongs to the MB operand.
                 if instruction & 1 != 0 {
                     self.set_cr_field(0, (value as i32).cmp(&0));
@@ -2278,7 +2176,7 @@ impl PpcInterpreter {
                 };
                 self.state.gpr[ra] = value;
                 if instruction & 1 != 0 {
-                    self.set_cr_field(0, (value as i64).cmp(&0));
+                    self.set_cr_field(0, (value as i32).cmp(&0));
                 }
                 self.state.pc = next_pc;
             }
@@ -2295,7 +2193,7 @@ impl PpcInterpreter {
                 };
                 self.state.gpr[ra] = value;
                 if record {
-                    self.set_cr_field(0, (value as i64).cmp(&0));
+                    self.set_cr_field(0, (value as i32).cmp(&0));
                 }
                 self.state.pc = next_pc;
             }
@@ -2377,6 +2275,12 @@ impl PpcInterpreter {
                     {
                         return Err(PpcError::PendingException(exception));
                     }
+                    return Ok(());
+                }
+                if extended_opcode == 0 {
+                    // mcrf crfD,crfS
+                    self.state.cr[usize::from(bo >> 2)] = self.state.cr[bi >> 2];
+                    self.state.pc = next_pc;
                     return Ok(());
                 }
                 if matches!(
@@ -2853,7 +2757,7 @@ impl PpcInterpreter {
                             self.set_carry(carry);
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     200 | 202 | 232 | 234 | 712 | 714 | 744 | 746 => {
@@ -2880,7 +2784,7 @@ impl PpcInterpreter {
                             );
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     104 | 616 => {
@@ -2891,7 +2795,7 @@ impl PpcInterpreter {
                             self.update_overflow(overflow);
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     233 | 745 => {
@@ -2906,21 +2810,22 @@ impl PpcInterpreter {
                             self.update_overflow(product != (product as i64 as i128));
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     235 | 747 => {
                         let a = self.state.gpr[ra] as u32 as i32 as i64;
                         let b = self.state.gpr[rb] as u32 as i32 as i64;
                         let product = a.wrapping_mul(b);
-                        let value = product as u32 as i32 as i64 as u64;
+                        // mullw keeps the full 64-bit product of the two words.
+                        let value = product as u64;
                         let overflow = product != (product as i32 as i64);
                         self.state.gpr[rt_rs] = value;
                         if oe {
                             self.update_overflow(overflow);
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     9 | 11 | 73 | 75 => {
@@ -2949,7 +2854,7 @@ impl PpcInterpreter {
                         };
                         self.state.gpr[rt_rs] = value;
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     457 | 459 | 489 | 491 | 969 | 971 | 1001 | 1003 => {
@@ -2989,12 +2894,12 @@ impl PpcInterpreter {
                             self.update_overflow(overflow);
                         }
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     535 | 567 | 599 | 631 => {
                         let update = matches!(extended_opcode, 567 | 631);
-                        if update && (ra == 0 || ra == rt_rs) {
+                        if update && ra == 0 {
                             let exception = self.raise_program_exception(
                                 pc,
                                 PpcProgramExceptionCause::IllegalInstruction,
@@ -3007,9 +2912,6 @@ impl PpcInterpreter {
                             self.state.gpr[ra] as u32
                         };
                         let address = base.wrapping_add(self.state.gpr[rb] as u32);
-                        if matches!(extended_opcode, 535 | 567) {
-                            self.check_fp_single_load_alignment(pc, address)?;
-                        }
                         let value = if extended_opcode == 535 || extended_opcode == 567 {
                             Self::extend_single_preserving_nan(f32::from_bits(
                                 memory
@@ -3043,15 +2945,6 @@ impl PpcInterpreter {
                             self.state.gpr[ra] as u32
                         };
                         let address = base.wrapping_add(self.state.gpr[rb] as u32);
-                        self.check_fp_store_alignment(
-                            pc,
-                            address,
-                            if matches!(extended_opcode, 663 | 695) {
-                                4
-                            } else {
-                                8
-                            },
-                        )?;
                         if extended_opcode == 663 || extended_opcode == 695 {
                             memory
                                 .write_u32_be(
@@ -3098,31 +2991,12 @@ impl PpcInterpreter {
                             self.state.gpr[ra] as u32
                         };
                         let address = base.wrapping_add(self.state.gpr[rb] as u32);
-                        let mut vector = self.state.vr[rt_rs];
-                        match xo {
-                            7 => {
-                                let lane = (address & 0xF) as usize;
-                                vector[lane] =
-                                    memory.read_u8(GuestAddress(address)).map_err(Into::into)?;
-                            }
-                            39 => {
-                                let lane = ((address & 0xE) >> 1) as usize;
-                                let value = memory
-                                    .read_u16_be(GuestAddress(address))
-                                    .map_err(Into::into)?;
-                                vector[lane * 2..lane * 2 + 2]
-                                    .copy_from_slice(&value.to_be_bytes());
-                            }
-                            71 => {
-                                let lane = ((address & 0xC) >> 2) as usize;
-                                let value = memory
-                                    .read_u32_be(GuestAddress(address))
-                                    .map_err(Into::into)?;
-                                vector[lane * 4..lane * 4 + 4]
-                                    .copy_from_slice(&value.to_be_bytes());
-                            }
-                            _ => unreachable!(),
-                        }
+                        // The other elements are architecturally undefined; like Canary, load the
+                        // whole aligned quadword.
+                        let mut vector = [0; 16];
+                        memory
+                            .read_bytes(GuestAddress(address & !0xF), &mut vector)
+                            .map_err(Into::into)?;
                         self.state.vr[rt_rs] = vector;
                     }
                     135 | 167 | 199 => {
@@ -3291,6 +3165,29 @@ impl PpcInterpreter {
                     // Byte-reversed indexed memory accesses. XSDK uses
                     // lwbrx in big-endian guest code for little-endian
                     // protocol and asset-format words.
+                    // mcrxr: XER[SO,OV,CA] moves to a CR field.
+                    512 => {
+                        self.state.cr[rt_rs >> 2] = (self.state.xer >> 28) as u8 & 0xE;
+                        self.state.xer &= !0xE000_0000;
+                    }
+                    532 | 660 => {
+                        let base = if ra == 0 {
+                            0
+                        } else {
+                            self.state.gpr[ra] as u32
+                        };
+                        let address = GuestAddress(base.wrapping_add(self.state.gpr[rb] as u32));
+                        if extended_opcode == 532 {
+                            self.state.gpr[rt_rs] = memory
+                                .read_u64_be(address)
+                                .map_err(Into::into)?
+                                .swap_bytes();
+                        } else {
+                            memory
+                                .write_u64_be(address, self.state.gpr[rt_rs].swap_bytes())
+                                .map_err(Into::into)?;
+                        }
+                    }
                     534 | 790 | 662 | 918 => {
                         let base = if ra == 0 {
                             0
@@ -3473,7 +3370,7 @@ impl PpcInterpreter {
                         };
                         self.state.gpr[ra] = value;
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     // PowerPC X-form shift/word-sign/leading-zero operations
@@ -3547,7 +3444,7 @@ impl PpcInterpreter {
                         self.set_carry(source < 0 && discarded);
                         self.state.gpr[ra] = value;
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     26 | 58 | 954 | 922 | 986 => {
@@ -3562,7 +3459,7 @@ impl PpcInterpreter {
                         };
                         self.state.gpr[ra] = value;
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     // Logical X-form: RA is the *destination*; RS and RB
@@ -3584,7 +3481,7 @@ impl PpcInterpreter {
                         };
                         self.state.gpr[ra] = value;
                         if record {
-                            self.set_cr_field(0, (value as i64).cmp(&0));
+                            self.set_cr_field(0, (value as i32).cmp(&0));
                         }
                     }
                     _ => return Err(PpcError::UnsupportedInstruction { pc, opcode }),
@@ -3855,18 +3752,13 @@ impl PpcInterpreter {
                         }
                         43 => {
                             for lane in 0..16 {
-                                // AltiVec vperm uses control bit 7 to zero the
-                                // output byte; bits 0..4 select the 32-byte input.
-                                if control[lane] & 0x80 != 0 {
-                                    result[lane] = 0;
+                                // Only the low five control bits select; the rest are ignored.
+                                let selector = (control[lane] & 0x1F) as usize;
+                                result[lane] = if selector < 16 {
+                                    a[selector]
                                 } else {
-                                    let selector = (control[lane] & 0x1F) as usize;
-                                    result[lane] = if selector < 16 {
-                                        a[selector]
-                                    } else {
-                                        b[selector - 16]
-                                    };
-                                }
+                                    b[selector - 16]
+                                };
                             }
                         }
                         44 => {
@@ -3898,9 +3790,9 @@ impl PpcInterpreter {
                                     self.state.vscr,
                                 );
                                 let value = if va_operation == 46 {
-                                    av.mul_add(cv, bv)
+                                    vector_result(av.mul_add(cv, bv), [av, bv, cv])
                                 } else {
-                                    bv - av * cv
+                                    vector_result(-av.mul_add(cv, -bv), [av, bv, cv])
                                 };
                                 let value = flush_vscr_nj_denormal(value, self.state.vscr);
                                 result[offset..offset + 4]
@@ -4136,7 +4028,8 @@ impl PpcInterpreter {
                             let shifted = if left_shift {
                                 (value << amount) & mask
                             } else if arithmetic {
-                                (((value << (32 - bits)) as i32) >> amount) as u32 & mask
+                                (((value << (32 - bits)) as i32) >> (32 - bits + amount)) as u32
+                                    & mask
                             } else if matches!(xo, 4 | 68 | 132) {
                                 if amount == 0 {
                                     value
@@ -4217,16 +4110,16 @@ impl PpcInterpreter {
                                 self.state.vscr,
                             );
                             let value = match xo {
-                                10 => av + bv,
-                                74 => av - bv,
+                                10 => vector_result(av + bv, [av, bv, bv]),
+                                74 => vector_result(av - bv, [av, bv, bv]),
                                 266 => 1.0 / bv,
                                 330 => 1.0 / bv.sqrt(),
                                 394 => 2.0_f32.powf(bv),
                                 458 => bv.log2(),
-                                522 => bv.round_ties_even(),
-                                586 => bv.trunc(),
-                                650 => bv.ceil(),
-                                714 => bv.floor(),
+                                522 => vector_result(bv.round_ties_even(), [bv; 3]),
+                                586 => vector_result(bv.trunc(), [bv; 3]),
+                                650 => vector_result(bv.ceil(), [bv; 3]),
+                                714 => vector_result(bv.floor(), [bv; 3]),
                                 1034 => altivec_fp_minmax(av, bv, true),
                                 1098 => altivec_fp_minmax(av, bv, false),
                                 _ => unreachable!(),
@@ -4517,7 +4410,7 @@ impl PpcInterpreter {
                                 let pixel = u32::from_be_bytes(
                                     source[offset..offset + 4].try_into().unwrap(),
                                 );
-                                let alpha = u32::from(pixel >> 24 != 0);
+                                let alpha = (pixel >> 24) & 1;
                                 let red = (pixel >> 19) & 0x1F;
                                 let green = (pixel >> 11) & 0x1F;
                                 let blue = (pixel >> 3) & 0x1F;
@@ -4534,11 +4427,10 @@ impl PpcInterpreter {
                             let source_lane = if high { lane } else { lane + 4 };
                             let offset = source_lane * 2;
                             let pixel = u16::from_be_bytes([b[offset], b[offset + 1]]);
-                            let expand5 = |value: u16| ((value << 3) | (value >> 2)) as u8;
                             let alpha = if pixel & 0x8000 != 0 { 0xFF } else { 0 };
-                            let red = expand5((pixel >> 10) & 0x1F);
-                            let green = expand5((pixel >> 5) & 0x1F);
-                            let blue = expand5(pixel & 0x1F);
+                            let red = ((pixel >> 10) & 0x1F) as u8;
+                            let green = ((pixel >> 5) & 0x1F) as u8;
+                            let blue = (pixel & 0x1F) as u8;
                             let expanded = u32::from_be_bytes([alpha, red, green, blue]);
                             result[lane * 4..lane * 4 + 4].copy_from_slice(&expanded.to_be_bytes());
                         }
@@ -4700,12 +4592,12 @@ impl PpcInterpreter {
                             }
                         }
                         if instruction & (1 << 10) != 0 {
-                            self.state.cr[6] = if all_true {
+                            self.state.cr[6] = if all_true && xo != 966 {
                                 0b1000
                             } else if all_false {
                                 0b0010
                             } else {
-                                0b0100
+                                0
                             };
                         }
                     }
@@ -4838,19 +4730,14 @@ impl PpcInterpreter {
                     let left = self.state.vr[va];
                     let right = self.state.vr[vb];
                     for lane in 0..16 {
-                        // Match the architectural AltiVec byte-permute rule:
-                        // a set high bit produces zero, otherwise low 5 bits index
-                        // the concatenated VA||VB byte stream.
-                        if control[lane] & 0x80 != 0 {
-                            result[lane] = 0;
+                        // The low five bits index the concatenated VA||VB byte stream; the
+                        // upper three are ignored.
+                        let selector = (control[lane] & 0x1F) as usize;
+                        result[lane] = if selector < 16 {
+                            left[selector]
                         } else {
-                            let selector = (control[lane] & 0x1F) as usize;
-                            result[lane] = if selector < 16 {
-                                left[selector]
-                            } else {
-                                right[selector - 16]
-                            };
-                        }
+                            right[selector - 16]
+                        };
                     }
                     self.state.vr[vd] = result;
                     self.state.pc = next_pc;
@@ -4883,11 +4770,15 @@ impl PpcInterpreter {
                                 self.state.vscr,
                             );
                             let value = match operation {
-                                0b000001 => av + bv,
-                                0b000101 => av - bv,
-                                0b001001 => av * bv,
-                                0b001101 | 0b010001 => av.mul_add(dv, bv),
-                                0b010101 => (-av).mul_add(dv, bv),
+                                0b000001 => vector_result(av + bv, [av, bv, bv]),
+                                0b000101 => vector_result(av - bv, [av, bv, bv]),
+                                0b001001 => vector_result(av * bv, [av, bv, bv]),
+                                // vmaddfp128: VA * VB + VD
+                                0b001101 => vector_result(av.mul_add(bv, dv), [av, dv, bv]),
+                                // vmaddcfp128: VA * VD + VB
+                                0b010001 => vector_result(av.mul_add(dv, bv), [av, bv, dv]),
+                                // vnmsubfp128: -(VA * VB - VD)
+                                0b010101 => vector_result(-av.mul_add(bv, -dv), [av, dv, bv]),
                                 _ => unreachable!(),
                             };
                             let value = flush_vscr_nj_denormal(value, self.state.vscr);
@@ -5110,7 +5001,7 @@ impl PpcInterpreter {
                         3 => {
                             let x = u16::from_be_bytes([b[12], b[13]]);
                             let y = u16::from_be_bytes([b[14], b[15]]);
-                            [f16_bits_to_f32(x), f16_bits_to_f32(y), 0.0, 1.0]
+                            [xenos_half_to_f32(x), xenos_half_to_f32(y), 0.0, 1.0]
                         }
                         4 => {
                             let mut lanes = [0.0; 4];
@@ -5126,7 +5017,7 @@ impl PpcInterpreter {
                             for (lane, value) in lanes.iter_mut().enumerate() {
                                 let offset = 8 + lane * 2;
                                 let half = u16::from_be_bytes([b[offset], b[offset + 1]]);
-                                *value = f16_bits_to_f32(half);
+                                *value = xenos_half_to_f32(half);
                             }
                             lanes
                         }
@@ -5208,10 +5099,12 @@ impl PpcInterpreter {
                                 0b0101111 => {
                                     ((raw as f32) / 2.0_f32.powi(immediate as i32)).to_bits()
                                 }
-                                0b0110011 => float.floor().to_bits(),
-                                0b0110111 => float.round_ties_even().to_bits(),
-                                0b0111011 => float.ceil().to_bits(),
-                                0b0111111 => float.trunc().to_bits(),
+                                0b0110011 => vector_result(float.floor(), [float; 3]).to_bits(),
+                                0b0110111 => {
+                                    vector_result(float.round_ties_even(), [float; 3]).to_bits()
+                                }
+                                0b0111011 => vector_result(float.ceil(), [float; 3]).to_bits(),
+                                0b0111111 => vector_result(float.trunc(), [float; 3]).to_bits(),
                                 0b1100011 => (1.0_f32 / float).to_bits(),
                                 0b1100111 => (1.0_f32 / float.sqrt()).to_bits(),
                                 0b1101011 => 2.0_f32.powf(float).to_bits(),
@@ -5295,7 +5188,7 @@ impl PpcInterpreter {
                         3 => {
                             for lane in 0..2 {
                                 packed[lane * 2..lane * 2 + 2].copy_from_slice(
-                                    &f32_to_f16_bits_toward_zero(floats[lane]).to_be_bytes(),
+                                    &f32_to_xenos_half_truncated(floats[lane]).to_be_bytes(),
                                 );
                             }
                             4
@@ -5310,7 +5203,7 @@ impl PpcInterpreter {
                         5 => {
                             for lane in 0..4 {
                                 packed[lane * 2..lane * 2 + 2].copy_from_slice(
-                                    &f32_to_f16_bits_toward_zero(floats[lane]).to_be_bytes(),
+                                    &f32_to_xenos_half(floats[lane]).to_be_bytes(),
                                 );
                             }
                             8
@@ -5518,12 +5411,12 @@ impl PpcInterpreter {
                                 all_false &= !condition;
                             }
                             if instruction & (1 << 6) != 0 {
-                                self.state.cr[6] = if all_true {
+                                self.state.cr[6] = if all_true && compare_operation != 0b011000 {
                                     0b1000
                                 } else if all_false {
                                     0b0010
                                 } else {
-                                    0b0100
+                                    0
                                 };
                             }
                         }
@@ -5536,7 +5429,8 @@ impl PpcInterpreter {
             // Floating-point displacement loads/stores.
             48..=51 => {
                 let update = matches!(opcode, 49 | 51);
-                if update && (ra == 0 || ra == rt_rs) {
+                // RT is a floating-point register here: it may have the same number as RA.
+                if update && ra == 0 {
                     let exception = self
                         .raise_program_exception(pc, PpcProgramExceptionCause::IllegalInstruction);
                     return Err(PpcError::PendingException(exception));
@@ -5547,9 +5441,6 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 })
                 .wrapping_add(immediate as u32);
-                if matches!(opcode, 48 | 49) {
-                    self.check_fp_single_load_alignment(pc, address)?;
-                }
                 let value = match opcode {
                     48 | 49 => Self::extend_single_preserving_nan(f32::from_bits(
                         memory
@@ -5583,11 +5474,6 @@ impl PpcInterpreter {
                 })
                 .wrapping_add(immediate as u32);
                 let bits = self.state.fpr[rt_rs].to_bits();
-                self.check_fp_store_alignment(
-                    pc,
-                    address,
-                    if matches!(opcode, 52 | 53) { 4 } else { 8 },
-                )?;
                 if matches!(opcode, 52 | 53) {
                     memory
                         .write_u32_be(
@@ -5616,7 +5502,6 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(immediate as u32);
-                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Read)?;
                 let mut loaded = [0_u64; 32];
                 for (register, value) in loaded.iter_mut().enumerate().skip(rt_rs) {
                     let offset = ((register - rt_rs) as u32).wrapping_mul(4);
@@ -5634,7 +5519,6 @@ impl PpcInterpreter {
                     self.state.gpr[ra] as u32
                 };
                 let address = base.wrapping_add(immediate as u32);
-                self.check_data_alignment(pc, address, 4, PpcMemoryAccess::Write)?;
                 for (register, value) in self.state.gpr.iter().enumerate().skip(rt_rs) {
                     let offset = ((register - rt_rs) as u32).wrapping_mul(4);
                     memory
@@ -5670,16 +5554,9 @@ impl PpcInterpreter {
                 let source_a = self.state.fpr[fra];
                 let source_b = self.state.fpr[frb];
                 let source_c = self.state.fpr[frc];
-                let mut a = source_a;
-                let mut b = source_b;
-                let mut c = source_c;
-                if single && xo10 != 24 {
-                    // Single-precision arithmetic consumes binary32 source
-                    // operands. FRES is the exception: its source is binary64.
-                    a = (a as f32) as f64;
-                    b = (b as f32) as f64;
-                    c = (c as f32) as f64;
-                }
+                // Single-precision arithmetic also reads the full registers; only its result is
+                // rounded to binary32.
+                let (a, b, c) = (source_a, source_b, source_c);
 
                 // FPSCR field moves and bit operations use PowerPC's MSB-first
                 // bit numbering. They do not execute an arithmetic operation.
@@ -5923,10 +5800,7 @@ impl PpcInterpreter {
                             let negative_or_nan = rounded.is_nan() || rounded < min;
                             if xo10 == 14 || xo10 == 15 {
                                 let integer = if negative_or_nan { i32::MIN } else { i32::MAX };
-                                f64::from_bits(
-                                    (self.state.fpr[frt].to_bits() & 0xFFFF_FFFF_0000_0000)
-                                        | (integer as u32 as u64),
-                                )
+                                f64::from_bits(i64::from(integer) as u64)
                             } else {
                                 let integer = if negative_or_nan { i64::MIN } else { i64::MAX };
                                 f64::from_bits(integer as u64)
@@ -5936,10 +5810,7 @@ impl PpcInterpreter {
                             conversion_fraction_rounded =
                                 conversion_inexact && rounded.abs() > b.abs();
                             if xo10 == 14 || xo10 == 15 {
-                                f64::from_bits(
-                                    (self.state.fpr[frt].to_bits() & 0xFFFF_FFFF_0000_0000)
-                                        | (rounded as i32 as u32 as u64),
-                                )
+                                f64::from_bits(i64::from(rounded as i32) as u64)
                             } else {
                                 f64::from_bits((rounded as i64) as u64)
                             }
@@ -5971,8 +5842,9 @@ impl PpcInterpreter {
                             24 => 1.0 / b, // fres: binary64 source, binary32 estimate result
                             26 => 1.0 / b.sqrt(), // frsqrte
                             29 => a.mul_add(c, b), // fmadd
-                            28 => a.mul_add(c, -b), // fmsub
-                            31 => -a.mul_add(c, b), // fnmadd
+                            28 if !b.is_nan() => a.mul_add(c, -b), // fmsub
+                            28 => a.mul_add(c, b),
+                            31 => -a.mul_add(c, b),  // fnmadd
                             30 => -a.mul_add(c, -b), // fnmsub
                             _ => return Err(PpcError::UnsupportedInstruction { pc, opcode }),
                         }
@@ -6444,8 +6316,7 @@ mod tests {
         PPC_SRR1_FP_ENABLED_EXCEPTION, PPC_SRR1_IMPRECISE, PPC_SYSTEM_RESET_VECTOR,
         PPC_THERMAL_VECTOR, PPC_TRACE_VECTOR, PPC_VECTOR_ASSIST_VECTOR, PpcError, PpcException,
         PpcFpExceptionMode, PpcInterpreter, PpcMemoryAccess, PpcProgramExceptionCause,
-        decode_vmx128_register_fields, f16_bits_to_f32, f32_to_f16_bits,
-        f32_to_f16_bits_toward_zero,
+        decode_vmx128_register_fields, f32_to_xenos_half, xenos_half_to_f32,
     };
 
     fn fp_enabled_cpu() -> PpcInterpreter {
@@ -6492,56 +6363,6 @@ mod tests {
         ));
         assert_eq!(interpreter.state.srr0, 0x2000);
         assert_eq!(interpreter.state.pc, PPC_INSTRUCTION_STORAGE_VECTOR);
-    }
-
-    #[test]
-    fn misaligned_lmw_enters_alignment_vector_with_dar_and_dsisr() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
-        // lmw r3,1(r4)
-        put_instruction(&mut memory, 0x1000, (46 << 26) | (3 << 21) | (4 << 16) | 1);
-        let mut cpu = vmx_enabled_cpu();
-        cpu.state.pc = 0x1000;
-        cpu.state.gpr[4] = 0x2000;
-        cpu.state.dsisr = 0xDEAD_BEEF;
-
-        assert!(matches!(
-            cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::Alignment {
-                instruction_pc: 0x1000,
-                effective_address: 0x2001,
-                access: PpcMemoryAccess::Read,
-                ..
-            }))
-        ));
-        cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.srr0, 0x1000);
-        assert_eq!(cpu.state.dar, 0x2001);
-        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
-        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
-    }
-
-    #[test]
-    fn misaligned_stmw_enters_alignment_vector_with_dsisr() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x1000);
-        // stmw r3,2(r4)
-        put_instruction(&mut memory, 0x1000, (47 << 26) | (3 << 21) | (4 << 16) | 2);
-        let mut cpu = vmx_enabled_cpu();
-        cpu.state.pc = 0x1000;
-        cpu.state.gpr[4] = 0x2000;
-        cpu.state.dsisr = 0xDEAD_BEEF;
-
-        assert!(matches!(
-            cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::Alignment {
-                effective_address: 0x2002,
-                access: PpcMemoryAccess::Write,
-                ..
-            }))
-        ));
-        cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.dar, 0x2002);
-        assert_eq!(cpu.state.dsisr, 0xDEAD_BEEF);
-        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
     #[test]
@@ -6739,63 +6560,6 @@ mod tests {
             0xCAFE_BABE
         );
         assert_eq!(cpu.state.pc, 0x1008);
-    }
-
-    #[test]
-    fn unaligned_lfs_only_faults_when_crossing_32_byte_boundary() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
-        put_instruction(&mut memory, 0x1000, (48 << 26) | (1 << 21) | (4 << 16));
-        memory
-            .write_u32_be(GuestAddress(0x2001), 0x3F80_0000)
-            .unwrap();
-        let mut cpu = PpcInterpreter::default();
-        cpu.state.pc = 0x1000;
-        cpu.state.msr |= PPC_MSR_FP;
-        cpu.state.gpr[4] = 0x2001;
-
-        cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.fpr[1], 1.0);
-
-        let mut crossing_memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
-        put_instruction(
-            &mut crossing_memory,
-            0x1000,
-            (48 << 26) | (1 << 21) | (4 << 16),
-        );
-        let mut crossing_cpu = PpcInterpreter::default();
-        crossing_cpu.state.pc = 0x1000;
-        crossing_cpu.state.msr |= PPC_MSR_FP;
-        crossing_cpu.state.gpr[4] = 0x201F;
-        assert!(matches!(
-            crossing_cpu.step(&mut crossing_memory),
-            Err(PpcError::PendingException(PpcException::Alignment {
-                effective_address: 0x201F,
-                access: PpcMemoryAccess::Read,
-                ..
-            }))
-        ));
-    }
-
-    #[test]
-    fn unaligned_fp_store_crossing_page_boundary_enters_alignment_vector() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 0x2000);
-        put_instruction(&mut memory, 0x1000, (52 << 26) | (1 << 21) | (4 << 16));
-        let mut cpu = vmx_enabled_cpu();
-        cpu.state.pc = 0x1000;
-        cpu.state.msr |= PPC_MSR_FP;
-        cpu.state.gpr[4] = 0x1FFF;
-        cpu.state.fpr[1] = 1.0;
-
-        assert!(matches!(
-            cpu.step(&mut memory),
-            Err(PpcError::PendingException(PpcException::Alignment {
-                effective_address: 0x1FFF,
-                access: PpcMemoryAccess::Write,
-                ..
-            }))
-        ));
-        cpu.enter_pending_exception().unwrap();
-        assert_eq!(cpu.state.pc, PPC_ALIGNMENT_VECTOR);
     }
 
     #[test]
@@ -8425,27 +8189,6 @@ mod tests {
     }
 
     #[test]
-    fn single_precision_arithmetic_rounds_operands_before_execution() {
-        let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
-        // fadds f1,f2,f3
-        put_instruction(
-            &mut memory,
-            0x1000,
-            (59 << 26) | (1 << 21) | (2 << 16) | (3 << 11) | (21 << 1),
-        );
-        let mut cpu = fp_enabled_cpu();
-        cpu.state.pc = 0x1000;
-        cpu.state.fpr[2] = 1.0 + 2.0_f64.powi(-24);
-        cpu.state.fpr[3] = 2.0_f64.powi(-24);
-
-        cpu.step(&mut memory).unwrap();
-
-        // FRA rounds to 1.0f before adding FRB; the exact single-precision
-        // result is therefore the halfway value, which rounds to 1.0f.
-        assert_eq!(cpu.state.fpr[1].to_bits(), 1.0_f64.to_bits());
-    }
-
-    #[test]
     fn single_precision_nan_result_does_not_raise_inexact() {
         let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
         // fadds f1,f2,f3
@@ -9586,7 +9329,7 @@ mod tests {
             cpu.step(&mut memory).unwrap();
         }
 
-        assert_eq!(cpu.state.fpr[1].to_bits(), 0x1234_5678_FFFF_FFD5);
+        assert_eq!(cpu.state.fpr[1].to_bits(), 0xFFFF_FFFF_FFFF_FFD5);
         assert_eq!(
             memory.read_u32_be(GuestAddress(0x1018)).unwrap(),
             0xFFFF_FFD5
@@ -9617,12 +9360,12 @@ mod tests {
         cpu.state.fpscr = 0; // nearest, ties to even
 
         cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.fpr[1].to_bits(), 0x1234_5678_0000_0003);
+        assert_eq!(cpu.state.fpr[1].to_bits(), 3);
         assert_ne!(cpu.state.fpscr & (1 << 17), 0); // FI
         assert_ne!(cpu.state.fpscr & (1 << 18), 0); // FR: 2.75 rounded to 3
 
         cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.fpr[3].to_bits(), 0x8765_4321_0000_0002);
+        assert_eq!(cpu.state.fpr[3].to_bits(), 2);
         assert_ne!(cpu.state.fpscr & (1 << 17), 0); // FI: fractional bits were discarded
         assert_eq!(cpu.state.fpscr & (1 << 18), 0); // fctiwz truncates toward zero
         assert_ne!(cpu.state.fpscr & (1 << 25), 0); // XX: conversion was inexact
@@ -9767,9 +9510,64 @@ mod tests {
         assert_eq!(
             cpu.state.vr[0x7D],
             [
-                0, 0, 0x80, 0x8F, 1, 14, 0x81, 0x8E, 2, 13, 0x82, 0x8D, 3, 12, 0x83, 0x8C
+                0, 15, 0x80, 0x8F, 1, 14, 0x81, 0x8E, 2, 13, 0x82, 0x8D, 3, 12, 0x83, 0x8C
             ]
         );
+    }
+
+    /// The fused forms of VMX128 differ only in which operand is the addend; mixing them up
+    /// breaks every matrix transform of a title.
+    #[test]
+    fn vmx128_fused_operations_use_the_documented_operands() {
+        // vD = 2, vA = 3, vB = 5
+        for (operation, expected) in [
+            (0b001101, 3.0 * 5.0 + 2.0),
+            (0b010001, 3.0 * 2.0 + 5.0),
+            (0b010101, 2.0 - 3.0 * 5.0),
+        ] {
+            let mut memory = GuestMemory::new(GuestAddress(0x1000), 4);
+            let (vd, va, vb) = (1_u32, 2_u32, 3_u32);
+            put_instruction(
+                &mut memory,
+                0x1000,
+                (5 << 26)
+                    | (vd << 21)
+                    | (va << 16)
+                    | (vb << 11)
+                    | ((operation >> 2) << 6)
+                    | ((operation & 1) << 4),
+            );
+            let mut cpu = fp_enabled_cpu();
+            cpu.state.pc = 0x1000;
+            for (register, value) in [(vd, 2.0_f32), (va, 3.0), (vb, 5.0)] {
+                for lane in cpu.state.vr[register as usize].chunks_exact_mut(4) {
+                    lane.copy_from_slice(&value.to_bits().to_be_bytes());
+                }
+            }
+            cpu.step(&mut memory).unwrap();
+            assert_eq!(
+                cpu.state.vr[vd as usize][..4],
+                f32::to_bits(expected).to_be_bytes()
+            );
+        }
+    }
+
+    /// Titles run in 32-bit mode: record forms compare the low word, so a zero-extended negative
+    /// word (from `lwz`) is negative.
+    #[test]
+    fn record_forms_compare_the_low_word() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        put_instruction(&mut memory, 0x1000, 0x7C63_1B79); // mr. r3,r3
+        put_instruction(&mut memory, 0x1004, 0x7C64_2A15); // add. r3,r4,r5
+        let mut cpu = fp_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        cpu.state.gpr[3] = 0xFFFF_FFFF;
+        cpu.state.gpr[4] = 0xFFFF_FFFB;
+        cpu.state.gpr[5] = 5;
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.cr[0], 0b1000);
+        cpu.step(&mut memory).unwrap();
+        assert_eq!(cpu.state.cr[0], 0b0010);
     }
 
     #[test]
@@ -9806,7 +9604,7 @@ mod tests {
             cpu.state.vr[vd as usize],
             [0, 0, 0, 0, 0x80, 0, 0, 0, 0x40, 0, 0, 0, 0xC0, 0, 0, 0]
         );
-        assert_eq!(cpu.state.cr[6], 0b0100);
+        assert_eq!(cpu.state.cr[6], 0);
 
         cpu.state.pc = 0x1000;
         for lane in 0..4 {
@@ -9913,7 +9711,7 @@ mod tests {
                 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
             ]
         );
-        assert_eq!(cpu.state.cr[6], 0b0100);
+        assert_eq!(cpu.state.cr[6], 0);
     }
 
     #[test]
@@ -10295,7 +10093,8 @@ mod tests {
         let before = cpu.state.cr;
 
         cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.gpr[9], 0);
+        // The mask wraps, so the upper half receives the rotated word too.
+        assert_eq!(cpu.state.gpr[9], 8 << 32);
         assert_eq!(cpu.state.cr, before);
 
         cpu.step(&mut memory).unwrap();
@@ -11464,7 +11263,9 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(
             cpu.state.vr[1],
-            [0, 0, 255, 0, 1, 254, 254, 1, 2, 253, 253, 2, 3, 252, 252, 3]
+            [
+                0, 255, 255, 0, 1, 254, 254, 1, 2, 253, 253, 2, 3, 252, 252, 3
+            ]
         );
     }
     #[test]
@@ -11489,7 +11290,7 @@ mod tests {
             cpu.state.vr[1],
             [0, 0, 0, 0, 0x80, 0, 0, 0, 0x40, 0, 0, 0, 0xC0, 0, 0, 0]
         );
-        assert_eq!(cpu.state.cr[6], 0b0100);
+        assert_eq!(cpu.state.cr[6], 0);
 
         cpu.state.pc = 0x1000;
         for lane in 0..4 {
@@ -11505,7 +11306,7 @@ mod tests {
                 .copy_from_slice(&2.0_f32.to_bits().to_be_bytes());
         }
         cpu.step(&mut memory).unwrap();
-        assert_eq!(cpu.state.cr[6], 0b1000);
+        assert_eq!(cpu.state.cr[6], 0);
     }
 
     #[test]
@@ -11730,17 +11531,18 @@ mod tests {
 
         let mut cpu = fp_enabled_cpu();
         cpu.state.pc = 0x1000;
-        cpu.state.vr[vd as usize] = [0x3F, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        cpu.state.vr[vb as usize] = [0x3F, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         cpu.state.vr[va as usize] = [0, 0, 0, 1, 0x80, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0];
-        cpu.state.vr[vb as usize] = [0; 16];
+        cpu.state.vr[vd as usize] = [0; 16];
 
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[vd as usize][..4], &[0, 0, 0, 1]);
-        cpu.state.vscr = 1 << 15;
+        cpu.state.vscr = 1 << 16;
         cpu.state.pc = 0x1000;
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[vd as usize][..8], &[0; 8]);
 
+        cpu.state.vr[vb as usize] = [0; 16];
         cpu.state.vscr = 0;
         cpu.state.pc = 0x1004;
         cpu.step(&mut memory).unwrap();
@@ -11748,7 +11550,7 @@ mod tests {
             cpu.state.vr[vd as usize],
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]
         );
-        cpu.state.vscr = 1 << 15;
+        cpu.state.vscr = 1 << 16;
         cpu.state.pc = 0x1004;
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.vr[vd as usize], [0xFF; 16]);
@@ -11807,7 +11609,7 @@ mod tests {
         assert_eq!(&cpu.state.vr[1][..4], &[0, 0, 0, 1]);
         assert_eq!(&cpu.state.vr[1][4..8], &[0x80, 0, 0, 1]);
 
-        cpu.state.vscr = 1 << 15;
+        cpu.state.vscr = 1 << 16;
         cpu.state.pc = 0x1000;
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[1][..4], &[0, 0, 0, 0]);
@@ -11862,14 +11664,14 @@ mod tests {
         assert_eq!(
             cpu.state.vr[6],
             [
-                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0xFF, 0,
+                0xFF, 0x1F, 0x1F, 0x1F, 0xFF, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0x1F, 0,
             ]
         );
         cpu.step(&mut memory).unwrap();
         assert_eq!(
             cpu.state.vr[7],
             [
-                0, 0, 0, 0xFF, 0, 0x84, 0x84, 0x84, 0, 0x42, 0x42, 0x42, 0, 0xFF, 0xFF, 0xFF,
+                0, 0, 0, 0x1F, 0, 0x10, 0x10, 0x10, 0, 0x08, 0x08, 0x08, 0, 0x1F, 0x1F, 0x1F,
             ]
         );
     }
@@ -11917,10 +11719,10 @@ mod tests {
         );
         cpu.step(&mut memory).unwrap();
         assert_eq!(cpu.state.vr[3][5], 5);
-        assert_eq!(cpu.state.vr[3][4], 0xAA);
+        assert_eq!(cpu.state.vr[3][4], 4); // the whole quadword is loaded, as in Canary
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[4][6..8], &[6, 7]);
-        assert_eq!(&cpu.state.vr[4][4..6], &[0xBB, 0xBB]);
+        assert_eq!(&cpu.state.vr[4][4..6], &[4, 5]);
         cpu.step(&mut memory).unwrap();
         assert_eq!(&cpu.state.vr[5][8..12], &[8, 9, 10, 11]);
         cpu.state.vr[3][5] = 0xE5;
@@ -11977,7 +11779,7 @@ mod tests {
         cpu.step(&mut memory).unwrap();
         assert_eq!(
             &cpu.state.vr[0x46][8..16],
-            &[0x64, 0xD2, 0x6D, 0x8B, 0x48, 0x81, 0x44, 0x91]
+            &[0x64, 0xD2, 0x6D, 0x8C, 0x48, 0x82, 0x44, 0x91]
         );
     }
 
@@ -12452,53 +12254,6 @@ mod tests {
         );
     }
     #[test]
-    fn binary16_pack_conversion_rounds_toward_zero() {
-        assert_eq!(f32_to_f16_bits_toward_zero(1.0007), 0x3C00);
-        assert_eq!(f32_to_f16_bits_toward_zero(-1.0007), 0xBC00);
-        assert_eq!(f32_to_f16_bits_toward_zero(65_520.0), 0x7BFF);
-        assert_eq!(
-            f32_to_f16_bits_toward_zero(f32::from_bits(0x3380_0000)),
-            0x0001
-        );
-        assert_eq!(
-            f32_to_f16_bits_toward_zero(f32::from_bits(0x3300_0000)),
-            0x0000
-        );
-    }
-
-    #[test]
-    fn binary16_conversion_helpers_cover_normal_subnormal_and_special_values() {
-        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
-        assert_eq!(f32_to_f16_bits(-2.0), 0xC000);
-        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
-        assert_eq!(f32_to_f16_bits(65504.0), 0x7BFF);
-        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
-        assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
-        assert_eq!(f16_bits_to_f32(0xC000), -2.0);
-        assert_eq!(f16_bits_to_f32(0x0001), 2.0_f32.powi(-24));
-        assert!(f16_bits_to_f32(0x7E00).is_nan());
-    }
-
-    #[test]
-    fn binary16_conversion_uses_ties_to_even_for_normal_and_subnormal_boundaries() {
-        // 1 + 0.5 ULP is exactly halfway and rounds to the even lower value.
-        assert_eq!(f32_to_f16_bits(1.0 + 2.0_f32.powi(-11)), 0x3C00);
-        // The next midpoint rounds upward because the retained LSB is odd.
-        assert_eq!(f32_to_f16_bits(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3C02);
-
-        // Halfway between zero and the least half subnormal rounds to zero.
-        assert_eq!(f32_to_f16_bits(2.0_f32.powi(-25)), 0x0000);
-        // Halfway between subnormal 1 and 2 rounds to the even value 2.
-        assert_eq!(f32_to_f16_bits(3.0 * 2.0_f32.powi(-25)), 0x0002);
-        // Rounding the largest subnormal midpoint reaches the minimum normal.
-        assert_eq!(
-            f32_to_f16_bits(2.0_f32.powi(-14) - 2.0_f32.powi(-25)),
-            0x0400
-        );
-        assert_eq!(f32_to_f16_bits(-2.0_f32.powi(-25)), 0x8000);
-    }
-
-    #[test]
     fn vmx128_register_decoder_covers_all_128_register_indices() {
         for register in 0..128_u32 {
             let vd_instruction = ((register & 0x1F) << 21) | (((register >> 5) & 3) << 2);
@@ -12518,20 +12273,22 @@ mod tests {
     }
 
     #[test]
-    fn binary16_round_trip_preserves_every_non_nan_encoding_and_quiets_signaling_nans() {
+    fn xenos_half_floats_have_no_infinity_and_flush_denormals() {
+        assert_eq!(f32_to_xenos_half(1.0), 0x3C00);
+        assert_eq!(f32_to_xenos_half(-2.0), 0xC000);
+        assert_eq!(f32_to_xenos_half(f32::INFINITY), 0x7FFF);
+        // Ties round to even.
+        assert_eq!(f32_to_xenos_half(1.0 + 2.0_f32.powi(-11)), 0x3C00);
+        assert_eq!(f32_to_xenos_half(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3C02);
+        // Exponent 31 is an ordinary binade.
+        assert_eq!(xenos_half_to_f32(0x7C00), 65536.0);
         for bits in 0..=u16::MAX {
-            let exponent = bits & 0x7C00;
-            let fraction = bits & 0x03FF;
-            let expected = if exponent == 0x7C00 && fraction != 0 {
-                bits | 0x0200
+            let expected = if bits & 0x7C00 == 0 {
+                bits & 0x8000
             } else {
                 bits
             };
-            assert_eq!(
-                f32_to_f16_bits(f16_bits_to_f32(bits)),
-                expected,
-                "binary16 encoding {bits:#06x}"
-            );
+            assert_eq!(f32_to_xenos_half(xenos_half_to_f32(bits)), expected);
         }
     }
 
@@ -12959,7 +12716,7 @@ mod tests {
 
         // VSCR.NJ flushes denormal operands before the comparison operation.
         cpu.state.pc = 0x1000;
-        cpu.state.vscr = 1 << 15;
+        cpu.state.vscr = 1 << 16;
         cpu.state.vr[2] = [0; 16];
         cpu.state.vr[3] = [0; 16];
         cpu.state.vr[3][12..16].copy_from_slice(&1_u32.to_be_bytes());

@@ -28409,8 +28409,8 @@ mod guest_apc_dpc_export_tests {
                 MemoryPermissions::READ_WRITE_EXECUTE,
             )
             .unwrap();
-        // lmw r3,1(r4) must raise Alignment before the unmapped memory access.
-        let instruction = (46_u32 << 26) | (3 << 21) | (4 << 16) | 1;
+        // lwarx r3,0,r4 on an odd address must raise Alignment before the unmapped access.
+        let instruction = (31_u32 << 26) | (3 << 21) | (4 << 11) | (20 << 1);
         kernel
             .processes
             .write_guest_bytes(process_id, GuestAddress(0x1000), &instruction.to_be_bytes())
@@ -28418,7 +28418,7 @@ mod guest_apc_dpc_export_tests {
 
         let thread_id = 0x516;
         let mut thread = GuestThread::new(thread_id, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
-        thread.context.gpr[4] = 0x2000;
+        thread.context.gpr[4] = 0x2001;
         kernel.create_thread(process_id, thread).unwrap();
         kernel.scheduler.make_ready(thread_id).unwrap();
 
