@@ -5,6 +5,7 @@
 //! GPU physical words are big-endian through the CPU-visible alias.
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace};
+use crate::guest_arena::FlatMemory;
 use crate::memory::GuestAddress;
 
 pub const GPU_PHYSICAL_APERTURE_SIZE: u32 = 0x2000_0000;
@@ -37,12 +38,27 @@ pub struct PhysicalRegionInfo {
 /// Exposes one exclusive, checked physical-memory window. The caller must map
 /// the alias explicitly in the core address space before using the GPU path.
 pub struct GuestPhysicalMemory<'a> {
-    address_space: &'a mut GuestAddressSpace,
+    view: View<'a>,
+}
+
+enum View<'a> {
+    Exclusive(&'a mut GuestAddressSpace),
+    /// Shared with running guest threads: page flags decide what is accessible, and the order of
+    /// accesses is up to the guest's fences, as on hardware.
+    Flat(FlatMemory),
 }
 
 impl<'a> GuestPhysicalMemory<'a> {
     pub fn new(address_space: &'a mut GuestAddressSpace) -> Self {
-        Self { address_space }
+        Self {
+            view: View::Exclusive(address_space),
+        }
+    }
+
+    pub fn flat(memory: FlatMemory) -> Self {
+        Self {
+            view: View::Flat(memory),
+        }
     }
 
     pub fn read_u32_be(&self, physical: u32) -> Result<u32, PhysicalGuestMemoryError> {
@@ -53,9 +69,18 @@ impl<'a> GuestPhysicalMemory<'a> {
         if physical > GPU_PHYSICAL_APERTURE_SIZE - 4 {
             return Err(PhysicalGuestMemoryError::OutOfAperture);
         }
-        self.address_space
-            .read_u32_be(address)
-            .map_err(PhysicalGuestMemoryError::Mapping)
+        match &self.view {
+            View::Exclusive(space) => space.read_u32_be(address),
+            View::Flat(flat) => {
+                let mut word = [0; 4];
+                if flat.copy_out(address.0, &mut word) == 4 {
+                    Ok(u32::from_be_bytes(word))
+                } else {
+                    Err(AddressSpaceError::UnmappedAddress)
+                }
+            }
+        }
+        .map_err(PhysicalGuestMemoryError::Mapping)
     }
 
     /// Copies raw guest bytes from `physical` on, stopping at the first unmapped page; returns
@@ -66,16 +91,22 @@ impl<'a> GuestPhysicalMemory<'a> {
         };
         let available = (GPU_PHYSICAL_APERTURE_SIZE - physical) as usize;
         let length = out.len().min(available);
-        self.address_space
-            .flat_memory()
-            .copy_out(address.0, &mut out[..length])
+        match &self.view {
+            View::Exclusive(space) => space.flat_memory().copy_out(address.0, &mut out[..length]),
+            View::Flat(flat) => flat.copy_out(address.0, &mut out[..length]),
+        }
     }
 
     /// The mapped region containing `physical`, or an error if it is unmapped.
     pub fn region(&self, physical: u32) -> Result<PhysicalRegionInfo, PhysicalGuestMemoryError> {
         let address = gpu_physical_to_guest_address(physical)?;
-        let info = self
-            .address_space
+        let View::Exclusive(space) = &self.view else {
+            // Only the old draw paths ask, which never run beside the guest.
+            return Err(PhysicalGuestMemoryError::Mapping(
+                AddressSpaceError::RegionNotFound,
+            ));
+        };
+        let info = space
             .query_region(address)
             .map_err(PhysicalGuestMemoryError::Mapping)?;
         let base = info
@@ -106,9 +137,17 @@ impl<'a> GuestPhysicalMemory<'a> {
             }
             mapped.push(gpu_physical_to_guest_address(physical)?);
         }
-        self.address_space
-            .validate_u32_be_batch_writable(&mapped)
-            .map_err(PhysicalGuestMemoryError::Mapping)
+        match &self.view {
+            View::Exclusive(space) => space.validate_u32_be_batch_writable(&mapped),
+            View::Flat(flat) => {
+                if mapped.iter().all(|address| flat.word_writable(address.0)) {
+                    Ok(())
+                } else {
+                    Err(AddressSpaceError::PermissionDenied)
+                }
+            }
+        }
+        .map_err(PhysicalGuestMemoryError::Mapping)
     }
 
     pub fn write_u32_be_batch_atomic(
@@ -125,9 +164,23 @@ impl<'a> GuestPhysicalMemory<'a> {
             }
             mapped.push((gpu_physical_to_guest_address(physical)?, word));
         }
-        self.address_space
-            .write_u32_be_batch_atomic(&mapped)
-            .map_err(PhysicalGuestMemoryError::Mapping)
+        match &mut self.view {
+            View::Exclusive(space) => space.write_u32_be_batch_atomic(&mapped),
+            View::Flat(flat) => {
+                if mapped
+                    .iter()
+                    .all(|(address, _)| flat.word_writable(address.0))
+                {
+                    for (address, word) in mapped {
+                        flat.publish_word(address.0, word);
+                    }
+                    Ok(())
+                } else {
+                    Err(AddressSpaceError::PermissionDenied)
+                }
+            }
+        }
+        .map_err(PhysicalGuestMemoryError::Mapping)
     }
 }
 

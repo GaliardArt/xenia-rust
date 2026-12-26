@@ -955,6 +955,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             ];
             let mut reentry_hits = [0_usize; 5];
             let mut swap_seen = false;
+            if renderer && jit {
+                runtime.start_gpu_command_thread(boot.process_id)?;
+            }
             while quanta_completed < instruction_limit {
                 if window_closed.load(Ordering::Relaxed) {
                     println!("probe-title: window closed at instructions={quanta_completed}");

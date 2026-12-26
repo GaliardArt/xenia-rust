@@ -1557,8 +1557,6 @@ struct GpuCommandEngine {
     indirect_resume: Option<IndirectResume>,
     /// Bin mask/select words last written by the guest; unwritten means every bin selected.
     bin_words: [Option<u32>; 4],
-    /// CPU masks of PM4_INTERRUPT packets the kernel has not yet turned into callbacks.
-    pending_interrupts: Vec<u32>,
     /// Samples "passed" so far, as occlusion queries see it.
     passed_samples: u32,
 }
@@ -1763,6 +1761,109 @@ struct GuestPhysicalCpuWriteRecorder {
     samples: Mutex<Vec<GuestPhysicalCpuWriteSample>>,
 }
 
+/// What the command processor tells the guest's side without making it wait for the lock that is
+/// held while commands execute.
+#[derive(Default)]
+struct EngineSignals {
+    swaps: AtomicU64,
+    /// CPU masks of PM4_INTERRUPT packets the kernel has not yet turned into callbacks.
+    interrupts: Mutex<Vec<u32>>,
+}
+
+impl EngineSignals {
+    fn interrupt(&self, masks: impl IntoIterator<Item = u32>) {
+        self.interrupts
+            .lock()
+            .expect("GPU interrupts poisoned")
+            .extend(masks);
+    }
+}
+
+#[derive(Default)]
+struct CommandQueue {
+    /// Ring write pointer the guest stored last, until the thread takes it.
+    write_index: Option<u32>,
+    busy: bool,
+    stop: bool,
+}
+
+/// The command processor running beside the guest CPU, as on the console. It executes the same
+/// packets under the same rules as the synchronous path; only the guest no longer waits.
+struct CommandThread {
+    queue: Arc<(Mutex<CommandQueue>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CommandThread {
+    /// How often an unmet WAIT_REG_MEM is tested again.
+    const WAIT_POLL: std::time::Duration = std::time::Duration::from_micros(100);
+
+    fn start(gpu: GuestGpuState, memory: crate::guest_arena::FlatMemory) -> std::io::Result<Self> {
+        let queue = Arc::new((
+            Mutex::new(CommandQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        let shared = Arc::clone(&queue);
+        let thread = std::thread::Builder::new()
+            .name("gpu-commands".to_owned())
+            .spawn(move || {
+                let (queue, wake) = &*shared;
+                let mut memory = crate::physical_memory::GuestPhysicalMemory::flat(memory);
+                let mut write_index = 0;
+                let mut waiting = false;
+                loop {
+                    {
+                        let mut queue = queue.lock().expect("GPU queue poisoned");
+                        queue.busy = false;
+                        while queue.write_index.is_none() && !queue.stop {
+                            if waiting {
+                                queue = wake
+                                    .wait_timeout(queue, Self::WAIT_POLL)
+                                    .expect("GPU queue poisoned")
+                                    .0;
+                                break;
+                            }
+                            queue = wake.wait(queue).expect("GPU queue poisoned");
+                        }
+                        if queue.stop {
+                            return;
+                        }
+                        write_index = queue.write_index.take().unwrap_or(write_index);
+                        queue.busy = true;
+                    }
+                    gpu.execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
+                    waiting = gpu.has_parked_wait();
+                }
+            })?;
+        Ok(Self {
+            queue,
+            thread: Some(thread),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CommandQueue> {
+        assert!(
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished()),
+            "the GPU command thread died"
+        );
+        self.queue.0.lock().expect("GPU queue poisoned")
+    }
+}
+
+impl Drop for CommandThread {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.queue.0.lock() {
+            queue.stop = true;
+        }
+        self.queue.1.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct GuestGpuState {
     inner: Arc<Mutex<GuestGpuSnapshot>>,
@@ -1783,6 +1884,8 @@ pub struct GuestGpuState {
     video_engine_register_samples: Arc<Mutex<Vec<VideoEngineRegisterSample>>>,
     display_causal_trace: Arc<Mutex<DisplayCausalTrace>>,
     command_engine: Arc<Mutex<GpuCommandEngine>>,
+    signals: Arc<EngineSignals>,
+    command_thread: Arc<std::sync::OnceLock<CommandThread>>,
     draw_backend: Arc<Mutex<Option<Arc<dyn GpuDrawBackend>>>>,
     guest_physical_cpu_writes: Arc<GuestPhysicalCpuWriteRecorder>,
 }
@@ -2370,11 +2473,55 @@ impl GuestGpuState {
     pub fn take_pending_interrupts(&self) -> Vec<u32> {
         std::mem::take(
             &mut self
-                .command_engine
+                .signals
+                .interrupts
                 .lock()
-                .expect("GPU processor poisoned")
-                .pending_interrupts,
+                .expect("GPU interrupts poisoned"),
         )
+    }
+
+    /// Moves the command processor to its own thread, which works on `memory` while guest
+    /// threads run. Later calls do nothing.
+    pub fn start_command_thread(
+        &self,
+        memory: crate::guest_arena::FlatMemory,
+    ) -> std::io::Result<()> {
+        if self.command_thread.get().is_none() {
+            // The thread must not keep itself alive.
+            let gpu = Self {
+                command_thread: Arc::default(),
+                ..self.clone()
+            };
+            let _ = self.command_thread.set(CommandThread::start(gpu, memory)?);
+        }
+        Ok(())
+    }
+
+    pub fn has_command_thread(&self) -> bool {
+        self.command_thread.get().is_some()
+    }
+
+    /// Hands a new ring write pointer to the command thread; `false` if there is none.
+    pub fn submit_to_command_thread(&self, write_index: u32) -> bool {
+        let Some(thread) = self.command_thread.get() else {
+            return false;
+        };
+        thread.lock().write_index = Some(write_index);
+        thread.queue.1.notify_one();
+        true
+    }
+
+    /// Whether the command thread has work whose effects the guest may be waiting for.
+    pub fn command_thread_busy(&self) -> bool {
+        self.command_thread.get().is_some_and(|thread| {
+            let queue = thread.lock();
+            queue.busy || queue.write_index.is_some()
+        }) || !self
+            .signals
+            .interrupts
+            .lock()
+            .expect("GPU interrupts poisoned")
+            .is_empty()
     }
 
     pub fn set_interrupt_callback(&self, process_id: u32, callback: u32, argument: u32) {
@@ -3095,6 +3242,10 @@ impl GuestGpuState {
                                     texture_fetch,
                                 };
                                 engine.progress.observed_swap_requests_total += 1;
+                                self.signals.swaps.store(
+                                    engine.progress.observed_swap_requests_total,
+                                    Ordering::Release,
+                                );
                                 engine.progress.last_swap_request = Some(request);
                                 if engine.progress.swap_request_history.len() < 64 {
                                     engine.progress.swap_request_history.push(request);
@@ -3257,7 +3408,7 @@ impl GuestGpuState {
                         for (word, value) in prepared.bin_writes.drain(..) {
                             engine.bin_words[word as usize] = Some(value);
                         }
-                        engine.pending_interrupts.append(&mut prepared.interrupts);
+                        self.signals.interrupt(prepared.interrupts.drain(..));
                         resume.event_words.extend(prepared.physical.iter().copied());
                         resume.last_event = prepared.last_event.or(resume.last_event);
                         resume.last_invalidation_mask = prepared
@@ -3361,7 +3512,7 @@ impl GuestGpuState {
                     opcode: 0x54,
                     predicated: false,
                 } if arguments.len() == 1 => {
-                    engine.pending_interrupts.push(arguments[0]);
+                    self.signals.interrupt([arguments[0]]);
                 }
                 GpuPm4PacketKind::Command {
                     opcode: 0x46,
@@ -3584,6 +3735,10 @@ impl GuestGpuState {
             }
             if let Some(request) = observed_swap_request {
                 engine.progress.observed_swap_requests_total += 1;
+                self.signals.swaps.store(
+                    engine.progress.observed_swap_requests_total,
+                    Ordering::Release,
+                );
                 engine.progress.last_swap_request = Some(request);
                 if engine.progress.swap_request_history.len() < 64 {
                     engine.progress.swap_request_history.push(request);
@@ -3652,8 +3807,7 @@ impl GuestGpuState {
     }
 
     pub fn observed_swap_requests(&self) -> u64 {
-        let engine = self.command_engine.lock().expect("GPU processor poisoned");
-        engine.progress.observed_swap_requests_total
+        self.signals.swaps.load(Ordering::Acquire)
     }
 
     pub fn command_progress(&self) -> GpuCommandProgress {
@@ -4245,6 +4399,60 @@ mod tests {
         assert_eq!(prepared.next_offset, words.len() as u32);
         assert_eq!(prepared.swap_requests, [(0x0003_0000, 1280, 720, None)]);
         assert!(prepared.pending_draw.is_none());
+    }
+
+    #[test]
+    fn the_command_thread_retires_packets_and_stops_with_its_owner() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+
+        let wait_until = |what: &str, condition: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !condition() {
+                assert!(start.elapsed().as_secs() < 10, "{what}");
+                std::thread::yield_now();
+            }
+        };
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0x9000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0x1000, 12).unwrap();
+        gpu.enable_read_pointer_writeback(0x100, 6).unwrap();
+        assert!(!gpu.submit_to_command_thread(2));
+        gpu.start_command_thread(space.flat_memory()).unwrap();
+        assert!(!gpu.command_thread_busy());
+
+        // PM4_INTERRUPT for CPU 2, then a packet nobody knows.
+        for (address, word) in [
+            (0xA000_1000, 0xC000_5400),
+            (0xA000_1004, 4),
+            (0xA000_1008, 0xC000_7F00),
+            (0xA000_100C, 0),
+        ] {
+            space.write_u32_be(GuestAddress(address), word).unwrap();
+        }
+        let read_pointer = || space.read_u32_be(GuestAddress(0xA000_0100)).unwrap();
+        assert!(gpu.submit_to_command_thread(2));
+        wait_until("the interrupt packet retires", &|| read_pointer() == 2);
+        assert!(gpu.command_thread_busy(), "the interrupt is outstanding");
+        assert_eq!(gpu.take_pending_interrupts(), [4]);
+
+        // Unknown packets stall the thread as they do the synchronous path.
+        assert!(gpu.submit_to_command_thread(4));
+        wait_until("the thread comes to rest", &|| !gpu.command_thread_busy());
+        assert_eq!(read_pointer(), 2);
+        assert!(gpu.command_progress().stalled.is_some());
+
+        let arena = Arc::downgrade(space.flat_memory().arena());
+        drop(gpu);
+        drop(space);
+        assert!(arena.upgrade().is_none(), "the thread let go of the memory");
     }
 
     #[test]

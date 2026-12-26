@@ -1933,7 +1933,8 @@ impl ProcessTable {
     /// Re-evaluates a command-processor wait (WAIT_REG_MEM) that the guest's CPU threads may
     /// have satisfied by plain memory stores, which raise no MMIO kick.
     pub fn poll_parked_command_processor(&self, process_id: u32) {
-        if !self.gpu_mmio.has_parked_wait() {
+        // The command thread polls by itself.
+        if self.gpu_mmio.has_command_thread() || !self.gpu_mmio.has_parked_wait() {
             return;
         }
         const CP_RB_WPTR_ADDRESS: u32 = crate::gpu::XENON_GPU_MMIO_BASE + 0x01C5 * 4;
@@ -1998,6 +1999,9 @@ impl ProcessTable {
             } else {
                 None
             };
+            // The register write above is all a command thread needs.
+            let write_index =
+                write_index.filter(|index| !self.gpu_mmio.submit_to_command_thread(*index));
             if scanout_flip_requested || write_index.is_some() {
                 // Give scanout and PM4 one exclusive process-owned physical
                 // aperture. The Vulkan presenter reads only mapped guest pages;
@@ -5998,10 +6002,19 @@ impl KernelRuntime {
         self.jit_enabled.store(true, Ordering::Release);
     }
 
+    /// Runs the GPU's command processor on its own host thread, beside the threads of a process.
+    pub fn start_gpu_command_thread(&self, process_id: u32) -> std::io::Result<()> {
+        let memory = self
+            .processes
+            .flat_memory(process_id)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        self.gpu.start_command_thread(memory)
+    }
+
     /// After no hardware thread had anything to run: rests briefly and returns `true` if a guest
     /// thread is only waiting for time to pass.
     pub fn rest_while_parked(&self) -> bool {
-        let parked = self.scheduler.has_parked_threads();
+        let parked = self.scheduler.has_parked_threads() || self.gpu.command_thread_busy();
         if parked {
             std::thread::sleep(Duration::from_micros(50));
         }

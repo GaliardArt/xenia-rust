@@ -326,6 +326,27 @@ impl FlatMemory {
         done
     }
 
+    /// Whether an aligned word lies in memory that may be written.
+    pub fn word_writable(&self, address: u32) -> bool {
+        address & 3 == 0 && self.arena.page_flags(address) & PAGE_LOOSE_WRITE != 0
+    }
+
+    /// Stores an aligned guest word for guest threads running meanwhile: whoever sees it also
+    /// sees everything written before it. The caller has checked [`Self::word_writable`].
+    pub fn publish_word(&self, address: u32, word: u32) {
+        assert!(address & 3 == 0, "misaligned guest word");
+        if self.arena.page_flags(address) & PAGE_COMPILED != 0 {
+            self.arena.code_dirty.store(true, Ordering::Release);
+        }
+        // SAFETY: aligned, and every u32 address lies inside the arena's mapping.
+        unsafe {
+            std::sync::atomic::AtomicU32::from_ptr(
+                self.arena.memory.base.as_ptr().add(address as usize).cast(),
+            )
+        }
+        .store(word.to_be(), Ordering::Release);
+    }
+
     #[inline(always)]
     pub fn write<const N: usize>(&self, address: u32, data: [u8; N]) -> bool {
         let allowed = self.allowed(address, N, PAGE_WRITE, PAGE_COMPILED);
