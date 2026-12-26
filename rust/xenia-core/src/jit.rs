@@ -550,6 +550,7 @@ impl Jit {
     fn install(&mut self, entry: u32, compiled: &Compiled) -> Option<()> {
         let region = &compiled.region;
         let address = self.emit(&compiled.host_code)?;
+        write_map(address, compiled.host_code.len(), entry);
         for page in region
             .code
             .keys()
@@ -578,6 +579,23 @@ impl Jit {
             self.report("progress");
         }
         Some(())
+    }
+}
+
+/// Appends a region to the file named by `XENIA_JIT_MAP`, in the format of a perf map, so that a
+/// sampled host address can be traced back to guest code.
+fn write_map(address: *const u8, size: usize, entry: u32) {
+    use std::io::Write;
+    static MAP: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var_os("XENIA_JIT_MAP")?).ok()?;
+        Some(std::sync::Mutex::new(file))
+    });
+    if let Some(map) = map {
+        let mut file = map.lock().expect("map poisoned");
+        // A diagnostic aid: a full disk must not stop the emulation.
+        let _ = writeln!(file, "{:x} {size:x} {entry:08X}", address as usize);
     }
 }
 

@@ -4,6 +4,7 @@
 //! and bounded PPC thread quanta. The emulator's outer CPU loop still owns quantum
 //! cadence, import resolution and hardware exception entry/return.
 
+use crate::fast_hash::{FastMap, FastSet};
 use crate::xma::XmaDecoder;
 mod title_exports;
 mod xma_exports;
@@ -23,7 +24,7 @@ use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_i
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use crate::vfs::GuestVfs;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1412,8 +1413,8 @@ pub struct LoadedXexProcess {
 #[derive(Default)]
 struct ProcessTableInner {
     next_id: u32,
-    processes: HashMap<u32, GuestProcess>,
-    thread_owners: HashMap<ThreadId, u32>,
+    processes: FastMap<u32, GuestProcess>,
+    thread_owners: FastMap<ThreadId, u32>,
 }
 
 /// Per-title process table with isolated guest address spaces and explicit
@@ -2182,8 +2183,8 @@ const APC_DUMMY_KERNEL_ROUTINE: u32 = 0xF00D_FF00;
 
 fn update_guest_irql(
     processes: &ProcessTable,
-    irql_by_thread: &Mutex<HashMap<ThreadId, u8>>,
-    kpcr_by_thread: &Mutex<HashMap<ThreadId, GuestAddress>>,
+    irql_by_thread: &Mutex<FastMap<ThreadId, u8>>,
+    kpcr_by_thread: &Mutex<FastMap<ThreadId, GuestAddress>>,
     thread_id: ThreadId,
     new_irql: u8,
     _direction: i8,
@@ -2216,7 +2217,7 @@ fn update_guest_irql(
 
 fn update_guest_dpc_active(
     processes: &ProcessTable,
-    kpcr_by_thread: &Mutex<HashMap<ThreadId, GuestAddress>>,
+    kpcr_by_thread: &Mutex<FastMap<ThreadId, GuestAddress>>,
     thread_id: ThreadId,
     active: bool,
 ) -> Result<(), NtStatus> {
@@ -2686,18 +2687,18 @@ struct GuestCallbackFrame {
 
 #[derive(Default)]
 struct SchedulerInner {
-    threads: HashMap<ThreadId, GuestThread>,
+    threads: FastMap<ThreadId, GuestThread>,
     running: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
     last_scheduled: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
-    apc_queues: HashMap<ThreadId, VecDeque<KernelApc>>,
+    apc_queues: FastMap<ThreadId, VecDeque<KernelApc>>,
     dpc_queues: [VecDeque<KernelDpc>; XENON_HARDWARE_THREADS as usize],
-    recently_running: HashSet<ThreadId>,
+    recently_running: FastSet<ThreadId>,
     /// Threads whose last cooperative wait found nothing to wait for. They count as blocked:
     /// another ready thread of the CPU is picked ahead of them whatever its priority, so a
     /// high-priority worker polling an unsignaled event cannot starve a lower-priority thread.
-    polling: HashSet<ThreadId>,
+    polling: FastSet<ThreadId>,
     /// Real-time mode: when a polling thread is worth running again.
-    parked: HashMap<ThreadId, ParkedThread>,
+    parked: FastMap<ThreadId, ParkedThread>,
     /// Quanta each hardware thread has completed without its guest thread blocking.
     busy_quanta: [u32; XENON_HARDWARE_THREADS as usize],
     /// The next pick of the hardware thread goes to a polling thread, if it has one.
@@ -3608,8 +3609,8 @@ pub fn collect_ppc_call_arguments<M: GuestMemoryAccess>(
 #[derive(Default, Clone)]
 pub struct KernelExportTable {
     exports: Arc<Mutex<HashMap<String, KernelCall>>>,
-    syscalls: Arc<Mutex<HashMap<u32, KernelCall>>>,
-    contextual_syscalls: Arc<Mutex<HashMap<u32, ContextualKernelCall>>>,
+    syscalls: Arc<Mutex<FastMap<u32, KernelCall>>>,
+    contextual_syscalls: Arc<Mutex<FastMap<u32, ContextualKernelCall>>>,
 }
 
 impl KernelExportTable {
@@ -4308,10 +4309,10 @@ struct GuestWaitContext<'a> {
 #[derive(Clone, Default)]
 struct CooperativeWaits {
     enabled: Arc<AtomicBool>,
-    deadlines: Arc<Mutex<HashMap<ThreadId, u64>>>,
-    retry: Arc<Mutex<std::collections::HashSet<ThreadId>>>,
+    deadlines: Arc<Mutex<FastMap<ThreadId, u64>>>,
+    retry: Arc<Mutex<FastSet<ThreadId>>>,
     /// Threads whose pending retry is a sleep: no signal can end it.
-    sleeping: Arc<Mutex<std::collections::HashSet<ThreadId>>>,
+    sleeping: Arc<Mutex<FastSet<ThreadId>>>,
     ticks: Arc<AtomicU64>,
 }
 
@@ -5250,11 +5251,11 @@ pub struct DynamicThunkTarget {
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
     _clock_worker: Arc<KernelClockWorker>,
-    callback_frames: Arc<Mutex<HashMap<ThreadId, Vec<GuestCallbackFrame>>>>,
+    callback_frames: Arc<Mutex<FastMap<ThreadId, Vec<GuestCallbackFrame>>>>,
     io_apc_slots: Arc<Mutex<IoApcSlots>>,
     dynamic_thunks: Arc<Mutex<DynamicThunks>>,
     net_state: Arc<Mutex<NetState>>,
-    pending_terminations: Arc<Mutex<HashMap<ThreadId, PendingThreadTermination>>>,
+    pending_terminations: Arc<Mutex<FastMap<ThreadId, PendingThreadTermination>>>,
     pending_process_terminations: Arc<Mutex<HashMap<u32, NtStatus>>>,
     pending_graphics_interrupts: Arc<Mutex<VecDeque<PendingGraphicsInterrupt>>>,
     command_processor_poll_quanta: Arc<AtomicU64>,
@@ -5301,8 +5302,8 @@ pub struct KernelRuntime {
     guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
     process_type: Arc<Mutex<u32>>,
     tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
-    irql_by_thread: Arc<Mutex<HashMap<ThreadId, u8>>>,
-    kpcr_by_thread: Arc<Mutex<HashMap<ThreadId, GuestAddress>>>,
+    irql_by_thread: Arc<Mutex<FastMap<ThreadId, u8>>>,
+    kpcr_by_thread: Arc<Mutex<FastMap<ThreadId, GuestAddress>>>,
     kpcr_by_processor: Arc<Mutex<HashMap<u8, GuestAddress>>>,
     pool_allocations: Arc<Mutex<HashMap<u32, KernelPoolAllocation>>>,
     physical_allocations: Arc<Mutex<HashMap<(u32, u32), u32>>>,
@@ -5656,11 +5657,11 @@ impl KernelRuntime {
         let runtime = Self {
             clock,
             _clock_worker: clock_worker,
-            callback_frames: Arc::new(Mutex::new(HashMap::new())),
+            callback_frames: Arc::new(Mutex::new(FastMap::default())),
             io_apc_slots: Arc::new(Mutex::new(IoApcSlots::default())),
             dynamic_thunks: Arc::new(Mutex::new(DynamicThunks::default())),
             net_state: Arc::new(Mutex::new(NetState::default())),
-            pending_terminations: Arc::new(Mutex::new(HashMap::new())),
+            pending_terminations: Arc::new(Mutex::new(FastMap::default())),
             pending_process_terminations: Arc::new(Mutex::new(HashMap::new())),
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             command_processor_poll_quanta: Arc::new(AtomicU64::new(0)),
@@ -5697,8 +5698,8 @@ impl KernelRuntime {
             guest_objects,
             process_type: Arc::new(Mutex::new(0)),
             tls_allocator: Arc::new(Mutex::new(KernelTlsAllocator::default())),
-            irql_by_thread: Arc::new(Mutex::new(HashMap::new())),
-            kpcr_by_thread: Arc::new(Mutex::new(HashMap::new())),
+            irql_by_thread: Arc::new(Mutex::new(FastMap::default())),
+            kpcr_by_thread: Arc::new(Mutex::new(FastMap::default())),
             kpcr_by_processor: Arc::new(Mutex::new(HashMap::new())),
             pool_allocations: Arc::new(Mutex::new(HashMap::new())),
             physical_allocations: Arc::new(Mutex::new(HashMap::new())),
@@ -14008,6 +14009,14 @@ impl KernelRuntime {
         thread_id: ThreadId,
         syscall_id: u32,
     ) {
+        self.dispatch_unsaved(context, thread_id, syscall_id);
+        if self.scheduler.contains(thread_id) {
+            let _ = self.scheduler.save_context(thread_id, context.clone());
+        }
+    }
+
+    /// Changes only r3; the caller saves the context.
+    fn dispatch_unsaved(&self, context: &mut PpcState, thread_id: ThreadId, syscall_id: u32) {
         let result = self
             .processes
             .thread_owner(thread_id)
@@ -14079,9 +14088,6 @@ impl KernelRuntime {
             Ok(value) => value,
             Err(status) => status as u32 as u64,
         };
-        if self.scheduler.contains(thread_id) {
-            let _ = self.scheduler.save_context(thread_id, context.clone());
-        }
     }
 
     /// Completes a surfaced PPC system-call trap after the host resolves its syscall ID.
@@ -14169,6 +14175,24 @@ impl KernelRuntime {
         level: u8,
         syscall_id: u32,
     ) -> Result<(), NtStatus> {
+        self.complete_trap_unsaved(context, thread_id, instruction_pc, level, syscall_id)?;
+        if self.scheduler.contains(thread_id) {
+            self.scheduler
+                .save_context(thread_id, context.clone())
+                .map_err(kernel_error_status)?;
+        }
+        Ok(())
+    }
+
+    /// Changes only r3 and the pc; the caller saves the context.
+    fn complete_trap_unsaved(
+        &self,
+        context: &mut PpcState,
+        thread_id: ThreadId,
+        instruction_pc: u32,
+        level: u8,
+        syscall_id: u32,
+    ) -> Result<(), NtStatus> {
         let return_pc = match level {
             0 => instruction_pc.wrapping_add(4),
             2 => context.lr as u32 & !3,
@@ -14206,7 +14230,7 @@ impl KernelRuntime {
                 && matches!(syscall_id, 65782 | 65789)
                 && watched.contains(&(context.gpr[3] as u32)))
             .then_some((context.gpr[3], context.gpr[5], context.gpr[6]));
-            self.dispatch_ppc_syscall_for_thread(context, thread_id, syscall_id);
+            self.dispatch_unsaved(context, thread_id, syscall_id);
             if let Some((handle, a5, a6)) = watch_args {
                 static LAST: std::sync::Mutex<Vec<(u32, String)>> =
                     std::sync::Mutex::new(Vec::new());
@@ -14253,11 +14277,6 @@ impl KernelRuntime {
             }
         }
         context.pc = return_pc;
-        if self.scheduler.contains(thread_id) {
-            self.scheduler
-                .save_context(thread_id, context.clone())
-                .map_err(kernel_error_status)?;
-        }
         Ok(())
     }
 
@@ -15985,7 +16004,8 @@ impl KernelRuntime {
                     .map_err(KernelExecutionError::Kernel)
             }
             Err(PpcError::SystemCall { pc, level }) => {
-                let before = self.cooperative.active().then(|| interpreter.state.clone());
+                // All that completing the trap changes.
+                let before = (interpreter.state.gpr[3], interpreter.state.pc);
                 let syscall_id = match resolve_syscall(pc, level) {
                     Ok(syscall_id) => syscall_id,
                     Err(status) => {
@@ -15995,7 +16015,7 @@ impl KernelRuntime {
                         return Err(KernelExecutionError::Status(status));
                     }
                 };
-                self.complete_ppc_trap_for_thread(
+                self.complete_trap_unsaved(
                     &mut interpreter.state,
                     thread_id,
                     pc,
@@ -16006,9 +16026,7 @@ impl KernelRuntime {
                 if self.cooperative.take_retry(thread_id) {
                     // The call would block: run it again from the `sc` once the thread is
                     // scheduled next, and let the other guest threads have the CPU meanwhile.
-                    if let Some(before) = before {
-                        interpreter.state = before;
-                    }
+                    (interpreter.state.gpr[3], interpreter.state.pc) = before;
                     // A blocked thread still lets time pass. Retries cost almost no instructions,
                     // so a wait with a timeout would need millions of them before the
                     // instruction-driven clock reached it. Each retry is credited a small polling
@@ -20042,7 +20060,7 @@ mod tests {
             scheduler.mark_polling(id);
         }
         // Both polling threads re-check their wait within a few quanta.
-        let mut seen = HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..16 {
             let id = scheduler.schedule_next(0).unwrap().unwrap();
             seen.insert(id);
@@ -20053,7 +20071,7 @@ mod tests {
                 scheduler.mark_polling(id);
             }
         }
-        assert_eq!(seen, HashSet::from([1, 2, 3]));
+        assert_eq!(seen, std::collections::HashSet::from([1, 2, 3]));
         // A ready thread of lower priority also runs eventually.
         scheduler
             .register_thread(scheduler_thread(4, 1, 0b000001))

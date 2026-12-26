@@ -17,11 +17,12 @@ pub mod translator;
 use crate::shader::ShaderStage;
 use ash::vk;
 use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
 use translator::{FetchDimension, TextureSlot, TranslatedShader, VertexMode};
 use xenia_core::GuestSwapFrame;
+use xenia_core::fast_hash::{FastHasher, FastMap};
 use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
 
 const FRAMES: usize = 2;
@@ -90,9 +91,11 @@ struct Resolved {
     /// 2^exponent the guest applies on resolve; applied when sampling instead.
     scale: f32,
     fingerprint: u64,
+    /// Frame that last compared the fingerprint with the memory.
+    checked_frame: u64,
     generation: u64,
     /// Copies with the exact size a fetch constant asks for.
-    sized: HashMap<(u32, u32), (Image, u64)>,
+    sized: FastMap<(u32, u32), (Image, u64)>,
 }
 
 struct CachedTexture {
@@ -106,7 +109,7 @@ struct CachedTexture {
 
 struct Shader {
     module: vk::ShaderModule,
-    info: TranslatedShader,
+    info: Arc<TranslatedShader>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,7 +154,7 @@ struct Pass {
 struct Stats {
     draws: u64,
     resolves: u64,
-    skipped: HashMap<&'static str, u64>,
+    skipped: FastMap<&'static str, u64>,
     uploads: u64,
 }
 
@@ -162,22 +165,22 @@ pub struct Renderer {
     frame_number: u64,
     recording: bool,
     pass: Option<Pass>,
-    targets: HashMap<TargetKey, Image>,
+    targets: FastMap<TargetKey, Image>,
     /// Which color format last rendered at an EDRAM base and pitch.
-    owners: HashMap<(u32, u32, u32), TargetKey>,
-    textures: HashMap<TextureKey, CachedTexture>,
+    owners: FastMap<(u32, u32, u32), TargetKey>,
+    textures: FastMap<TextureKey, CachedTexture>,
     texture_bytes: u64,
-    resolved: HashMap<u32, Resolved>,
+    resolved: FastMap<u32, Resolved>,
     generation: u64,
     /// 1x1 black: 2D, 3D, cube.
     fallback: Vec<Image>,
-    samplers: HashMap<SamplerKey, vk::Sampler>,
-    shaders: HashMap<(u64, ShaderStage2, VertexMode), Option<Shader>>,
-    pipelines: HashMap<PipelineKey, Option<vk::Pipeline>>,
+    samplers: FastMap<SamplerKey, vk::Sampler>,
+    shaders: FastMap<(u64, ShaderStage2, VertexMode), Option<Shader>>,
+    pipelines: FastMap<PipelineKey, Option<vk::Pipeline>>,
     system_layout: vk::DescriptorSetLayout,
-    layouts: HashMap<(usize, usize), Layout>,
+    layouts: FastMap<(usize, usize), Layout>,
     /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
-    vertex_uploads: HashMap<(u32, u32), u64>,
+    vertex_uploads: FastMap<(u32, u32), u64>,
     constants: [Option<(Vec<u32>, u64)>; 2],
     stats: Stats,
     print_stats: bool,
@@ -507,19 +510,19 @@ impl Renderer {
             frame_number: 0,
             recording: false,
             pass: None,
-            targets: HashMap::new(),
-            owners: HashMap::new(),
-            textures: HashMap::new(),
+            targets: FastMap::default(),
+            owners: FastMap::default(),
+            textures: FastMap::default(),
             texture_bytes: 0,
-            resolved: HashMap::new(),
+            resolved: FastMap::default(),
             generation: 0,
             fallback,
-            samplers: HashMap::new(),
-            shaders: HashMap::new(),
-            pipelines: HashMap::new(),
+            samplers: FastMap::default(),
+            shaders: FastMap::default(),
+            pipelines: FastMap::default(),
             system_layout,
-            layouts: HashMap::new(),
-            vertex_uploads: HashMap::new(),
+            layouts: FastMap::default(),
+            vertex_uploads: FastMap::default(),
             constants: [None, None],
             stats: Stats::default(),
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
@@ -885,7 +888,7 @@ impl Renderer {
         microcode: &[u32],
         mode: VertexMode,
     ) -> Option<(u64, ShaderStage2, VertexMode)> {
-        let mut hasher = std::hash::DefaultHasher::new();
+        let mut hasher = FastHasher::default();
         microcode.hash(&mut hasher);
         let kind = match stage {
             ShaderStage::Vertex => ShaderStage2::Vertex,
@@ -901,7 +904,10 @@ impl Renderer {
                     // SAFETY: validated SPIR-V from naga.
                     unsafe { self.gpu.device.create_shader_module(&create, None) }
                         .ok()
-                        .map(|module| Shader { module, info })
+                        .map(|module| Shader {
+                            module,
+                            info: Arc::new(info),
+                        })
                 }
                 Err(error) => {
                     eprintln!("renderer: {stage:?} shader {:016x}: {error:?}", key.0);
@@ -1251,7 +1257,11 @@ impl Renderer {
             })
         };
         if key.dimension == Dimension::D2 {
-            if let Some(resolved) = self.resolved.get(&key.base) {
+            let frame = self.frame_number;
+            if let Some(resolved) = self.resolved.get_mut(&key.base)
+                && resolved.checked_frame != frame
+            {
+                resolved.checked_frame = frame;
                 let range = resolved_range(key.base, &resolved.image, resolved.format);
                 if fingerprint(&[range], read) != resolved.fingerprint {
                     // The CPU reused the memory for something else.
@@ -1493,11 +1503,7 @@ impl Renderer {
         };
 
         // Everything this draw uploads must land in one frame.
-        let vertex_info = self.shaders[&vertex]
-            .as_ref()
-            .expect("checked")
-            .info
-            .clone();
+        let vertex_info = Arc::clone(&self.shaders[&vertex].as_ref().expect("checked").info);
         let (low, high) = list.iter().fold((u32::MAX, 0), |(low, high), index| {
             (low.min(*index), high.max(*index))
         });
@@ -1547,9 +1553,9 @@ impl Renderer {
 
         // Textures come before the pass begins: loading one may have to end it.
         let pixel_info =
-            pixel.map(|key| self.shaders[&key].as_ref().expect("checked").info.clone());
+            pixel.map(|key| Arc::clone(&self.shaders[&key].as_ref().expect("checked").info));
         let mut bound = [Vec::new(), Vec::new()];
-        let stages = [Some(&vertex_info), pixel_info.as_ref()];
+        let stages = [Some(&*vertex_info), pixel_info.as_deref()];
         for (stage, info) in stages.into_iter().enumerate() {
             for slot in info.map_or(&[][..], |info| &info.textures) {
                 bound[stage].push(self.bind_texture(registers, slot, &mut system, read)?);
@@ -1839,13 +1845,10 @@ impl Renderer {
         if let Some(offset) = self.vertex_uploads.get(&(address, length)) {
             return *offset;
         }
-        let mut bytes = std::mem::take(&mut self.scratch);
-        bytes.clear();
-        bytes.resize(length as usize, 0);
-        read(address, &mut bytes);
-        let (offset, target) = self.frames[self.current].reserve(bytes.len(), 16);
-        target.copy_from_slice(&bytes);
-        self.scratch = bytes;
+        let (offset, target) = self.frames[self.current].reserve(length as usize, 16);
+        let read = read(address, target);
+        // The buffer still holds an older frame; unreadable memory reads as zero.
+        target[read.min(length as usize)..].fill(0);
         // Small buffers are often rewritten between draws; copying them again is cheap.
         if length > 16384 {
             self.vertex_uploads.insert((address, length), offset);
@@ -2354,8 +2357,9 @@ impl Renderer {
                 swap_red_blue: false,
                 scale: 1.0,
                 fingerprint: 0,
+                checked_frame: 0,
                 generation: 0,
-                sized: HashMap::new(),
+                sized: FastMap::default(),
             };
             if let Some(old) = self.resolved.insert(address, new) {
                 self.discard_resolved(old);

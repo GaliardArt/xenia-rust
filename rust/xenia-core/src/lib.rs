@@ -6,6 +6,7 @@ pub mod apu;
 #[cfg(target_os = "linux")]
 pub mod audio_output;
 pub mod cpu;
+pub mod fast_hash;
 pub mod gpu;
 pub mod gpu_framebuffer;
 pub mod guest_arena;
