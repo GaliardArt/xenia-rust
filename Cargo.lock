@@ -540,6 +540,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-native",
  "libc",
+ "xenia-xma",
 ]
 
 [[package]]
@@ -558,6 +559,10 @@ dependencies = [
  "naga",
  "xenia-core",
 ]
+
+[[package]]
+name = "xenia-xma"
+version = "0.1.0"
 
 [[package]]
 name = "zerocopy"

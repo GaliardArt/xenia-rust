@@ -5,6 +5,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -85,6 +86,7 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
             "--virtual-gamepad",
             "--jit",
             "--renderer",
+            "--audio",
             "--profile",
             "Player",
         ]
@@ -95,12 +97,28 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
         out.push("--diagnostic-instruction-limit".to_owned());
         out.push("100000000000".to_owned());
     }
+    if !extra.iter().any(|a| a == "--content-dir")
+        && let Some(directory) = default_content_directory()
+    {
+        out.push("--content-dir".to_owned());
+        out.push(directory);
+    }
     for key in user_xex_keys() {
         out.push("--xex-key".to_owned());
         out.push(key);
     }
     out.extend(extra);
     out
+}
+
+/// Where `run` keeps saved games: `$XDG_DATA_HOME/xenia-rust/content`.
+fn default_content_directory() -> Option<String> {
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".local/share")))?;
+    let directory = data.join("xenia-rust/content");
+    std::fs::create_dir_all(&directory).ok()?;
+    directory.into_os_string().into_string().ok()
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -281,6 +299,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_display_interrupts = false;
             let mut virtual_gamepad = false;
             let mut diagnostic_audio_callbacks = false;
+            let mut audio = false;
             let mut diagnostic_deterministic = false;
             let mut diagnostic_all_cpus = false;
             let mut jit = false;
@@ -425,6 +444,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--jit" if !jit => jit = true,
                     "--renderer" if !renderer => renderer = true,
+                    "--audio" if !audio => audio = true,
                     "--diagnostic-all-cpus" if !diagnostic_all_cpus => {
                         diagnostic_all_cpus = true;
                     }
@@ -581,7 +601,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .enable_guest_physical_cpu_write_trace();
             }
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
-            runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
+            runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks || audio);
+            #[cfg(target_os = "linux")]
+            let audio_output = audio
+                .then(xenia_core::audio_output::AudioOutput::open)
+                .and_then(|output| {
+                    output
+                        .inspect_err(|error| eprintln!("probe-title: no sound: {error}"))
+                        .ok()
+                });
+            // XENIA_AUDIO_DUMP=FILE writes what the title submits: f32le, six channels, 48 kHz.
+            let mut audio_dump = env::var_os("XENIA_AUDIO_DUMP")
+                .map(std::fs::File::create)
+                .transpose()?;
             runtime.set_deterministic_interrupts(diagnostic_deterministic);
             // XENIA_PROBE_NO_STICKY=1 lets threads migrate between hardware threads each quantum.
             runtime.set_sticky_cpu_assignment(
@@ -921,6 +953,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if window_closed.load(Ordering::Relaxed) {
                     println!("probe-title: window closed at instructions={quanta_completed}");
                     break;
+                }
+                if audio {
+                    for frame in runtime.take_audio_frames() {
+                        #[cfg(target_os = "linux")]
+                        if let Some(output) = &audio_output {
+                            output.play(&frame);
+                        }
+                        if let Some(file) = &mut audio_dump {
+                            let bytes: Vec<u8> =
+                                frame.iter().flat_map(|value| value.to_le_bytes()).collect();
+                            io::Write::write_all(file, &bytes)?;
+                        }
+                    }
                 }
                 if let Some(script) = &input_script {
                     let swaps = runtime

@@ -4,7 +4,9 @@
 //! and bounded PPC thread quanta. The emulator's outer CPU loop still owns quantum
 //! cadence, import resolution and hardware exception entry/return.
 
+use crate::xma::XmaDecoder;
 mod title_exports;
+mod xma_exports;
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions, canonical};
 use crate::cpu::{
@@ -54,8 +56,6 @@ const VD_HSIO_CALIBRATION_LOCK_ORDINAL: u16 = 0x01C1;
 const KE_CERT_MONITOR_DATA_ORDINAL: u16 = 0x0266;
 const XBOX_KRNL_VERSION_BYTES: [u8; 8] = [0, 2, 0, 0, 0x07, 0x60, 0, 0]; // 2.0.1888.0
 
-const XMA_REGISTER_BASE: GuestAddress = GuestAddress(0x7FEA_0000);
-const XMA_REGISTER_SIZE: usize = 0x1_0000;
 const KE_TIMESTAMP_BUNDLE_ADDRESS: GuestAddress = GuestAddress(0x8024_0EE0);
 const KE_TIMESTAMP_BUNDLE_SIZE: usize = 0x18;
 /// Xenon time-base frequency (mftb), independent of the kernel tick frequency.
@@ -1423,6 +1423,7 @@ pub struct ProcessTable {
     inner: Arc<Mutex<ProcessTableInner>>,
     shared_kernel_space: Arc<Mutex<GuestAddressSpace>>,
     gpu_mmio: GuestGpuState,
+    xma: Arc<Mutex<crate::xma::XmaDecoder>>,
     clock: Option<Arc<KernelClock>>,
 }
 
@@ -1435,6 +1436,7 @@ impl ProcessTable {
             })),
             shared_kernel_space: Arc::new(Mutex::new(GuestAddressSpace::new())),
             gpu_mmio: GuestGpuState::default(),
+            xma: Arc::default(),
             clock: None,
         }
     }
@@ -1881,10 +1883,10 @@ impl ProcessTable {
         address: GuestAddress,
         size: usize,
     ) -> Result<Vec<u8>, KernelError> {
-        let inner = self.inner.lock().expect("process table poisoned");
+        let mut inner = self.inner.lock().expect("process table poisoned");
         let process = inner
             .processes
-            .get(&process_id)
+            .get_mut(&process_id)
             .ok_or(KernelError::InvalidParameter)?;
         if GuestGpuState::intersects_mmio(address.0, size) {
             drop(inner);
@@ -1900,6 +1902,15 @@ impl ProcessTable {
             };
             return result
                 .map_err(|_| KernelError::AddressSpace(AddressSpaceError::UnmappedAddress));
+        }
+        if XmaDecoder::intersects(address.0, size) {
+            let mut xma = self.xma.lock().expect("XMA decoder poisoned");
+            xma_exports::map_context_array(&mut xma, &mut process.address_space);
+            let value = xma.read_register(address.0 & !3).to_be_bytes();
+            let start = address.0 as usize & 3;
+            return value.get(start..start + size).map(<[u8]>::to_vec).ok_or(
+                KernelError::AddressSpace(AddressSpaceError::UnmappedAddress),
+            );
         }
         if process.address_space.query_region(address).is_ok() {
             return process
@@ -2006,6 +2017,15 @@ impl ProcessTable {
                         .gpu_mmio
                         .present_scanout_frame_with_physical_memory(&mut memory);
                 }
+            }
+            return Ok(());
+        }
+        if XmaDecoder::intersects(address.0, bytes.len()) {
+            let mut xma = self.xma.lock().expect("XMA decoder poisoned");
+            for (index, word) in bytes.chunks_exact(4).enumerate() {
+                let value = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+                let address = address.0 + index as u32 * 4;
+                xma.write_register(address, value, &mut process.address_space);
             }
             return Ok(());
         }
@@ -2279,6 +2299,9 @@ struct PendingGraphicsInterrupt {
     user_data: u32,
     source: u32,
     target_cpu: u8,
+    /// A request for an audio frame. These and the display's are limited separately: an audio
+    /// thread that is slow to answer must not hold back vertical blanks.
+    audio: bool,
     /// When set, only this guest thread takes the interrupt (the audio thread).
     target_thread: Option<ThreadId>,
 }
@@ -2319,7 +2342,7 @@ fn trace_watched_handles() -> &'static [u32] {
 /// `XENIA_PROBE_TRACE_PC=<hex address>[,<hex address>...]` prints the registers the first
 /// 10 times (and then every `XENIA_PROBE_TRACE_PC_EVERY`-th time) any thread reaches one of
 /// those addresses.
-fn trace_pc_addresses() -> &'static [u32] {
+pub(crate) fn trace_pc_addresses() -> &'static [u32] {
     static ADDRESSES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     ADDRESSES.get_or_init(|| {
         std::env::var("XENIA_PROBE_TRACE_PC")
@@ -2346,7 +2369,7 @@ fn trace_pc_every() -> u32 {
     })
 }
 
-fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
+pub(crate) fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
     let state = &interpreter.state;
     static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if !trace_pc_addresses().contains(&state.pc) {
@@ -5235,6 +5258,8 @@ pub struct KernelRuntime {
     idle_retry_streak: Arc<AtomicU32>,
     /// The guest thread that carries the audio frame callbacks (0 until a client registers).
     audio_thread: Arc<AtomicU32>,
+    /// Address of the loop that thread sits in between callbacks.
+    audio_idle: Arc<AtomicU32>,
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
@@ -5601,15 +5626,6 @@ impl KernelRuntime {
             MemoryPermissions::READ_WRITE,
         )?;
         write_ke_timestamp_bundle(&processes, &clock)?;
-        // The XMA (audio decoder) register block. The SDK's XMA library pokes it directly, so
-        // it has to be mapped. This is a plain read/write stub: writes stick and reads return
-        // them. It decodes nothing; a title that polls the hardware for completion will see
-        // its own writes.
-        processes.map_shared_kernel_memory_at(
-            XMA_REGISTER_BASE,
-            XMA_REGISTER_SIZE,
-            MemoryPermissions::READ_WRITE,
-        )?;
         let scheduler = GuestScheduler::new();
         let guest_objects = Arc::new(Mutex::new(HashMap::new()));
         let clock_worker = KernelClockWorker::spawn(
@@ -5635,6 +5651,7 @@ impl KernelRuntime {
             time_base_credit: Arc::new(AtomicU64::new(0)),
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
             audio_thread: Arc::new(AtomicU32::new(0)),
+            audio_idle: Arc::default(),
             guest_ticks: virtual_ticks,
             jit: Arc::new(Mutex::new(None)),
             jit_enabled: Arc::new(AtomicBool::new(false)),
@@ -5904,7 +5921,9 @@ impl KernelRuntime {
                 .pending_graphics_interrupts
                 .lock()
                 .map_err(|_| KernelError::InvalidParameter)?
-                .len();
+                .iter()
+                .filter(|event| !event.audio)
+                .count();
             if backlog > 0 {
                 return Ok(());
             }
@@ -5924,7 +5943,9 @@ impl KernelRuntime {
             .pending_graphics_interrupts
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
-            .len();
+            .iter()
+            .filter(|event| !event.audio)
+            .count();
         if backlog > 0 {
             return Ok(());
         }
@@ -6106,7 +6127,9 @@ impl KernelRuntime {
             .pending_graphics_interrupts
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
-            .len();
+            .iter()
+            .filter(|event| event.audio)
+            .count();
         if backlog > 0 {
             return Ok(());
         }
@@ -6120,11 +6143,13 @@ impl KernelRuntime {
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?;
         for client in due.into_iter().take(1) {
+            self.scheduler.note_signal();
             pending.push_back(PendingGraphicsInterrupt {
                 process_id: client.process_id,
                 callback: client.callback,
                 user_data: 0,
                 source: client.context_address,
+                audio: true,
                 target_thread: Some(self.audio_thread.load(Ordering::Acquire))
                     .filter(|id| *id != 0),
                 target_cpu: self
@@ -7622,6 +7647,7 @@ impl KernelRuntime {
         let audio_exports = self.exports.clone();
         let audio_modules = self.modules.clone();
         let audio_thread = self.audio_thread.clone();
+        let audio_idle = self.audio_idle.clone();
         let audio_enabled = self.audio_callbacks_enabled.clone();
         let register_client: ContextualKernelCall = Arc::new(move |context, arguments| {
             let callback = arguments.first().copied().unwrap_or(0) as u32;
@@ -7660,7 +7686,9 @@ impl KernelRuntime {
             // thread of its own (parked in an idle loop between requests) rather than
             // interrupting a game thread, which the blocked callback would deadlock.
             if audio_enabled.load(Ordering::Acquire) && audio_thread.load(Ordering::Acquire) == 0 {
-                const AUDIO_THREAD_FLAGS: u32 = 1 << 29; // pinned to hardware thread 5.
+                // Pinned to hardware thread 4, XAudio's default processor: XAudio picks its
+                // mixing buffers by the current one and has none for those it was not given.
+                const AUDIO_THREAD_FLAGS: u32 = 1 << 28;
                 let idle = audio_processes
                     .allocate_shared_kernel_memory(16, 16, MemoryPermissions::READ_WRITE_EXECUTE)
                     .map_err(kernel_error_status)?;
@@ -7671,6 +7699,7 @@ impl KernelRuntime {
                 audio_processes
                     .write_shared_kernel_bytes(idle, &code)
                     .map_err(kernel_error_status)?;
+                audio_idle.store(idle.0, Ordering::Release);
                 let id_slot = audio_processes
                     .allocate_shared_kernel_memory(16, 16, MemoryPermissions::READ_WRITE)
                     .map_err(kernel_error_status)?;
@@ -8066,59 +8095,7 @@ impl KernelRuntime {
             )?;
         }
 
-        // XMA hardware decoder: there is no audio output yet, so a context is a zeroed 64-byte
-        // block the title can address, and every operation on it reports an idle decoder
-        // (buffers consumed, offsets zero) so titles never wait for data that nothing decodes.
-        let xma_processes = self.processes.clone();
-        let create_xma_context: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let output = arguments.first().copied().unwrap_or(0) as u32;
-            if output == 0 {
-                return Err(STATUS_INVALID_PARAMETER);
-            }
-            let address = xma_processes
-                .allocate_shared_kernel_memory(64, 64, MemoryPermissions::READ_WRITE)
-                .map_err(|_| STATUS_NO_MEMORY)?;
-            xma_processes
-                .write_memory(context.process_id, GuestAddress(output), address.0)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            Ok(0)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xboxkrnl.exe",
-            &KernelImportSymbol::Name("XMACreateContext".to_owned()),
-            create_xma_context,
-        )?;
-        for name in [
-            "XMAInitializeContext",
-            "XMAReleaseContext",
-            "XMAEnableContext",
-            "XMADisableContext",
-            "XMAGetOutputBufferWriteOffset",
-            "XMASetOutputBufferReadOffset",
-            "XMAGetOutputBufferReadOffset",
-            "XMASetOutputBufferValid",
-            "XMAIsOutputBufferValid",
-            "XMASetInputBuffer0Valid",
-            "XMAIsInputBuffer0Valid",
-            "XMASetInputBuffer1Valid",
-            "XMAIsInputBuffer1Valid",
-            "XMASetInputBuffer0",
-            "XMASetInputBuffer1",
-            "XMAGetPacketMetadata",
-            "XMABlockWhileInUse",
-            "XMASetLoopData",
-            "XMASetInputBufferReadOffset",
-            "XMAGetInputBufferReadOffset",
-        ] {
-            let idle: ContextualKernelCall = Arc::new(|_, _| Ok(0));
-            self.exports.bind_contextual_export(
-                &self.modules,
-                "xboxkrnl.exe",
-                &KernelImportSymbol::Name(name.to_owned()),
-                idle,
-            )?;
-        }
+        self.register_xma_exports()?;
 
         // XMsgStartIORequest(Ex)(app, message, overlapped, buffer, length): the title talks to a
         // XAM app (0xFB is XGI: user contexts, properties, achievements, sessions). There is no
@@ -14518,6 +14495,7 @@ impl KernelRuntime {
                 user_data: callback.argument,
                 source,
                 target_cpu,
+                audio: false,
                 target_thread: None,
             });
         Ok(true)
@@ -15523,7 +15501,8 @@ impl KernelRuntime {
             // After a full step, run ordinary instructions in a lean batch when nothing is
             // pending. Deterministic mode keeps the exact per-instruction interrupt points.
             if !self.deterministic_interrupts.load(Ordering::Acquire)
-                && !self.has_active_callback(thread_id)
+                && (self.jit_enabled.load(Ordering::Relaxed)
+                    || !self.has_active_callback(thread_id))
                 && !self.has_pending_termination(thread_id)
                 // The step above may have ended the thread (a delivered termination); a plain
                 // batch would then run the code after the never-returning ExTerminateThread.
@@ -15753,6 +15732,24 @@ impl KernelRuntime {
             {
                 return Ok(());
             }
+            // The audio thread rests in its idle loop until the next frame is asked for.
+            if self.jit_enabled.load(Ordering::Relaxed)
+                && interpreter.state.pc == self.audio_idle.load(Ordering::Relaxed)
+                && thread_id == self.audio_thread.load(Ordering::Relaxed)
+                && self.scheduler.thread_is_running_on(thread_id, cpu_hint)
+            {
+                self.guest_ticks
+                    .store(crate::cpu::host_clock_ticks(), Ordering::Release);
+                self.scheduler
+                    .save_interpreter_state(thread_id, interpreter)
+                    .map_err(KernelExecutionError::Kernel)?;
+                self.scheduler.mark_polling(thread_id);
+                self.scheduler.park(thread_id, None, false);
+                return self
+                    .scheduler
+                    .yield_thread(thread_id)
+                    .map_err(KernelExecutionError::Kernel);
+            }
         }
 
         memory.set_instruction_pc(interpreter.state.pc);
@@ -15822,6 +15819,14 @@ impl KernelRuntime {
         F: FnMut(u32, u8) -> Result<u32, NtStatus>,
     {
         let mut done = 0;
+        // Where the thread, or the callback it is in, returns to.
+        let stop = self
+            .callback_frames
+            .lock()
+            .expect("guest callback frame table poisoned")
+            .get(&thread_id)
+            .and_then(|frames| frames.last())
+            .map_or(THREAD_EXIT_TRAMPOLINE, |frame| frame.return_address);
         if self.jit_enabled.load(Ordering::Relaxed)
             && interpreter.plain_execution()
             && let Some(flat) = memory.flat_memory()
@@ -15836,12 +15841,8 @@ impl KernelRuntime {
             if let Some(jit) = slot.as_mut() {
                 let (completed, error, memory_fault) = {
                     let mut tracked_memory = FaultTrackingMemory::new(memory);
-                    let (completed, error) = jit.execute(
-                        interpreter,
-                        &mut tracked_memory,
-                        limit,
-                        THREAD_EXIT_TRAMPOLINE,
-                    );
+                    let (completed, error) =
+                        jit.execute(interpreter, &mut tracked_memory, limit, stop);
                     (completed, error, tracked_memory.fault())
                 };
                 drop(slot);
@@ -15862,7 +15863,7 @@ impl KernelRuntime {
             }
         }
         while done < limit.min(PLAIN_BATCH_INSTRUCTIONS) {
-            if interpreter.state.pc == THREAD_EXIT_TRAMPOLINE {
+            if interpreter.state.pc == stop {
                 break;
             }
             memory.set_instruction_pc(interpreter.state.pc);
@@ -24836,7 +24837,7 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
-    fn audio_frame_requests_run_on_a_dedicated_thread_pinned_to_cpu_5() {
+    fn audio_frame_requests_run_on_a_dedicated_thread_pinned_to_cpu_4() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         for (base, permissions) in [
             (0x31_0000, MemoryPermissions::READ_WRITE),
@@ -24871,12 +24872,12 @@ mod guest_apc_dpc_export_tests {
             "registering a client creates the audio thread"
         );
         let thread = kernel.scheduler.thread(audio_thread).unwrap();
-        assert_eq!(thread.affinity_mask, 1 << 5);
+        assert_eq!(thread.affinity_mask, 1 << 4);
         kernel.raise_audio_callbacks(2).unwrap();
         let queued = kernel.pending_graphics_interrupts.lock().unwrap().clone();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].target_thread, Some(audio_thread));
-        assert_eq!(queued[0].target_cpu, 5);
+        assert_eq!(queued[0].target_cpu, 4);
     }
 
     #[test]

@@ -303,7 +303,7 @@ fn level_layout(key: &TextureKey, level: u32) -> LevelLayout {
             pitch = (pitch << bytes_log2).next_multiple_of(256) >> bytes_log2;
         }
         let height = height.div_ceil(block).next_multiple_of(32);
-        let slice = pitch * height << bytes_log2;
+        let slice = (pitch * height) << bytes_log2;
         let (slice_bytes, bytes) = if key.dimension == Dimension::D3 {
             let depth = if key.tiled {
                 depth.next_multiple_of(4)
@@ -622,7 +622,7 @@ mod tests {
             let index = index as u32;
             assert_eq!(
                 u32::from_le_bytes(texel.try_into().unwrap()),
-                index / 32 << 8 | index % 32
+                ((index / 32) << 8) | (index % 32)
             );
         }
     }

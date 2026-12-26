@@ -1397,6 +1397,11 @@ impl<'a> Translator<'a> {
         let signed = i64::from(instruction as u16 as i16);
         let unsigned = i64::from(instruction & 0xFFFF);
         let record = instruction & 1 != 0;
+        if crate::kernel::trace_pc_addresses().contains(&self.pc)
+            && flow(self.pc, instruction) == Flow::Next
+        {
+            return self.interpret();
+        }
         match opcode {
             4..=6 => return self.vector_instruction(instruction),
             7 => {
@@ -2774,6 +2779,7 @@ where
             .wrapping_add((stepper.budget - budget).max(0) as u64),
     );
     stepper.memory.set_instruction_pc(pc);
+    crate::kernel::trace_pc_hit(0, interpreter);
     if let Some(instruction) = stepper.memory.flat_memory().and_then(|flat| flat.fetch(pc)) {
         let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
         // SAFETY: the table has 64 * 2048 entries and belongs to the running `Jit`.

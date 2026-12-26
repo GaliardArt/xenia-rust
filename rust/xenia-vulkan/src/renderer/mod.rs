@@ -243,7 +243,12 @@ impl EdramFill {
             let end = distance + i64::from(y1 / 16 * from);
             let first = (start.max(0) + i64::from(to) - 1) / i64::from(to);
             let last = end.max(0) / i64::from(to);
-            (0, (first * 16) as u32, to * 80 >> wide, (last * 16) as u32)
+            (
+                0,
+                (first * 16) as u32,
+                (to * 80) >> wide,
+                (last * 16) as u32,
+            )
         };
         let (shift_x, shift_y) = target.sample_shift();
         let area = (
@@ -742,7 +747,7 @@ impl Renderer {
     fn target(&mut self, key: TargetKey) -> GpuResult<()> {
         if !self.targets.contains_key(&key) {
             let rows = (EDRAM_TILES - key.base).div_ceil(key.row_tiles());
-            let height = (rows * 16 >> u32::from(key.samples != 0)).clamp(16, MAX_TARGET_HEIGHT);
+            let height = ((rows * 16) >> u32::from(key.samples != 0)).clamp(16, MAX_TARGET_HEIGHT);
             let usage = if key.color.is_some() {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
             } else {
@@ -1462,10 +1467,10 @@ impl Renderer {
             height: u32::MAX,
         };
         let mut mask = 0;
-        for index in 0..4 {
+        for (index, color) in pass.colors.iter_mut().enumerate() {
             let bits = registers[reg::RB_COLOR_MASK] >> (4 * index) & 0xF;
             if bits != 0 && exports >> index & 1 != 0 {
-                pass.colors[index] = Some(Self::target_key(registers, Some(index)));
+                *color = Some(Self::target_key(registers, Some(index)));
                 mask |= bits << (4 * index);
             }
         }
@@ -2733,7 +2738,7 @@ impl Drop for Renderer {
 fn resolved_range(address: u32, image: &Image, format: u8) -> (u32, u32) {
     let (block, bytes_log2) = texture::block_layout(format);
     let texels = image.width.next_multiple_of(32) * image.height.next_multiple_of(32);
-    (address, texels / (block * block) << bytes_log2)
+    (address, (texels / (block * block)) << bytes_log2)
 }
 
 fn window_offset(registers: &[u32]) -> (f32, f32) {

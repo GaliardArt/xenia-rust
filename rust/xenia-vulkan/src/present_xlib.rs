@@ -175,7 +175,7 @@ impl XlibWindow {
                     events.push(WindowEvent::Key(key as u32, kind == KEY_PRESS));
                 }
                 FOCUS_OUT => events.push(WindowEvent::FocusLost),
-                CLIENT_MESSAGE if event.message() == self.delete_window as u64 => {
+                CLIENT_MESSAGE if event.message() == self.delete_window => {
                     events.push(WindowEvent::CloseRequested);
                 }
                 _ => {}

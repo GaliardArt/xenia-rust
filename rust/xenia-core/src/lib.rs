@@ -3,6 +3,8 @@
 
 pub mod address_space;
 pub mod apu;
+#[cfg(target_os = "linux")]
+pub mod audio_output;
 pub mod cpu;
 pub mod gpu;
 pub mod gpu_framebuffer;
@@ -26,6 +28,7 @@ pub mod vfs;
 pub mod xex;
 pub mod xex_crypto;
 pub mod xiso;
+pub mod xma;
 
 pub use address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
 pub use cpu::{

@@ -13,6 +13,8 @@ pub const FRAME_SAMPLES: usize = 256;
 pub const FRAME_CHANNELS: usize = 6;
 pub const SAMPLE_RATE: u64 = 48_000;
 pub const FRAME_BYTES: usize = FRAME_SAMPLES * FRAME_CHANNELS * 4;
+/// How many missed frame requests are made up for (about 85 ms).
+const CATCH_UP_FRAMES: u64 = 16;
 const MAX_BUFFERED_FRAMES: usize = 256;
 
 pub const X_E_SUCCESS: u64 = 0;
@@ -105,7 +107,7 @@ impl AudioDriver {
 
     /// The clients whose next frame request is due at `now_ticks`. One frame
     /// is 256 samples at 48 kHz (every 5.33 ms, 187.5 a second); a client that
-    /// falls behind gets one request, not a burst.
+    /// falls far behind loses the oldest requests.
     pub fn due_clients(&mut self, now_ticks: u64, tick_frequency: u64) -> Vec<AudioClient> {
         let period = (tick_frequency * FRAME_SAMPLES as u64 / SAMPLE_RATE).max(1);
         let mut due = Vec::new();
@@ -115,7 +117,9 @@ impl AudioDriver {
             };
             let next = self.next_due[slot].unwrap_or(now_ticks);
             if now_ticks >= next {
-                self.next_due[slot] = Some(now_ticks + period);
+                // Keep the average rate when a request comes late, within reason.
+                let behind = now_ticks.saturating_sub(CATCH_UP_FRAMES * period);
+                self.next_due[slot] = Some((next + period).max(behind));
                 due.push(client);
             }
         }
@@ -225,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_requests_come_every_256_samples_per_client_without_bursts() {
+    fn frame_requests_come_every_256_samples_per_client_and_catch_up() {
         let mut driver = AudioDriver::default();
         let client = AudioClient {
             callback: 1,
@@ -243,16 +247,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(driver.due_clients(1_000 + period, 50_000_000).len(), 1);
-        // Falling far behind yields a single request, then the cadence resumes.
-        assert_eq!(
-            driver.due_clients(1_000 + 100 * period, 50_000_000).len(),
-            1
-        );
-        assert!(
-            driver
-                .due_clients(1_000 + 100 * period + 1, 50_000_000)
-                .is_empty()
-        );
+        // Falling far behind loses the oldest requests; the others are made up for, one a call.
+        let late = 1_000 + 100 * period;
+        let requests = (0..200)
+            .filter(|_| !driver.due_clients(late, 50_000_000).is_empty())
+            .count() as u64;
+        assert_eq!(requests, CATCH_UP_FRAMES + 2);
+        assert!(driver.due_clients(late + 1, 50_000_000).is_empty());
         // A second client starts its own cadence.
         let second = driver.register(client).unwrap();
         assert_ne!(first, second);

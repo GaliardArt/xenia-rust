@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 libc = "0.2"
+xenia-xma = { path = "../xenia-xma" }
 # The last release line that builds with the workspace's minimum Rust version (1.85).
 cranelift-codegen = "=0.121.2"
 cranelift-frontend = "=0.121.2"
