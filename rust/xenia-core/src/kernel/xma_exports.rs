@@ -5,7 +5,7 @@ use super::*;
 use crate::xma::{CONTEXT_COUNT, CONTEXT_SIZE, ContextData, Field, field};
 
 /// The context array lives at the end of physical memory, out of the title's way.
-const ARRAY_RANGE: (u32, u64) = (0xAFF0_0000, 0xB000_0000);
+const ARRAY_RANGE: (u32, u64) = (0xBFF0_0000, 0xC000_0000);
 
 type XmaCall = fn(&mut XmaDecoder, &mut GuestAddressSpace, &[u32]) -> u64;
 

@@ -14,6 +14,8 @@ pub(super) type Enumerators = Arc<Mutex<HashMap<u32, Enumerator>>>;
 pub(super) struct Enumerator {
     pub items: VecDeque<Vec<u8>>,
     pub exhausted: u32,
+    /// Guest address of the structure behind it, for the ones a title's own library fills.
+    pub structure: u32,
 }
 
 impl Enumerator {
@@ -21,6 +23,7 @@ impl Enumerator {
         Self {
             items,
             exhausted: ERROR_NO_MORE_FILES as u32,
+            structure: 0,
         }
     }
 }
@@ -152,6 +155,70 @@ fn time_from_fields(fields: [u16; 7]) -> Option<i64> {
     Some((seconds * 1000 + millisecond) * 10_000)
 }
 
+fn compare_strings(first: &[u8], second: &[u8], ignore_case: bool) -> i32 {
+    let fold = |byte: &u8| {
+        i32::from(if ignore_case {
+            byte.to_ascii_uppercase()
+        } else {
+            *byte
+        })
+    };
+    first
+        .iter()
+        .zip(second)
+        .map(|(a, b)| fold(a) - fold(b))
+        .find(|difference| *difference != 0)
+        .unwrap_or(first.len() as i32 - second.len() as i32)
+}
+
+fn sha1(message: &[u8]) -> [u8; 20] {
+    let mut data = message.to_vec();
+    data.push(0x80);
+    data.resize((data.len() + 8).next_multiple_of(64) - 8, 0);
+    data.extend_from_slice(&(message.len() as u64 * 8).to_be_bytes());
+    let mut state = [
+        0x6745_2301_u32,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    for block in data.chunks_exact(64) {
+        let mut words = [0_u32; 80];
+        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes(bytes.try_into().expect("four bytes"));
+        }
+        for at in 16..80 {
+            words[at] =
+                (words[at - 3] ^ words[at - 8] ^ words[at - 14] ^ words[at - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (at, word) in words.iter().enumerate() {
+            let (mix, constant) = match at / 20 {
+                0 => ((b & c) | (!b & d), 0x5A82_7999),
+                1 => (b ^ c ^ d, 0x6ED9_EBA1),
+                2 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+            };
+            let next = a
+                .rotate_left(5)
+                .wrapping_add(mix)
+                .wrapping_add(e)
+                .wrapping_add(constant)
+                .wrapping_add(*word);
+            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
+        }
+        for (total, value) in state.iter_mut().zip([a, b, c, d, e]) {
+            *total = total.wrapping_add(value);
+        }
+    }
+    let mut digest = [0; 20];
+    for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
+        bytes.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
 impl KernelRuntime {
     fn bind_title_export(
         &self,
@@ -174,6 +241,8 @@ impl KernelRuntime {
         self.register_dialogs()?;
         self.register_xam_services()?;
         self.register_handle_objects()?;
+        self.register_tasks_and_waits()?;
+        self.register_string_and_hash_helpers()?;
         self.register_time_conversions()
     }
 
@@ -358,6 +427,64 @@ impl KernelRuntime {
             Ok(ERROR_IO_PENDING)
         })?;
 
+        let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
+        let lists = self.content_enumerators.clone();
+        // (user, app, open_message, close_message, extra_size, items_per_call, flags, handle*):
+        // the services these list from (friends, sessions, playlists) are all empty here.
+        self.bind_title_export(XAM, "XamCreateEnumeratorHandle", move |context, args| {
+            const HEADER: u32 = 0x18;
+            const MAX_EXTRA: u32 = 0x10_0000;
+            let argument = |index| word_argument(args, index);
+            let (extra, output) = (argument(4), argument(7));
+            if output == 0 || extra > MAX_EXTRA {
+                return Ok(ERROR_INVALID_PARAMETER);
+            }
+            let structure = guest
+                .0
+                .allocate_shared_kernel_memory(
+                    (HEADER + extra) as usize,
+                    16,
+                    MemoryPermissions::READ_WRITE,
+                )
+                .map_err(kernel_error_status)?
+                .0;
+            let mut bytes = Vec::new();
+            for word in [1, 2, 3, 0, 5, 6].map(argument) {
+                bytes.extend_from_slice(&word.to_be_bytes());
+            }
+            guest.write(context.process_id, structure, &bytes)?;
+            let handle = objects
+                .create_event(true, false, None)
+                .map_err(kernel_error_status)?;
+            let mut enumerator = Enumerator::new(VecDeque::new());
+            enumerator.structure = structure;
+            lists
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .insert(handle, enumerator);
+            guest.put(context.process_id, output, handle)?;
+            Ok(0)
+        })?;
+        let guest = Guest(self.processes.clone());
+        let lists = self.content_enumerators.clone();
+        // (handle, structure*)
+        self.bind_title_export(
+            XAM,
+            "XamGetPrivateEnumStructureFromHandle",
+            move |context, args| {
+                let structure = lists
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .get(&word_argument(args, 0))
+                    .map_or(0, |enumerator| enumerator.structure);
+                if structure == 0 {
+                    return Ok(STATUS_INVALID_HANDLE as u32 as u64);
+                }
+                guest.put(context.process_id, word_argument(args, 1), structure)?;
+                Ok(0)
+            },
+        )?;
+
         // Achievements and leaderboards: valid enumerators with nothing in them.
         let empty = |guest: Guest, objects: ObjectTable, lists: Enumerators| {
             move |pid: u32, handle_pointer: u32| -> Result<u64, NtStatus> {
@@ -504,6 +631,20 @@ impl KernelRuntime {
             ("NetDll_connect", u64::from(u32::MAX)),
             ("NetDll_recv", u64::from(u32::MAX)),
             ("NetDll_inet_addr", u64::from(u32::MAX)),
+            ("NetDll_shutdown", u64::from(u32::MAX)),
+            ("NetDll_getsockname", u64::from(u32::MAX)),
+            ("NetDll_listen", u64::from(u32::MAX)),
+            ("NetDll_accept", u64::from(u32::MAX)),
+            ("NetDll_sendto", u64::from(u32::MAX)),
+            // WSAHOST_NOT_FOUND.
+            ("NetDll_XNetServerToInAddr", 0x2AF9),
+            ("NetDll_XNetUnregisterInAddr", 0),
+            // XNET_CONNECT_STATUS_LOST.
+            ("NetDll_XNetGetConnectStatus", 3),
+            // The screen saver and automatic shutdown do not exist here.
+            ("XamEnableInactivityProcessing", 0),
+            ("XamResetInactivity", 0),
+            ("XamTaskShouldExit", 0),
             ("NetDll_XNetCreateKey", 0),
             ("NetDll_XNetUnregisterKey", 0),
             ("NetDll_XNetDnsRelease", 0),
@@ -625,6 +766,148 @@ impl KernelRuntime {
             Ok(0)
         })?;
         self.bind_title_export(XAM, "XamFree", |_, _| Ok(0))
+    }
+
+    /// XAM background tasks, and the wait on several handles.
+    fn register_tasks_and_waits(&self) -> Result<(), KernelError> {
+        const XAM: &str = "xam.xex";
+        let (exports, modules) = (self.exports.clone(), self.modules.clone());
+        let headers = self.title_xex_headers.clone();
+        // (callback, message, options*, handle*): a thread that runs callback(message).
+        self.bind_title_export(XAM, "XamTaskSchedule", move |context, args| {
+            let stack_size = headers
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .iter()
+                .find(|header| header.key == 0x0002_0200)
+                .map_or(0, |header| header.value)
+                .max(0x4000);
+            let create = modules
+                .resolve(
+                    "xboxkrnl.exe",
+                    &KernelImportSymbol::Name("ExCreateThread".to_owned()),
+                )
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let (callback, message, handle) = (
+                u64::from(word_argument(args, 0)),
+                u64::from(word_argument(args, 1)),
+                u64::from(word_argument(args, 3)),
+            );
+            exports.dispatch_syscall_with_context(
+                context,
+                create.syscall_id,
+                &[handle, stack_size.into(), 0, 0, callback, message, 0],
+            )
+        })?;
+        let objects = self.objects.clone();
+        self.bind_title_export(XAM, "XamTaskCloseHandle", move |_, args| {
+            Ok(objects.close(word_argument(args, 0)).is_ok().into())
+        })?;
+        let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
+        let (clock, coop) = (self.clock.clone(), self.cooperative.clone());
+        // (count, handles*, type, mode, alertable, timeout*): type 0 waits for all, 1 for any.
+        self.bind_title_export(
+            "xboxkrnl.exe",
+            "NtWaitForMultipleObjectsEx",
+            move |context, args| {
+                let (pid, thread) = (context.process_id, context.thread_id);
+                let (count, kind) = (word_argument(args, 0), word_argument(args, 2));
+                if !(1..=64).contains(&count) || kind > 1 {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
+                let handles: Vec<Handle> = guest
+                    .read(pid, word_argument(args, 1), count as usize * 4)?
+                    .chunks_exact(4)
+                    .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
+                    .collect();
+                let timeout = nt_timeout_from_guest(&guest.0, &clock, pid, word_argument(args, 5))?;
+                let waits = coop.active().then_some(&coop);
+                let deadline = waits.and_then(|waits| waits.deadline(thread, timeout));
+                let effective = waits.map_or(timeout, |_| Some(Duration::ZERO));
+                let result = objects
+                    .wait_many(&handles, thread, kind == 0, effective)
+                    .map_err(kernel_error_status)?;
+                if let Some(waits) = waits {
+                    if result == WaitResult::Timeout && !waits.expired(deadline) {
+                        waits.request_retry(thread);
+                    } else {
+                        waits.finish(thread);
+                    }
+                }
+                Ok(match result {
+                    WaitResult::Signaled(index) if kind == 1 => index as u64,
+                    other => u64::from(wait_result_status(other) as u32),
+                })
+            },
+        )
+    }
+
+    fn register_string_and_hash_helpers(&self) -> Result<(), KernelError> {
+        const KERNEL: &str = "xboxkrnl.exe";
+        // Objects live until their handle is closed, so references are not counted.
+        self.bind_title_export(KERNEL, "ObReferenceObject", |_, _| Ok(0))?;
+        self.bind_title_export(KERNEL, "RtlUpcaseUnicodeChar", |_, args| {
+            let unit = word_argument(args, 0) as u16;
+            let mut upper = char::from_u32(unit.into())
+                .into_iter()
+                .flat_map(char::to_uppercase);
+            Ok(match (upper.next(), upper.next()) {
+                (Some(one), None) if u32::from(one) <= 0xFFFF => u32::from(one).into(),
+                _ => unit.into(),
+            })
+        })?;
+        let guest = Guest(self.processes.clone());
+        // (record*): code, flags, nested*, address, count, information[15]. There is no unwinding
+        // to a handler, so the title goes on after the call, as in Canary.
+        self.bind_title_export(KERNEL, "RtlRaiseException", move |context, args| {
+            const SET_THREAD_NAME: u32 = 0x406D_1388;
+            let record = guest.read(context.process_id, word_argument(args, 0), 0x20)?;
+            let words: Vec<u32> = record
+                .chunks_exact(4)
+                .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
+                .collect();
+            if words[0] != SET_THREAD_NAME {
+                eprintln!(
+                    "title: raised exception 0x{:08X} at 0x{:08X} on thread {}, information {:08X?}; not unwound",
+                    words[0], words[3], context.thread_id, &words[5..]
+                );
+            }
+            Ok(0)
+        })?;
+        let guest = Guest(self.processes.clone());
+        // (text*, length, text*, length, ignore_case); length -1 measures the text.
+        self.bind_title_export(KERNEL, "RtlCompareStringN", move |context, args| {
+            let text = |at: usize| -> Result<Vec<u8>, NtStatus> {
+                let (address, length) = (word_argument(args, at), word_argument(args, at + 1));
+                if length != u32::MAX {
+                    return guest.read(context.process_id, address, length as usize);
+                }
+                let mut bytes = Vec::new();
+                loop {
+                    let next = address.wrapping_add(bytes.len() as u32);
+                    match guest.read(context.process_id, next, 1)?[0] {
+                        0 => return Ok(bytes),
+                        byte => bytes.push(byte),
+                    }
+                }
+            };
+            Ok(compare_strings(&text(0)?, &text(2)?, word_argument(args, 4) != 0) as u32 as u64)
+        })?;
+        let guest = Guest(self.processes.clone());
+        // (input*, size, input*, size, input*, size, digest*, digest_size)
+        self.bind_title_export(KERNEL, "XeCryptSha", move |context, args| {
+            let mut message = Vec::new();
+            for at in [0, 2, 4] {
+                let (address, size) = (word_argument(args, at), word_argument(args, at + 1));
+                if address != 0 && size != 0 {
+                    message.extend(guest.read(context.process_id, address, size as usize)?);
+                }
+            }
+            let digest = sha1(&message);
+            let size = (word_argument(args, 7) as usize).min(digest.len());
+            guest.write(context.process_id, word_argument(args, 6), &digest[..size])?;
+            Ok(0)
+        })
     }
 
     /// Timers and mutants titles create through handles rather than in their own memory.
@@ -861,6 +1144,29 @@ impl KernelRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha1_matches_the_published_vectors() {
+        let hex = |digest: [u8; 20]| digest.map(|byte| format!("{byte:02x}")).concat();
+        assert_eq!(
+            hex(sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+    }
+
+    #[test]
+    fn strings_compare_by_content_then_length() {
+        assert_eq!(compare_strings(b"Audio", b"aUDIO", true), 0);
+        assert!(compare_strings(b"Audio", b"audio", false) < 0);
+        assert!(compare_strings(b"abc", b"ab", false) > 0);
+    }
 
     #[test]
     fn times_convert_both_ways() {

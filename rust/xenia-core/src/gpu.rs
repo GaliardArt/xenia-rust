@@ -715,7 +715,7 @@ where
                 }
             }
             GpuPm4PacketKind::Command {
-                opcode: 0x3F,
+                opcode: 0x3F | 0x37,
                 predicated: false,
             } if args.len() == 2 && args[1] & !0x000F_FFFF == 0 => {
                 // Nested INDIRECT_BUFFER: stop here (everything before it is already in
@@ -1108,11 +1108,81 @@ where
                 ));
             }
             GpuPm4PacketKind::Nop => {}
-            // A type-3 NOP (any length) has no effects, as in the ring.
+            // A type-3 NOP (any length) has no effects, as in the ring. Nor do the waits for work
+            // that is already done here (WAIT_FOR_IDLE, WAIT_IB_PFD_COMPLETE), CONTEXT_UPDATE,
+            // and VIZ_QUERY, whose results nothing reads: every draw counts as visible.
             GpuPm4PacketKind::Command {
-                opcode: 0x10,
+                opcode: 0x10 | 0x23 | 0x26 | 0x5D | 0x5E,
                 predicated: false,
             } => {}
+            GpuPm4PacketKind::TwoRegisters {
+                first_index,
+                second_index,
+            } => {
+                prepared.registers.push((first_index as usize, args[0]));
+                prepared.registers.push((second_index as usize, args[1]));
+            }
+            GpuPm4PacketKind::Command {
+                opcode: opcode @ (0x2D | 0x55 | 0x56),
+                predicated: false,
+            } if args.len() >= 2 => {
+                // SET_CONSTANT names a bank and an offset in it; SET_CONSTANT2 and
+                // SET_SHADER_CONSTANTS name the first register.
+                let first = if opcode == 0x2D {
+                    let bank = match (args[0] >> 16) & 0xFF {
+                        0 => 0x4000,
+                        1 => 0x4800,
+                        2 => 0x4900,
+                        3 => 0x4908,
+                        4 => 0x2000,
+                        _ => XENON_GPU_REGISTER_COUNT,
+                    };
+                    bank + (args[0] & 0x7FF) as usize
+                } else {
+                    (args[0] & 0xFFFF) as usize
+                };
+                if first + args.len() - 1 > XENON_GPU_REGISTER_COUNT {
+                    return Err(IndirectDecodeFailure::Unsupported {
+                        offset_dwords: Some(cursor + packet.offset_dwords as u32),
+                        header: Some(packet.header),
+                        words,
+                    });
+                }
+                prepared
+                    .registers
+                    .extend((first..).zip(args[1..].iter().copied()));
+            }
+            GpuPm4PacketKind::Command {
+                opcode: opcode @ (0x3D | 0x3E | 0x5A),
+                predicated: false,
+            } if args.len() >= 2 => {
+                // MEM_WRITE (address, data...), REG_TO_MEM (register, address) and
+                // EVENT_WRITE_EXT (initiator, address): the last reports the area earlier draws
+                // touched, always the whole 8192x8192 in units of 8 pixels.
+                let (target, values) = match opcode {
+                    0x3D => (args[0], args[1..].to_vec()),
+                    0x3E => {
+                        let register = args[0] as usize;
+                        let value = effective(register_snapshot, &prepared.registers, register);
+                        (args[1], vec![value])
+                    }
+                    _ => {
+                        prepared.last_event = Some((args[0] & 0x3F) as u8);
+                        (args[1] & !3, vec![0x0004_0000, 0x0004_0000, 0x0100_0000])
+                    }
+                };
+                let physical = target & !3 & 0x1FFF_FFFF;
+                let end = u64::from(physical) + values.len() as u64 * 4;
+                if end > u64::from(crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE) {
+                    return Err(IndirectDecodeFailure::Physical(physical));
+                }
+                let values = values
+                    .into_iter()
+                    .map(|value| event_word_for_guest_memory(value, target & 3));
+                prepared
+                    .physical
+                    .extend((physical..).step_by(4).zip(values));
+            }
             GpuPm4PacketKind::Command {
                 opcode: opcode @ 0x60..=0x63,
                 predicated: false,
@@ -1916,7 +1986,7 @@ impl GuestGpuState {
             return;
         }
         const ALIAS_BASE: u32 = 0xA000_0000;
-        const ALIAS_END: u64 = 0xB000_0000;
+        const ALIAS_END: u64 = 0xC000_0000;
         if bytes.is_empty()
             || guest_address < ALIAS_BASE
             || u64::from(guest_address) + bytes.len() as u64 > ALIAS_END
@@ -2458,15 +2528,14 @@ impl GuestGpuState {
         Ok(())
     }
 
-    /// Whether the command processor is spinning on a WAIT_REG_MEM inside an indirect list.
+    /// Whether the command processor is spinning on a WAIT_REG_MEM.
     /// Hardware polls such a wait continuously; the host does it from the scheduler.
     pub fn has_parked_wait(&self) -> bool {
         let engine = self.command_engine.lock().expect("GPU processor poisoned");
-        engine.indirect_resume.is_some()
-            && matches!(
-                engine.progress.stalled,
-                Some(GpuCommandBlocker::WaitConditionNotMet { .. })
-            )
+        matches!(
+            engine.progress.stalled,
+            Some(GpuCommandBlocker::WaitConditionNotMet { .. })
+        )
     }
 
     /// Drains the CPU masks of the PM4_INTERRUPT packets the command processor has executed.
@@ -2680,7 +2749,39 @@ impl GuestGpuState {
             let mut uploaded_shader = None;
             let mut surface_less_evidence = None;
             let mut observed_swap_request = None;
-            match packet.kind {
+            let kind = match packet.kind {
+                // The arms below know the packets D3D puts in the ring itself. The others run as
+                // an indirect list of one packet, whose decoder knows them all.
+                GpuPm4PacketKind::Command { opcode, predicated }
+                    if physical_context.is_some()
+                        && (predicated
+                            || !matches!(
+                                opcode,
+                                0x10 | 0x21
+                                    | 0x22
+                                    | 0x27
+                                    | 0x2B
+                                    | 0x36
+                                    | 0x3B
+                                    | 0x3C
+                                    | 0x3F
+                                    | 0x46
+                                    | 0x48
+                                    | 0x54
+                                    | 0x58
+                                    | 0x5B
+                                    | 0x64
+                            )) =>
+                {
+                    arguments = vec![physical, total_packet_dwords];
+                    GpuPm4PacketKind::Command {
+                        opcode: 0x3F,
+                        predicated: false,
+                    }
+                }
+                kind => kind,
+            };
+            match kind {
                 GpuPm4PacketKind::Nop => {}
                 GpuPm4PacketKind::RegisterWrite {
                     base_index,
@@ -3284,11 +3385,21 @@ impl GuestGpuState {
                             .lock()
                             .expect("GPU registers poisoned")
                             .clone();
+                        // A packet of the ring itself may continue at the ring's start.
+                        let ring_end = ring.physical_base + ring.size_bytes;
+                        let in_ring = (ring.physical_base..ring_end).contains(&resume.base);
+                        let mut read_list = |address: u32| {
+                            read_physical(if in_ring && address >= ring_end {
+                                address - ring.size_bytes
+                            } else {
+                                address
+                            })
+                        };
                         let mut prepared = match prepare_indirect_list_with_bins(
                             resume.base,
                             resume.dwords,
                             resume.cursor,
-                            &mut read_physical,
+                            &mut read_list,
                             &register_snapshot,
                             &engine.active_vertex_shader,
                             &engine.active_pixel_shader,
@@ -4399,6 +4510,76 @@ mod tests {
         assert_eq!(prepared.next_offset, words.len() as u32);
         assert_eq!(prepared.swap_requests, [(0x0003_0000, 1280, 720, None)]);
         assert!(prepared.pending_draw.is_none());
+    }
+
+    #[test]
+    fn the_ring_runs_bin_and_memory_packets_like_a_list_does() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        use crate::memory::GuestAddress;
+
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA000_0000),
+                0xA000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let gpu = GuestGpuState::default();
+        gpu.initialize_ring(0x1000, 12).unwrap();
+        let ring_dwords = gpu.snapshot().ring.unwrap().size_bytes / 4;
+        let packets = [
+            0xC000_6000,
+            1, // SET_BIN_MASK_LO
+            0xC000_6200,
+            2, // SET_BIN_SELECT_LO
+            0xC001_3D01,
+            0x9002,
+            7, // predicated MEM_WRITE: no common bin
+            0xC000_6200,
+            3, // SET_BIN_SELECT_LO
+            0xC001_3D01,
+            0x9006,
+            8, // predicated MEM_WRITE: bin 0
+            0xC001_2D00,
+            0x0004_0081,
+            9, // SET_CONSTANT: register 0x2081
+            0xC001_3E00,
+            0x2081,
+            0x900A, // REG_TO_MEM
+        ];
+        for (at, word) in packets.iter().enumerate() {
+            let address = GuestAddress(0xA000_1000 + at as u32 * 4);
+            space.write_u32_be(address, *word).unwrap();
+        }
+        let mut memory = crate::physical_memory::GuestPhysicalMemory::flat(space.flat_memory());
+        let progress =
+            gpu.execute_known_pm4_prefix_with_physical_memory(packets.len() as u32, &mut memory);
+        assert_eq!(progress.stalled, None);
+        assert_eq!(progress.read_index, packets.len() as u32);
+        let word = |address| space.read_u32_be(GuestAddress(address)).unwrap();
+        assert_eq!(word(0xA000_9000), 0);
+        assert_eq!(word(0xA000_9004), 8);
+        assert_eq!(word(0xA000_9008), 9);
+
+        // The same across the end of the ring.
+        let total = ring_dwords;
+        let mut at = packets.len() as u32;
+        let mut put = |word: u32| {
+            let address = GuestAddress(0xA000_1000 + at % total * 4);
+            space.write_u32_be(address, word).unwrap();
+            at += 1;
+        };
+        for _ in packets.len() as u32..total - 1 {
+            put(0x8000_0000);
+        }
+        for word in [0xC001_3D00, 0x900E, 10] {
+            put(word);
+        }
+        let mut memory = crate::physical_memory::GuestPhysicalMemory::flat(space.flat_memory());
+        let progress = gpu.execute_known_pm4_prefix_with_physical_memory(2, &mut memory);
+        assert_eq!((progress.stalled, progress.read_index), (None, 2));
+        assert_eq!(space.read_u32_be(GuestAddress(0xA000_900C)).unwrap(), 10);
     }
 
     #[test]

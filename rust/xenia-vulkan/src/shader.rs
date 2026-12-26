@@ -125,7 +125,8 @@ pub enum ShaderDecodeError {
     },
 }
 
-/// Decode up to (and including) the first unconditional EXEC_END.
+/// Decode up to (and including) the unconditional EXEC_END that no jump leads past: the other
+/// side of a branch may have an end of its own.
 ///
 /// Conditional end opcodes do not terminate the decoder, because execution
 /// may continue on the path where their condition evaluates to false.
@@ -144,7 +145,10 @@ pub fn decode_control_flow(
     }
     let available = microcode.len() / 3;
     let mut instructions = Vec::new();
-    for group in microcode.chunks_exact(3) {
+    // Where the first end leaves the shader, should what follows not decode.
+    let mut ended = None;
+    let mut furthest = 0;
+    'stream: for group in microcode.chunks_exact(3) {
         let words = [
             u64::from(group[0]) | (u64::from(group[1] & 0xFFFF) << 32),
             u64::from(group[1] >> 16) | (u64::from(group[2]) << 16),
@@ -157,6 +161,9 @@ pub fn decode_control_flow(
                 (instruction.clause_address(), instruction.clause_count())
             {
                 if address > available || count > available - address {
+                    if ended.is_some() {
+                        break 'stream;
+                    }
                     return Err(ShaderDecodeError::ClauseOutOfBounds {
                         cf_index: index,
                         address,
@@ -166,16 +173,27 @@ pub fn decode_control_flow(
                 }
             }
             instructions.push(instruction);
+            if matches!(opcode, CfOpcode::CondJump | CfOpcode::CondCall) {
+                furthest = furthest.max((raw & 0x1FFF) as usize);
+            }
             if opcode.unconditionally_ends_shader() {
-                return Ok(ShaderControlFlow {
-                    stage,
-                    instructions,
-                    has_unconditional_end: true,
-                });
+                if index >= furthest {
+                    ended = Some(index + 1);
+                    break 'stream;
+                }
+                ended.get_or_insert(index + 1);
             }
         }
     }
-    Err(ShaderDecodeError::MissingUnconditionalEnd)
+    let Some(length) = ended else {
+        return Err(ShaderDecodeError::MissingUnconditionalEnd);
+    };
+    instructions.truncate(length);
+    Ok(ShaderControlFlow {
+        stage,
+        instructions,
+        has_unconditional_end: true,
+    })
 }
 
 /// An operand decoded from a 96-bit Xenos ALU instruction.
@@ -1057,6 +1075,19 @@ mod tests {
                 available: 1,
             })
         );
+    }
+
+    #[test]
+    fn a_jump_past_an_end_reaches_the_other_side_of_the_branch() {
+        let jump = |target: u64| (11_u64 << 44) | (1 << 14) | target;
+        let end = 2_u64 << 44;
+        let code = [pack(jump(2), end), pack(end, 0)].concat();
+        let flow = decode_control_flow(ShaderStage::Pixel, &code).unwrap();
+        assert_eq!(flow.instructions.len(), 3);
+        // A target that is not there leaves the shader as it was.
+        let code = [pack(jump(9), end), pack(0, 0)].concat();
+        let flow = decode_control_flow(ShaderStage::Pixel, &code).unwrap();
+        assert_eq!(flow.instructions.len(), 2);
     }
 
     #[test]

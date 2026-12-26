@@ -41,6 +41,37 @@ pub struct XexLoadedImage {
     pub imports: Option<XexImportTable>,
     /// The title's execution info (title id, media id, versions), if the XEX has it.
     pub execution_info: Option<XexExecutionInfo>,
+    /// The title's `__declspec(thread)` variables, if it has any.
+    pub static_tls: Option<XexTlsInfo>,
+}
+
+/// `XEX_HEADER_TLS_INFO`: the block of thread-local variables every thread gets a copy of.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XexTlsInfo {
+    /// Guest address of the initial values.
+    pub raw_data_address: u32,
+    pub data_size: u32,
+    /// Bytes of initial values; the rest of the block is zero.
+    pub raw_data_size: u32,
+}
+
+impl XexTlsInfo {
+    const KEY: u32 = 0x0002_0104;
+    const MAX_SIZE: u32 = 0x0010_0000;
+
+    pub fn parse(bytes: &[u8], header: &XexHeader) -> Option<Self> {
+        let offset = header.optional_header_value(Self::KEY)? as usize;
+        let raw = bytes.get(offset..offset.checked_add(16)?)?;
+        let word = |at: usize| u32::from_be_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let info = Self {
+            raw_data_address: word(4),
+            data_size: word(8),
+            raw_data_size: word(12).min(word(8)),
+        };
+        (1..=Self::MAX_SIZE)
+            .contains(&info.data_size)
+            .then_some(info)
+    }
 }
 
 /// `XEX_EXECUTION_INFO`: 24 big-endian bytes at a header-relative offset.
@@ -547,6 +578,7 @@ pub fn load_xex2_image_with_keys(
     }
 
     let execution_info = XexExecutionInfo::parse(bytes, &header);
+    let static_tls = XexTlsInfo::parse(bytes, &header);
     Ok(XexLoadedImage {
         header,
         security,
@@ -555,6 +587,7 @@ pub fn load_xex2_image_with_keys(
         image,
         imports,
         execution_info,
+        static_tls,
     })
 }
 

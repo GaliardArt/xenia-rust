@@ -1,9 +1,11 @@
 //! Deterministic, sandboxed guest NT filesystem foundation.
 //!
 //! This is not a host filesystem mount: file contents live in process-owned
-//! guest-emulator state. Unrecognized Xbox device paths do not grant host
-//! filesystem access. A later VFS backend can supply explicit mounted files.
+//! guest-emulator state, or are ranges of a file the host opened for the title
+//! (its disc image), which are read-only. Unrecognized Xbox device paths do not
+//! grant host filesystem access.
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::{Arc, Mutex};
 
 use crate::kernel::{NtStatus, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER};
@@ -14,6 +16,7 @@ const STATUS_OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
 const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
+const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as i32;
 const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
 pub(crate) const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
 const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
@@ -67,9 +70,59 @@ pub(crate) struct DirectoryEntry {
     pub size: u64,
 }
 
+/// Contents of a guest file.
+enum FileData {
+    Memory(Vec<u8>),
+    /// `length` bytes at `offset` of a host file, never written to.
+    Host {
+        file: Arc<File>,
+        offset: u64,
+        length: u64,
+    },
+}
+
+impl FileData {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::Host { length, .. } => *length,
+        }
+    }
+
+    /// The bytes from `start` on, `count` at most.
+    fn read(&self, start: u64, count: usize) -> Result<Vec<u8>, NtStatus> {
+        let count = self.len().saturating_sub(start).min(count as u64) as usize;
+        match self {
+            Self::Memory(bytes) => {
+                let start = usize::try_from(start)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
+                Ok(bytes[start..start + count].to_vec())
+            }
+            Self::Host { file, offset, .. } => read_host(file, offset + start, count),
+        }
+    }
+
+    /// The bytes of a file the title may change.
+    fn writable(&mut self) -> Result<&mut Vec<u8>, NtStatus> {
+        match self {
+            Self::Memory(bytes) => Ok(bytes),
+            Self::Host { .. } => Err(STATUS_ACCESS_DENIED),
+        }
+    }
+}
+
+fn read_host(file: &File, offset: u64, count: usize) -> Result<Vec<u8>, NtStatus> {
+    use std::os::unix::fs::FileExt;
+    let mut bytes = vec![0; count];
+    file.read_exact_at(&mut bytes, offset)
+        .map_err(|_| STATUS_UNEXPECTED_IO_ERROR)?;
+    Ok(bytes)
+}
+
 #[derive(Default)]
 struct VfsState {
-    files: HashMap<String, Vec<u8>>,
+    files: HashMap<String, FileData>,
     handles: HashMap<u32, OpenHandle>,
     next_handle: u32,
     /// Content packages that exist (directories are otherwise implied by files).
@@ -170,7 +223,7 @@ impl GuestVfs {
             .files
             .iter()
             .filter(|(path, _)| path.starts_with(CONTENT_ROOT))
-            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .filter_map(|(path, data)| Some((path.clone(), data.read(0, usize::MAX).ok()?)))
             .collect();
         files.sort();
         ContentSnapshot { packages, files }
@@ -221,9 +274,10 @@ impl GuestVfs {
         if !state.packages.contains(&prefix) {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
-        state
-            .files
-            .insert(format!("{prefix}\\{PACKAGE_META}"), bytes.to_vec());
+        state.files.insert(
+            format!("{prefix}\\{PACKAGE_META}"),
+            FileData::Memory(bytes.to_vec()),
+        );
         state.changed(&prefix);
         Ok(())
     }
@@ -234,8 +288,9 @@ impl GuestVfs {
             .lock()
             .ok()?
             .files
-            .get(&format!("{prefix}\\{PACKAGE_META}"))
-            .cloned()
+            .get(&format!("{prefix}\\{PACKAGE_META}"))?
+            .read(0, usize::MAX)
+            .ok()
     }
 
     /// The packages directly below `prefix` (sorted), e.g. every saved game of one title.
@@ -337,7 +392,9 @@ impl GuestVfs {
             FILE_OPEN | FILE_OVERWRITE if !existed => return Err(STATUS_OBJECT_NAME_NOT_FOUND),
             FILE_CREATE if existed => return Err(STATUS_OBJECT_NAME_COLLISION),
             FILE_CREATE | FILE_OPEN_IF | FILE_OVERWRITE_IF if !existed => {
-                state.files.insert(path.clone(), Vec::new());
+                state
+                    .files
+                    .insert(path.clone(), FileData::Memory(Vec::new()));
                 state.changed(&path);
             }
             _ => {}
@@ -346,7 +403,11 @@ impl GuestVfs {
             if access & GENERIC_WRITE == 0 {
                 return Err(STATUS_ACCESS_DENIED);
             }
-            state.files.insert(path.clone(), Vec::new());
+            let file = state
+                .files
+                .get_mut(&path)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            file.writable()?.clear();
             state.changed(&path);
         }
         let mut opened = Self::new_handle(&mut state, path, process_id, access, false)?;
@@ -378,7 +439,7 @@ impl GuestVfs {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
         if let Some(entry) = state.files.get(&path) {
-            return Ok((false, entry.len() as u64));
+            return Ok((false, entry.len()));
         }
         // A device root (`game:`) always exists; a missing intermediate folder does not.
         let parent = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
@@ -518,10 +579,10 @@ impl GuestVfs {
             None => open.offset,
         };
         let data = state.files.get(&path).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-        if offset >= data.len() {
+        if offset as u64 >= data.len() {
             return Err(STATUS_END_OF_FILE);
         }
-        let bytes = data[offset..data.len().min(offset.saturating_add(count))].to_vec();
+        let bytes = data.read(offset as u64, count)?;
         state
             .handles
             .get_mut(&handle)
@@ -572,7 +633,8 @@ impl GuestVfs {
         let file = state
             .files
             .get_mut(&path)
-            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
+            .writable()?;
         file.resize(file.len().max(end), 0);
         file[offset..end].copy_from_slice(bytes);
         state.changed(&path);
@@ -599,7 +661,7 @@ impl GuestVfs {
             .get(&open.path)
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
             .len();
-        Ok((size as u64, open.offset as u64))
+        Ok((size, open.offset as u64))
     }
 
     pub(crate) fn set_position(
@@ -644,6 +706,7 @@ impl GuestVfs {
             .files
             .get_mut(&path)
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
+            .writable()?
             .resize(length, 0);
         state.changed(&path);
         Ok(())
@@ -657,7 +720,29 @@ impl GuestVfs {
             .lock()
             .map_err(|_| STATUS_INVALID_PARAMETER)?
             .files
-            .insert(path, bytes);
+            .insert(path, FileData::Memory(bytes));
+        Ok(())
+    }
+
+    /// Installs a read-only file whose contents are a range of an open host file.
+    pub(crate) fn mount_host_range(
+        &self,
+        name: &str,
+        file: Arc<File>,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), NtStatus> {
+        let path = self.canonical(name)?;
+        let data = FileData::Host {
+            file,
+            offset,
+            length,
+        };
+        self.inner
+            .lock()
+            .map_err(|_| STATUS_INVALID_PARAMETER)?
+            .files
+            .insert(path, data);
         Ok(())
     }
 
@@ -666,11 +751,11 @@ impl GuestVfs {
     pub(crate) fn snapshot_file(&self, name: &str) -> Option<Vec<u8>> {
         let path = self.canonical(name).ok()?;
         let state = self.inner.lock().ok()?;
-        state.files.get(&path).cloned()
+        state.files.get(&path)?.read(0, usize::MAX).ok()
     }
 }
 
-fn is_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> bool {
+fn is_directory(files: &HashMap<String, FileData>, path: &str) -> bool {
     if ROOTS.contains(&path) {
         return true;
     }
@@ -682,7 +767,7 @@ fn is_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> bool {
 /// Hidden per-package file holding the XCONTENT_DATA display name.
 const PACKAGE_META: &str = "$xcontent";
 
-fn list_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> Vec<DirectoryEntry> {
+fn list_directory(files: &HashMap<String, FileData>, path: &str) -> Vec<DirectoryEntry> {
     let prefix = format!("{path}\\");
     let mut entries: std::collections::BTreeMap<String, DirectoryEntry> = Default::default();
     for (key, data) in files {
@@ -701,7 +786,7 @@ fn list_directory(files: &HashMap<String, Vec<u8>>, path: &str) -> Vec<Directory
             DirectoryEntry {
                 name: name.to_owned(),
                 is_directory,
-                size: if is_directory { 0 } else { data.len() as u64 },
+                size: if is_directory { 0 } else { data.len() },
             },
         );
     }
@@ -726,6 +811,34 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_range_is_read_in_place_and_never_written() {
+        let path = std::env::temp_dir().join(format!("xenia-vfs-range-{}", std::process::id()));
+        std::fs::write(&path, b"....disc file....").unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let vfs = GuestVfs::default();
+        vfs.mount_host_range("game:\\Data\\a.bin", file, 4, 9)
+            .unwrap();
+        assert_eq!(vfs.query_attributes("d:\\data\\A.bin"), Ok((false, 9)));
+        let access = GENERIC_READ | GENERIC_WRITE;
+        let handle = vfs
+            .open(1, "game:\\data\\a.bin", access, FILE_OPEN)
+            .unwrap()
+            .handle;
+        assert_eq!(vfs.read_at(1, handle, Some(5), 100).unwrap(), b"file");
+        assert_eq!(vfs.read_at(1, handle, None, 1), Err(STATUS_END_OF_FILE));
+        assert_eq!(
+            vfs.write_at(1, handle, Some(0), b"x"),
+            Err(STATUS_ACCESS_DENIED)
+        );
+        assert!(
+            vfs.open(1, "game:\\data\\a.bin", access, FILE_OVERWRITE)
+                .is_err()
+        );
+        assert_eq!(vfs.read_at(1, handle, Some(0), 4).unwrap(), b"disc");
+    }
 
     #[test]
     fn guest_file_snapshots_are_read_only_and_cannot_escape_virtual_roots() {

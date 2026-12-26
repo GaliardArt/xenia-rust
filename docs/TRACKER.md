@@ -1346,6 +1346,16 @@ Estado: o RoboBlitz fica na tela de Loading. A thread principal passa o tempo em
 
 **M9 — GPU em modo leniente e parada no PhysX (2026-12-25).** O fluxo de comandos da GPU deixou de travar no RoboBlitz: `LOAD_ALU_CONSTANT` (referência: Canary) em IBs; com `--lenient-edram`, resolves/cópias de EDRAM e draws que nenhum caminho modela (alvo HDR 16f, quads em strip, retângulos fora do padrão) são pulados com aviso em vez de travar o processador de comandos; formatos 8888-gamma/2_10_10_10 viram 8888. Também: `printf` do kernel (`_vsnprintf`, `sprintf`, ...), `KTHREAD+0x58` como relógio em ms (o D3D dá 5000 ms à GPU antes de declarar travamento), `XMsgStartIORequest`, XMA stub. Resultado: 18–21 swaps (só splash + Loading, quadros conferidos), 15 shaders distintos, ~23 mil pacotes. **Parada atual**: a thread principal entra no laço de `fetchResults` do PhysX (cena 0x6066B80, simulate chamado com dt≈0,054 após uma sequência de dt≈0,01) e a cena nunca reporta "simulating"; repete >150 mil vezes. Hipótese testada e descartada: dividir o relógio da máquina por 4 (`XENIA_CLOCK_DIVISOR`) não muda o resultado. Nenhum draw pós-Loading ainda.
 
+**Segundo jogo: Grand Theft Auto IV chega à parte jogável (2026-12-26).** Da ISO retail, com `xenia-rust probe-title --renderer` e entrada por script: logotipos, abertura renderizada, primeira missão ("Get into Roman's car", "Drive to Roman's place"), Niko andando, entrando no carro e nadando. Pelo comando `run`, com janela, foi conferida só a inicialização (55 s). Medido na RX 580: cerca de 27 quadros por segundo na abertura e 12 em jogo. O que faltava, tudo geral:
+
+- arquivos do disco lidos direto da imagem, sem cópia para a memória; 512 MiB de memória física; TLS estático do XEX; serviço de impressão de depuração (`twui 20/26`); tarefas do XAM e outras funções ausentes;
+- GPU: todo pacote que o anel não conhece passa pelo mesmo executor das listas indiretas, inclusive quando cruza o fim do anel;
+- EDRAM: cada bloco (tile) tem um dono, e o conteúdo muda de superfície, com conversão de formato e de número de amostras, quando outra o usa (`renderer/edram.rs`). Substitui a cópia por troca de formato e a detecção de limpezas por retângulo;
+- shaders: o fluxo de controle continua depois de um `EXEC_END` quando um salto leva para além dele. Sem isso a exposição do GTA IV saía zero e a tela ficava preta;
+- apresentação: um quadro que precisa de mais de um envio à GPU não se perde mais.
+
+Regressão: RoboBlitz do menu ao primeiro diálogo sem mudança visível; hash do triângulo inalterado. Em aberto: desempenho em jogo, teste automático do TLS estático, e nada além do começo do GTA IV foi testado.
+
 **M9 — RoboBlitz jogável (2026-12-26).** Com `xenia-rust run`, o RoboBlitz vai do boot aos menus, à abertura e ao robô controlável, com imagem e som. Medido com entrada por script: 30 quadros por segundo em jogo (limite do próprio jogo) num Ryzen 5 5600GT com RX 580. O que levou a isso, em resumo:
 - Memória do jogo plana com tabela de páginas; recompilador Cranelift (`--jit`), com compilação em segundo plano. Instruções conferidas contra vetores externos e contra o interpretador, inclusive com programas aleatórios.
 - Renderizador Vulkan geral (`--renderer`) no lugar dos caminhos de desenho por caso; processador de comandos da GPU em thread própria.

@@ -28,12 +28,13 @@ Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a j
 ## O que funciona hoje (medido)
 
 - **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
+- **Grand Theft Auto IV** (disco, ISO): logotipos, abertura e a primeira missão jogável (andar, câmera, entrar no carro). Na mesma máquina, cerca de 27 quadros por segundo na abertura e 12 em jogo. Só o começo do jogo foi testado.
 - `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
 
 Outros jogos ainda não foram verificados com o renderizador novo.
 
 ## Limitações conhecidas
 
-- Os arquivos do jogo ficam na memória; de um disco (XISO) com mais de 3 GiB, os maiores não são montados.
+- Os arquivos de um disco (XISO) são lidos direto da imagem, sem limite de tamanho; os de um pacote ficam na memória.
 - As conquistas não são guardadas.
 - Só Linux.

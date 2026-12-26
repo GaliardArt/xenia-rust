@@ -2067,7 +2067,19 @@ impl PpcInterpreter {
                 let to = ((instruction >> 21) & 0x1F) as u8;
                 let lhs = self.state.gpr[ra];
                 let rhs = immediate as u64;
-                if Self::trap_condition(to, lhs, rhs, true) {
+                if instruction & 0xFFFF_0000 == 0x0FE0_0000 && matches!(immediate, 20 | 26) {
+                    // The kernel's debug print service: r3 text, r4 length. No debugger is
+                    // attached, so the text goes to the log and the title goes on.
+                    let (text, length) = (self.state.gpr[3] as u32, self.state.gpr[4] as u16);
+                    let bytes: Vec<u8> = (0..u32::from(length))
+                        .map_while(|at| memory.read_u8(GuestAddress(text.wrapping_add(at))).ok())
+                        .collect();
+                    let text = String::from_utf8_lossy(&bytes);
+                    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+                    if !text.is_empty() {
+                        eprintln!("title: {text}");
+                    }
+                } else if Self::trap_condition(to, lhs, rhs, true) {
                     let exception =
                         self.raise_program_exception(pc, PpcProgramExceptionCause::Trap);
                     return Err(PpcError::PendingException(exception));
@@ -6622,6 +6634,20 @@ mod tests {
         assert_eq!(cpu.state.srr0, 0x1000);
         assert_eq!(cpu.state.srr1 & (1 << 17), 1 << 17);
         assert_eq!(cpu.state.pc, PPC_PROGRAM_EXCEPTION_VECTOR);
+    }
+
+    #[test]
+    fn debug_print_service_returns_to_the_title() {
+        let mut memory = GuestMemory::new(GuestAddress(0x1000), 8);
+        // twui r0, 20 with a text at 0x1004.
+        put_instruction(&mut memory, 0x1000, 0x0FE0_0014);
+        put_instruction(&mut memory, 0x1004, 0x6162_630A);
+        let mut cpu = vmx_enabled_cpu();
+        cpu.state.pc = 0x1000;
+        (cpu.state.gpr[3], cpu.state.gpr[4]) = (0x1004, 4);
+        assert!(cpu.step(&mut memory).is_ok());
+        assert_eq!(cpu.state.pc, 0x1004);
+        assert_eq!(cpu.state.gpr[3], 0x1004);
     }
 
     #[test]

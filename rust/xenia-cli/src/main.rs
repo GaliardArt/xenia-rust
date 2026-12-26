@@ -494,7 +494,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             let mut stfs_files: Vec<(String, Vec<u8>)> = Vec::new();
-            let mut iso_skipped = 0_usize;
+            let mut disc: Option<(Arc<fs::File>, Vec<xenia_core::xiso::XisoEntry>)> = None;
             let mut raw = Vec::new();
             {
                 use std::io::Read;
@@ -504,30 +504,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let is_package = matches!(&head[..got], b"LIVE" | b"PIRS" | b"CON ");
                 let is_xex = &head[..got] == b"XEX2";
                 if !is_package && !is_xex && got == 4 {
-                    // A disc image (XISO / GDFX), read into memory, smallest files first as far
-                    // as the budget goes; `default.xex` is the title.
-                    const DISC_BUDGET: usize = 3 << 30;
+                    // A disc image (XISO / GDFX): its files are read from it as the title asks;
+                    // `default.xex` is the title.
                     if let Ok(mut iso) =
                         xenia_core::xiso::Xiso::open(io::BufReader::new(fs::File::open(&path)?))
                     {
-                        let mut files: Vec<_> = iso.files().into_iter().cloned().collect();
-                        files.sort_by_key(|entry| entry.length);
-                        let mut total = 0_usize;
-                        for entry in files {
-                            total = total.saturating_add(entry.length as usize);
-                            if total > DISC_BUDGET {
-                                iso_skipped += 1;
-                                continue;
-                            }
-                            let bytes =
-                                iso.read_range(entry.offset, entry.length).map_err(|e| {
-                                    io::Error::new(ErrorKind::InvalidData, format!("XISO: {e:?}"))
-                                })?;
-                            stfs_files.push((
-                                format!("game:\\{}", entry.path.to_ascii_lowercase()),
-                                bytes,
-                            ));
-                        }
+                        disc = Some((
+                            Arc::new(fs::File::open(&path)?),
+                            iso.files().into_iter().cloned().collect(),
+                        ));
                         let xex = iso.read_file("default.xex").map_err(|e| {
                             io::Error::new(
                                 ErrorKind::InvalidData,
@@ -646,11 +631,28 @@ fn run() -> Result<(), Box<dyn Error>> {
                         })?;
                 }
                 println!("probe-title: mounted {count} file(s) from the package/disc at game:\\");
-                if iso_skipped > 0 {
-                    println!(
-                        "probe-title: {iso_skipped} disc file(s) were NOT mounted: the disc is larger than 3 GiB, and files are held in memory"
-                    );
+            }
+            if let Some((image, files)) = disc {
+                for entry in &files {
+                    let guest_path = format!("game:\\{}", entry.path.to_ascii_lowercase());
+                    runtime
+                        .mount_guest_host_range(
+                            &guest_path,
+                            Arc::clone(&image),
+                            entry.offset,
+                            entry.length,
+                        )
+                        .map_err(|status| {
+                            io::Error::new(
+                                ErrorKind::InvalidInput,
+                                format!("cannot mount {guest_path}: status 0x{status:08X}"),
+                            )
+                        })?;
                 }
+                println!(
+                    "probe-title: mounted {} file(s) of the disc image at game:\\",
+                    files.len()
+                );
             }
             if let Some(directory) = &game_dir {
                 let mounted = mount_game_directory(&runtime, std::path::Path::new(directory))?;

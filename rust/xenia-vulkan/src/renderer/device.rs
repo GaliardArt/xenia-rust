@@ -274,6 +274,25 @@ impl Gpu {
         }
     }
 
+    /// A buffer only the GPU touches.
+    pub fn local_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> GpuResult<Buffer> {
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        // SAFETY: creation and binding of handles this function owns.
+        unsafe {
+            let buffer = self.device.create_buffer(&info, None)?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let memory = self.allocate(requirements, local, vk::MemoryPropertyFlags::empty())?;
+            self.device.bind_buffer_memory(buffer, memory, 0)?;
+            Ok(Buffer {
+                buffer,
+                memory,
+                mapped: std::ptr::null_mut(),
+                size,
+            })
+        }
+    }
+
     pub fn destroy_buffer(&self, buffer: &Buffer) {
         // SAFETY: callers only pass buffers no submitted work uses any more.
         unsafe {
@@ -329,6 +348,7 @@ impl Gpu {
                 sets: 0,
                 images: 0,
                 system_set: vk::DescriptorSet::null(),
+                edram_set: vk::DescriptorSet::null(),
                 garbage: Vec::new(),
                 readback: None,
                 submitted: false,
@@ -391,6 +411,7 @@ pub struct Frame {
     pub sets: u32,
     pub images: u32,
     pub system_set: vk::DescriptorSet,
+    pub edram_set: vk::DescriptorSet,
     /// Images replaced while this frame may still use them.
     pub garbage: Vec<Image>,
     pub readback: Option<Readback>,

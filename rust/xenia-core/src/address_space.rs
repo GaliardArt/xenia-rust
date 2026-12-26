@@ -144,7 +144,7 @@ struct LastRegion(std::sync::atomic::AtomicUsize);
 /// First address of the second view of physical memory, the first view, and their length.
 const PHYSICAL_VIEW: u32 = 0xC000_0000;
 const PHYSICAL_BASE: u32 = 0xA000_0000;
-const PHYSICAL_SIZE: u32 = 0x1000_0000;
+const PHYSICAL_SIZE: u32 = 0x2000_0000;
 
 /// Moves an address in the second view of physical memory to the first, where regions are kept.
 pub fn canonical(address: GuestAddress) -> GuestAddress {

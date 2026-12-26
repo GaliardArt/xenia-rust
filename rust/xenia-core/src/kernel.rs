@@ -4969,6 +4969,15 @@ fn delay_guest_thread(
     Ok(wait_result)
 }
 
+/// The title's `__declspec(thread)` variables.
+#[derive(Default)]
+struct StaticTls {
+    /// What a new thread's block holds; empty if the title has no such variables.
+    initial: Vec<u8>,
+    /// Address of each thread's block, by process and thread.
+    blocks: HashMap<(u32, ThreadId), u32>,
+}
+
 struct KernelTlsAllocator {
     allocated: [bool; KERNEL_TLS_SLOT_COUNT as usize],
     next_hint: usize,
@@ -5302,6 +5311,7 @@ pub struct KernelRuntime {
     command_processor_poll_quanta: Arc<AtomicU64>,
     /// Optional-header table of the title XEX, read by RtlImageXexHeaderField.
     title_xex_headers: Arc<Mutex<Vec<crate::xex::XexOptionalHeader>>>,
+    static_tls: Arc<Mutex<StaticTls>>,
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
     time_base_credit: Arc<AtomicU64>,
@@ -5707,6 +5717,7 @@ impl KernelRuntime {
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             command_processor_poll_quanta: Arc::new(AtomicU64::new(0)),
             title_xex_headers: Arc::new(Mutex::new(Vec::new())),
+            static_tls: Arc::default(),
             time_base_credit: Arc::new(AtomicU64::new(0)),
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
             audio_thread: Arc::new(AtomicU32::new(0)),
@@ -5892,6 +5903,18 @@ impl KernelRuntime {
     /// The caller provides the bytes; the VFS never reads the host.
     pub fn mount_guest_virtual_file(&self, guest_path: &str, bytes: Vec<u8>) -> Result<(), i32> {
         self.vfs.mount_file(guest_path, bytes)
+    }
+
+    /// Installs a read-only file at a virtual Xbox path: `length` bytes at `offset` of a host
+    /// file, such as a disc image, read when the title asks for them.
+    pub fn mount_guest_host_range(
+        &self,
+        guest_path: &str,
+        file: Arc<std::fs::File>,
+        offset: u64,
+        length: u64,
+    ) -> Result<(), i32> {
+        self.vfs.mount_host_range(guest_path, file, offset, length)
     }
 
     /// What the title stored in the profile, by setting id, for the host to keep.
@@ -6848,14 +6871,9 @@ impl KernelRuntime {
             let min_range = arguments[3] as u32;
             let max_range = arguments[4] as u32;
             let requested_alignment = arguments[5] as u32;
-            // The initial heap accepts only unrestricted physical ranges.
-            // Unsupported requests fail without exposing host memory.
-            if size == 0
-                || size > 128 * 1024 * 1024
-                || protect & 0x6 == 0
-                || min_range != 0
-                || max_range != u32::MAX
-            {
+            // The console has 512 MiB; the range asked for limits the physical address.
+            let max_range = max_range.min(crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 1);
+            if size == 0 || protect & 0x6 == 0 || min_range > max_range {
                 return Ok(0);
             }
             // X_MEM_LARGE_PAGES is 64 KiB; X_MEM_16MB_PAGES is 16 MiB.
@@ -6885,8 +6903,8 @@ impl KernelRuntime {
                 space.map_first_fit(
                     adjusted_size as usize,
                     alignment,
-                    GuestAddress(0xA000_0000),
-                    0xB000_0000,
+                    GuestAddress(0xA000_0000 + min_range),
+                    0xA000_0000 + u64::from(max_range) + 1,
                     permissions,
                 )
             });
@@ -6957,7 +6975,7 @@ impl KernelRuntime {
                 *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
             ))
             .0;
-            if !(0xA000_0000..0xB000_0000).contains(&address) {
+            if !(0xA000_0000..0xC000_0000).contains(&address) {
                 return Ok(0);
             }
             let Ok(region) = processes.query_memory(context.process_id, GuestAddress(address))
@@ -7376,7 +7394,7 @@ impl KernelRuntime {
 
             let fetch_virtual_base = ((fetch[1] >> 12) & 0x000F_FFFF) << 12;
             if frontbuffer_virtual != fetch_virtual_base
-                || !(0xA000_0000..0xB000_0000).contains(&frontbuffer_virtual)
+                || !(0xA000_0000..0xC000_0000).contains(&frontbuffer_virtual)
             {
                 return Err(STATUS_INVALID_PARAMETER);
             }
@@ -7402,7 +7420,7 @@ impl KernelRuntime {
             // D3D does here, space it reserved inside an indirect buffer. Both are GPU-visible
             // guest memory, so require the physical alias and a writable region.
             let buffer_end = u64::from(buffer) + 64 * 4;
-            if buffer & 3 != 0 || buffer < 0xA000_0000 || buffer_end > 0xB000_0000 {
+            if buffer & 3 != 0 || buffer < 0xA000_0000 || buffer_end > 0xC000_0000 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let buffer_region = processes
@@ -7705,9 +7723,8 @@ impl KernelRuntime {
 
         let gamepad = self.gamepad.clone();
         let input_processes = self.processes.clone();
-        let input_get_keystroke: ContextualKernelCall = Arc::new(move |context, arguments| {
+        let get_keystroke = move |context: KernelCallContext, user: u32, arguments: &[u64]| {
             // (dwUserIndex, dwFlags, pKeystroke); 0xFF means any user.
-            let user = arguments.first().copied().unwrap_or(0) as u32;
             let pointer = arguments.get(2).copied().unwrap_or(0) as u32;
             let mut pad = gamepad.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
             if !pad.is_connected() || !(user == 0 || user == 0xFF) {
@@ -7728,6 +7745,33 @@ impl KernelRuntime {
                 )
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
             Ok(0)
+        };
+        let input_processes = self.processes.clone();
+        let keystroke = get_keystroke.clone();
+        // The same, with the user index behind a pointer that receives the user who pressed.
+        let input_get_keystroke_ex: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let pointer = GuestAddress(arguments.first().copied().unwrap_or(0) as u32);
+            let user = input_processes
+                .read_guest_bytes(context.process_id, pointer, 4)
+                .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let user = u32::from_be_bytes([user[0], user[1], user[2], user[3]]) & 0xFF;
+            let result = keystroke(context, user, arguments)?;
+            if result == 0 {
+                input_processes
+                    .write_guest_bytes(context.process_id, pointer, &[0; 4])
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            }
+            Ok(result)
+        });
+        self.exports.bind_contextual_export(
+            &self.modules,
+            "xam.xex",
+            &KernelImportSymbol::Name("XamInputGetKeystrokeEx".to_owned()),
+            input_get_keystroke_ex,
+        )?;
+        let input_get_keystroke: ContextualKernelCall = Arc::new(move |context, arguments| {
+            let user = arguments.first().copied().unwrap_or(0) as u32;
+            get_keystroke(context, user, arguments)
         });
         self.exports.bind_contextual_export(
             &self.modules,
@@ -8496,6 +8540,7 @@ impl KernelRuntime {
                 .insert(
                     handle,
                     title_exports::Enumerator {
+                        structure: 0,
                         items: VecDeque::from([hdd_device_data().to_vec()]),
                         // ERROR_NO_MORE_ITEMS, as measured on a console.
                         exhausted: 0x103,
@@ -9436,6 +9481,12 @@ impl KernelRuntime {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let result = (|| {
+                // FILE_BASIC_INFORMATION: times and attributes, which the VFS does not keep.
+                // Copying a file ends with this, and fails as a whole if this does.
+                const FILE_BASIC_INFORMATION: u32 = 4;
+                if class == FILE_BASIC_INFORMATION && length >= 36 {
+                    return vfs.file_info(context.process_id, handle).map(|_| ());
+                }
                 if !matches!(
                     class,
                     FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION
@@ -13361,6 +13412,21 @@ impl KernelRuntime {
             .title_xex_headers
             .lock()
             .expect("title xex headers poisoned") = loaded.header.optional_headers.clone();
+        if let Some(info) = loaded.static_tls {
+            let mut block = self
+                .processes
+                .read_guest_bytes(
+                    process_id,
+                    GuestAddress(info.raw_data_address),
+                    info.raw_data_size as usize,
+                )
+                .map_err(XexLoadError::Kernel)?;
+            block.resize(info.data_size as usize, 0);
+            *self.static_tls.lock().expect("static TLS poisoned") = StaticTls {
+                initial: block,
+                blocks: HashMap::new(),
+            };
+        }
         // XEX optional header 0x00020200 is the title's default stack size.
         // Previous bootstrap forced 64 KiB for every title, causing genuine
         // homebrew startup to overflow at the bottom of the mapped stack.
@@ -14386,6 +14452,7 @@ impl KernelRuntime {
         kpcr.set_current_cpu(current_cpu);
         kpcr.set_current_irql(self.current_irql(thread_id));
         kpcr.set_dpc_active(0);
+        kpcr.set_tls_pointer(self.static_tls_block(process_id, thread_id)?);
         let prcb_bytes = self.processes.read_guest_bytes(
             process_id,
             GuestAddress(prcb_address),
@@ -14419,6 +14486,44 @@ impl KernelRuntime {
             .expect("guest processor KPCR table poisoned")
             .insert(current_cpu, kpcr_address);
         Ok(())
+    }
+
+    /// The thread's copy of the title's `__declspec(thread)` variables, which compiled code
+    /// reaches through the first word of the KPCR; 0 if the title has none.
+    fn static_tls_block(&self, process_id: u32, thread_id: ThreadId) -> Result<u32, KernelError> {
+        let mut tls = self.static_tls.lock().expect("static TLS poisoned");
+        if tls.initial.is_empty() {
+            return Ok(0);
+        }
+        if let Some(address) = tls.blocks.get(&(process_id, thread_id)) {
+            return Ok(*address);
+        }
+        // The block of a thread that has ended serves again.
+        let ended = tls.blocks.keys().copied().find(|(owner, thread)| {
+            *owner == process_id
+                && self
+                    .scheduler
+                    .thread(*thread)
+                    .is_none_or(|thread| thread.state == GuestThreadState::Terminated)
+        });
+        let address = match ended.and_then(|ended| tls.blocks.remove(&ended)) {
+            Some(address) => address,
+            None => {
+                self.processes
+                    .allocate_memory(
+                        process_id,
+                        None,
+                        tls.initial.len(),
+                        0x1000,
+                        MemoryPermissions::READ_WRITE,
+                    )?
+                    .0
+            }
+        };
+        self.processes
+            .write_guest_bytes(process_id, GuestAddress(address), &tls.initial)?;
+        tls.blocks.insert((process_id, thread_id), address);
+        Ok(address)
     }
 
     /// Allocates a KPCR/KPRCB block in the process address space and binds it
@@ -17044,7 +17149,7 @@ mod tests {
                 &[0, 0x10000, 0x2000_0404, 0, u32::MAX as u64, 0x10000],
             )
             .unwrap() as u32;
-        assert!((0xA000_0000..0xB000_0000).contains(&address));
+        assert!((0xA000_0000..0xC000_0000).contains(&address));
         assert_eq!(address & 0xFFFF, 0);
         runtime
             .processes
