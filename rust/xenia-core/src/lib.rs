@@ -6,6 +6,7 @@ pub mod apu;
 pub mod cpu;
 pub mod gpu;
 pub mod gpu_framebuffer;
+pub mod guest_arena;
 pub mod guest_printf;
 pub mod imports;
 pub mod input;

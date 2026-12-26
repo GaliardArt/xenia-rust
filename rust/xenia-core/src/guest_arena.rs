@@ -1,0 +1,356 @@
+//! Flat host backing for one 32-bit guest address space.
+//!
+//! The whole 4 GiB guest range is one sparse host mapping, so a guest address turns into a host
+//! pointer with a single addition. A byte per 4 KiB page says which direct accesses are allowed;
+//! a page without the needed bit (unmapped, partial, protected, MMIO) sends the access to the
+//! checked path in [`crate::address_space`]. This module holds the crate's memory `unsafe`.
+#![allow(unsafe_code)]
+
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+pub const PAGE_SIZE: u32 = 0x1000;
+pub const PAGE_READ: u8 = 1;
+pub const PAGE_WRITE: u8 = 2;
+pub const PAGE_EXECUTE: u8 = 4;
+/// The page holds guest code that has been recompiled: a write to it must invalidate that code.
+pub const PAGE_COMPILED: u8 = 8;
+
+const SPACE: usize = 1 << 32;
+/// Room after the last guest byte, so an access that starts in bounds never leaves the mapping.
+const GUARD: usize = 0x1_0000;
+const PAGES: usize = SPACE / PAGE_SIZE as usize;
+
+struct Mapping {
+    base: NonNull<u8>,
+    size: usize,
+    file: File,
+}
+
+// SAFETY: the mapping is plain shared memory; who may access it when is decided by the owners.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    fn new(name: &std::ffi::CStr, size: usize, guard: usize) -> io::Result<Self> {
+        // SAFETY: plain libc calls; every result is checked before use.
+        unsafe {
+            let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = File::from_raw_fd(fd);
+            file.set_len((size + guard) as u64)?;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                size + guard,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                fd,
+                0,
+            );
+            if base == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                base: NonNull::new(base.cast()).expect("mmap returned a non-null address"),
+                size: size + guard,
+                file,
+            })
+        }
+    }
+
+    /// Replaces `[offset, offset + length)` of this mapping with the same range of `other`.
+    fn mirror(&self, other: &Self, offset: usize, length: usize) -> io::Result<()> {
+        assert!(offset + length <= self.size && offset + length <= other.size);
+        // SAFETY: the target range lies inside this mapping, which this object owns.
+        let result = unsafe {
+            libc::mmap(
+                self.base.as_ptr().add(offset).cast(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                other.file.as_raw_fd(),
+                offset as libc::off_t,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: base/size are the mapping created in `new`.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+    }
+}
+
+/// The backing store of one guest address space.
+pub struct GuestArena {
+    memory: Mapping,
+    pages: Mapping,
+    /// A write hit a page that holds recompiled code since the last [`Self::take_code_dirty`].
+    code_dirty: AtomicBool,
+}
+
+impl std::fmt::Debug for GuestArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuestArena")
+    }
+}
+
+impl GuestArena {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            memory: Mapping::new(c"xenia-guest", SPACE, GUARD)?,
+            pages: Mapping::new(c"xenia-pages", PAGES, 0)?,
+            code_dirty: AtomicBool::new(false),
+        })
+    }
+
+    /// Makes a 16 MiB aligned range show the memory and page flags of another arena.
+    pub fn mirror_from(&self, other: &Self, base: u32, length: usize) -> io::Result<()> {
+        assert!(base & 0xFF_FFFF == 0 && length & 0xFF_FFFF == 0);
+        self.memory.mirror(&other.memory, base as usize, length)?;
+        self.pages.mirror(
+            &other.pages,
+            (base / PAGE_SIZE) as usize,
+            length / PAGE_SIZE as usize,
+        )
+    }
+
+    fn page(&self, index: usize) -> &AtomicU8 {
+        assert!(index < PAGES);
+        // SAFETY: in bounds of the page table, which lives as long as self.
+        unsafe { AtomicU8::from_ptr(self.pages.base.as_ptr().add(index)) }
+    }
+
+    pub fn set_page_flags(&self, first: usize, last_exclusive: usize, flags: u8) {
+        for index in first..last_exclusive {
+            self.page(index).store(flags, Ordering::Release);
+        }
+    }
+
+    pub fn page_flags(&self, address: u32) -> u8 {
+        self.page((address / PAGE_SIZE) as usize)
+            .load(Ordering::Acquire)
+    }
+
+    pub fn mark_compiled(&self, address: u32) {
+        self.page((address / PAGE_SIZE) as usize)
+            .fetch_or(PAGE_COMPILED, Ordering::AcqRel);
+    }
+
+    pub fn take_code_dirty(&self) -> bool {
+        self.code_dirty.load(Ordering::Relaxed) && self.code_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// Forgets every compiled mark (after the recompiler dropped all its code).
+    pub fn clear_compiled(&self) {
+        for index in 0..PAGES {
+            let page = self.page(index);
+            if page.load(Ordering::Relaxed) & PAGE_COMPILED != 0 {
+                page.fetch_and(!PAGE_COMPILED, Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn check(address: u32, length: usize) {
+        assert!(
+            address as usize + length <= SPACE,
+            "guest range out of bounds"
+        );
+    }
+
+    /// The bytes of a guest range. The caller has established that the range is mapped, and owns
+    /// the address space (shared borrow) while the slice lives.
+    pub(crate) fn slice(&self, address: u32, length: usize) -> &[u8] {
+        Self::check(address, length);
+        // SAFETY: in bounds; writers need the owner's exclusive borrow or its lock.
+        unsafe {
+            std::slice::from_raw_parts(self.memory.base.as_ptr().add(address as usize), length)
+        }
+    }
+
+    /// Copies into a guest range, noting writes to recompiled code.
+    pub(crate) fn write(&self, address: u32, data: &[u8]) {
+        Self::check(address, data.len());
+        if data.is_empty() {
+            return;
+        }
+        let first = (address / PAGE_SIZE) as usize;
+        let last = ((address as usize) + data.len() - 1) / PAGE_SIZE as usize;
+        if (first..=last).any(|page| self.page(page).load(Ordering::Relaxed) & PAGE_COMPILED != 0) {
+            self.code_dirty.store(true, Ordering::Release);
+        }
+        // SAFETY: in bounds; the source is a distinct Rust slice.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.memory.base.as_ptr().add(address as usize),
+                data.len(),
+            );
+        }
+    }
+
+    /// Zeroes a range, giving whole pages back to the host.
+    pub(crate) fn clear(&self, address: u32, length: usize) {
+        Self::check(address, length);
+        let start = address as usize;
+        let end = start + length;
+        let page = PAGE_SIZE as usize;
+        let inner_start = start.next_multiple_of(page).min(end);
+        let inner_end = (end / page * page).max(inner_start);
+        let base = self.memory.base.as_ptr();
+        // SAFETY: every range lies inside [start, end), which is in bounds.
+        unsafe {
+            std::ptr::write_bytes(base.add(start), 0, inner_start - start);
+            std::ptr::write_bytes(base.add(inner_end), 0, end - inner_end);
+            if inner_end > inner_start
+                && libc::madvise(
+                    base.add(inner_start).cast(),
+                    inner_end - inner_start,
+                    libc::MADV_REMOVE,
+                ) != 0
+            {
+                std::ptr::write_bytes(base.add(inner_start), 0, inner_end - inner_start);
+            }
+        }
+    }
+
+    pub fn memory_base(&self) -> *mut u8 {
+        self.memory.base.as_ptr()
+    }
+
+    pub fn page_table(&self) -> *const u8 {
+        self.pages.base.as_ptr()
+    }
+}
+
+/// Unlocked access to the plain-memory pages of one address space, for the guest CPU.
+#[derive(Clone, Debug)]
+pub struct FlatMemory {
+    arena: Arc<GuestArena>,
+}
+
+impl FlatMemory {
+    pub fn new(arena: Arc<GuestArena>) -> Self {
+        Self { arena }
+    }
+
+    pub fn arena(&self) -> &Arc<GuestArena> {
+        &self.arena
+    }
+
+    #[inline(always)]
+    fn allowed(&self, address: u32, length: usize, required: u8, forbidden: u8) -> bool {
+        let Some(last) = address.checked_add(length as u32 - 1) else {
+            return false;
+        };
+        let pages = self.arena.pages.base.as_ptr();
+        // SAFETY: a page index of a u32 address is below PAGES.
+        let flags = |address: u32| unsafe {
+            AtomicU8::from_ptr(pages.add((address / PAGE_SIZE) as usize)).load(Ordering::Relaxed)
+        };
+        let mask = required | forbidden;
+        flags(address) & mask == required && flags(last) & mask == required
+    }
+
+    /// Reads up to 4096 bytes if both ends lie in pages that allow direct reads.
+    #[inline(always)]
+    pub fn read<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        // SAFETY: the pages are mapped; guest races read torn data at worst, as on hardware.
+        self.allowed(address, N, PAGE_READ, 0).then(|| unsafe {
+            self.arena
+                .memory
+                .base
+                .as_ptr()
+                .add(address as usize)
+                .cast::<[u8; N]>()
+                .read_unaligned()
+        })
+    }
+
+    #[inline(always)]
+    pub fn write<const N: usize>(&self, address: u32, data: [u8; N]) -> bool {
+        let allowed = self.allowed(address, N, PAGE_WRITE, PAGE_COMPILED);
+        if allowed {
+            // SAFETY: as in `read`; the pages are writable and hold no recompiled code.
+            unsafe {
+                self.arena
+                    .memory
+                    .base
+                    .as_ptr()
+                    .add(address as usize)
+                    .cast::<[u8; N]>()
+                    .write_unaligned(data);
+            }
+        }
+        allowed
+    }
+
+    #[inline(always)]
+    pub fn fetch(&self, address: u32) -> Option<u32> {
+        if address & 3 != 0 || !self.allowed(address, 4, PAGE_EXECUTE, 0) {
+            return None;
+        }
+        // SAFETY: as in `read`.
+        Some(u32::from_be(unsafe {
+            self.arena
+                .memory
+                .base
+                .as_ptr()
+                .add(address as usize)
+                .cast::<u32>()
+                .read_unaligned()
+        }))
+    }
+}
+
+/// The committed bytes of one region, inside the arena of its address space.
+#[derive(Debug)]
+pub(crate) struct Backing {
+    arena: Arc<GuestArena>,
+    base: u32,
+    size: usize,
+}
+
+impl Backing {
+    /// Zero-filled backing for a new region.
+    pub(crate) fn zeroed(arena: &Arc<GuestArena>, base: u32, size: usize) -> Self {
+        arena.clear(base, size);
+        Self::existing(arena, base, size)
+    }
+
+    /// Backing that keeps the bytes already in the arena.
+    pub(crate) fn existing(arena: &Arc<GuestArena>, base: u32, size: usize) -> Self {
+        Self {
+            arena: Arc::clone(arena),
+            base,
+            size,
+        }
+    }
+
+    fn contains(&self, address: u32, length: usize) -> bool {
+        let start = u64::from(address);
+        start >= u64::from(self.base)
+            && start + length as u64 <= u64::from(self.base) + self.size as u64
+    }
+
+    pub(crate) fn read(&self, address: u32, length: usize) -> Option<&[u8]> {
+        self.contains(address, length)
+            .then(|| self.arena.slice(address, length))
+    }
+
+    pub(crate) fn write(&mut self, address: u32, data: &[u8]) -> Option<()> {
+        self.contains(address, data.len())
+            .then(|| self.arena.write(address, data))
+    }
+}

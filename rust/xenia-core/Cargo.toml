@@ -9,5 +9,13 @@ description = "Rust reimplementation core for the Xenia Canary Xbox 360 emulator
 [lib]
 path = "src/lib.rs"
 
-[lints]
-workspace = true
+[dependencies]
+libc = "0.2"
+
+# `unsafe` is denied by default; the flat guest memory and the recompiler opt in per module.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = "warn"

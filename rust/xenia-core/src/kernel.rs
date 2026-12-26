@@ -1456,6 +1456,15 @@ impl ProcessTable {
         if image_base == 0 || entry_point == 0 {
             return Err(KernelError::InvalidParameter);
         }
+        // The kernel's shared pages (KPCR, KTHREAD, ...) appear in every process's flat memory.
+        let address_space = GuestAddressSpace::with_shared_range(
+            &self
+                .shared_kernel_space
+                .lock()
+                .expect("shared kernel address space poisoned"),
+            0xF000_0000,
+            0x0100_0000,
+        );
         let mut inner = self.inner.lock().expect("process table poisoned");
         let id = inner.next_id.max(1);
         inner.next_id = id.checked_add(1).ok_or(KernelError::HandleSpaceExhausted)?;
@@ -1469,7 +1478,7 @@ impl ProcessTable {
                 entry_point,
                 threads: Vec::new(),
                 exit_status: None,
-                address_space: GuestAddressSpace::new(),
+                address_space,
             },
         );
         Ok(id)
@@ -2080,6 +2089,28 @@ impl ProcessTable {
             .map_err(KernelError::AddressSpace)
     }
 
+    /// Direct access to a process's plain memory, for its threads' CPU accesses.
+    pub fn flat_memory(&self, process_id: u32) -> Option<crate::guest_arena::FlatMemory> {
+        let inner = self.inner.lock().ok()?;
+        Some(
+            inner
+                .processes
+                .get(&process_id)?
+                .address_space
+                .flat_memory(),
+        )
+    }
+
+    /// The image base and entry point of a process, without copying its memory.
+    pub fn image_base(&self, id: u32) -> Option<u32> {
+        Some(self.inner.lock().ok()?.processes.get(&id)?.image_base)
+    }
+
+    pub fn process_state(&self, id: u32) -> Option<GuestProcessState> {
+        Some(self.inner.lock().ok()?.processes.get(&id)?.state)
+    }
+
+    /// A snapshot of the process, memory included: for inspection, not for hot paths.
     pub fn process(&self, id: u32) -> Option<GuestProcess> {
         self.inner.lock().ok()?.processes.get(&id).cloned()
     }
@@ -2269,8 +2300,6 @@ fn invalid_handle(site: u32) -> KernelError {
 
 /// `XENIA_PROBE_PC_RING=<thread id>` keeps that thread's last executed program counters and
 /// [`dump_pc_ring`] prints them (used by the CLI when the guest dies).
-/// `XENIA_PROBE_TRACE_PC=<hex address>` prints the registers the first 40 times any thread
-/// reaches that address (a call site whose float argument matters, for instance).
 fn trace_watched_handles() -> &'static [u32] {
     static HANDLES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     HANDLES.get_or_init(|| {
@@ -2285,12 +2314,22 @@ fn trace_watched_handles() -> &'static [u32] {
     })
 }
 
-fn trace_pc_address() -> Option<u32> {
-    static ADDRESS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *ADDRESS.get_or_init(|| {
+/// `XENIA_PROBE_TRACE_PC=<hex address>[,<hex address>...]` prints the registers the first
+/// 10 times (and then every `XENIA_PROBE_TRACE_PC_EVERY`-th time) any thread reaches one of
+/// those addresses.
+fn trace_pc_addresses() -> &'static [u32] {
+    static ADDRESSES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    ADDRESSES.get_or_init(|| {
         std::env::var("XENIA_PROBE_TRACE_PC")
-            .ok()
-            .and_then(|value| u32::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|item| {
+                        u32::from_str_radix(item.trim().trim_start_matches("0x"), 16).ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     })
 }
 
@@ -2308,7 +2347,7 @@ fn trace_pc_every() -> u32 {
 fn trace_pc_hit(thread_id: ThreadId, interpreter: &PpcInterpreter) {
     let state = &interpreter.state;
     static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    if trace_pc_address() != Some(state.pc) {
+    if !trace_pc_addresses().contains(&state.pc) {
         return;
     }
     let shown = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2457,6 +2496,7 @@ struct ProcessGuestMemory<'a> {
     process_id: u32,
     instruction_pc: u32,
     trace_physical_cpu_writes: bool,
+    flat: crate::guest_arena::FlatMemory,
 }
 
 impl ProcessGuestMemory<'_> {
@@ -2486,6 +2526,9 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
+        if let Some([value]) = self.flat.read(address.0) {
+            return Ok(value);
+        }
         self.processes
             .read_guest_bytes(self.process_id, address, 1)
             .map(|bytes| bytes[0])
@@ -2493,6 +2536,9 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error> {
+        if !self.trace_physical_cpu_writes && self.flat.write(address.0, [value]) {
+            return Ok(());
+        }
         self.processes
             .write_guest_bytes(self.process_id, address, &[value])
             .map_err(process_memory_ppc_error)?;
@@ -2501,6 +2547,12 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn read_bytes(&self, address: GuestAddress, data: &mut [u8]) -> Result<(), Self::Error> {
+        if let Ok(data) = <&mut [u8; 16]>::try_from(&mut *data) {
+            if let Some(bytes) = self.flat.read(address.0) {
+                *data = bytes;
+                return Ok(());
+            }
+        }
         let bytes = self
             .processes
             .read_guest_bytes(self.process_id, address, data.len())
@@ -2510,6 +2562,11 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_bytes(&mut self, address: GuestAddress, data: &[u8]) -> Result<(), Self::Error> {
+        if let Ok(data) = <[u8; 16]>::try_from(data) {
+            if !self.trace_physical_cpu_writes && self.flat.write(address.0, data) {
+                return Ok(());
+            }
+        }
         self.processes
             .write_guest_bytes(self.process_id, address, data)
             .map_err(process_memory_ppc_error)?;
@@ -2518,18 +2575,27 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        if let Some(bytes) = self.flat.read(address.0) {
+            return Ok(u32::from_be_bytes(bytes));
+        }
         self.processes
             .read_memory(self.process_id, address)
             .map_err(process_memory_ppc_error)
     }
 
     fn fetch_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
+        if let Some(instruction) = self.flat.fetch(address.0) {
+            return Ok(instruction);
+        }
         self.processes
             .fetch_instruction(self.process_id, address)
             .map_err(process_memory_ppc_error)
     }
 
     fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Self::Error> {
+        if let Some(bytes) = self.flat.read(address.0) {
+            return Ok(u64::from_be_bytes(bytes));
+        }
         let bytes = self
             .processes
             .read_guest_bytes(self.process_id, address, 8)
@@ -2542,6 +2608,9 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Self::Error> {
+        if !self.trace_physical_cpu_writes && self.flat.write(address.0, value.to_be_bytes()) {
+            return Ok(());
+        }
         let bytes = value.to_be_bytes();
         self.processes
             .write_guest_bytes(self.process_id, address, &bytes)
@@ -2551,6 +2620,9 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
     }
 
     fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Self::Error> {
+        if !self.trace_physical_cpu_writes && self.flat.write(address.0, value.to_be_bytes()) {
+            return Ok(());
+        }
         let bytes = value.to_be_bytes();
         self.processes
             .write_guest_bytes(self.process_id, address, &bytes)
@@ -2589,6 +2661,13 @@ struct SchedulerInner {
     /// another ready thread of the CPU is picked ahead of them whatever its priority, so a
     /// high-priority worker polling an unsignaled event cannot starve a lower-priority thread.
     polling: HashSet<ThreadId>,
+    /// Quanta each hardware thread has completed without its guest thread blocking.
+    busy_quanta: [u32; XENON_HARDWARE_THREADS as usize],
+    /// The next pick of the hardware thread goes to a polling thread, if it has one.
+    polling_turn: [bool; XENON_HARDWARE_THREADS as usize],
+    last_polled: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
+    /// The thread just preempted: every other ready thread goes first in the next pick.
+    preempted: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
 }
 
 /// Deterministic cooperative scheduler model for the six Xenon hardware
@@ -2825,6 +2904,59 @@ impl GuestScheduler {
         Ok(())
     }
 
+    /// Timer-tick preemption for a thread that keeps its hardware thread across quanta. Without
+    /// it a thread that spins without a system call holds the hardware thread forever, and the
+    /// threads bound to it (among them the one the spinner waits for) never run again. Every few
+    /// quanta the waiting threads re-check their objects; a ready thread takes over when it has at
+    /// least the same priority, and a lower-priority one gets an occasional turn. Returns whether
+    /// `id` was moved back to the ready queue.
+    fn preempt_at_quantum_end(&self, id: ThreadId) -> bool {
+        const POLLING_PERIOD: u32 = 4;
+        const LOW_PRIORITY_PERIOD: u32 = 16;
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        let Some(core) = inner
+            .running
+            .iter()
+            .position(|current| *current == Some(id))
+        else {
+            return false;
+        };
+        let Some(priority) = inner
+            .threads
+            .get(&id)
+            .filter(|thread| thread.state == GuestThreadState::Running)
+            .map(|thread| thread.priority)
+        else {
+            return false;
+        };
+        inner.busy_quanta[core] = inner.busy_quanta[core].wrapping_add(1);
+        let quanta = inner.busy_quanta[core];
+        let (mut ready, mut polling) = (false, false);
+        for thread in inner.threads.values() {
+            if thread.state != GuestThreadState::Ready || thread.affinity_mask & (1 << core) == 0 {
+                continue;
+            }
+            if inner.polling.contains(&thread.id) {
+                polling = true;
+            } else if thread.priority >= priority || quanta % LOW_PRIORITY_PERIOD == 0 {
+                ready = true;
+            }
+        }
+        let polling_turn = polling && quanta % POLLING_PERIOD == 0;
+        if !ready && !polling_turn {
+            return false;
+        }
+        inner.polling_turn[core] = polling_turn;
+        inner.preempted[core] = ready.then_some(id);
+        inner.running[core] = None;
+        inner
+            .threads
+            .get_mut(&id)
+            .expect("running thread exists")
+            .state = GuestThreadState::Ready;
+        true
+    }
+
     pub fn schedule_next(&self, hardware_thread: u8) -> Result<Option<ThreadId>, KernelError> {
         let core = hardware_thread as usize;
         if core >= XENON_HARDWARE_THREADS as usize {
@@ -2836,36 +2968,62 @@ impl GuestScheduler {
             return Ok(Some(current));
         }
         let last = inner.last_scheduled[core];
-        let selected = inner
-            .threads
-            .values()
-            .filter(|thread| {
-                thread.state == GuestThreadState::Ready
-                    && thread.affinity_mask & (1u32 << hardware_thread) != 0
-            })
-            .min_by(|left, right| {
+        let preempted = inner.preempted[core];
+        let polling_turn = std::mem::take(&mut inner.polling_turn[core]);
+        let polling_pick = polling_turn
+            .then(|| {
                 inner
-                    .polling
-                    .contains(&left.id)
-                    .cmp(&inner.polling.contains(&right.id))
-                    .then_with(|| {
-                        // Two polling threads are both effectively blocked: priority no longer
-                        // orders them (a polling priority-17 worker must not starve a priority-8
-                        // thread that is about to be signaled); they rotate.
-                        if inner.polling.contains(&left.id) {
-                            std::cmp::Ordering::Equal
-                        } else {
-                            right.priority.cmp(&left.priority)
-                        }
+                    .threads
+                    .values()
+                    .filter(|thread| {
+                        thread.state == GuestThreadState::Ready
+                            && thread.affinity_mask & (1u32 << hardware_thread) != 0
+                            && inner.polling.contains(&thread.id)
                     })
-                    .then_with(|| match last {
-                        Some(last_id) => (left.id <= last_id)
-                            .cmp(&(right.id <= last_id))
-                            .then(left.id.cmp(&right.id)),
-                        None => left.id.cmp(&right.id),
-                    })
+                    .map(|thread| thread.id)
+                    .min_by_key(|id| (inner.last_polled[core].is_some_and(|last| *id <= last), *id))
             })
-            .map(|thread| thread.id);
+            .flatten();
+        if polling_pick.is_some() {
+            inner.last_polled[core] = polling_pick;
+        } else {
+            inner.preempted[core] = None;
+        }
+        let selected = polling_pick.or_else(|| {
+            inner
+                .threads
+                .values()
+                .filter(|thread| {
+                    thread.state == GuestThreadState::Ready
+                        && thread.affinity_mask & (1u32 << hardware_thread) != 0
+                })
+                .min_by(|left, right| {
+                    inner
+                        .polling
+                        .contains(&left.id)
+                        .cmp(&inner.polling.contains(&right.id))
+                        .then_with(|| {
+                            (Some(left.id) == preempted).cmp(&(Some(right.id) == preempted))
+                        })
+                        .then_with(|| {
+                            // Two polling threads are both effectively blocked: priority no longer
+                            // orders them (a polling priority-17 worker must not starve a priority-8
+                            // thread that is about to be signaled); they rotate.
+                            if inner.polling.contains(&left.id) {
+                                std::cmp::Ordering::Equal
+                            } else {
+                                right.priority.cmp(&left.priority)
+                            }
+                        })
+                        .then_with(|| match last {
+                            Some(last_id) => (left.id <= last_id)
+                                .cmp(&(right.id <= last_id))
+                                .then(left.id.cmp(&right.id)),
+                            None => left.id.cmp(&right.id),
+                        })
+                })
+                .map(|thread| thread.id)
+        });
         if let Some(id) = selected {
             inner.polling.remove(&id);
             let thread = inner.threads.get_mut(&id).expect("selected thread exists");
@@ -15395,11 +15553,20 @@ impl KernelRuntime {
         if executed > 0 {
             self.advance_thread_run_counter(interpreter, thread_id);
         }
-        if !self.sticky_cpu.load(Ordering::Acquire)
-            && self
-                .scheduler
-                .state_and_cpu(thread_id)
-                .is_some_and(|(state, _)| state == GuestThreadState::Running)
+        if self.sticky_cpu.load(Ordering::Acquire) {
+            if self.scheduler.preempt_at_quantum_end(thread_id) {
+                sync_guest_thread_state_for(
+                    &self.processes,
+                    &self.scheduler,
+                    &self.guest_objects,
+                    thread_id,
+                )
+                .map_err(KernelExecutionError::Kernel)?;
+            }
+        } else if self
+            .scheduler
+            .state_and_cpu(thread_id)
+            .is_some_and(|(state, _)| state == GuestThreadState::Running)
         {
             self.scheduler
                 .yield_thread(thread_id)
@@ -15440,6 +15607,10 @@ impl KernelRuntime {
                     .thread_owner(thread_id)
                     .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?;
                 Ok(ProcessGuestMemory {
+                    flat: self
+                        .processes
+                        .flat_memory(process_id)
+                        .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?,
                     processes: &self.processes,
                     process_id,
                     instruction_pc: 0,
@@ -19729,6 +19900,51 @@ mod tests {
         assert_eq!(scheduler.schedule_next(1), Ok(Some(3)));
         assert_eq!(scheduler.running_thread(0), Ok(Some(2)));
         assert_eq!(scheduler.running_thread(1), Ok(Some(3)));
+    }
+
+    #[test]
+    fn a_spinning_thread_gives_bound_threads_a_turn() {
+        let scheduler = GuestScheduler::new();
+        scheduler
+            .register_thread(scheduler_thread(1, 8, 0b000001))
+            .unwrap();
+        assert_eq!(scheduler.schedule_next(0), Ok(Some(1)));
+        // Nobody else wants the hardware thread: the spinner keeps it.
+        assert!(!scheduler.preempt_at_quantum_end(1));
+        for id in [2, 3] {
+            scheduler
+                .register_thread(scheduler_thread(id, 8, 0b000001))
+                .unwrap();
+            scheduler.mark_polling(id);
+        }
+        // Both polling threads re-check their wait within a few quanta.
+        let mut seen = HashSet::new();
+        for _ in 0..16 {
+            let id = scheduler.schedule_next(0).unwrap().unwrap();
+            seen.insert(id);
+            if id == 1 {
+                scheduler.preempt_at_quantum_end(1);
+            } else {
+                scheduler.yield_thread(id).unwrap();
+                scheduler.mark_polling(id);
+            }
+        }
+        assert_eq!(seen, HashSet::from([1, 2, 3]));
+        // A ready thread of lower priority also runs eventually.
+        scheduler
+            .register_thread(scheduler_thread(4, 1, 0b000001))
+            .unwrap();
+        let ran = (0..64).any(|_| {
+            let id = scheduler.schedule_next(0).unwrap().unwrap();
+            if id == 1 {
+                scheduler.preempt_at_quantum_end(1);
+            } else if id != 4 {
+                scheduler.yield_thread(id).unwrap();
+                scheduler.mark_polling(id);
+            }
+            id == 4
+        });
+        assert!(ran);
     }
 
     #[test]

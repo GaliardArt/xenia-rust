@@ -5,7 +5,12 @@
 
 use core::fmt;
 
-use crate::memory::{GuestAddress, GuestMemory, MemoryError};
+use std::sync::Arc;
+
+use crate::guest_arena::{
+    Backing, FlatMemory, GuestArena, PAGE_EXECUTE, PAGE_READ, PAGE_SIZE, PAGE_WRITE,
+};
+use crate::memory::{GuestAddress, MemoryError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryPermissions {
@@ -78,7 +83,7 @@ impl From<MemoryError> for AddressSpaceError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Region {
     base: GuestAddress,
     // All committed and uncommitted fragments of one reservation have
@@ -87,7 +92,7 @@ struct Region {
     size: usize,
     // A reservation consumes guest address space, not host physical memory.
     // Backing is installed when the complete region is committed.
-    memory: Option<GuestMemory>,
+    memory: Option<Backing>,
     allocation_permissions: MemoryPermissions,
     permissions: MemoryPermissions,
 }
@@ -101,6 +106,18 @@ impl Region {
         self.start() + self.size as u64
     }
 
+    /// The same extent and permissions, without backing.
+    fn clone_layout(&self) -> Self {
+        Self {
+            base: self.base,
+            allocation_base: self.allocation_base,
+            size: self.size,
+            memory: None,
+            allocation_permissions: self.allocation_permissions,
+            permissions: self.permissions,
+        }
+    }
+
     fn contains(&self, address: GuestAddress) -> bool {
         let address = address.0 as u64;
         address >= self.start() && address < self.end()
@@ -108,8 +125,9 @@ impl Region {
 }
 
 /// A non-overlapping collection of guest memory regions.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct GuestAddressSpace {
+    arena: Arc<GuestArena>,
     regions: Vec<Region>,
     /// Index of the region the last lookup hit; checked before the binary search. Only a hint:
     /// it is validated against the region's bounds on every use.
@@ -119,15 +137,88 @@ pub struct GuestAddressSpace {
 #[derive(Debug, Default)]
 struct LastRegion(std::sync::atomic::AtomicUsize);
 
-impl Clone for LastRegion {
+impl Default for GuestAddressSpace {
+    fn default() -> Self {
+        Self {
+            arena: Arc::new(GuestArena::new().expect("host cannot reserve a guest address space")),
+            regions: Vec::new(),
+            last_region: LastRegion::default(),
+        }
+    }
+}
+
+/// A snapshot: the copy has its own backing.
+impl Clone for GuestAddressSpace {
     fn clone(&self) -> Self {
-        Self::default()
+        let mut copy = Self::default();
+        for region in &self.regions {
+            let memory = region.memory.as_ref().map(|backing| {
+                let mut memory = Backing::zeroed(&copy.arena, region.base.0, region.size);
+                let bytes = backing
+                    .read(region.base.0, region.size)
+                    .expect("region covers its backing");
+                memory.write(region.base.0, bytes).expect("same extent");
+                memory
+            });
+            copy.regions.push(Region {
+                memory,
+                ..Region::clone_layout(region)
+            });
+            copy.refresh_pages(region.start(), region.end());
+        }
+        copy
     }
 }
 
 impl GuestAddressSpace {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An address space whose `[base, base + size)` shows the memory of `shared`. Regions of the
+    /// shared range are managed through `shared` alone.
+    pub fn with_shared_range(shared: &Self, base: u32, size: usize) -> Self {
+        let space = Self::default();
+        space
+            .arena
+            .mirror_from(&shared.arena, base, size)
+            .expect("host cannot mirror the shared guest range");
+        space
+    }
+
+    /// Direct access to the plain-memory pages, for the guest CPU.
+    pub fn flat_memory(&self) -> FlatMemory {
+        FlatMemory::new(Arc::clone(&self.arena))
+    }
+
+    /// Recomputes the direct-access flags of the pages touching `[start, end)`.
+    fn refresh_pages(&self, start: u64, end: u64) {
+        let page = u64::from(PAGE_SIZE);
+        let first = start / page;
+        let last = end.div_ceil(page);
+        self.arena.set_page_flags(first as usize, last as usize, 0);
+        let from = self
+            .regions
+            .partition_point(|region| region.end() <= first * page);
+        for region in &self.regions[from..] {
+            if region.start() >= last * page {
+                break;
+            }
+            if region.memory.is_none() {
+                continue;
+            }
+            let permissions = region.permissions;
+            let flags = if permissions.read { PAGE_READ } else { 0 }
+                | if permissions.write { PAGE_WRITE } else { 0 }
+                | if permissions.execute { PAGE_EXECUTE } else { 0 };
+            // Only pages entirely inside the region: a partial page needs the exact check.
+            let inner_first = region.start().div_ceil(page).max(first);
+            let inner_last = (region.end() / page).min(last);
+            if inner_first < inner_last {
+                self.arena
+                    .set_page_flags(inner_first as usize, inner_last as usize, flags);
+            }
+        }
     }
 
     /// Finds an aligned free range in [range_start, range_end) and maps it.
@@ -284,7 +375,7 @@ impl GuestAddressSpace {
         permissions: MemoryPermissions,
     ) -> Result<(), AddressSpaceError> {
         self.validate_new_region(base, size)?;
-        let memory = GuestMemory::try_new(base, size)?;
+        let memory = Backing::zeroed(&self.arena, base.0, size);
         self.regions.push(Region {
             base,
             allocation_base: base,
@@ -294,6 +385,7 @@ impl GuestAddressSpace {
             permissions,
         });
         self.regions.sort_by_key(Region::start);
+        self.refresh_pages(u64::from(base.0), u64::from(base.0) + size as u64);
         Ok(())
     }
 
@@ -319,7 +411,7 @@ impl GuestAddressSpace {
                 region.contains(base) && end <= region.end() && region.memory.is_none()
             })
             .ok_or(AddressSpaceError::RegionNotFound)?;
-        let backing = GuestMemory::try_new(base, size)?;
+        let backing = Backing::zeroed(&self.arena, base.0, size);
         let old = self.regions.remove(index);
         let reservation_base = old.allocation_base;
         let previous = old.permissions;
@@ -353,6 +445,7 @@ impl GuestAddressSpace {
             });
         }
         self.regions.sort_by_key(Region::start);
+        self.refresh_pages(u64::from(base.0), end);
         Ok(())
     }
 
@@ -378,14 +471,8 @@ impl GuestAddressSpace {
             })
             .ok_or(AddressSpaceError::RegionNotFound)?;
         let old = &self.regions[index];
-        let backing = old
-            .memory
-            .as_ref()
-            .ok_or(AddressSpaceError::RegionNotFound)?;
         let left_size = (base.0 - old.base.0) as usize;
         let right_size = (old.end() - end) as usize;
-        // Never discard the backing until all surviving pages have been
-        // copied successfully. This preserves data on allocation failure.
         let mut survivors = Vec::<Region>::new();
         for (address, length) in [
             (old.base, left_size),
@@ -394,9 +481,8 @@ impl GuestAddressSpace {
             if length == 0 {
                 continue;
             }
-            let bytes = backing.read_bytes(address, length)?;
-            let mut memory = GuestMemory::try_new(address, length)?;
-            memory.write_bytes(address, bytes)?;
+            // The surviving pages stay where they are in the arena.
+            let memory = Backing::existing(&self.arena, address.0, length);
             survivors.push(Region {
                 base: address,
                 allocation_base: old.allocation_base,
@@ -421,6 +507,8 @@ impl GuestAddressSpace {
         self.regions.remove(index);
         self.regions.extend(survivors);
         self.regions.sort_by_key(Region::start);
+        self.arena.clear(base.0, size);
+        self.refresh_pages(u64::from(base.0), end);
         Ok(())
     }
 
@@ -451,7 +539,17 @@ impl GuestAddressSpace {
         {
             return Err(AddressSpaceError::RegionNotFound);
         }
-        self.regions.retain(|region| region.allocation_base != base);
+        let mut released = Vec::new();
+        self.regions.retain(|region| {
+            let keep = region.allocation_base != base;
+            if !keep {
+                released.push((region.start(), region.end()));
+            }
+            keep
+        });
+        for (start, end) in released {
+            self.refresh_pages(start, end);
+        }
         Ok(())
     }
 
@@ -476,9 +574,10 @@ impl GuestAddressSpace {
             .memory
             .as_mut()
             .expect("mapped region")
-            .write_bytes(base, initial_bytes)
+            .write(base.0, initial_bytes)
+            .ok_or(MemoryError::OutOfBounds)
         {
-            self.regions.retain(|region| region.base != base);
+            let _ = self.unmap(base);
             return Err(error.into());
         }
         Ok(())
@@ -497,7 +596,8 @@ impl GuestAddressSpace {
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_bytes(address, size)?)
+            .read(address.0, size)
+            .ok_or(MemoryError::OutOfBounds)?)
     }
 
     pub fn write_bytes(
@@ -530,10 +630,11 @@ impl GuestAddressSpace {
                 .memory
                 .as_mut()
                 .expect("checked committed backing")
-                .write_bytes(
-                    GuestAddress(from as u32),
+                .write(
+                    from as u32,
                     &bytes[(from - start) as usize..(to - start) as usize],
-                )?;
+                )
+                .ok_or(MemoryError::OutOfBounds)?;
         }
         Ok(())
     }
@@ -559,7 +660,8 @@ impl GuestAddressSpace {
                     .memory
                     .as_ref()
                     .ok_or(AddressSpaceError::PermissionDenied)?
-                    .read_bytes(at, (piece_end - cursor) as usize)?,
+                    .read(at.0, (piece_end - cursor) as usize)
+                    .ok_or(MemoryError::OutOfBounds)?,
             );
             cursor = piece_end;
         }
@@ -594,7 +696,7 @@ impl GuestAddressSpace {
                 .memory
                 .as_mut()
                 .expect("preflight verified committed memory")
-                .write_u32_be(address, value)
+                .write(address.0, &value.to_be_bytes())
                 .expect("preflight verified complete four-byte range");
         }
         Ok(())
@@ -629,7 +731,7 @@ impl GuestAddressSpace {
                 .memory
                 .as_ref()
                 .ok_or(AddressSpaceError::PermissionDenied)?;
-            memory.read_bytes(address, 4)?;
+            memory.read(address.0, 4).ok_or(MemoryError::OutOfBounds)?;
         }
         Ok(())
     }
@@ -660,6 +762,8 @@ impl GuestAddressSpace {
             .find(|region| region.base == base)
             .ok_or(AddressSpaceError::RegionNotFound)?;
         region.permissions = permissions;
+        let (start, end) = (region.start(), region.end());
+        self.refresh_pages(start, end);
         Ok(())
     }
 
@@ -675,7 +779,8 @@ impl GuestAddressSpace {
             .iter()
             .position(|region| region.base == base)
             .ok_or(AddressSpaceError::RegionNotFound)?;
-        self.regions.remove(index);
+        let region = self.regions.remove(index);
+        self.refresh_pages(region.start(), region.end());
         Ok(())
     }
 
@@ -688,7 +793,8 @@ impl GuestAddressSpace {
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_u8(address)?)
+            .read(address.0, 1)
+            .ok_or(MemoryError::OutOfBounds)?[0])
     }
 
     pub fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), AddressSpaceError> {
@@ -700,7 +806,8 @@ impl GuestAddressSpace {
             .memory
             .as_mut()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .write_u8(address, value)?;
+            .write(address.0, &[value])
+            .ok_or(MemoryError::OutOfBounds)?;
         Ok(())
     }
 
@@ -713,7 +820,8 @@ impl GuestAddressSpace {
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_bytes(address, 2)?;
+            .read(address.0, 2)
+            .ok_or(MemoryError::OutOfBounds)?;
         Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
@@ -730,7 +838,8 @@ impl GuestAddressSpace {
             .memory
             .as_mut()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .write_bytes(address, &value.to_be_bytes())?;
+            .write(address.0, &value.to_be_bytes())
+            .ok_or(MemoryError::OutOfBounds)?;
         Ok(())
     }
 
@@ -739,11 +848,15 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region
+        let bytes = region
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_u32_be(address)?)
+            .read(address.0, 4)
+            .ok_or(MemoryError::OutOfBounds)?;
+        Ok(u32::from_be_bytes(
+            bytes.try_into().expect("checked length"),
+        ))
     }
 
     pub fn write_u32_be(
@@ -759,7 +872,8 @@ impl GuestAddressSpace {
             .memory
             .as_mut()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .write_u32_be(address, value)?;
+            .write(address.0, &value.to_be_bytes())
+            .ok_or(MemoryError::OutOfBounds)?;
         Ok(())
     }
 
@@ -768,11 +882,15 @@ impl GuestAddressSpace {
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region
+        let bytes = region
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_u64_be(address)?)
+            .read(address.0, 8)
+            .ok_or(MemoryError::OutOfBounds)?;
+        Ok(u64::from_be_bytes(
+            bytes.try_into().expect("checked length"),
+        ))
     }
 
     pub fn write_u64_be(
@@ -788,7 +906,8 @@ impl GuestAddressSpace {
             .memory
             .as_mut()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .write_u64_be(address, value)?;
+            .write(address.0, &value.to_be_bytes())
+            .ok_or(MemoryError::OutOfBounds)?;
         Ok(())
     }
 
@@ -852,11 +971,15 @@ impl crate::memory::GuestMemoryAccess for GuestAddressSpace {
         if !region.permissions.execute {
             return Err(AddressSpaceError::PermissionDenied);
         }
-        Ok(region
+        let bytes = region
             .memory
             .as_ref()
             .ok_or(AddressSpaceError::PermissionDenied)?
-            .read_u32_be(address)?)
+            .read(address.0, 4)
+            .ok_or(MemoryError::OutOfBounds)?;
+        Ok(u32::from_be_bytes(
+            bytes.try_into().expect("checked length"),
+        ))
     }
 
     fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Self::Error> {
