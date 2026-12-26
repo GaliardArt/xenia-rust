@@ -453,6 +453,8 @@ impl Jit {
     /// Runs recompiled code from `state.pc` until the budget is used up, code is missing or
     /// `run.step` asks to stop. Returns the remaining budget, or `None` if nothing can run here.
     ///
+    /// `threshold`: how often code must be reached before background compilation takes it.
+    ///
     /// # Safety
     /// `state` and everything `run.context` refers to must stay valid and unaliased for the call,
     /// and `run.step` must accept this `run`.

@@ -57,7 +57,7 @@ fn execute(machine: &mut Machine, cpu: &mut PpcInterpreter) -> Result<(), PpcErr
                 context: (&raw mut context).cast(),
             };
             // SAFETY: everything outlives the call; the step function matches the context.
-            unsafe { jit.run(state, &mut run, 1000) }.expect("region compiles");
+            unsafe { jit.run(state, &mut run, 1000, 1) }.expect("region compiles");
             if let Some(error) = context.error {
                 return Err(error);
             }
