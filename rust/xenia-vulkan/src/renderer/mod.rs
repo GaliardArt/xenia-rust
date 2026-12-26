@@ -184,6 +184,95 @@ pub struct Renderer {
     scratch: Vec<u8>,
     /// Holds depth texels on their way to a color image.
     depth_buffer: Buffer,
+    capture: Option<Capture>,
+}
+
+/// `XENIA_RENDER_CAPTURE=frame,directory`: logs every draw and resolve of one frame to
+/// `log.txt`, with the shaders, and saves what each resolve produced.
+struct Capture {
+    frame: u64,
+    directory: std::path::PathBuf,
+    log: String,
+    images: Vec<(String, Buffer, (u32, u32))>,
+}
+
+/// A rectangle that overwrites EDRAM with one value through a depth-only draw. Direct3D clears
+/// this way: with 4x multisampling, at a base that may belong to another surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EdramFill {
+    source: TargetKey,
+    /// Left, top, right and bottom, in samples of the source surface.
+    samples: (u32, u32, u32, u32),
+    depth: Option<f32>,
+    stencil: Option<u32>,
+    float_depth: bool,
+}
+
+impl TargetKey {
+    fn is_wide(self) -> bool {
+        matches!(self.color, Some(5 | 7 | 15))
+    }
+
+    fn sample_shift(self) -> (u32, u32) {
+        (u32::from(self.samples == 2), u32::from(self.samples != 0))
+    }
+
+    /// EDRAM tiles (80x16 samples of 32 bits) in one row of the surface.
+    fn row_tiles(self) -> u32 {
+        ((self.pitch << self.sample_shift().0).div_ceil(80) << u32::from(self.is_wide())).max(1)
+    }
+}
+
+impl EdramFill {
+    /// The pixels (left, top, right, bottom) of `target` that lie in the filled memory.
+    fn pixels_in(&self, target: TargetKey) -> Option<(u32, u32, u32, u32)> {
+        let (x0, y0, x1, y1) = self.samples;
+        let (from, to) = (self.source.row_tiles(), target.row_tiles());
+        let wide = u32::from(target.is_wide());
+        let distance = i64::from(self.source.base) - i64::from(target.base);
+        let (left, top, right, bottom) = if from == to && distance % i64::from(to) == 0 {
+            let rows = distance / i64::from(to) * 16;
+            let row = |y: u32| (i64::from(y) + rows).max(0) as u32;
+            (x0 >> wide, row(y0), x1 >> wide, row(y1))
+        } else {
+            // Different layouts: only rows of whole tiles have a simple counterpart.
+            if x0 != 0 || x1 < self.source.pitch << self.source.sample_shift().0 {
+                return None;
+            }
+            let start = distance + i64::from(y0.div_ceil(16) * from);
+            let end = distance + i64::from(y1 / 16 * from);
+            let first = (start.max(0) + i64::from(to) - 1) / i64::from(to);
+            let last = end.max(0) / i64::from(to);
+            (0, (first * 16) as u32, to * 80 >> wide, (last * 16) as u32)
+        };
+        let (shift_x, shift_y) = target.sample_shift();
+        let area = (
+            left >> shift_x,
+            top >> shift_y,
+            right >> shift_x,
+            bottom >> shift_y,
+        );
+        (area.0 < area.2 && area.1 < area.3).then_some(area)
+    }
+
+    /// The 32 bits every sample receives, for surfaces that hold colors there.
+    fn raw(&self) -> u32 {
+        texture::encode_depth24(self.depth.unwrap_or(0.0), self.float_depth) << 8
+            | self.stencil.unwrap_or(0)
+    }
+}
+
+impl Capture {
+    fn from_environment() -> Option<Self> {
+        let value = std::env::var("XENIA_RENDER_CAPTURE").ok()?;
+        let (frame, directory) = value.split_once(',')?;
+        Some(Self {
+            frame: frame.parse().ok()?,
+            directory: directory.into(),
+            log: String::new(),
+            images: Vec::new(),
+        })
+    }
 }
 
 /// `ShaderStage` as a hash key.
@@ -430,6 +519,7 @@ impl Renderer {
             stats: Stats::default(),
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
             scratch: Vec::new(),
+            capture: Capture::from_environment(),
         };
         renderer.begin().map_err(failed)?;
         for index in 0..3 {
@@ -651,10 +741,7 @@ impl Renderer {
     /// Creates the image of `key` if needed and carries contents over a format change.
     fn target(&mut self, key: TargetKey) -> GpuResult<()> {
         if !self.targets.contains_key(&key) {
-            let wide = matches!(key.color, Some(5 | 7 | 15));
-            let samples_wide = key.pitch << u32::from(key.samples == 2);
-            let row_tiles = samples_wide.div_ceil(80) << u32::from(wide);
-            let rows = (EDRAM_TILES - key.base).div_ceil(row_tiles.max(1));
+            let rows = (EDRAM_TILES - key.base).div_ceil(key.row_tiles());
             let height = (rows * 16 >> u32::from(key.samples != 0)).clamp(16, MAX_TARGET_HEIGHT);
             let usage = if key.color.is_some() {
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -1504,6 +1591,56 @@ impl Renderer {
         };
         let sets = self.texture_sets(counts, &bound)?;
         let (width, height) = (pass.width, pass.height);
+        if self.capturing() {
+            let words = |first: usize, count: usize| -> Vec<String> {
+                registers[first..first + count]
+                    .iter()
+                    .map(|word| format!("{word:08x}"))
+                    .collect()
+            };
+            let floats = |first: usize, count: usize| -> Vec<f32> {
+                registers[first..first + count]
+                    .iter()
+                    .map(|word| f32::from_bits(*word))
+                    .collect()
+            };
+            let textures: Vec<_> = stages
+                .into_iter()
+                .flatten()
+                .flat_map(|info| &info.textures)
+                .map(|slot| {
+                    let at = reg::FETCH_CONSTANTS + usize::from(slot.fetch_constant) * 6;
+                    format!(
+                        "t{} {:?} {:?}",
+                        slot.fetch_constant,
+                        slot.dimension,
+                        words(at, 6)
+                    )
+                })
+                .collect();
+            let line = format!(
+                "draw {} prim={} n={} vs={:016x} ps={:016x} colors={:?} depth={:?} mask={mask:04x} blend={:08x} dctl={:08x} raster={:08x} cc={:08x} vte={:08x} vport={:?} scissor={:?} surf={:08x} {textures:?}",
+                self.stats.draws,
+                command.primitive_type,
+                list.len(),
+                vertex.0,
+                pixel.map_or(0, |key| key.0),
+                pass.colors.iter().flatten().collect::<Vec<_>>(),
+                pass.depth.map(|key| key.base),
+                registers[reg::RB_BLENDCONTROL[0]],
+                registers[reg::RB_DEPTHCONTROL],
+                registers[reg::PA_SU_SC_MODE_CNTL],
+                registers[reg::RB_COLORCONTROL],
+                registers[reg::PA_CL_VTE_CNTL],
+                floats(reg::PA_CL_VPORT_XSCALE, 6),
+                scissor,
+                registers[reg::RB_SURFACE_INFO],
+            );
+            self.capture_line(&line);
+        }
+        let fill = (mode == VertexMode::Rectangle && pass.colors == [None; 4])
+            .then(|| Self::edram_fill(registers, &vertex_info.vertex_fetches, &list, read))
+            .flatten();
         self.begin_pass(pass)?;
         self.set_state(registers, scissor, (width, height), class, mode);
         let commands = self.draws();
@@ -1542,6 +1679,154 @@ impl Renderer {
             }
         }
         self.stats.draws += 1;
+        if let Some(fill) = fill {
+            self.fill_edram(fill)?;
+        }
+        Ok(())
+    }
+
+    /// Recognizes a depth-only rectangle that overwrites depth or stencil unconditionally.
+    fn edram_fill(
+        registers: &[u32],
+        fetches: &[translator::VertexFetch],
+        list: &[u32],
+        read: ReadMemory<'_>,
+    ) -> Option<EdramFill> {
+        let control = registers[reg::RB_DEPTHCONTROL];
+        let stencil_reference = registers[reg::RB_STENCILREFMASK];
+        // Z enabled and written, function "always".
+        let depth_written = control & 0x76 == 0x76;
+        // Stencil enabled, function "always", replaced on pass, all bits written.
+        let stencil_written = control & 1 != 0
+            && control >> 8 & 7 == 7
+            && control >> 14 & 7 == 2
+            && stencil_reference >> 16 & 0xFF == 0xFF;
+        // Positions given in window coordinates, one rectangle.
+        let window_space = registers[reg::PA_CL_VTE_CNTL] & 0x3F == 0;
+        if !(depth_written || stencil_written) || !window_space || list.len() != 3 {
+            return None;
+        }
+        let fetch = fetches.first()?;
+        let at = reg::FETCH_CONSTANTS + usize::from(fetch.constant) * 2;
+        let (address, info) = (registers[at] & 0x1FFF_FFFC, registers[at + 1]);
+        let offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24);
+        let mut corners = [[0.0_f32; 3]; 3];
+        for (corner, index) in corners.iter_mut().zip(list) {
+            let vertex = u32::try_from(i64::from(*index) + i64::from(offset)).ok()?;
+            let mut bytes = [0_u8; 12];
+            if read(address + vertex * fetch.stride * 4, &mut bytes) != 12 {
+                return None;
+            }
+            for (value, word) in corner.iter_mut().zip(bytes.chunks_exact(4)) {
+                let word = [word[0], word[1], word[2], word[3]];
+                *value = f32::from_bits(match info & 3 {
+                    2 => u32::from_be_bytes(word),
+                    _ => u32::from_le_bytes(word),
+                });
+            }
+        }
+        if corners.iter().any(|corner| corner[2] != corners[0][2]) {
+            return None;
+        }
+        let half = if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
+            0.5
+        } else {
+            0.0
+        };
+        let window = window_offset(registers);
+        let bounds = scissor(registers, 8192, 8192)?;
+        let source = Self::target_key(registers, None);
+        let (shift_x, shift_y) = source.sample_shift();
+        // Sample positions differ within a pixel; whole pixels are close enough here.
+        let edges = |axis: usize, window: f32, low: u32, length: u32| {
+            let values = corners.map(|corner| corner[axis] + half + window);
+            let edge = |value: f32| {
+                ((value - 0.5).ceil().clamp(0.0, 8192.0) as u32).clamp(low, low + length)
+            };
+            (
+                edge(values.into_iter().fold(f32::MAX, f32::min)),
+                edge(values.into_iter().fold(f32::MIN, f32::max)),
+            )
+        };
+        let (x0, x1) = edges(0, window.0, bounds.offset.x as u32, bounds.extent.width);
+        let (y0, y1) = edges(1, window.1, bounds.offset.y as u32, bounds.extent.height);
+        Some(EdramFill {
+            source,
+            samples: (x0 << shift_x, y0 << shift_y, x1 << shift_x, y1 << shift_y),
+            depth: depth_written.then_some(corners[0][2].clamp(0.0, 1.0)),
+            stencil: stencil_written.then_some(stencil_reference & 0xFF),
+            float_depth: registers[reg::RB_DEPTH_INFO] >> 16 & 1 != 0,
+        })
+    }
+
+    /// Applies a fill to every other surface that shares the memory.
+    fn fill_edram(&mut self, fill: EdramFill) -> GpuResult<()> {
+        let mut affected: Vec<_> = self
+            .targets
+            .keys()
+            .filter(|key| **key != fill.source)
+            .filter_map(|key| Some((*key, fill.pixels_in(*key)?)))
+            .collect();
+        affected.sort_by_key(|(key, _)| (key.base, key.pitch, key.samples, key.color));
+        for (key, (left, top, right, bottom)) in affected {
+            let (aspect_mask, clear_value) = if let Some(format) = key.color {
+                if fill.depth.is_none() {
+                    continue;
+                }
+                let float32 = clear_color(format, fill.raw(), fill.raw());
+                let color = vk::ClearColorValue { float32 };
+                (vk::ImageAspectFlags::COLOR, vk::ClearValue { color })
+            } else {
+                let mut aspects = vk::ImageAspectFlags::empty();
+                if fill.depth.is_some() {
+                    aspects |= vk::ImageAspectFlags::DEPTH;
+                }
+                if fill.stencil.is_some() {
+                    aspects |= vk::ImageAspectFlags::STENCIL;
+                }
+                let depth_stencil = vk::ClearDepthStencilValue {
+                    depth: fill.depth.unwrap_or(0.0),
+                    stencil: fill.stencil.unwrap_or(0),
+                };
+                (aspects, vk::ClearValue { depth_stencil })
+            };
+            let (width, height) = (self.targets[&key].width, self.targets[&key].height);
+            let (right, bottom) = (right.min(width), bottom.min(height));
+            if left >= right || top >= bottom {
+                continue;
+            }
+            self.begin_pass(Pass {
+                colors: [key.color.map(|_| key), None, None, None],
+                depth: key.color.is_none().then_some(key),
+                width,
+                height,
+            })?;
+            let clear = [vk::ClearAttachment {
+                aspect_mask,
+                color_attachment: 0,
+                clear_value,
+            }];
+            let rectangle = [vk::ClearRect {
+                rect: vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: left as i32,
+                        y: top as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: right - left,
+                        height: bottom - top,
+                    },
+                },
+                base_array_layer: 0,
+                layer_count: 1,
+            }];
+            // SAFETY: a pass with exactly this attachment is active; the rectangle is inside.
+            unsafe {
+                self.gpu
+                    .device
+                    .cmd_clear_attachments(self.draws(), &clear, &rectangle);
+            }
+        }
         Ok(())
     }
 
@@ -1607,7 +1892,7 @@ impl Renderer {
             let select = words[3] >> (1 + 3 * component) & 7;
             if select < 4 {
                 let sign = words[0] >> (2 + 2 * select) & 3;
-                if !(sign == 1 && snorm) {
+                if sign != 1 || !(snorm || texture::is_float(words[1] as u8 & 0x3F)) {
                     signs |= sign << (2 * component);
                 }
             }
@@ -1861,6 +2146,97 @@ impl Renderer {
         }
     }
 
+    // ----- Frame capture ---------------------------------------------------------------------
+
+    fn capturing(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|capture| capture.frame == self.frame_number)
+    }
+
+    fn capture_line(&mut self, line: &str) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.log.push_str(line);
+            capture.log.push('\n');
+        }
+    }
+
+    /// Records a copy of a resolved image, to be saved once the frame has finished.
+    fn capture_image(&mut self, address: u32, name: String) -> GpuResult<()> {
+        let resolved = &self.resolved[&address].image;
+        let size = (resolved.width, resolved.height);
+        let staging = self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?;
+        self.blit(resolved, &staging, (0, 0), (0, 0), size);
+        let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+        let buffer = self
+            .gpu
+            .buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let region = [vk::BufferImageCopy {
+            image_subresource: first_layer(vk::ImageAspectFlags::COLOR),
+            image_extent: vk::Extent3D {
+                width: size.0,
+                height: size.1,
+                depth: 1,
+            },
+            ..Default::default()
+        }];
+        // SAFETY: the buffer holds `size` texels and the image is in the general layout.
+        unsafe {
+            self.gpu.device.cmd_copy_image_to_buffer(
+                self.draws(),
+                staging.image,
+                vk::ImageLayout::GENERAL,
+                buffer.buffer,
+                &region,
+            );
+        }
+        self.barrier(self.draws());
+        self.discard(staging);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.images.push((name, buffer, size));
+        }
+        Ok(())
+    }
+
+    fn save_capture(&mut self) -> GpuResult<()> {
+        let Some(capture) = self.capture.take() else {
+            return Ok(());
+        };
+        // SAFETY: waits for the captured frame, after which its buffers are complete.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        let write = |name: &str, bytes: &[u8]| {
+            if let Err(error) = std::fs::write(capture.directory.join(name), bytes) {
+                eprintln!("renderer: capture {name}: {error}");
+            }
+        };
+        write("log.txt", capture.log.as_bytes());
+        for ((hash, kind, _), shader) in &self.shaders {
+            if let Some(shader) = shader {
+                let stage = if *kind == ShaderStage2::Vertex {
+                    "vs"
+                } else {
+                    "ps"
+                };
+                write(
+                    &format!("{stage}_{hash:016x}.wgsl"),
+                    shader.info.wgsl.as_bytes(),
+                );
+            }
+        }
+        for (name, buffer, (width, height)) in &capture.images {
+            let length = *width as usize * *height as usize * 4;
+            // SAFETY: the GPU is idle and the mapped buffer holds `length` bytes.
+            let texels = unsafe { std::slice::from_raw_parts(buffer.mapped, length) };
+            let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+            for texel in texels.chunks_exact(4) {
+                file.extend_from_slice(&texel[..3]);
+            }
+            write(name, &file);
+            self.gpu.destroy_buffer(buffer);
+        }
+        Ok(())
+    }
+
     // ----- Resolves and presentation --------------------------------------------------------
 
     /// Copies a rectangle of a render target to a texture, then clears it if asked to.
@@ -1888,6 +2264,24 @@ impl Renderer {
             self.resolve_clear(registers, key, (x0, y0), extent)?;
         }
         self.stats.resolves += 1;
+        if self.capturing() {
+            let base = registers[reg::RB_COPY_DEST_BASE] & 0x1FFF_FFFF;
+            let line = format!(
+                "resolve {} {key:?} rect={:?} control={control:08x} dest={base:08x} pitch={:08x} info={:08x} clear={:08x} depth_clear={:08x}",
+                self.stats.resolves,
+                (x0, y0, x1, y1),
+                registers[reg::RB_COPY_DEST_PITCH],
+                registers[reg::RB_COPY_DEST_INFO],
+                registers[reg::RB_COLOR_CLEAR],
+                registers[reg::RB_DEPTH_CLEAR],
+            );
+            self.capture_line(&line);
+            if control >> 20 & 3 != 3 && self.resolved.contains_key(&base) {
+                self.end_pass();
+                let name = format!("resolve_{:03}_{base:08x}.ppm", self.stats.resolves);
+                self.capture_image(base, name)?;
+            }
+        }
         Ok(())
     }
 
@@ -2201,7 +2595,11 @@ impl Renderer {
     }
 
     fn finish_frame(&mut self) -> GpuResult<()> {
+        let captured = self.capturing();
         self.submit()?;
+        if captured {
+            self.save_capture()?;
+        }
         self.frame_number += 1;
         if self.print_stats && self.frame_number % 60 == 0 {
             eprintln!(
@@ -2536,6 +2934,47 @@ mod tests {
         assert_eq!(clear_color(0, 0xFF00_00FF, 0), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(clear_color(7, 0x3C00_0000, 0x3C00), [0.0, 1.0, 1.0, 0.0]);
         assert_eq!(float_7e3(0x180), 1.0);
+    }
+
+    #[test]
+    fn a_multisampled_depth_clear_reaches_the_surfaces_sharing_its_memory() {
+        let surface = |base, pitch, samples, color| TargetKey {
+            base,
+            pitch,
+            samples,
+            color,
+        };
+        let fill = |base, samples| EdramFill {
+            source: surface(base, 640, 2, None),
+            samples,
+            depth: Some(0.0),
+            stencil: Some(0),
+            float_depth: false,
+        };
+        let whole = fill(0, (0, 0, 1280, 2048));
+        let color = surface(720, 1280, 0, Some(3));
+        assert_eq!(
+            whole.pixels_in(surface(0, 1280, 0, None)),
+            Some((0, 0, 1280, 2048))
+        );
+        assert_eq!(whole.pixels_in(color), Some((0, 0, 1280, 1328)));
+        // 11 tiles a row: the last, partly covered row stays.
+        assert_eq!(
+            whole.pixels_in(surface(1440, 880, 0, None)),
+            Some((0, 0, 880, 880))
+        );
+        assert_eq!(
+            fill(720, (0, 0, 1280, 1328)).pixels_in(surface(0, 1280, 0, None)),
+            Some((0, 720, 1280, 2048))
+        );
+        // A part of the surface maps only onto the same layout.
+        let part = fill(0, (0, 0, 640, 720));
+        assert_eq!(part.pixels_in(color), None);
+        assert_eq!(
+            part.pixels_in(surface(0, 1280, 0, None)),
+            Some((0, 0, 640, 720))
+        );
+        assert_eq!(part.pixels_in(surface(1440, 880, 0, None)), None);
     }
 
     #[test]

@@ -2842,7 +2842,7 @@ impl Jit {
                     // SAFETY: nothing else refers to the interpreter now.
                     let interpreter = unsafe { &mut *interpreter };
                     memory.set_instruction_pc(interpreter.state.pc);
-                    error = interpreter.step(memory).map_err(Into::into).err();
+                    error = interpreter.step(memory).err();
                     remaining -= i64::from(error.is_none());
                 }
             }

@@ -370,12 +370,32 @@ fn float_from_20e4(value: u32) -> f32 {
     f32::from_bits((exponent + 112) << 23 | mantissa << 3)
 }
 
+/// Formats whose components are floats, for which "signed" changes nothing.
+pub fn is_float(format: u8) -> bool {
+    matches!(format, 22 | 23 | 27..=32 | 36..=38 | 62)
+}
+
 /// A 24-bit depth value, unorm or 20e4 float.
 pub fn depth24(raw: u32, float: bool) -> f32 {
     if float {
         float_from_20e4(raw)
     } else {
         raw as f32 / 16_777_215.0
+    }
+}
+
+/// The inverse of [`depth24`], for depths from 0 to 1.
+pub fn encode_depth24(depth: f32, float: bool) -> u32 {
+    if !float {
+        return (depth * 16_777_215.0).round() as u32;
+    }
+    // 20 bits of mantissa and 4 of exponent, biased by 15; tiny values become zero.
+    let bits = depth.to_bits();
+    let exponent = bits >> 23 & 0xFF;
+    if exponent <= 112 {
+        0
+    } else {
+        (exponent - 112) << 20 | (bits >> 3 & 0xF_FFFF)
     }
 }
 
