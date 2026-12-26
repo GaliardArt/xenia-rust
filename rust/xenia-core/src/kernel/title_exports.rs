@@ -25,6 +25,7 @@ impl Enumerator {
     }
 }
 
+pub(super) const GAMER_TILE_WRITE_TIME: Duration = Duration::from_millis(50);
 const ERROR_NO_SUCH_USER: u64 = 0x525;
 const ERROR_INVALID_PARAMETER: u64 = 0x57;
 const ERROR_INSUFFICIENT_BUFFER: u64 = 0x7A;
@@ -531,9 +532,17 @@ impl KernelRuntime {
         })?;
         let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
         // (user, title, big_tile, small_tile, enumerate, overlapped*)
+        let waits = self.cooperative.clone();
         self.bind_title_export(XAM, "XamWriteGamerTile", move |context, args| {
             let overlapped = word_argument(args, 5);
             if overlapped == 0 {
+                // The console writes the picture to the profile's storage, which takes time.
+                // RoboBlitz needs it to: it calls this on a thread that deletes its own thread
+                // object at the end, while the creator still reads that object after a short
+                // sleep. A thread that ends too early leads to a double free.
+                if waits.active() {
+                    waits.sleep(context.thread_id, GAMER_TILE_WRITE_TIME);
+                }
                 return Ok(0);
             }
             complete_xam_overlapped(&guest.0, &objects, context.process_id, overlapped, 0, 0, 0)?;

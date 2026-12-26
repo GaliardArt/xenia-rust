@@ -27,7 +27,8 @@ pub(crate) const FILE_OVERWRITE: u32 = 4;
 pub(crate) const FILE_OVERWRITE_IF: u32 = 5;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
-const MAX_VFS_FILE_SIZE: usize = 16 * 1024 * 1024;
+/// Largest file a title may write; what the host mounts is already in memory.
+const MAX_WRITTEN_FILE_SIZE: usize = 256 * 1024 * 1024;
 
 /// On success, NtCreateFile returns FILE_OPENED=1 or FILE_CREATED=2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +74,17 @@ struct VfsState {
     next_handle: u32,
     /// Content packages that exist (directories are otherwise implied by files).
     packages: std::collections::HashSet<String>,
+    /// Changes made below the content root so far.
+    content_revision: u64,
+}
+
+impl VfsState {
+    /// Notes a change at a canonical path.
+    fn changed(&mut self, path: &str) {
+        if path.starts_with(CONTENT_ROOT) {
+            self.content_revision += 1;
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -138,6 +150,11 @@ impl GuestVfs {
         Self::normalize(name)
     }
 
+    /// Differs from an earlier value if saved content has changed since.
+    pub(crate) fn content_revision(&self) -> u64 {
+        self.inner.lock().map_or(0, |state| state.content_revision)
+    }
+
     pub(crate) fn content_snapshot(&self) -> ContentSnapshot {
         let Ok(state) = self.inner.lock() else {
             return ContentSnapshot::default();
@@ -191,6 +208,7 @@ impl GuestVfs {
             let inside = format!("{prefix}\\");
             state.files.retain(|key, _| !key.starts_with(&inside));
         }
+        state.changed(&prefix);
         state.packages.insert(prefix);
         Ok(())
     }
@@ -206,6 +224,7 @@ impl GuestVfs {
         state
             .files
             .insert(format!("{prefix}\\{PACKAGE_META}"), bytes.to_vec());
+        state.changed(&prefix);
         Ok(())
     }
 
@@ -261,6 +280,7 @@ impl GuestVfs {
         }
         let inside = format!("{prefix}\\");
         state.files.retain(|key, _| !key.starts_with(&inside));
+        state.changed(&prefix);
         Ok(true)
     }
 
@@ -318,6 +338,7 @@ impl GuestVfs {
             FILE_CREATE if existed => return Err(STATUS_OBJECT_NAME_COLLISION),
             FILE_CREATE | FILE_OPEN_IF | FILE_OVERWRITE_IF if !existed => {
                 state.files.insert(path.clone(), Vec::new());
+                state.changed(&path);
             }
             _ => {}
         }
@@ -326,6 +347,7 @@ impl GuestVfs {
                 return Err(STATUS_ACCESS_DENIED);
             }
             state.files.insert(path.clone(), Vec::new());
+            state.changed(&path);
         }
         let mut opened = Self::new_handle(&mut state, path, process_id, access, false)?;
         opened.information = if existed { 1 } else { 2 };
@@ -544,7 +566,7 @@ impl GuestVfs {
         let end = offset
             .checked_add(bytes.len())
             .ok_or(STATUS_INVALID_PARAMETER)?;
-        if end > MAX_VFS_FILE_SIZE {
+        if end > MAX_WRITTEN_FILE_SIZE {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let file = state
@@ -553,6 +575,7 @@ impl GuestVfs {
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         file.resize(file.len().max(end), 0);
         file[offset..end].copy_from_slice(bytes);
+        state.changed(&path);
         state
             .handles
             .get_mut(&handle)
@@ -613,7 +636,7 @@ impl GuestVfs {
             return Err(STATUS_ACCESS_DENIED);
         }
         let length = usize::try_from(length).map_err(|_| STATUS_INVALID_PARAMETER)?;
-        if length > MAX_VFS_FILE_SIZE {
+        if length > MAX_WRITTEN_FILE_SIZE {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let path = open.path.clone();
@@ -622,6 +645,7 @@ impl GuestVfs {
             .get_mut(&path)
             .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?
             .resize(length, 0);
+        state.changed(&path);
         Ok(())
     }
 
@@ -629,9 +653,6 @@ impl GuestVfs {
     /// are supplied by the caller; the VFS never reads the host itself.
     pub(crate) fn mount_file(&self, name: &str, bytes: Vec<u8>) -> Result<(), NtStatus> {
         let path = self.canonical(name)?;
-        if bytes.len() > MAX_VFS_FILE_SIZE {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
         self.inner
             .lock()
             .map_err(|_| STATUS_INVALID_PARAMETER)?

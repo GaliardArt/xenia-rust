@@ -4124,7 +4124,41 @@ fn sync_guest_thread_state_for(
             }
         }
     }
-    processes.write_guest_bytes(binding.process_id, binding.address, &guest_thread.encode())
+    write_guest_changes(
+        processes,
+        binding.process_id,
+        binding.address,
+        &bytes,
+        &guest_thread.encode(),
+    )
+}
+
+/// Stores the bytes of `new` that differ from `old`. The clock thread updates thread objects while
+/// the guest runs, so what it did not change must not be written back.
+fn write_guest_changes(
+    processes: &ProcessTable,
+    process_id: u32,
+    address: GuestAddress,
+    old: &[u8],
+    new: &[u8],
+) -> Result<(), KernelError> {
+    let mut at = 0;
+    while at < new.len() {
+        if old[at] == new[at] {
+            at += 1;
+            continue;
+        }
+        let end = (at..new.len())
+            .find(|index| old[*index] == new[*index])
+            .unwrap_or(new.len());
+        processes.write_guest_bytes(
+            process_id,
+            GuestAddress(address.0 + at as u32),
+            &new[at..end],
+        )?;
+        at = end;
+    }
+    Ok(())
 }
 
 fn abandon_guest_mutants_for_thread(
@@ -4345,6 +4379,23 @@ impl CooperativeWaits {
             .lock()
             .expect("wait deadlines poisoned")
             .remove(&thread);
+    }
+
+    /// Puts a thread to sleep, or answers true once its time has passed. Until then its call is
+    /// retried and the other guest threads run; even a zero delay gives up the CPU once.
+    fn sleep(&self, thread: ThreadId, time: Duration) -> bool {
+        let first = self.deadline_of(thread).is_none();
+        let deadline = self.deadline(thread, Some(time));
+        if !first && self.expired(deadline) {
+            self.finish(thread);
+            return true;
+        }
+        self.sleeping
+            .lock()
+            .expect("sleeping set poisoned")
+            .insert(thread);
+        self.request_retry(thread);
+        false
     }
 
     fn request_retry(&self, thread: ThreadId) {
@@ -4868,21 +4919,7 @@ fn delay_guest_thread(
         cooperative,
     } = context;
     if let Some(waits) = cooperative.filter(|waits| waits.active()) {
-        // Sleeping is a deadline in guest ticks: until it passes the call is retried and the
-        // other guest threads run in the meantime.
-        let started = waits.deadline_of(thread_id).is_none();
-        let deadline = waits.deadline(thread_id, Some(timeout));
-        // Even a zero delay gives up the CPU once.
-        if waits.expired(deadline) && !started {
-            waits.finish(thread_id);
-        } else {
-            waits
-                .sleeping
-                .lock()
-                .expect("sleeping set poisoned")
-                .insert(thread_id);
-            waits.request_retry(thread_id);
-        }
+        waits.sleep(thread_id, timeout);
         return Ok(WaitResult::Timeout);
     }
     let scheduled_thread = scheduler.thread(thread_id).is_some();
@@ -5855,6 +5892,11 @@ impl KernelRuntime {
     /// The caller provides the bytes; the VFS never reads the host.
     pub fn mount_guest_virtual_file(&self, guest_path: &str, bytes: Vec<u8>) -> Result<(), i32> {
         self.vfs.mount_file(guest_path, bytes)
+    }
+
+    /// Differs from an earlier value if the guest has changed its saved content since.
+    pub fn guest_content_revision(&self) -> u64 {
+        self.vfs.content_revision()
     }
 
     /// The packages and files below the content root, for the host to keep.
@@ -13637,61 +13679,11 @@ impl KernelRuntime {
     }
 
     fn sync_guest_thread_state(&self, thread_id: ThreadId) -> Result<(), KernelError> {
-        let thread = self
-            .scheduler
-            .thread(thread_id)
-            .ok_or(KernelError::InvalidParameter)?;
-        let binding = self
-            .guest_objects
-            .lock()
-            .expect("guest object bindings poisoned")
-            .values()
-            .find(|binding| binding.thread_id == Some(thread_id))
-            .copied();
-        let Some(binding) = binding else {
-            return Ok(());
-        };
-        let bytes = self.processes.read_guest_bytes(
-            binding.process_id,
-            binding.address,
-            GUEST_KTHREAD_SIZE,
-        )?;
-        let mut guest_thread = GuestKThread::decode(&bytes)?;
-        guest_thread.set_priority(thread.priority as u8);
-        guest_thread.set_current_cpu(thread.active_cpu);
-        match thread.state {
-            GuestThreadState::Initialized => {
-                guest_thread.set_thread_state(GuestKThreadState::Initialized);
-                guest_thread.set_suspend_count(0);
-            }
-            GuestThreadState::Ready => {
-                guest_thread.set_thread_state(GuestKThreadState::Ready);
-                guest_thread.set_suspend_count(0);
-            }
-            GuestThreadState::Running => {
-                guest_thread.set_thread_state(GuestKThreadState::Running);
-                guest_thread.set_suspend_count(0);
-            }
-            GuestThreadState::Waiting => {
-                guest_thread.set_thread_state(GuestKThreadState::Waiting);
-                guest_thread.set_suspend_count(0);
-            }
-            GuestThreadState::Suspended => {
-                guest_thread.set_thread_state(GuestKThreadState::Waiting);
-                guest_thread.set_suspend_count(1);
-            }
-            GuestThreadState::Terminated => {
-                guest_thread.set_thread_state(GuestKThreadState::Terminated);
-                guest_thread.set_suspend_count(0);
-                if let Some(status) = thread.exit_status {
-                    guest_thread.set_exit_status(status);
-                }
-            }
-        }
-        self.processes.write_guest_bytes(
-            binding.process_id,
-            binding.address,
-            &guest_thread.encode(),
+        sync_guest_thread_state_for(
+            &self.processes,
+            &self.scheduler,
+            &self.guest_objects,
+            thread_id,
         )
     }
 
@@ -18024,6 +18016,40 @@ mod tests {
             Ok(0x3E4)
         );
         assert_eq!(word(0x2500), 0xA5A5_A5A5);
+    }
+
+    #[test]
+    fn writing_a_gamer_tile_takes_as_long_as_storage_does() {
+        let runtime = KernelRuntime::new().unwrap();
+        runtime.set_cooperative_waits(true);
+        let process_id = runtime.create_process(2, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let id = runtime
+            .modules
+            .resolve(
+                "xam.xex",
+                &KernelImportSymbol::Name("XamWriteGamerTile".to_owned()),
+            )
+            .unwrap()
+            .syscall_id;
+        let write = || {
+            let result = runtime
+                .exports
+                .dispatch_syscall_with_context(context, id, &[0; 6]);
+            assert_eq!(result, Ok(0));
+            runtime.cooperative.take_retry(7)
+        };
+        assert!(write());
+        assert!(write(), "no time has passed yet");
+        runtime.cooperative.ticks.fetch_add(
+            title_exports::GAMER_TILE_WRITE_TIME.as_millis() as u64 * XENON_TIME_BASE_HZ / 1000,
+            Ordering::AcqRel,
+        );
+        assert!(!write());
+        assert!(write(), "the next write takes its own time");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod content_store;
 mod host_input;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -95,7 +96,8 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
     let extra: Vec<String> = env::args().skip(3).collect();
     if !extra.iter().any(|a| a == "--diagnostic-instruction-limit") {
         out.push("--diagnostic-instruction-limit".to_owned());
-        out.push("100000000000".to_owned());
+        // No limit: the JIT runs more than a billion instructions per second.
+        out.push((usize::MAX >> 1).to_string());
     }
     if !extra.iter().any(|a| a == "--content-dir")
         && let Some(directory) = default_content_directory()
@@ -472,10 +474,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         let limit = value.parse::<usize>().map_err(|_| {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction limit")
                         })?;
-                        if !(1..=200_000_000_000).contains(&limit) {
+                        if limit == 0 {
                             return Err(io::Error::new(
                                 ErrorKind::InvalidInput,
-                                "instruction limit must be between 1 and 200000000000",
+                                "the instruction limit must be positive",
                             )
                             .into());
                         }
@@ -502,14 +504,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let is_package = matches!(&head[..got], b"LIVE" | b"PIRS" | b"CON ");
                 let is_xex = &head[..got] == b"XEX2";
                 if !is_package && !is_xex && got == 4 {
-                    // A disc image (XISO / GDFX): only the directory tree and the files that
-                    // fit the VFS are read; `default.xex` is the title.
+                    // A disc image (XISO / GDFX), read into memory, smallest files first as far
+                    // as the budget goes; `default.xex` is the title.
+                    const DISC_BUDGET: usize = 3 << 30;
                     if let Ok(mut iso) =
                         xenia_core::xiso::Xiso::open(io::BufReader::new(fs::File::open(&path)?))
                     {
-                        let files: Vec<_> = iso.files().into_iter().cloned().collect();
+                        let mut files: Vec<_> = iso.files().into_iter().cloned().collect();
+                        files.sort_by_key(|entry| entry.length);
+                        let mut total = 0_usize;
                         for entry in files {
-                            if entry.length > 16 * 1024 * 1024 {
+                            total = total.saturating_add(entry.length as usize);
+                            if total > DISC_BUDGET {
                                 iso_skipped += 1;
                                 continue;
                             }
@@ -621,17 +627,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             runtime.set_cooperative_waits(diagnostic_all_cpus);
             let mut cpu_cursor: usize = 0;
-            if let Some(directory) = &content_dir {
-                let snapshot = read_content_directory(std::path::Path::new(directory))?;
-                runtime.restore_guest_content(&snapshot).map_err(|status| {
-                    io::Error::other(format!("content restore: 0x{status:08X}"))
-                })?;
-                println!(
-                    "probe-title: restored {} content package(s), {} file(s) from the content directory",
-                    snapshot.packages.len(),
-                    snapshot.files.len()
-                );
-            }
+            let mut content = content_dir
+                .map(|directory| content_store::ContentStore::open(directory.into(), &runtime))
+                .transpose()?;
             if !stfs_files.is_empty() {
                 let count = stfs_files.len();
                 for (guest_path, contents) in stfs_files {
@@ -647,7 +645,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("probe-title: mounted {count} file(s) from the package/disc at game:\\");
                 if iso_skipped > 0 {
                     println!(
-                        "probe-title: {iso_skipped} disc file(s) over 16 MiB were NOT mounted (the VFS holds files in memory)"
+                        "probe-title: {iso_skipped} disc file(s) were NOT mounted: the disc is larger than 3 GiB, and files are held in memory"
                     );
                 }
             }
@@ -963,6 +961,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     println!("probe-title: window closed at instructions={quanta_completed}");
                     break;
                 }
+                if let Some(content) = &mut content {
+                    content.poll(&runtime)?;
+                }
                 if audio {
                     for frame in runtime.take_audio_frames() {
                         #[cfg(target_os = "linux")]
@@ -1267,6 +1268,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                         println!(
                             "probe-title: preceding pc=0x{pc:08X}, opcode=0x{opcode:08X}, sp=0x{sp:016X}, lr=0x{lr:016X}"
                         );
+                    }
+                    if let Some(path) = env::var_os("XENIA_PROBE_FAILURE_DUMP")
+                        && let Some(memory) = runtime.processes.flat_memory(boot.process_id)
+                    {
+                        dump_low_memory(path.as_ref(), &memory)?;
                     }
                     stop_reason = "architectural_exception";
                     break;
@@ -1662,14 +1668,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
             }
-            if let Some(directory) = &content_dir {
-                let snapshot = runtime.guest_content_snapshot();
-                write_content_directory(std::path::Path::new(directory), &snapshot)?;
-                println!(
-                    "probe-title: saved {} content package(s), {} file(s) to the content directory",
-                    snapshot.packages.len(),
-                    snapshot.files.len()
-                );
+            if let Some(content) = &mut content {
+                content.save(&runtime)?;
             }
             // XSDK logs to <title>.log inside a virtual Xbox volume.
             // Inspect only the in-memory VFS; never resolve a guest path
@@ -2764,71 +2764,19 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Reads a content directory written by [`write_content_directory`]:
-/// `<scope>/<title>/<type>/<package>/...`. Symlinks are not followed.
-fn read_content_directory(
-    root: &std::path::Path,
-) -> Result<xenia_core::vfs::ContentSnapshot, Box<dyn std::error::Error>> {
-    let mut snapshot = xenia_core::vfs::ContentSnapshot::default();
-    if !root.exists() {
-        return Ok(snapshot);
-    }
-    fn walk(
-        directory: &std::path::Path,
-        guest_prefix: &str,
-        depth: usize,
-        snapshot: &mut xenia_core::vfs::ContentSnapshot,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            let kind = entry.file_type()?;
-            let guest = format!("{guest_prefix}{name}");
-            if kind.is_dir() {
-                if depth == 3 {
-                    snapshot.packages.push(guest.clone());
-                }
-                walk(&entry.path(), &format!("{guest}\\"), depth + 1, snapshot)?;
-            } else if kind.is_file() && depth >= 4 {
-                snapshot.files.push((guest, std::fs::read(entry.path())?));
-            }
+/// Analysis aid: the title's heaps and stacks (guest addresses below 0x40000000) as a sparse
+/// file, where the offset is the address.
+fn dump_low_memory(
+    path: &std::path::Path,
+    memory: &xenia_core::guest_arena::FlatMemory,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::create(path)?;
+    let mut page = [0_u8; 0x1000];
+    for address in (0..0x4000_0000_u32).step_by(page.len()) {
+        if memory.copy_out(address, &mut page) == page.len() && page.iter().any(|byte| *byte != 0) {
+            file.write_all_at(&page, u64::from(address))?;
         }
-        Ok(())
-    }
-    walk(root, "hdd:\\content\\", 0, &mut snapshot)?;
-    Ok(snapshot)
-}
-
-/// Writes the guest content below `root`, one host directory per package.
-fn write_content_directory(
-    root: &std::path::Path,
-    snapshot: &xenia_core::vfs::ContentSnapshot,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let relative = |guest: &str| -> Result<std::path::PathBuf, io::Error> {
-        let tail = guest.strip_prefix("hdd:\\content\\").ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidInput, "path outside the content root")
-        })?;
-        let mut path = root.to_path_buf();
-        for part in tail.split('\\') {
-            if part.is_empty() || part == ".." || part == "." {
-                return Err(io::Error::new(ErrorKind::InvalidInput, "bad content path"));
-            }
-            path.push(part);
-        }
-        Ok(path)
-    };
-    for package in &snapshot.packages {
-        std::fs::create_dir_all(relative(package)?)?;
-    }
-    for (path, bytes) in &snapshot.files {
-        let target = relative(path)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = target.with_extension("xenia-tmp");
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(&temporary, &target)?;
     }
     Ok(())
 }
@@ -2875,38 +2823,6 @@ fn mount_game_directory(
 
 #[cfg(test)]
 mod guest_draw_probe_tests {
-    #[test]
-    fn content_directories_round_trip_through_the_host() {
-        let root = std::env::temp_dir().join(format!("xenia-content-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let package = "hdd:\\content\\0000000000000000\\5853444b\\00000001\\slot1";
-        let snapshot = xenia_core::vfs::ContentSnapshot {
-            packages: vec![package.to_owned(), format!("{package}2")],
-            files: vec![(format!("{package}\\sub\\a.dat"), b"payload".to_vec())],
-        };
-        write_content_directory(&root, &snapshot).unwrap();
-        assert!(
-            root.join("0000000000000000/5853444b/00000001/slot12")
-                .is_dir()
-        );
-        assert_eq!(
-            std::fs::read(root.join("0000000000000000/5853444b/00000001/slot1/sub/a.dat")).unwrap(),
-            b"payload"
-        );
-        let loaded = read_content_directory(&root).unwrap();
-        assert_eq!(loaded.packages, snapshot.packages);
-        assert_eq!(loaded.files, snapshot.files);
-        // A path that tries to leave the content root is refused.
-        let escaping = xenia_core::vfs::ContentSnapshot {
-            packages: vec!["hdd:\\content\\..\\escape".to_owned()],
-            files: Vec::new(),
-        };
-        assert!(write_content_directory(&root, &escaping).is_err());
-        assert!(!root.join("../escape").exists());
-        let _ = std::fs::remove_dir_all(&root);
-        assert!(read_content_directory(&root).unwrap().packages.is_empty());
-    }
-
     use super::*;
     use xenia_core::gpu::decode_gpu_draw_packet;
 

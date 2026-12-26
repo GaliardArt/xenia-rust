@@ -1,18 +1,39 @@
-# Como abrir um título para teste
+# Como rodar um jogo
 
 ```
 cargo build --release -p xenia-rust
 target/release/xenia-rust run CAMINHO [opções]
 ```
 
-`CAMINHO` pode ser um XEX, um pacote STFS (XBLA / Games on Demand) ou uma imagem de disco (XISO). `run` liga 6 CPUs, Vulkan, **janela de apresentação (X11/XWayland)**, interrupções de vídeo e a tolerância `--lenient-edram` (um resolve de EDRAM nunca escrito é pulado e relatado, sem inventar pixels). Opções depois do caminho são repassadas ao `probe-title` (por exemplo `--diagnostic-instruction-limit N`, `--game-dir DIR`, `--diagnostic-audio-callbacks`).
+`CAMINHO` pode ser um XEX, um pacote STFS (XBLA / Games on Demand) ou uma imagem de disco (XISO). `run` liga o recompilador (`--jit`), o renderizador Vulkan (`--renderer`), o som (`--audio`, ALSA), a janela (X11/XWayland), o controle, um perfil local e a pasta de saves. Opções depois do caminho são repassadas ao `probe-title`. O programa só termina quando a janela é fechada ou o jogo para.
 
 **Chaves retail** não ficam no repositório: uma chave de 32 dígitos hex por linha em `~/.config/xenia-rust/xex-keys.txt` (ou em `$XENIA_KEYS`).
 
-## O que funciona hoje (medido)
-- `triangle.xex` (XSDK): abre a janela e apresenta o triângulo (quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`).
-- Yu-Gi-Oh! 5D's Decade Duels (pacote STFS retail): carrega, monta 1960 arquivos, roda 300 M instruções sem erro de CPU/kernel e emite ~6800 pacotes PM4. Nenhum quadro é apresentado ainda: a GPU recusa um draw (`depth-read-after-unmodeled-write`).
+**Saves** ficam em `~/.local/share/xenia-rust/content` (ou em `--content-dir DIR`) e são gravados cerca de um segundo depois que o jogo termina de escrever.
 
-## O que ainda não existe
-- Teclado/controle do host, saída de áudio no Linux, arquivos de disco acima de 16 MiB na VFS, quadros de jogos comerciais (tradução genérica de shaders e EDRAM).
-- `--diagnostic-audio-callbacks` (thread de áudio) ainda derruba o Yu-Gi-Oh!, por isso não é padrão do `run`.
+## Controles
+
+Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a janela em foco:
+
+| Xbox 360 | Teclado |
+|---|---|
+| Analógico esquerdo / direito | WASD / setas |
+| Direcional | IJKL |
+| A, B, X, Y | Espaço, F (ou Backspace), E, Q |
+| LB / RB | 1 / 3 |
+| LT / RT | Shift esquerdo / direito |
+| Start / Back | Enter / Tab |
+| Apertar os analógicos | Z / C |
+
+## O que funciona hoje (medido)
+
+- **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
+- `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
+
+Outros jogos ainda não foram verificados com o renderizador novo.
+
+## Limitações conhecidas
+
+- Os arquivos do jogo ficam na memória; de um disco (XISO) com mais de 3 GiB, os maiores não são montados.
+- Alterações nas configurações do perfil e as conquistas não são guardadas.
+- Só Linux.
