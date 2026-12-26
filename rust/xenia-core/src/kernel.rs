@@ -3385,6 +3385,12 @@ impl GuestScheduler {
         Ok(previous)
     }
 
+    pub fn contains(&self, id: ThreadId) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.threads.contains_key(&id))
+    }
+
     pub fn thread(&self, id: ThreadId) -> Option<GuestThread> {
         self.inner.lock().ok()?.threads.get(&id).cloned()
     }
@@ -3459,8 +3465,10 @@ impl GuestScheduler {
             .threads
             .get(&id)
             .ok_or(KernelError::InvalidParameter)?;
-        interpreter.state = thread.context.clone();
+        interpreter.state.clone_from(&thread.context);
         interpreter.restore_pending_exception(thread.pending_exception);
+        // What other threads stored meanwhile is not tracked.
+        interpreter.cancel_reservation();
         Ok(())
     }
 
@@ -5281,7 +5289,7 @@ pub struct KernelRuntime {
     notify_queues: title_exports::NotifyQueues,
     profile_settings: title_exports::ProfileSettings,
     /// Exports with arguments on the stack, found once: syscall ids per kind.
-    stack_argument_calls: Arc<OnceLock<StackArgumentCalls>>,
+    special_calls: Arc<OnceLock<SpecialCalls>>,
     /// Keep a runnable thread on its hardware thread across quanta instead of yielding it.
     sticky_cpu: Arc<AtomicBool>,
     cooperative: CooperativeWaits,
@@ -5431,14 +5439,17 @@ fn read_file_byte_offset(
     Ok(u64::try_from(value).ok())
 }
 
-/// Syscall ids of the exports that take arguments beyond the eight in registers.
-struct StackArgumentCalls {
+/// Syscall ids of the exports that take arguments beyond the eight in registers, and of those
+/// that never return.
+struct SpecialCalls {
+    terminate_thread: Option<u32>,
+    terminate_title: Option<u32>,
     nine: Vec<u32>,
     ten: Vec<u32>,
     variadic: Vec<u32>,
 }
 
-impl StackArgumentCalls {
+impl SpecialCalls {
     fn find(modules: &KernelModuleRegistry) -> Self {
         let ids = |exports: &[(&str, &str)]| {
             exports
@@ -5449,9 +5460,15 @@ impl StackArgumentCalls {
                         .ok()
                 })
                 .map(|export| export.syscall_id)
-                .collect()
+                .collect::<Vec<_>>()
         };
         Self {
+            terminate_thread: ids(&[("xboxkrnl.exe", "ExTerminateThread")])
+                .first()
+                .copied(),
+            terminate_title: ids(&[("xam.xex", "XamLoaderTerminateTitle")])
+                .first()
+                .copied(),
             nine: ids(&[
                 ("xam.xex", "XamContentCreateEx"),
                 ("xam.xex", "XamShowMessageBoxUI"),
@@ -5666,7 +5683,7 @@ impl KernelRuntime {
             content_enumerators: Arc::new(Mutex::new(HashMap::new())),
             notify_queues: Arc::new(Mutex::new(HashMap::new())),
             profile_settings: Arc::new(Mutex::new(HashMap::new())),
-            stack_argument_calls: Arc::new(OnceLock::new()),
+            special_calls: Arc::new(OnceLock::new()),
             sticky_cpu: Arc::new(AtomicBool::new(false)),
             cooperative: CooperativeWaits {
                 ticks: virtual_ticks_for_waits,
@@ -13187,7 +13204,7 @@ impl KernelRuntime {
                 .write_dispatcher_header(binding.process_id, binding.address, header)?;
         }
 
-        let scheduled_thread = self.scheduler.thread(thread_id).is_some();
+        let scheduled_thread = self.scheduler.contains(thread_id);
         if scheduled_thread {
             self.preflight_guest_thread_state(thread_id)?;
             self.scheduler.wait_thread(thread_id)?;
@@ -13998,8 +14015,8 @@ impl KernelRuntime {
             .and_then(|process_id| {
                 let mut arguments = context.gpr[3..11].to_vec();
                 let calls = self
-                    .stack_argument_calls
-                    .get_or_init(|| StackArgumentCalls::find(&self.modules));
+                    .special_calls
+                    .get_or_init(|| SpecialCalls::find(&self.modules));
                 // Calls whose last two arguments sit in 8-byte stack slots (r1 + 0x54, +0x5C).
                 let is_vd_swap = calls.ten.contains(&syscall_id);
                 // Calls with a ninth argument in the first stack slot.
@@ -14062,7 +14079,7 @@ impl KernelRuntime {
             Ok(value) => value,
             Err(status) => status as u32 as u64,
         };
-        if self.scheduler.thread(thread_id).is_some() {
+        if self.scheduler.contains(thread_id) {
             let _ = self.scheduler.save_context(thread_id, context.clone());
         }
     }
@@ -14136,7 +14153,7 @@ impl KernelRuntime {
             };
         }
         context.pc = return_pc;
-        if self.scheduler.thread(thread_id).is_some() {
+        if self.scheduler.contains(thread_id) {
             self.scheduler
                 .save_context(thread_id, context.clone())
                 .map_err(kernel_error_status)?;
@@ -14157,26 +14174,13 @@ impl KernelRuntime {
             2 => context.lr as u32 & !3,
             _ => return Err(STATUS_NOT_SUPPORTED),
         };
-        let terminate_id = self
-            .modules
-            .resolve(
-                "xboxkrnl.exe",
-                &KernelImportSymbol::Name("ExTerminateThread".to_owned()),
-            )
-            .ok()
-            .filter(|export| export.syscall_id == syscall_id)
-            .map(|_| syscall_id);
-        if terminate_id.is_some() {
+        let calls = self
+            .special_calls
+            .get_or_init(|| SpecialCalls::find(&self.modules));
+        if calls.terminate_thread == Some(syscall_id) {
             self.begin_guest_thread_termination(thread_id, context.gpr[3] as u32 as i32)?;
             context.gpr[3] = 0;
-        } else if self
-            .modules
-            .resolve(
-                "xam.xex",
-                &KernelImportSymbol::Name("XamLoaderTerminateTitle".to_owned()),
-            )
-            .is_ok_and(|export| export.syscall_id == syscall_id)
-        {
+        } else if calls.terminate_title == Some(syscall_id) {
             // Canary terminates the whole title here and never returns from
             // XamLoaderTerminateTitle. Preserve the current PC rather than
             // following LR, and honor APC rundown before process teardown.
@@ -14249,7 +14253,7 @@ impl KernelRuntime {
             }
         }
         context.pc = return_pc;
-        if self.scheduler.thread(thread_id).is_some() {
+        if self.scheduler.contains(thread_id) {
             self.scheduler
                 .save_context(thread_id, context.clone())
                 .map_err(kernel_error_status)?;
@@ -15071,6 +15075,7 @@ impl KernelRuntime {
             }
         }
         interpreter.state = frame.saved_context;
+        interpreter.cancel_reservation();
         update_guest_irql(
             &self.processes,
             &self.irql_by_thread,
@@ -15504,6 +15509,7 @@ impl KernelRuntime {
                 && (self.jit_enabled.load(Ordering::Relaxed)
                     || !self.has_active_callback(thread_id))
                 && !self.has_pending_termination(thread_id)
+                && !self.is_audio_idle(thread_id, interpreter.state.pc)
                 // The step above may have ended the thread (a delivered termination); a plain
                 // batch would then run the code after the never-returning ExTerminateThread.
                 && self
@@ -15733,9 +15739,7 @@ impl KernelRuntime {
                 return Ok(());
             }
             // The audio thread rests in its idle loop until the next frame is asked for.
-            if self.jit_enabled.load(Ordering::Relaxed)
-                && interpreter.state.pc == self.audio_idle.load(Ordering::Relaxed)
-                && thread_id == self.audio_thread.load(Ordering::Relaxed)
+            if self.is_audio_idle(thread_id, interpreter.state.pc)
                 && self.scheduler.thread_is_running_on(thread_id, cpu_hint)
             {
                 self.guest_ticks
@@ -15805,6 +15809,13 @@ impl KernelRuntime {
         );
     }
 
+    /// Whether the audio thread sits in its idle loop, in real-time mode.
+    fn is_audio_idle(&self, thread_id: ThreadId, pc: u32) -> bool {
+        self.jit_enabled.load(Ordering::Relaxed)
+            && pc == self.audio_idle.load(Ordering::Relaxed)
+            && thread_id == self.audio_thread.load(Ordering::Relaxed)
+    }
+
     fn run_plain_batch<M, F>(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -15836,7 +15847,8 @@ impl KernelRuntime {
                 .as_ref()
                 .is_some_and(|jit| Arc::ptr_eq(jit.arena(), flat.arena()))
             {
-                *slot = crate::jit::Jit::new(Arc::clone(flat.arena()));
+                *slot = crate::jit::Jit::new(Arc::clone(flat.arena()))
+                    .map(crate::jit::Jit::in_background);
             }
             if let Some(jit) = slot.as_mut() {
                 let (completed, error, memory_fault) = {
@@ -16043,7 +16055,7 @@ impl KernelRuntime {
                 let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
                 interpreter.advance_time_base(credit);
                 self.guest_ticks.fetch_add(credit, Ordering::AcqRel);
-                if self.scheduler.thread(thread_id).is_some() {
+                if self.scheduler.contains(thread_id) {
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
                         .map_err(KernelExecutionError::Kernel)?;
@@ -24834,6 +24846,45 @@ mod guest_apc_dpc_export_tests {
         kernel.guest_ticks.fetch_add(1, Ordering::AcqRel);
         kernel.raise_audio_callbacks(2).unwrap();
         assert_eq!(queued(), 1);
+    }
+
+    #[test]
+    fn a_reservation_does_not_survive_a_thread_switch() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel
+            .processes
+            .map_memory(
+                process_id,
+                GuestAddress(0x31_0000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let mut space = kernel.processes.process(process_id).unwrap().address_space;
+        // lwarx r3, 0, r4
+        let code = GuestAddress(0x31_0000);
+        space.write_u32_be(code, 0x7C60_2028).unwrap();
+        // stwcx. r3, 0, r4
+        space
+            .write_u32_be(GuestAddress(code.0 + 4), 0x7C60_212D)
+            .unwrap();
+        space
+            .protect(code, MemoryPermissions::READ_WRITE_EXECUTE)
+            .unwrap();
+        let mut interpreter = PpcInterpreter::default();
+        interpreter.state.pc = code.0;
+        interpreter.state.gpr[4] = u64::from(code.0) + 0x100;
+        interpreter.step(&mut space).unwrap();
+        kernel
+            .scheduler
+            .save_interpreter_state(thread_id, &interpreter)
+            .unwrap();
+        kernel
+            .scheduler
+            .load_interpreter_state(thread_id, &mut interpreter)
+            .unwrap();
+        interpreter.step(&mut space).unwrap();
+        assert_eq!(interpreter.state.cr[0] & 2, 0, "the store must fail");
     }
 
     #[test]

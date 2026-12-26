@@ -130,6 +130,8 @@ impl Region {
 #[derive(Debug)]
 pub struct GuestAddressSpace {
     arena: Arc<GuestArena>,
+    /// The range that shows the memory of another address space, and that memory.
+    shared: Option<(Arc<GuestArena>, u32, usize)>,
     regions: Vec<Region>,
     /// Index of the region the last lookup hit; checked before the binary search. Only a hint:
     /// it is validated against the region's bounds on every use.
@@ -161,16 +163,20 @@ impl Default for GuestAddressSpace {
             .expect("host cannot alias physical memory");
         Self {
             arena: Arc::new(arena),
+            shared: None,
             regions: Vec::new(),
             last_region: LastRegion::default(),
         }
     }
 }
 
-/// A snapshot: the copy has its own backing.
+/// A snapshot: the copy has its own backing, except for the shared range.
 impl Clone for GuestAddressSpace {
     fn clone(&self) -> Self {
         let mut copy = Self::default();
+        if let Some((arena, base, size)) = &self.shared {
+            copy.share(Arc::clone(arena), *base, *size);
+        }
         for region in &self.regions {
             let memory = region.memory.as_ref().map(|backing| {
                 let mut memory = Backing::zeroed(&copy.arena, region.base.0, region.size);
@@ -198,12 +204,16 @@ impl GuestAddressSpace {
     /// An address space whose `[base, base + size)` shows the memory of `shared`. Regions of the
     /// shared range are managed through `shared` alone.
     pub fn with_shared_range(shared: &Self, base: u32, size: usize) -> Self {
-        let space = Self::default();
+        let mut space = Self::default();
+        space.share(Arc::clone(&shared.arena), base, size);
         space
-            .arena
-            .mirror_from(&shared.arena, base, size)
+    }
+
+    fn share(&mut self, arena: Arc<GuestArena>, base: u32, size: usize) {
+        self.arena
+            .mirror_from(&arena, base, size)
             .expect("host cannot mirror the shared guest range");
-        space
+        self.shared = Some((arena, base, size));
     }
 
     /// Direct access to the plain-memory pages, for the guest CPU.
@@ -1427,6 +1437,21 @@ mod tests {
             Err(AddressSpaceError::UnmappedAddress)
         );
         assert_eq!(space.read_u32_be(GuestAddress(0x1000)), Ok(0x1234_5678));
+    }
+
+    #[test]
+    fn a_copy_still_shows_the_shared_range() {
+        use crate::guest_arena::PAGE_LOOSE_READ;
+
+        let base = GuestAddress(0xF000_0000);
+        let mut shared = GuestAddressSpace::new();
+        let copy = GuestAddressSpace::with_shared_range(&shared, base.0, 0x100_0000).clone();
+        shared
+            .map(base, 0x100, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        shared.write_bytes(base, &[1, 2, 3, 4]).unwrap();
+        assert_ne!(copy.arena.page_flags(base.0) & PAGE_LOOSE_READ, 0);
+        assert_eq!(copy.arena.slice(base.0, 4), [1, 2, 3, 4]);
     }
 
     #[test]

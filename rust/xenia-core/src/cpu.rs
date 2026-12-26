@@ -1898,6 +1898,12 @@ impl PpcInterpreter {
         }
     }
 
+    /// Forgets a load reservation: the next conditional store fails, as after a store of
+    /// another processor.
+    pub fn cancel_reservation(&mut self) {
+        self.load_reservation = None;
+    }
+
     /// Whether recompiled code may run in this state: nothing is pending that the interpreter
     /// checks per instruction, and the floating-point environment is the default one.
     pub fn plain_execution(&self) -> bool {

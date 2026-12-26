@@ -13,10 +13,11 @@
 //! only the first page of an access that straddles two pages is checked.
 #![allow(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::offset_of;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -30,7 +31,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 
 use crate::cpu::{PpcError, PpcInterpreter, PpcState};
 use crate::guest_arena::{
-    GuestArena, PAGE_COMPILED, PAGE_EXECUTE, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE,
+    FlatMemory, GuestArena, PAGE_COMPILED, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE,
 };
 use crate::memory::GuestMemoryAccess;
 
@@ -39,6 +40,11 @@ const CODE_SIZE: usize = 512 << 20;
 const TABLE_SIZE: usize = 8 << 30;
 const REGION_LIMIT: usize = 1200;
 const XER_CA: i64 = 1 << 29;
+/// With background compilation, code is interpreted until it has been called, or branched to,
+/// this often. Most start-up code runs a few times only, and compiling a region takes as long as
+/// interpreting it some hundred times.
+const CALLS_BEFORE_COMPILING: u32 = 8;
+const BRANCHES_BEFORE_COMPILING: u32 = 64;
 
 /// Executes the instruction at `pc` with the interpreter. Returns nonzero to leave the
 /// recompiled code (the thread must stop, or execution does not continue at `pc + 4`).
@@ -109,23 +115,151 @@ impl std::fmt::Debug for Jit {
 }
 
 pub struct Jit {
-    arena: Arc<GuestArena>,
-    isa: OwnedTargetIsa,
+    compiler: Compiler,
+    workspace: Workspace,
+    background: Option<Background>,
     code: HostRange,
     used: usize,
     table: HostRange,
     enter: Option<Enter>,
-    context: cranelift_codegen::Context,
-    builder: FunctionBuilderContext,
     /// Addresses whose region could not be compiled.
     rejected: HashSet<u32>,
-    has_fma: bool,
     pub regions: u64,
     flushes: u64,
-    compile_time: std::time::Duration,
+    compile_time: Duration,
     /// Interpreted instructions by primary opcode and low 11 bits (statistics only).
     interpreted: Vec<u64>,
+    /// Instructions interpreted because their region was not compiled yet.
+    cold: u64,
     pub instructions: u64,
+}
+
+/// Turns guest code into host code; the result does not depend on where it is put.
+#[derive(Clone)]
+struct Compiler {
+    memory: FlatMemory,
+    isa: OwnedTargetIsa,
+    /// Host address of the entry table.
+    table: i64,
+    has_fma: bool,
+}
+
+struct Workspace {
+    context: cranelift_codegen::Context,
+    builder: FunctionBuilderContext,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        Self {
+            context: cranelift_codegen::Context::new(),
+            builder: FunctionBuilderContext::new(),
+        }
+    }
+}
+
+struct Compiled {
+    host_code: Vec<u8>,
+    region: Region,
+}
+
+impl Compiler {
+    fn compile(&self, entry: u32, workspace: &mut Workspace) -> Option<Compiled> {
+        let region = Region::scan(entry, |pc| self.memory.fetch(pc))?;
+        workspace.context.func =
+            Function::with_name_signature(UserFuncName::default(), region_signature());
+        let builder = FunctionBuilder::new(&mut workspace.context.func, &mut workspace.builder);
+        Translator::new(builder, &region, self.table, self.has_fma).translate();
+        let host_code = self.generate(workspace)?;
+        Some(Compiled { host_code, region })
+    }
+
+    /// Host code for the function in the workspace.
+    fn generate(&self, workspace: &mut Workspace) -> Option<Vec<u8>> {
+        let result = workspace
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default());
+        let bytes = match result {
+            Ok(compiled) if compiled.buffer.relocs().is_empty() => {
+                Some(compiled.code_buffer().to_vec())
+            }
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("jit: {:?}", error.inner);
+                None
+            }
+        };
+        workspace.context.clear();
+        bytes
+    }
+}
+
+struct Finished {
+    generation: u64,
+    entry: u32,
+    compiled: Option<Compiled>,
+    time: Duration,
+}
+
+/// Threads that compile while the guest keeps running in the interpreter.
+struct Background {
+    jobs: mpsc::Sender<(u64, u32)>,
+    finished: mpsc::Receiver<Finished>,
+    /// Counts flushes: work for an earlier generation is dropped.
+    generation: u64,
+    pending: HashSet<u32>,
+    visits: HashMap<u32, u32>,
+}
+
+impl Background {
+    fn start(compiler: &Compiler) -> Self {
+        let (jobs, queue) = mpsc::channel::<(u64, u32)>();
+        let (results, finished) = mpsc::channel();
+        let queue = Arc::new(Mutex::new(queue));
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
+        for index in 0..threads.clamp(1, 6) {
+            let (compiler, queue, results) =
+                (compiler.clone(), Arc::clone(&queue), results.clone());
+            let work = move || {
+                let mut workspace = Workspace::new();
+                loop {
+                    let job = queue.lock().expect("a compiler thread panicked").recv();
+                    // The recompiler is gone.
+                    let Ok((generation, entry)) = job else { return };
+                    let started = Instant::now();
+                    let compiled = compiler.compile(entry, &mut workspace);
+                    let finished = Finished {
+                        generation,
+                        entry,
+                        compiled,
+                        time: started.elapsed(),
+                    };
+                    if results.send(finished).is_err() {
+                        return;
+                    }
+                }
+            };
+            let _ = std::thread::Builder::new()
+                .name(format!("jit-{index}"))
+                .spawn(work);
+        }
+        Self {
+            jobs,
+            finished,
+            generation: 0,
+            pending: HashSet::new(),
+            visits: HashMap::new(),
+        }
+    }
+
+    /// Notes that execution reached code that is not compiled.
+    fn visit(&mut self, pc: u32, threshold: u32) {
+        let visits = self.visits.entry(pc).or_default();
+        *visits += 1;
+        if *visits >= threshold && self.pending.insert(pc) {
+            let _ = self.jobs.send((self.generation, pc));
+        }
+    }
 }
 
 fn region_signature() -> Signature {
@@ -179,29 +313,40 @@ impl Jit {
             return None;
         }
         let read_write = libc::PROT_READ | libc::PROT_WRITE;
+        let table = HostRange::new(TABLE_SIZE, read_write)?;
         let mut jit = Self {
-            arena,
-            isa,
+            compiler: Compiler {
+                memory: FlatMemory::new(arena),
+                isa,
+                table: table.base.as_ptr() as i64,
+                has_fma,
+            },
+            workspace: Workspace::new(),
+            background: None,
             code: HostRange::new(CODE_SIZE, read_write | libc::PROT_EXEC)?,
             used: 0,
-            table: HostRange::new(TABLE_SIZE, read_write)?,
+            table,
             enter: None,
-            context: cranelift_codegen::Context::new(),
-            builder: FunctionBuilderContext::new(),
             rejected: HashSet::new(),
-            has_fma,
             regions: 0,
             flushes: 0,
-            compile_time: std::time::Duration::ZERO,
+            compile_time: Duration::ZERO,
             interpreted: vec![0; 64 << 11],
+            cold: 0,
             instructions: 0,
         };
         jit.build_enter()?;
         Some(jit)
     }
 
+    /// Compiles on other threads, and only code that runs repeatedly.
+    pub fn in_background(mut self) -> Self {
+        self.background = Some(Background::start(&self.compiler));
+        self
+    }
+
     pub fn arena(&self) -> &Arc<GuestArena> {
-        &self.arena
+        self.compiler.memory.arena()
     }
 
     /// The host-convention function that calls a region.
@@ -210,8 +355,9 @@ impl Jit {
         signature.params = region_signature().params;
         signature.params.push(AbiParam::new(types::I64));
         signature.returns.push(AbiParam::new(types::I64));
-        self.context.func = Function::with_name_signature(UserFuncName::default(), signature);
-        let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
+        let workspace = &mut self.workspace;
+        workspace.context.func = Function::with_name_signature(UserFuncName::default(), signature);
+        let mut b = FunctionBuilder::new(&mut workspace.context.func, &mut workspace.builder);
         let block = b.create_block();
         b.append_block_params_for_function_params(block);
         b.switch_to_block(block);
@@ -222,29 +368,17 @@ impl Jit {
         b.ins().return_(&[result]);
         b.seal_all_blocks();
         b.finalize();
-        let address = self.emit()?;
+        let host_code = self.compiler.generate(&mut self.workspace)?;
+        let address = self.emit(&host_code)?;
         // SAFETY: the code at `address` was generated with exactly this signature.
         self.enter = Some(unsafe { std::mem::transmute::<*const u8, Enter>(address) });
         Some(())
     }
 
-    /// Compiles `self.context` and copies the result into executable memory.
-    fn emit(&mut self) -> Option<*const u8> {
-        let result = self
-            .context
-            .compile(&*self.isa, &mut ControlPlane::default());
-        let compiled = match result {
-            Ok(compiled) => compiled,
-            Err(error) => {
-                eprintln!("jit: {:?}", error.inner);
-                self.context.clear();
-                return None;
-            }
-        };
-        let bytes = compiled.code_buffer();
+    /// Copies host code into executable memory.
+    fn emit(&mut self, bytes: &[u8]) -> Option<*const u8> {
         let start = self.used.next_multiple_of(32);
-        if !compiled.buffer.relocs().is_empty() || start + bytes.len() > CODE_SIZE {
-            self.context.clear();
+        if start + bytes.len() > CODE_SIZE {
             return None;
         }
         // SAFETY: in bounds of the code mapping; nothing executes the fresh range yet.
@@ -254,7 +388,6 @@ impl Jit {
             target
         };
         self.used = start + bytes.len();
-        self.context.clear();
         Some(address)
     }
 
@@ -263,7 +396,11 @@ impl Jit {
         self.flushes += 1;
         self.report("flush");
         self.table.discard();
-        self.arena.clear_compiled();
+        self.arena().clear_compiled();
+        if let Some(background) = &mut self.background {
+            background.generation += 1;
+            background.pending.clear();
+        }
         self.rejected.clear();
         self.used = 0;
         self.enter = None;
@@ -272,16 +409,16 @@ impl Jit {
 
     /// `XENIA_JIT_STATS=1`: a line per flush and per 1000 regions.
     fn report(&self, event: &str) {
-        static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *WANTED.get_or_init(|| std::env::var_os("XENIA_JIT_STATS").is_some()) {
+        if stats_wanted() {
             eprintln!(
-                "jit: {event}: {} regions, {} instructions, {} bytes, {:.1} s compiling, {} flushes, {} interpreted",
+                "jit: {event}: {} regions, {} instructions, {} bytes, {:.1} s compiling, {} flushes, {} interpreted, {} cold",
                 self.regions,
                 self.instructions,
                 self.used,
                 self.compile_time.as_secs_f32(),
                 self.flushes,
                 self.interpreted.iter().sum::<u64>(),
+                self.cold,
             );
             let mut top: Vec<_> = self.interpreted.iter().enumerate().collect();
             top.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
@@ -291,6 +428,12 @@ impl Jit {
                     key >> 11,
                     key & 0x7FF
                 );
+            }
+            let places = INTERPRETED_AT.lock().expect("statistics poisoned");
+            let mut top: Vec<_> = places.iter().collect();
+            top.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+            for (pc, (count, instruction)) in top.into_iter().take(12) {
+                eprintln!("jit:   at 0x{pc:08X}: {instruction:08X} x{count}");
             }
         }
     }
@@ -318,10 +461,12 @@ impl Jit {
         state: *mut PpcState,
         run: *mut JitRun,
         budget: i64,
+        threshold: u32,
     ) -> Option<i64> {
-        if self.arena.take_code_dirty() {
+        if self.arena().take_code_dirty() {
             self.flush();
         }
+        self.collect();
         // SAFETY: valid per the contract of this function.
         let pc = unsafe { (*state).pc };
         let mut entry = self.entry(pc);
@@ -329,16 +474,18 @@ impl Jit {
             if pc & 3 != 0 || self.rejected.contains(&pc) {
                 return None;
             }
-            if self.used + (4 << 20) > CODE_SIZE {
-                self.flush();
+            if let Some(background) = &mut self.background {
+                background.visit(pc, threshold);
+                return None;
             }
-            let started = std::time::Instant::now();
-            let compiled = self.compile(pc);
+            self.make_room();
+            let started = Instant::now();
+            let compiled = self.compiler.compile(pc, &mut self.workspace);
             self.compile_time += started.elapsed();
-            if self.regions % 1000 == 0 {
-                self.report("progress");
-            }
-            if compiled.is_none() {
+            if compiled
+                .and_then(|compiled| self.install(pc, &compiled))
+                .is_none()
+            {
                 self.rejected.insert(pc);
                 return None;
             }
@@ -349,8 +496,8 @@ impl Jit {
             (self.enter?)(
                 state,
                 run,
-                self.arena.memory_base(),
-                self.arena.page_table(),
+                self.compiler.memory.arena().memory_base(),
+                self.compiler.memory.arena().page_table(),
                 budget,
                 pc,
                 entry,
@@ -358,37 +505,56 @@ impl Jit {
         })
     }
 
-    fn fetch(&self, pc: u32) -> Option<u32> {
-        (self.arena.page_flags(pc) & PAGE_EXECUTE != 0).then(|| {
-            u32::from_be_bytes(
-                self.arena
-                    .slice(pc, 4)
-                    .try_into()
-                    .expect("four instruction bytes"),
-            )
-        })
+    fn make_room(&mut self) {
+        if self.used + (4 << 20) > CODE_SIZE {
+            self.flush();
+        }
     }
 
-    fn compile(&mut self, entry: u32) -> Option<()> {
-        let region = Region::scan(entry, |pc| self.fetch(pc))?;
-        self.context.func =
-            Function::with_name_signature(UserFuncName::default(), region_signature());
-        let builder = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
-        Translator::new(
-            builder,
-            &region,
-            self.table.base.as_ptr() as i64,
-            self.has_fma,
-        )
-        .translate();
-        let address = self.emit()?;
+    /// Takes over what the compiler threads have finished.
+    fn collect(&mut self) {
+        loop {
+            let Some(background) = &mut self.background else {
+                return;
+            };
+            if background.pending.is_empty() {
+                return;
+            }
+            let Ok(finished) = background.finished.try_recv() else {
+                return;
+            };
+            self.compile_time += finished.time;
+            if finished.generation != background.generation {
+                continue;
+            }
+            background.pending.remove(&finished.entry);
+            background.visits.remove(&finished.entry);
+            let Some(compiled) = finished.compiled else {
+                self.rejected.insert(finished.entry);
+                continue;
+            };
+            // The guest may have changed the code meanwhile.
+            let memory = &self.compiler.memory;
+            let mut code = compiled.region.code.iter();
+            if code.all(|(pc, instruction)| memory.fetch(*pc) == Some(*instruction)) {
+                self.make_room();
+                if self.install(finished.entry, &compiled).is_none() {
+                    self.rejected.insert(finished.entry);
+                }
+            }
+        }
+    }
+
+    fn install(&mut self, entry: u32, compiled: &Compiled) -> Option<()> {
+        let region = &compiled.region;
+        let address = self.emit(&compiled.host_code)?;
         for page in region
             .code
             .keys()
             .map(|pc| pc & !0xFFF)
             .collect::<BTreeSet<_>>()
         {
-            self.arena.mark_compiled(page);
+            self.arena().mark_compiled(page);
         }
         for pc in &region.entries {
             if *pc != entry && !self.entry(*pc).is_null() {
@@ -406,6 +572,9 @@ impl Jit {
         }
         self.regions += 1;
         self.instructions += region.code.len() as u64;
+        if self.regions % 1000 == 0 {
+            self.report("progress");
+        }
         Some(())
     }
 }
@@ -2760,6 +2929,15 @@ struct Stepper<'a, M> {
     interpreted: *mut u64,
 }
 
+fn stats_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("XENIA_JIT_STATS").is_some())
+}
+
+/// Interpreted instructions by address, with the instruction, for the statistics.
+static INTERPRETED_AT: std::sync::Mutex<BTreeMap<u32, (u64, u32)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
 unsafe extern "C" fn step<M>(run: *mut JitRun, pc: u32, budget: i64) -> u32
 where
     M: GuestMemoryAccess,
@@ -2784,6 +2962,11 @@ where
         let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
         // SAFETY: the table has 64 * 2048 entries and belongs to the running `Jit`.
         unsafe { *stepper.interpreted.add(index) += 1 };
+        if stats_wanted() {
+            let mut places = INTERPRETED_AT.lock().expect("statistics poisoned");
+            let entry = places.entry(pc).or_default();
+            *entry = (entry.0 + 1, instruction);
+        }
     }
     if let Err(error) = interpreter.step(stepper.memory) {
         stepper.error = Some(error);
@@ -2811,7 +2994,8 @@ impl Jit {
         M: GuestMemoryAccess,
         M::Error: Into<PpcError>,
     {
-        let arena = Arc::clone(&self.arena);
+        let arena = Arc::clone(self.arena());
+        let mut threshold = CALLS_BEFORE_COMPILING;
         let start = interpreter.time_base_value();
         let limit = limit as i64;
         let mut remaining = limit;
@@ -2839,17 +3023,56 @@ impl Jit {
             };
             // SAFETY: the interpreter and the stepper outlive the call and are not used
             // otherwise meanwhile; `step::<M>` expects this context.
-            let left = unsafe { self.run(&raw mut (*interpreter).state, &mut run, remaining) };
+            let left = unsafe {
+                self.run(
+                    &raw mut (*interpreter).state,
+                    &mut run,
+                    remaining,
+                    threshold,
+                )
+            };
             error = stepper.error;
             match left {
-                Some(left) => remaining = left + i64::from(error.is_some()),
+                Some(left) => {
+                    remaining = left + i64::from(error.is_some());
+                    threshold = BRANCHES_BEFORE_COMPILING;
+                }
                 None => {
-                    // Not compilable (no executable page here): the interpreter reports it.
+                    // Not compiled (yet): the interpreter runs the rest of the basic block.
                     // SAFETY: nothing else refers to the interpreter now.
                     let interpreter = unsafe { &mut *interpreter };
-                    memory.set_instruction_pc(interpreter.state.pc);
-                    error = interpreter.step(memory).err();
-                    remaining -= i64::from(error.is_none());
+                    loop {
+                        let pc = interpreter.state.pc;
+                        let instruction = self.compiler.memory.fetch(pc).unwrap_or(0);
+                        let flow = flow(pc, instruction);
+                        memory.set_instruction_pc(pc);
+                        error = interpreter.step(memory).err();
+                        if error.is_some() {
+                            break;
+                        }
+                        remaining -= 1;
+                        self.cold += 1;
+                        if flow != Flow::Next
+                            || remaining <= 0
+                            || interpreter.state.pc == stop_pc
+                            || !interpreter.plain_execution()
+                        {
+                            // A return leads into code that its own callers get compiled.
+                            let calls = match flow {
+                                Flow::Call(..) => true,
+                                Flow::Indirect(_) => {
+                                    instruction & 1 != 0 || instruction >> 1 & 0x3FF == 528
+                                }
+                                _ => false,
+                            };
+                            threshold = if calls {
+                                CALLS_BEFORE_COMPILING
+                            } else {
+                                BRANCHES_BEFORE_COMPILING
+                            };
+                            break;
+                        }
+                    }
                 }
             }
         }
