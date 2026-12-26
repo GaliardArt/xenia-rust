@@ -5297,6 +5297,24 @@ pub struct DynamicThunkTarget {
     pub implemented: bool,
 }
 
+/// A clock that follows another one except while it is told to rest.
+#[derive(Default)]
+struct SpinClock {
+    seen: u64,
+    ticks: u64,
+}
+
+impl SpinClock {
+    fn advance(&mut self, now: u64, rest: bool) -> u64 {
+        let passed = now.saturating_sub(self.seen);
+        self.seen = self.seen.max(now);
+        if !rest {
+            self.ticks += passed;
+        }
+        self.ticks
+    }
+}
+
 #[derive(Clone)]
 pub struct KernelRuntime {
     clock: Arc<KernelClock>,
@@ -5323,6 +5341,8 @@ pub struct KernelRuntime {
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
+    /// What KTHREAD+0x58 counts: `guest_ticks` without the time the host GPU was held up.
+    spin_clock: Arc<Mutex<SpinClock>>,
     /// The recompiler, once enabled; created for the address space of the running title.
     jit: Arc<Mutex<Option<crate::jit::Jit>>>,
     jit_enabled: Arc<AtomicBool>,
@@ -5723,6 +5743,7 @@ impl KernelRuntime {
             audio_thread: Arc::new(AtomicU32::new(0)),
             audio_idle: Arc::default(),
             guest_ticks: virtual_ticks,
+            spin_clock: Arc::default(),
             jit: Arc::new(Mutex::new(None)),
             jit_enabled: Arc::new(AtomicBool::new(false)),
             deterministic_interrupts: virtual_enabled,
@@ -15933,7 +15954,9 @@ impl KernelRuntime {
     /// pointer at r13+0x100) to time its spin-waits: D3D gives the GPU 5000 of these (5 s) to
     /// catch up before it reports a hang, and the Unreal Engine spin lock uses the same field.
     /// Without a moving value those waits never time out; counting instructions made them time
-    /// out 50000 times too early.
+    /// out 50000 times too early. The clock rests while the host GPU is held up (another program
+    /// using it, for one): the title would take that for a hang of its own and stop. A command
+    /// stream that waits for something that never comes still runs out of time.
     fn advance_thread_run_counter(&self, interpreter: &PpcInterpreter, thread_id: ThreadId) {
         let Some(process_id) = self.processes.thread_owner(thread_id) else {
             return;
@@ -15950,8 +15973,15 @@ impl KernelRuntime {
         if kthread == 0 {
             return;
         }
-        let milliseconds =
-            (self.guest_ticks.load(Ordering::Acquire) / (XENON_TIME_BASE_HZ / 1000)) as u32;
+        let ticks = self
+            .spin_clock
+            .lock()
+            .expect("spin clock poisoned")
+            .advance(
+                self.guest_ticks.load(Ordering::Acquire),
+                self.gpu.command_thread_held_up(),
+            );
+        let milliseconds = (ticks / (XENON_TIME_BASE_HZ / 1000)) as u32;
         let _ = self.processes.write_memory(
             process_id,
             GuestAddress(kthread.wrapping_add(0x58)),
@@ -16392,6 +16422,15 @@ impl XenonExecutionLoop {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn the_spin_clock_leaves_out_the_time_it_rests() {
+        let mut clock = SpinClock::default();
+        assert_eq!(clock.advance(100, false), 100);
+        assert_eq!(clock.advance(900, true), 100);
+        assert_eq!(clock.advance(1000, false), 200);
+        assert_eq!(clock.advance(1000, false), 200);
+    }
 
     #[test]
     fn nt_free_virtual_memory_decommits_partial_range_without_losing_neighbors() {

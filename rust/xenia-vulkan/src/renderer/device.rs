@@ -17,6 +17,8 @@ pub struct Gpu {
     pub family: u32,
     pub name: String,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Nanoseconds per timestamp tick.
+    pub timestamp_period: f32,
 }
 
 pub struct Image {
@@ -124,6 +126,7 @@ impl Gpu {
                     |_| "?".to_owned(),
                     |name| name.to_string_lossy().into_owned(),
                 ),
+                timestamp_period: properties.limits.timestamp_period,
                 _entry: entry,
                 instance,
                 device,
@@ -344,6 +347,13 @@ impl Gpu {
                         | vk::BufferUsageFlags::TRANSFER_SRC,
                     false,
                 )?,
+                local: self.local_buffer(
+                    UPLOAD_BYTES,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )?,
                 used: 0,
                 sets: 0,
                 images: 0,
@@ -364,6 +374,7 @@ impl Gpu {
             self.device.destroy_descriptor_pool(frame.descriptors, None);
         }
         self.destroy_buffer(&frame.upload);
+        self.destroy_buffer(&frame.local);
         for image in frame.garbage {
             self.destroy_image(image);
         }
@@ -407,6 +418,9 @@ pub struct Frame {
     pub fence: vk::Fence,
     pub descriptors: vk::DescriptorPool,
     pub upload: Buffer,
+    /// What draws read: `upload` as copied to the GPU's own memory ahead of them. Shaders fetch
+    /// vertices again and again, which is slow across the bus.
+    pub local: Buffer,
     pub used: u64,
     pub sets: u32,
     pub images: u32,

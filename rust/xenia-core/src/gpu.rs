@@ -1290,6 +1290,49 @@ where
     }
 }
 
+/// [`resolve_gpu_draw_indices`] over guest memory, reading the whole buffer at once.
+fn resolve_gpu_draw_indices_from(
+    draw: &GpuDrawCommand,
+    memory: &crate::physical_memory::GuestPhysicalMemory<'_>,
+    bytes: &mut Vec<u8>,
+) -> Result<Vec<u32>, GpuDrawIndexError> {
+    if let GpuDrawIndexSource::Dma {
+        physical_address,
+        length_bytes,
+        endian_mode,
+    } = draw.index_source
+    {
+        let width = u32::from(draw.index_size_bytes);
+        let length = u32::from(draw.index_count) * width;
+        let endian_valid = match width {
+            2 => endian_mode <= 1,
+            4 => endian_mode <= 3,
+            _ => false,
+        };
+        if endian_valid && length <= length_bytes {
+            bytes.resize(length as usize, 0);
+            if memory.read_bytes(physical_address & !(width - 1), bytes) == bytes.len() {
+                return Ok(if width == 2 {
+                    let words = bytes.chunks_exact(2).map(|word| [word[0], word[1]]);
+                    if endian_mode == 1 {
+                        words.map(|word| u16::from_be_bytes(word).into()).collect()
+                    } else {
+                        words.map(|word| u16::from_le_bytes(word).into()).collect()
+                    }
+                } else {
+                    bytes
+                        .chunks_exact(4)
+                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                        .map(|word| xenos_gpu_swap32(word, u32::from(endian_mode)))
+                        .collect()
+                });
+            }
+        }
+    }
+    // Everything unusual, errors included.
+    resolve_gpu_draw_indices(draw, |physical| memory.read_u32_be(physical).ok())
+}
+
 /// Xenos PM4 endianness transforms a 32-bit value before a host-endian
 /// physical store. The Rust guest memory interface stores big-endian words,
 /// so the final byte swap converts the Canary host-side store into the
@@ -1629,6 +1672,8 @@ struct GpuCommandEngine {
     bin_words: [Option<u32>; 4],
     /// Samples "passed" so far, as occlusion queries see it.
     passed_samples: u32,
+    /// Scratch space for index buffers.
+    index_bytes: Vec<u8>,
 }
 
 impl GpuCommandEngine {
@@ -1857,10 +1902,41 @@ struct CommandQueue {
     stop: bool,
 }
 
+/// Since when the command thread has been working on what the ring held, so that a slow host GPU
+/// can be told from a command stream that never gets anywhere.
+#[derive(Default)]
+struct BatchWatch(Mutex<Option<std::time::Instant>>);
+
+impl BatchWatch {
+    /// Longer than any batch takes unless the host itself holds it up.
+    const HELD_UP: std::time::Duration = std::time::Duration::from_millis(250);
+
+    fn begin(&self) {
+        *self.0.lock().expect("GPU batch watch poisoned") = Some(std::time::Instant::now());
+    }
+
+    fn end(&self) {
+        let began = self.0.lock().expect("GPU batch watch poisoned").take();
+        if let Some(took) = began.map(|began| began.elapsed()) {
+            if took >= std::time::Duration::from_secs(1) {
+                eprintln!("gpu: the host took {} ms for one batch", took.as_millis());
+            }
+        }
+    }
+
+    fn held_up(&self) -> bool {
+        self.0
+            .lock()
+            .expect("GPU batch watch poisoned")
+            .is_some_and(|began| began.elapsed() >= Self::HELD_UP)
+    }
+}
+
 /// The command processor running beside the guest CPU, as on the console. It executes the same
 /// packets under the same rules as the synchronous path; only the guest no longer waits.
 struct CommandThread {
     queue: Arc<(Mutex<CommandQueue>, std::sync::Condvar)>,
+    batch: Arc<BatchWatch>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1874,6 +1950,8 @@ impl CommandThread {
             std::sync::Condvar::new(),
         ));
         let shared = Arc::clone(&queue);
+        let batch = Arc::new(BatchWatch::default());
+        let watch = Arc::clone(&batch);
         let thread = std::thread::Builder::new()
             .name("gpu-commands".to_owned())
             .spawn(move || {
@@ -1901,12 +1979,15 @@ impl CommandThread {
                         write_index = queue.write_index.take().unwrap_or(write_index);
                         queue.busy = true;
                     }
+                    watch.begin();
                     gpu.execute_known_pm4_prefix_with_physical_memory(write_index, &mut memory);
+                    watch.end();
                     waiting = gpu.has_parked_wait();
                 }
             })?;
         Ok(Self {
             queue,
+            batch,
             thread: Some(thread),
         })
     }
@@ -2580,6 +2661,13 @@ impl GuestGpuState {
         true
     }
 
+    /// Whether the host has kept the command thread on the same batch for unusually long.
+    pub fn command_thread_held_up(&self) -> bool {
+        self.command_thread
+            .get()
+            .is_some_and(|thread| thread.batch.held_up())
+    }
+
     /// Whether the command thread has work whose effects the guest may be waiting for.
     pub fn command_thread_busy(&self) -> bool {
         self.command_thread.get().is_some_and(|thread| {
@@ -3203,9 +3291,10 @@ impl GuestGpuState {
                                 }
                                 IndirectDrawState::NotSubmitted
                                 | IndirectDrawState::Rejected(_) => {
-                                    let indices = match resolve_gpu_draw_indices(
+                                    let indices = match resolve_gpu_draw_indices_from(
                                         &diagnostic.draw,
-                                        |physical| context.borrow().read_u32_be(physical).ok(),
+                                        &context.borrow(),
+                                        &mut engine.index_bytes,
                                     ) {
                                         Ok(indices) => indices,
                                         Err(error) => {
@@ -4102,6 +4191,67 @@ mod tests {
             }),
             Ok(vec![0x0102_0304, 0xA0B0_C0D0])
         );
+    }
+
+    #[test]
+    fn only_a_batch_that_lasts_counts_as_held_up() {
+        let watch = BatchWatch::default();
+        assert!(!watch.held_up(), "idle");
+        watch.begin();
+        assert!(!watch.held_up(), "just begun");
+        std::thread::sleep(BatchWatch::HELD_UP);
+        assert!(watch.held_up());
+        watch.end();
+        assert!(!watch.held_up(), "done");
+    }
+
+    #[test]
+    fn whole_index_buffers_read_like_single_words() {
+        use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                crate::memory::GuestAddress(0xA000_1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let mut memory = crate::physical_memory::GuestPhysicalMemory::new(&mut space);
+        let words: Vec<_> = (0..1024_u32)
+            .map(|index| (0x1000 + index * 4, index.wrapping_mul(0x9E37_79B9)))
+            .collect();
+        memory.write_u32_be_batch_atomic(&words).unwrap();
+        for (index_size_bytes, endian_mode, physical_address, index_count) in [
+            (2, 0, 0x1002, 77),
+            (2, 1, 0x1006, 78),
+            (2, 2, 0x1000, 4),
+            (4, 0, 0x1004, 33),
+            (4, 1, 0x1006, 33),
+            (4, 2, 0x1008, 33),
+            (4, 3, 0x1000, 33),
+            // Runs out of mapped memory.
+            (2, 1, 0x1FF0, 100),
+        ] {
+            let draw = GpuDrawCommand {
+                header_opcode: 0x22,
+                index_count,
+                index_size_bytes,
+                index_source: GpuDrawIndexSource::Dma {
+                    physical_address,
+                    length_bytes: 4096,
+                    endian_mode,
+                },
+                raw_initiator: 0,
+                primitive_type: 4,
+                major_mode_explicit: false,
+                not_end_of_packet: false,
+                viz_query_condition: None,
+            };
+            assert_eq!(
+                resolve_gpu_draw_indices_from(&draw, &memory, &mut Vec::new()),
+                resolve_gpu_draw_indices(&draw, |physical| memory.read_u32_be(physical).ok()),
+            );
+        }
     }
 
     #[test]

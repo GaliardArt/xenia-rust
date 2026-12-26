@@ -60,6 +60,13 @@ pub struct TranslatedShader {
     /// Pixel stage: bit n set when color n is exported.
     pub color_exports: u8,
     pub writes_depth: bool,
+    /// Float constants the shader can reach, counted from the first of its bank.
+    pub constants: usize,
+    /// Pixel stage: some pixels may be dropped.
+    pub discards: bool,
+    /// The Direct3D library's vertex shader for clears: positions come straight from the first
+    /// three floats of the seven per vertex behind fetch constant 0.
+    pub clears: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -78,7 +85,8 @@ struct System {
     // x: alpha reference, yz: constant point radius in NDC, w: unused
     misc: vec4<f32>,
     color_scale: vec4<f32>,
-    // x: gamma target mask, y: param_gen register (255 = off), z: interpolator count
+    // x: gamma target mask, y: param_gen register (255 = off), z: interpolator count,
+    // w: alpha to mask (bits 0-7: 2x2 threshold offsets, 8-9: guest MSAA mode, 10: enabled)
     pixel: vec4<u32>,
     bools: array<vec4<u32>, 2>,
     loops: array<vec4<u32>, 8>,
@@ -189,6 +197,7 @@ struct Translator<'a> {
     /// Stride and constant of the last full vertex fetch, reused by mini fetches.
     last_fetch: (u32, u32),
     temporaries: usize,
+    constants: usize,
 }
 
 const XYZW: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -214,7 +223,12 @@ impl Translator<'_> {
         }
     }
 
-    fn constant(&self, index: u8, relative: bool, by_address: bool) -> String {
+    fn constant(&mut self, index: u8, relative: bool, by_address: bool) -> String {
+        self.constants = self.constants.max(if relative {
+            256
+        } else {
+            usize::from(index) + 1
+        });
         let bank = match self.stage {
             ShaderStage::Vertex => "vertex_constants",
             ShaderStage::Pixel => "pixel_constants",
@@ -921,6 +935,7 @@ pub fn translate(
         registers: 16,
         last_fetch: (0, 0),
         temporaries: 0,
+        constants: 0,
     };
     let jumps = flow.instructions.iter().any(|cf| {
         matches!(
@@ -974,6 +989,9 @@ pub fn translate(
         textures: translator.textures,
         vertex_fetches: translator.vertex_fetches,
         color_exports: translator.color_exports,
+        constants: translator.constants,
+        discards: translator.body.contains("discard"),
+        clears: translator.body.trim() == include_str!("clear_vertex.wgsl").trim(),
         writes_depth: translator.writes_depth,
     })
 }
@@ -1118,6 +1136,22 @@ fn alpha_passes(a: f32) -> bool {
         default: { return true; }
     }
 }
+// One host sample stands for all of a guest pixel's, so the thresholds of the samples are
+// spread over 2x2 pixels, on top of the guest's own dithering offsets.
+fn mask_passes(a: f32, position: vec2<f32>) -> bool {
+    let mask = sys.pixel.w;
+    if (mask == 0u) { return true; }
+    let at = vec2<u32>(position) & vec2<u32>(1u);
+    let offset = f32((mask >> ((at.y | (at.x << 1u)) * 2u)) & 3u);
+    switch ((mask >> 8u) & 3u) {
+        case 0u: { return a >= 1.0 - offset * 0.25; }
+        case 1u: { return a >= select(0.5, 1.0, at.x != at.y) - offset * 0.125; }
+        default: {
+            let base = select(select(0.75, 0.25, at.x != 0u), select(0.5, 1.0, at.x != 0u), at.y != 0u);
+            return a >= base - offset * 0.0625;
+        }
+    }
+}
 fn stored(value: vec4<f32>, index: u32) -> vec4<f32> {
     let c = value * sys.color_scale[index];
     if ((sys.pixel.x & (1u << index)) != 0u) {
@@ -1147,6 +1181,7 @@ fn stored(value: vec4<f32>, index: u32) -> vec4<f32> {
     );
     if translator.color_exports & 1 != 0 {
         wgsl.push_str("    if (!alpha_passes(colors[0].w)) { discard; }\n");
+        wgsl.push_str("    if (!mask_passes(colors[0].w, in.position.xy)) { discard; }\n");
     }
     wgsl.push_str("    var o: Output;\n");
     for index in 0..4 {

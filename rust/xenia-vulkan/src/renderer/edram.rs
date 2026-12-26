@@ -16,6 +16,8 @@ const DEPTH_FORMAT: u32 = 32;
 
 pub struct Edram {
     owners: Vec<Option<TargetKey>>,
+    /// Tiles a clear left with the same word all over, until their owner draws there again.
+    fills: Vec<Option<u32>>,
     /// A range of tiles each surface surely owns, to skip looking at them one by one.
     claimed: FastMap<TargetKey, (u32, u32)>,
     memory: Buffer,
@@ -32,6 +34,8 @@ pub struct Move {
     pub from: TargetKey,
     pub from_tiles: (u32, u32),
     pub to_tiles: (u32, u32),
+    /// The word all of the memory holds, if it was cleared and not touched since.
+    pub fill: Option<u32>,
 }
 
 impl TargetKey {
@@ -101,6 +105,7 @@ impl Edram {
                 .map_err(|(_, error)| failed(error))?[0];
             Ok(Self {
                 owners: vec![None; EDRAM_TILES as usize],
+                fills: vec![None; EDRAM_TILES as usize],
                 claimed: FastMap::default(),
                 memory: gpu
                     .local_buffer(u64::from(EDRAM_TILES) * TILE_WORDS * 4, storage)
@@ -118,15 +123,40 @@ impl Edram {
 
     /// Makes `key` the owner of the tiles under pixel rows `rows`, up to EDRAM tile `limit` and
     /// but for those in `taken`, and adds them there. Returns what has to be brought from other
-    /// surfaces first.
+    /// surfaces first; with `overwrites`, only what lies under rows of tiles `rows` covers in part.
     pub fn claim(
         &mut self,
         key: TargetKey,
         rows: (u32, u32),
         limit: u32,
         taken: &mut Vec<(u32, u32)>,
+        overwrites: bool,
     ) -> Vec<Move> {
-        claim(&mut self.owners, &mut self.claimed, key, rows, limit, taken)
+        let mut moves = claim(
+            &mut self.owners,
+            &mut self.fills,
+            &mut self.claimed,
+            key,
+            rows,
+            limit,
+            taken,
+        );
+        if overwrites && covers_tiles(key, rows) {
+            moves.clear();
+        }
+        moves
+    }
+
+    /// Notes that a clear just left `word` everywhere under pixel rows `rows` of `key`.
+    pub fn fill(&mut self, key: TargetKey, rows: (u32, u32), word: u32) {
+        fill(
+            &self.owners,
+            &mut self.fills,
+            &mut self.claimed,
+            key,
+            rows,
+            word,
+        );
     }
 
     /// The descriptor set of one frame.
@@ -168,7 +198,11 @@ impl Edram {
     }
 
     /// The rectangles of `image` that hold tiles `first..last` of `key`, as buffer copies.
-    fn regions(key: TargetKey, (first, last): (u32, u32), image: &Image) -> Vec<(u64, vk::Rect2D)> {
+    pub fn regions(
+        key: TargetKey,
+        (first, last): (u32, u32),
+        image: &Image,
+    ) -> Vec<(u64, vk::Rect2D)> {
         let (width, height) = key.tile_pixels();
         let row_tiles = key.row_tiles();
         let top = first / row_tiles;
@@ -456,8 +490,37 @@ fn barrier(gpu: &Gpu, commands: vk::CommandBuffer) {
     }
 }
 
+/// Whether pixel rows `rows` consist of whole tiles.
+fn covers_tiles(key: TargetKey, (top, bottom): (u32, u32)) -> bool {
+    let height = key.tile_pixels().1;
+    top % height == 0 && bottom % height == 0
+}
+
+fn fill(
+    owners: &[Option<TargetKey>],
+    fills: &mut [Option<u32>],
+    claimed: &mut FastMap<TargetKey, (u32, u32)>,
+    key: TargetKey,
+    rows: (u32, u32),
+    word: u32,
+) {
+    if !covers_tiles(key, rows) {
+        return;
+    }
+    let (first, last) = key.tile_rows(rows);
+    let place = |row: u32| (key.base + row * key.row_tiles()).min(EDRAM_TILES) as usize;
+    for tile in place(first)..place(last) {
+        if owners[tile] == Some(key) {
+            fills[tile] = Some(word);
+        }
+    }
+    // The next draw to the surface has to look at the tiles again.
+    claimed.remove(&key);
+}
+
 fn claim(
     owners: &mut [Option<TargetKey>],
+    fills: &mut [Option<u32>],
     claimed: &mut FastMap<TargetKey, (u32, u32)>,
     key: TargetKey,
     rows: (u32, u32),
@@ -480,13 +543,14 @@ fn claim(
                 continue;
             }
             let previous = owners[place as usize].replace(key);
+            let fill = fills[place as usize].take();
             let Some(from) = previous.filter(|previous| *previous != key) else {
                 continue;
             };
             claimed.remove(&from);
             let (from_tile, tile) = (place - from.base, place - key.base);
             match moves.last_mut() {
-                Some(last) if last.from == from && last.to_tiles.1 == tile => {
+                Some(last) if last.from == from && last.to_tiles.1 == tile && last.fill == fill => {
                     last.to_tiles.1 += 1;
                     last.from_tiles.1 += 1;
                 }
@@ -494,6 +558,7 @@ fn claim(
                     from,
                     from_tiles: (from_tile, from_tile + 1),
                     to_tiles: (tile, tile + 1),
+                    fill,
                 }),
             }
         }
@@ -530,9 +595,18 @@ mod tests {
     #[test]
     fn tiles_follow_the_surface_that_uses_them() {
         let mut owners = vec![None; EDRAM_TILES as usize];
+        let mut fills = vec![None; EDRAM_TILES as usize];
         let mut claimed = FastMap::default();
         let mut take = |key, rows, limit, taken: &mut Vec<_>| {
-            claim(&mut owners, &mut claimed, key, rows, limit, taken)
+            claim(
+                &mut owners,
+                &mut fills,
+                &mut claimed,
+                key,
+                rows,
+                limit,
+                taken,
+            )
         };
         let depth = surface(0, 1280, 0, None);
         let color = surface(720, 1280, 0, Some(3));
@@ -547,6 +621,7 @@ mod tests {
             from: color,
             from_tiles: (0, 720),
             to_tiles: (0, 720),
+            fill: None,
         };
         assert_eq!(take(small, (0, 360), EDRAM_TILES, &mut Vec::new()), [moved]);
         assert_eq!(take(small, (0, 360), EDRAM_TILES, &mut Vec::new()), []);
@@ -560,5 +635,42 @@ mod tests {
         // The depth surface takes back what it uses.
         let back = take(depth, (0, 720), EDRAM_TILES, &mut Vec::new());
         assert_eq!((back.len(), back[0].from), (1, clear));
+    }
+
+    #[test]
+    fn cleared_tiles_carry_their_word_until_drawn_to() {
+        let mut owners = vec![None; EDRAM_TILES as usize];
+        let mut fills = vec![None; EDRAM_TILES as usize];
+        let mut claimed = FastMap::default();
+        let all = surface(0, 640, 2, None);
+        let color = surface(512, 1280, 1, Some(0));
+        let depth = surface(0, 1280, 1, None);
+        macro_rules! take {
+            ($key:expr, $rows:expr) => {
+                claim(
+                    &mut owners,
+                    &mut fills,
+                    &mut claimed,
+                    $key,
+                    $rows,
+                    EDRAM_TILES,
+                    &mut Vec::new(),
+                )
+            };
+        }
+        take!(all, (0, 1024));
+        fill(&owners, &mut fills, &mut claimed, all, (0, 1024), 7);
+        let moves = take!(color, (0, 256));
+        assert_eq!((moves.len(), moves[0].fill), (1, Some(7)));
+        // Drawn to since, the color no longer holds the cleared word.
+        let moves = take!(all, (0, 1024));
+        assert_eq!((moves.len(), moves[0].fill), (1, None));
+        assert_eq!(moves[0].to_tiles, (512, 1024));
+        // Nor does the rest of the surface that was cleared.
+        let moves = take!(depth, (0, 256));
+        assert_eq!((moves.len(), moves[0].fill), (1, None));
+        // A clear that ends inside a row of tiles leaves nothing uniform to rely on.
+        fill(&owners, &mut fills, &mut claimed, depth, (0, 255), 7);
+        assert!(fills.iter().all(Option::is_none));
     }
 }

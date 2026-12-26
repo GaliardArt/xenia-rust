@@ -13,6 +13,7 @@ pub mod backend;
 mod device;
 mod edram;
 pub mod texture;
+mod timings;
 pub mod translator;
 
 use crate::shader::ShaderStage;
@@ -190,10 +191,12 @@ pub struct Renderer {
     system_layout: vk::DescriptorSetLayout,
     layouts: FastMap<(usize, usize), Layout>,
     /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
-    vertex_uploads: FastMap<(u32, u32), u64>,
-    constants: [Option<(Vec<u32>, u64)>; 2],
+    vertex_uploads: FastMap<(u32, u32), (u64, u64)>,
+    /// Per bank: the constants last uploaded in this frame, and where.
+    constants: [(Vec<u32>, Option<u64>); 2],
     stats: Stats,
     print_stats: bool,
+    timings: Option<timings::Timings>,
     scratch: Vec<u8>,
     /// Holds depth texels on their way to a color image.
     depth_buffer: Buffer,
@@ -286,6 +289,28 @@ fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>) -> u64 {
         }
     }
     hash
+}
+
+/// A quick hash of all of `bytes`, eight at a time in four lanes.
+fn content_hash(bytes: &[u8]) -> u64 {
+    const FACTORS: [u64; 4] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xC2B2_AE3D_27D4_EB4F,
+        0x1656_67B1_9E37_79F9,
+        0xD6E8_FEB8_6659_FD93,
+    ];
+    let mut lanes = FACTORS;
+    let mut chunks = bytes.chunks_exact(32);
+    for chunk in &mut chunks {
+        for ((lane, factor), word) in lanes.iter_mut().zip(FACTORS).zip(chunk.chunks_exact(8)) {
+            let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            *lane = (*lane ^ word).wrapping_mul(factor).rotate_left(29);
+        }
+    }
+    let rest = fnv(chunks.remainder(), bytes.len() as u64);
+    lanes.into_iter().fold(rest, |hash, lane| {
+        (hash ^ lane).wrapping_mul(FACTORS[0]).rotate_left(31)
+    })
 }
 
 fn sign_extend(value: u32, bits: u32) -> i32 {
@@ -408,6 +433,7 @@ impl Renderer {
         for _ in 0..FRAMES {
             frames.push(gpu.frame().map_err(failed)?);
         }
+        let timings = timings::Timings::from_environment(&gpu, FRAMES).map_err(failed)?;
         let kinds = [
             vk::ImageViewType::TYPE_2D,
             vk::ImageViewType::TYPE_3D,
@@ -481,8 +507,9 @@ impl Renderer {
             system_layout,
             layouts: FastMap::default(),
             vertex_uploads: FastMap::default(),
-            constants: [None, None],
+            constants: Default::default(),
             stats: Stats::default(),
+            timings,
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
             scratch: Vec::new(),
             capture: Capture::from_environment(),
@@ -538,6 +565,10 @@ impl Renderer {
             self.gpu.destroy_image(image);
         }
         (frame.used, frame.sets, frame.images) = (0, 2, 0);
+        if let Some(timings) = &mut self.timings {
+            timings.begin(&self.gpu, self.current, frame.uploads);
+            timings.mark(&self.gpu, self.current, frame.uploads, "uploads".to_owned());
+        }
         frame.edram_set = self.edram.frame_set(&self.gpu, frame)?;
         let layouts = [self.system_layout];
         // SAFETY: the pool was reset above; the buffer infos cover live ranges of `upload`.
@@ -549,7 +580,7 @@ impl Renderer {
             )?[0];
             let info = |range| {
                 [vk::DescriptorBufferInfo::default()
-                    .buffer(frame.upload.buffer)
+                    .buffer(frame.local.buffer)
                     .offset(0)
                     .range(range)]
             };
@@ -573,7 +604,10 @@ impl Renderer {
             );
         }
         self.vertex_uploads.clear();
-        self.constants = [None, None];
+        self.mark(|| "other".to_owned());
+        for (_, offset) in &mut self.constants {
+            *offset = None;
+        }
         self.recording = true;
         Ok(())
     }
@@ -584,6 +618,21 @@ impl Renderer {
             return Ok(());
         }
         self.end_pass();
+        self.mark(|| "end".to_owned());
+        let frame = &self.frames[self.current];
+        if frame.used != 0 {
+            let whole = [vk::BufferCopy::default().size(frame.used)];
+            // SAFETY: both buffers are larger; the commands run ahead of every draw.
+            unsafe {
+                self.gpu.device.cmd_copy_buffer(
+                    frame.uploads,
+                    frame.upload.buffer,
+                    frame.local.buffer,
+                    &whole,
+                );
+            }
+            self.barrier(frame.uploads);
+        }
         let device = &self.gpu.device;
         let frame = &mut self.frames[self.current];
         // SAFETY: both command buffers are in the recording state and outside a pass.
@@ -686,6 +735,15 @@ impl Renderer {
             // SAFETY: a rendering pass is active in this command buffer.
             unsafe { self.gpu.device.cmd_end_rendering(commands) };
             self.barrier(commands);
+            self.mark(|| "other".to_owned());
+        }
+    }
+
+    /// Names the GPU work recorded from here on, for `XENIA_RENDER_GPU_TIMES`.
+    fn mark(&mut self, label: impl FnOnce() -> String) {
+        if let Some(timings) = &mut self.timings {
+            let commands = self.frames[self.current].draws;
+            timings.mark(&self.gpu, self.current, commands, label());
         }
     }
 
@@ -744,8 +802,14 @@ impl Renderer {
     }
 
     /// Gives the surfaces of one operation the EDRAM under pixel rows `rows`, bringing what other
-    /// surfaces left there. Their images exist already.
-    fn claim(&mut self, keys: &[TargetKey], rows: (u32, u32), registers: &[u32]) -> GpuResult<()> {
+    /// surfaces left there, unless the operation `overwrites` all of it. Their images exist already.
+    fn claim(
+        &mut self,
+        keys: &[TargetKey],
+        rows: (u32, u32),
+        registers: &[u32],
+        overwrites: bool,
+    ) -> GpuResult<()> {
         let mut taken = Vec::new();
         for key in keys {
             if key.color.is_none() {
@@ -759,12 +823,21 @@ impl Renderer {
                 .filter(|base| *base > key.base)
                 .min()
                 .unwrap_or(EDRAM_TILES);
-            let moves = self.edram.claim(*key, rows, limit, &mut taken);
+            let moves = self.edram.claim(*key, rows, limit, &mut taken, overwrites);
             if moves.is_empty() {
                 continue;
             }
-            self.end_pass();
             for step in moves {
+                if self.capturing() {
+                    self.capture_line(&format!("move {step:?} to {key:?}"));
+                }
+                // Fixed-point formats have no clear value here; their contents still move.
+                if let Some(word) = step.fill.filter(|_| !matches!(key.color, Some(4 | 5))) {
+                    self.fill_tiles(*key, step.to_tiles, word)?;
+                    continue;
+                }
+                self.end_pass();
+                self.mark(|| "move".to_owned());
                 if !self.frames[self.current].has_room(4096) {
                     self.submit()?;
                     self.begin()?;
@@ -784,10 +857,51 @@ impl Renderer {
                 let to = &self.targets[key];
                 self.edram
                     .load(&self.gpu, frame, *key, to, step.to_tiles, to_float);
-                if self.capturing() {
-                    self.capture_line(&format!("move {step:?} to {key:?}"));
-                }
             }
+        }
+        Ok(())
+    }
+
+    /// Clears tiles of a surface to what guest memory full of `word` means there.
+    fn fill_tiles(&mut self, key: TargetKey, tiles: (u32, u32), word: u32) -> GpuResult<()> {
+        let image = &self.targets[&key];
+        let rectangles: Vec<_> = Edram::regions(key, tiles, image)
+            .into_iter()
+            .map(|(_, rect)| vk::ClearRect {
+                rect,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .collect();
+        if rectangles.is_empty() {
+            return Ok(());
+        }
+        let (width, height) = (image.width, image.height);
+        let clear = if let Some(format) = key.color {
+            vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: clear_color(format, word, word),
+                    },
+                },
+            }
+        } else {
+            let float = self.float_depths.get(&key).copied().unwrap_or(false);
+            depth_clear(word, float)
+        };
+        self.begin_pass(Pass {
+            colors: [key.color.map(|_| key), None, None, None],
+            depth: key.color.is_none().then_some(key),
+            width,
+            height,
+        })?;
+        // SAFETY: a pass with exactly this attachment is active; the rectangles are inside.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_clear_attachments(self.draws(), &[clear], &rectangles);
         }
         Ok(())
     }
@@ -880,6 +994,15 @@ impl Renderer {
         }
         // SAFETY: attachments are live general-layout images at least as large as the area.
         unsafe { self.gpu.device.cmd_begin_rendering(self.draws(), &info) };
+        self.mark(|| {
+            let colors: Vec<_> = pass.colors.iter().flatten().collect();
+            format!(
+                "pass {}x{} colors={colors:?} depth={:?}",
+                pass.width,
+                pass.height,
+                pass.depth.map(|key| key.base)
+            )
+        });
         self.pass = Some(pass);
         Ok(())
     }
@@ -1521,10 +1644,21 @@ impl Renderer {
         };
 
         let top = scissor.offset.y as u32;
-        self.claim(&keys, (top, top + scissor.extent.height), registers)?;
+        let mut rows = (top, top + scissor.extent.height);
+        let vertex_info = Arc::clone(&self.shaders[&vertex].as_ref().expect("checked").info);
+        let cleared = if vertex_info.clears && mode == VertexMode::Rectangle {
+            let pixel = pixel.map(|key| &*self.shaders[&key].as_ref().expect("checked").info);
+            clear_draw(registers, &pass, pixel, &list, scissor, read)
+        } else {
+            None
+        };
+        if let Some(clear) = &cleared {
+            rows = clear.rows;
+        }
+        let overwrites = cleared.is_some_and(|clear| clear.overwrites);
+        self.claim(&keys, rows, registers, overwrites)?;
 
         // Everything this draw uploads must land in one frame.
-        let vertex_info = Arc::clone(&self.shaders[&vertex].as_ref().expect("checked").info);
         let (low, high) = list.iter().fold((u32::MAX, 0), |(low, high), index| {
             (low.min(*index), high.max(*index))
         });
@@ -1591,8 +1725,13 @@ impl Renderer {
         );
         let system_offset = self.frames[self.current].upload_words(&system, 256);
         let constants = [
-            self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS),
-            self.upload_constants(registers, 1, reg::PIXEL_CONSTANTS),
+            self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS, vertex_info.constants),
+            self.upload_constants(
+                registers,
+                1,
+                reg::PIXEL_CONSTANTS,
+                pixel_info.as_ref().map_or(0, |info| info.constants),
+            ),
         ];
 
         let counts = (bound[0].len(), bound[1].len());
@@ -1678,6 +1817,7 @@ impl Renderer {
                 self.capture_line(&constants.join(" "));
             }
         }
+        let pass_depth = pass.depth;
         self.begin_pass(pass)?;
         self.set_state(registers, scissor, (VIEWPORT, VIEWPORT), class, mode);
         let commands = self.draws();
@@ -1703,7 +1843,7 @@ impl Renderer {
                 VertexMode::Indexed => {
                     device.cmd_bind_index_buffer(
                         commands,
-                        frame.upload.buffer,
+                        frame.local.buffer,
                         index_base,
                         vk::IndexType::UINT32,
                     );
@@ -1715,35 +1855,69 @@ impl Renderer {
                 VertexMode::Point => device.cmd_draw(commands, list.len() as u32 * 6, 1, 0, 0),
             }
         }
+        if let (Some(word), Some(key)) = (cleared.and_then(|clear| clear.depth), pass_depth) {
+            self.edram.fill(key, rows, word);
+        }
         self.stats.draws += 1;
         Ok(())
     }
 
     fn upload_vertices(&mut self, address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
-        if let Some(offset) = self.vertex_uploads.get(&(address, length)) {
-            return *offset;
+        // Small buffers are often rewritten between draws, but more often they are not: they are
+        // compared by hash. Larger ones count as unchanged for the rest of the frame.
+        let small = length <= 16384;
+        let known = self.vertex_uploads.get(&(address, length)).copied();
+        if let Some((offset, _)) = known.filter(|_| !small) {
+            return offset;
+        }
+        let mut hash = 0;
+        if small {
+            self.scratch.clear();
+            self.scratch.resize(length as usize, 0);
+            // Unreadable memory reads as zero.
+            read(address, &mut self.scratch);
+            hash = content_hash(&self.scratch);
+            if let Some((offset, _)) = known.filter(|(_, known)| *known == hash) {
+                return offset;
+            }
         }
         let (offset, target) = self.frames[self.current].reserve(length as usize, 16);
-        let read = read(address, target);
-        // The buffer still holds an older frame; unreadable memory reads as zero.
-        target[read.min(length as usize)..].fill(0);
-        // Small buffers are often rewritten between draws; copying them again is cheap.
-        if length > 16384 {
-            self.vertex_uploads.insert((address, length), offset);
+        if small {
+            target.copy_from_slice(&self.scratch);
+        } else {
+            let read = read(address, target);
+            // The buffer still holds an older frame.
+            target[read.min(length as usize)..].fill(0);
         }
+        self.vertex_uploads
+            .insert((address, length), (offset, hash));
         offset
     }
 
-    fn upload_constants(&mut self, registers: &[u32], bank: usize, first: usize) -> u64 {
-        let words = &registers[first..first + 1024];
-        if let Some((known, offset)) = &self.constants[bank] {
-            if known == words {
-                return *offset;
-            }
+    /// Uploads the first `count` constants of a bank, unless the last upload has them already.
+    fn upload_constants(
+        &mut self,
+        registers: &[u32],
+        bank: usize,
+        first: usize,
+        count: usize,
+    ) -> u64 {
+        let words = &registers[first..first + count.min(256) * 4];
+        let (known, offset) = &mut self.constants[bank];
+        if let Some(offset) = offset
+            && known.starts_with(words)
+        {
+            return *offset;
         }
-        let offset = self.frames[self.current].upload_words(words, 256);
-        self.constants[bank] = Some((words.to_vec(), offset));
-        offset
+        // The binding always spans the whole bank; the rest of it is never read.
+        let (uploaded, target) = self.frames[self.current].reserve(4096, 256);
+        for (target, word) in target.chunks_exact_mut(4).zip(words) {
+            target.copy_from_slice(&word.to_le_bytes());
+        }
+        known.clear();
+        known.extend_from_slice(words);
+        *offset = Some(uploaded);
+        uploaded
     }
 
     fn bind_texture(
@@ -1936,6 +2110,13 @@ impl Renderer {
             255
         };
         system[22] = ((program >> 8 & 0x3F) + 1).min((program >> 20 & 0xF) + 1);
+        // Alpha to mask: without it foliage and fences would be opaque.
+        system[23] = if color_control & 0x10 != 0 {
+            let samples = (registers[reg::RB_SURFACE_INFO] >> 16 & 3).min(2);
+            color_control >> 24 | samples << 8 | 1 << 10
+        } else {
+            0
+        };
         system[24..32].copy_from_slice(&registers[reg::BOOL_CONSTANTS..reg::BOOL_CONSTANTS + 8]);
         system[32..64].copy_from_slice(&registers[reg::LOOP_CONSTANTS..reg::LOOP_CONSTANTS + 32]);
     }
@@ -2143,9 +2324,14 @@ impl Renderer {
             return Ok(());
         }
         let extent = (x1 - x0, y1 - y0);
-        self.claim(&[key], (y0, y1), registers)?;
+        let copies = control >> 20 & 3 != 3;
+        let clears = control & if depth { 0x200 } else { 0x100 } != 0;
+        let whole = x0 == 0 && x1 >= key.pitch;
+        self.claim(&[key], (y0, y1), registers, !copies && clears && whole)?;
         if control >> 20 & 3 != 3 {
+            self.mark(|| format!("resolve {extent:?} color={:?}", key.color));
             self.resolve_copy(registers, key, (x0, y0), extent, read)?;
+            self.mark(|| "other".to_owned());
         }
         if control & 0x300 != 0 {
             self.resolve_clear(registers, key, (x0, y0), extent)?;
@@ -2354,7 +2540,8 @@ impl Renderer {
         if let Some(depth) = depth {
             self.target(depth)?;
             let rows = (origin.1, origin.1 + extent.1);
-            self.claim(&[depth], rows, registers)?;
+            let whole = origin.0 == 0 && extent.0 >= depth.pitch;
+            self.claim(&[depth], rows, registers, whole)?;
         }
         let mut pass = Pass {
             colors: [color.map(|_| source), None, None, None],
@@ -2389,16 +2576,7 @@ impl Renderer {
         if depth.is_some() {
             let raw = registers[reg::RB_DEPTH_CLEAR];
             let float = registers[reg::RB_DEPTH_INFO] >> 16 & 1 != 0;
-            clears.push(vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
-                color_attachment: 0,
-                clear_value: vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth: texture::depth24(raw >> 8, float).clamp(0.0, 1.0),
-                        stencil: raw & 0xFF,
-                    },
-                },
-            });
+            clears.push(depth_clear(raw, float));
         }
         let rectangle = [vk::ClearRect {
             rect: vk::Rect2D {
@@ -2419,6 +2597,15 @@ impl Renderer {
             self.gpu
                 .device
                 .cmd_clear_attachments(self.draws(), &clears, &rectangle);
+        }
+        let rows = (origin.1, origin.1 + extent.1);
+        let whole = |key: TargetKey| origin.0 == 0 && extent.0 >= key.pitch;
+        if color.is_some() && !source.is_wide() && whole(source) {
+            self.edram
+                .fill(source, rows, registers[reg::RB_COLOR_CLEAR]);
+        }
+        if let Some(depth) = depth.filter(|depth| whole(*depth)) {
+            self.edram.fill(depth, rows, registers[reg::RB_DEPTH_CLEAR]);
         }
         Ok(())
     }
@@ -2532,6 +2719,11 @@ impl Renderer {
                 self.stats.skipped,
             );
             self.stats = Stats::default();
+        }
+        if self.frame_number % 60 == 0
+            && let Some(timings) = &mut self.timings
+        {
+            timings.print(60);
         }
         self.trim_textures();
         Ok(())
@@ -2648,6 +2840,9 @@ impl Drop for Renderer {
         }
         self.gpu.destroy_buffer(&self.depth_buffer);
         self.edram.destroy(&self.gpu);
+        if let Some(timings) = &self.timings {
+            timings.destroy(&self.gpu);
+        }
     }
 }
 
@@ -2779,6 +2974,142 @@ fn clear_color(format: u8, high: u32, low: u32) -> [f32; 4] {
         15 => [f32::from_bits(high), f32::from_bits(low), 0.0, 0.0],
         _ => [0.0; 4],
     }
+}
+
+/// Clears depth and stencil to a word of guest memory.
+fn depth_clear(raw: u32, float: bool) -> vk::ClearAttachment {
+    vk::ClearAttachment {
+        aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        color_attachment: 0,
+        clear_value: vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: texture::depth24(raw >> 8, float).clamp(0.0, 1.0),
+                stencil: raw & 0xFF,
+            },
+        },
+    }
+}
+
+/// What a draw of the Direct3D library's clear shader does to its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClearDraw {
+    /// The pixel rows it touches.
+    rows: (u32, u32),
+    /// Nothing the surfaces held in these rows survives.
+    overwrites: bool,
+    /// The word it leaves all over those rows of the depth surface, if known.
+    depth: Option<u32>,
+}
+
+/// Works out what a rectangle of the clear shader covers from its vertices; `None` for anything
+/// out of the ordinary.
+fn clear_draw(
+    registers: &[u32],
+    pass: &Pass,
+    pixel: Option<&TranslatedShader>,
+    list: &[u32],
+    scissor: vk::Rect2D,
+    read: ReadMemory<'_>,
+) -> Option<ClearDraw> {
+    // Positions have to be pixels, without a viewport or a division.
+    if list.len() != 3 || registers[reg::PA_CL_VTE_CNTL] & 0x3F != 0 {
+        return None;
+    }
+    let mut corners = [[0_f32; 3]; 3];
+    let fetch = &registers[reg::FETCH_CONSTANTS..reg::FETCH_CONSTANTS + 2];
+    let offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24) as u32;
+    for (corner, index) in corners.iter_mut().zip(list) {
+        let vertex = index.wrapping_add(offset) & 0xFF_FFFF;
+        let mut bytes = [0; 12];
+        let address = (fetch[0] & 0x1FFF_FFFC).checked_add(vertex.checked_mul(28)?)?;
+        if fetch[1] & 3 != 2 || read(address, &mut bytes) != bytes.len() {
+            return None;
+        }
+        for (value, word) in corner.iter_mut().zip(bytes.chunks_exact(4)) {
+            *value = f32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+    }
+    let (mut add_x, mut add_y) = window_offset(registers);
+    if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
+        // Direct3D 9 pixel centers sit at integer coordinates.
+        add_x += 0.5;
+        add_y += 0.5;
+    }
+    // The extent along one axis of the upright rectangle the corners belong to.
+    let span = |axis: usize, add: f32| {
+        let values = corners.map(|corner| corner[axis]);
+        let low = values.into_iter().fold(f32::INFINITY, f32::min);
+        let high = values.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        values
+            .iter()
+            .all(|value| *value == low || *value == high)
+            .then_some((low + add, high + add))
+    };
+    let ((left, right), (top, bottom)) = (span(0, add_x)?, span(1, add_y)?);
+    let first = scissor.offset.y as u32;
+    let last = first + scissor.extent.height;
+    let rows = (
+        first.max(top.floor().max(0.0) as u32),
+        last.min(bottom.ceil().max(0.0) as u32),
+    );
+    if rows.0 >= rows.1 {
+        return None;
+    }
+    let whole_rows = pass
+        .colors
+        .iter()
+        .chain([&pass.depth])
+        .flatten()
+        .all(|key| {
+            scissor.offset.x == 0
+                && left <= 0.0
+                && scissor.extent.width.min(right as u32) >= key.pitch
+        })
+        && top.fract() == 0.0
+        && bottom.fract() == 0.0;
+
+    let color_control = registers[reg::RB_COLORCONTROL];
+    let alpha_test = color_control & 8 != 0 && color_control & 7 != 7;
+    let drops = pixel.is_some_and(|info| {
+        let tests = info.color_exports & 1 != 0 && (alpha_test || color_control & 0x10 != 0);
+        info.writes_depth || info.discards || tests
+    });
+    let colors = pass.colors.iter().enumerate().all(|(index, key)| {
+        key.is_none()
+            || registers[reg::RB_COLOR_MASK] >> (4 * index) & 0xF == 0xF
+                && registers[reg::RB_BLENDCONTROL[index]] & 0x1FFF_1FFF == 0x0001_0001
+    });
+    let depth_control = registers[reg::RB_DEPTHCONTROL];
+    let stencil = depth_control & 1 != 0;
+    let passes = (depth_control & 2 == 0 || depth_control >> 4 & 7 == 7)
+        && (!stencil || depth_control >> 8 & 7 == 7);
+    let writes_depth = pass.depth.is_none() || depth_control & 6 == 6;
+    let clipped = registers[reg::PA_CL_CLIP_CNTL] >> 16 & 1 == 0
+        && corners
+            .iter()
+            .any(|corner| !(0.0..=1.0).contains(&corner[2]));
+    let culled = registers[reg::PA_SU_SC_MODE_CNTL] & 3 != 0;
+    let overwrites =
+        whole_rows && !drops && colors && passes && writes_depth && !clipped && !culled;
+
+    let depth = corners[0][2];
+    let flat = corners.iter().all(|corner| corner[2] == depth);
+    let reference = registers[reg::RB_STENCILREFMASK];
+    let stencil = match (stencil, depth_control >> 14 & 7) {
+        // That memory keeps old bits, which nothing should rely on.
+        (false, _) => Some(0),
+        (true, 2) if reference >> 16 & 0xFF == 0xFF => Some(reference & 0xFF),
+        _ => None,
+    };
+    let float = registers[reg::RB_DEPTH_INFO] >> 16 & 1 != 0;
+    let depth = stencil
+        .filter(|_| overwrites && flat && depth.is_finite())
+        .map(|stencil| texture::encode_depth24(depth.clamp(0.0, 1.0), float) << 8 | stencil);
+    Some(ClearDraw {
+        rows,
+        overwrites,
+        depth,
+    })
 }
 
 fn half_to_f32(value: u16) -> f32 {
