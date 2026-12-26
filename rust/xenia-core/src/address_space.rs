@@ -8,7 +8,8 @@ use core::fmt;
 use std::sync::Arc;
 
 use crate::guest_arena::{
-    Backing, FlatMemory, GuestArena, PAGE_EXECUTE, PAGE_READ, PAGE_SIZE, PAGE_WRITE,
+    Backing, FlatMemory, GuestArena, PAGE_EXECUTE, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE, PAGE_READ,
+    PAGE_SIZE, PAGE_WRITE,
 };
 use crate::memory::{GuestAddress, MemoryError};
 
@@ -196,6 +197,7 @@ impl GuestAddressSpace {
         let page = u64::from(PAGE_SIZE);
         let first = start / page;
         let last = end.div_ceil(page);
+        let mut partial = std::collections::BTreeMap::new();
         self.arena.set_page_flags(first as usize, last as usize, 0);
         let from = self
             .regions
@@ -211,13 +213,33 @@ impl GuestAddressSpace {
             let flags = if permissions.read { PAGE_READ } else { 0 }
                 | if permissions.write { PAGE_WRITE } else { 0 }
                 | if permissions.execute { PAGE_EXECUTE } else { 0 };
+            let loose = if permissions.read { PAGE_LOOSE_READ } else { 0 }
+                | if permissions.write {
+                    PAGE_LOOSE_WRITE
+                } else {
+                    0
+                };
+            for index in [region.start() / page, (region.end() - 1) / page] {
+                if (first..last).contains(&index) {
+                    let known = partial.entry(index).or_insert(loose);
+                    *known &= loose;
+                }
+            }
             // Only pages entirely inside the region: a partial page needs the exact check.
             let inner_first = region.start().div_ceil(page).max(first);
             let inner_last = (region.end() / page).min(last);
             if inner_first < inner_last {
                 self.arena
-                    .set_page_flags(inner_first as usize, inner_last as usize, flags);
+                    .set_page_flags(inner_first as usize, inner_last as usize, flags | loose);
             }
+        }
+        for (index, loose) in partial {
+            let exact = self.arena.page_flags((index * page) as u32);
+            self.arena.set_page_flags(
+                index as usize,
+                index as usize + 1,
+                exact & !(PAGE_LOOSE_READ | PAGE_LOOSE_WRITE) | loose,
+            );
         }
     }
 

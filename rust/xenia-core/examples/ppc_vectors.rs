@@ -2,61 +2,70 @@
 //! instruction, how many disagree with the expected state.
 //!
 //! Usage: `cargo run --release -p xenia-core --example ppc_vectors -- VECTORS [FILTER]`
-//! With a filter, every mismatch of the matching instructions is printed.
+//! With a filter, every mismatch of the matching instructions is printed. `XENIA_VECTORS_JIT=1`
+//! runs the vectors through the recompiler instead of the interpreter.
+#![allow(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use xenia_core::GuestAddress;
+use xenia_core::address_space::{GuestAddressSpace, MemoryPermissions};
 use xenia_core::cpu::{PPC_MSR_EE, PPC_MSR_FP, PPC_MSR_VP, PpcError, PpcInterpreter};
-use xenia_core::memory::GuestMemoryAccess;
+use xenia_core::jit::{Jit, JitRun};
 
 const CODE: u32 = 0x8000_0000;
+const CODE_SIZE: usize = 0x100_0000;
+const DATA: u32 = 0x1000_0000;
+const DATA_USED: usize = 0x3000;
 const RETURN: u32 = 0xBCBC_BCBC;
 
-/// Sparse, zero-filled memory: any address is valid.
-#[derive(Default)]
-struct Memory(HashMap<u32, u8>);
-
-#[derive(Debug)]
-struct Fault;
-
-impl From<Fault> for PpcError {
-    fn from(_: Fault) -> Self {
-        unreachable!("sparse memory never faults")
-    }
+struct Machine {
+    memory: GuestAddressSpace,
+    jit: Option<Jit>,
+    /// Where the next test's code goes: every test gets fresh addresses.
+    code: u32,
 }
 
-impl GuestMemoryAccess for Memory {
-    type Error = Fault;
+struct StepContext<'a> {
+    cpu: &'a mut PpcInterpreter,
+    memory: &'a mut GuestAddressSpace,
+    error: Option<PpcError>,
+}
 
-    fn read_u8(&self, address: GuestAddress) -> Result<u8, Fault> {
-        Ok(self.0.get(&address.0).copied().unwrap_or(0))
-    }
+unsafe extern "C" fn step(run: *mut JitRun, pc: u32, _budget: i64) -> u32 {
+    // SAFETY: `context` is the `StepContext` of the running test.
+    let context = unsafe { &mut *(*run).context.cast::<StepContext<'_>>() };
+    context.cpu.state.pc = pc;
+    context.error = context.cpu.step(context.memory).err();
+    u32::from(context.error.is_some() || context.cpu.state.pc != pc.wrapping_add(4))
+}
 
-    fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Fault> {
-        self.0.insert(address.0, value);
-        Ok(())
+fn execute(machine: &mut Machine, cpu: &mut PpcInterpreter) -> Result<(), PpcError> {
+    for _ in 0..100_000 {
+        if cpu.state.pc == RETURN {
+            break;
+        }
+        if let Some(jit) = &mut machine.jit {
+            let state = &raw mut cpu.state;
+            let mut context = StepContext {
+                cpu,
+                memory: &mut machine.memory,
+                error: None,
+            };
+            let mut run = JitRun {
+                step,
+                context: (&raw mut context).cast(),
+            };
+            // SAFETY: everything outlives the call; the step function matches the context.
+            unsafe { jit.run(state, &mut run, 1000) }.expect("region compiles");
+            if let Some(error) = context.error {
+                return Err(error);
+            }
+        } else {
+            cpu.step(&mut machine.memory)?;
+        }
     }
-
-    fn read_u32_be(&self, address: GuestAddress) -> Result<u32, Fault> {
-        let mut data = [0; 4];
-        self.read_bytes(address, &mut data)?;
-        Ok(u32::from_be_bytes(data))
-    }
-
-    fn write_u32_be(&mut self, address: GuestAddress, value: u32) -> Result<(), Fault> {
-        self.write_bytes(address, &value.to_be_bytes())
-    }
-
-    fn read_u64_be(&self, address: GuestAddress) -> Result<u64, Fault> {
-        let mut data = [0; 8];
-        self.read_bytes(address, &mut data)?;
-        Ok(u64::from_be_bytes(data))
-    }
-
-    fn write_u64_be(&mut self, address: GuestAddress, value: u64) -> Result<(), Fault> {
-        self.write_bytes(address, &value.to_be_bytes())
-    }
+    Ok(())
 }
 
 fn bytes(hex: &str) -> Vec<u8> {
@@ -89,14 +98,22 @@ fn read_register(cpu: &PpcInterpreter, name: &str) -> String {
     }
 }
 
-fn run(name: &str, code: &str, state: &[&str]) -> Result<(), String> {
-    let mut memory = Memory::default();
-    for (offset, byte) in bytes(code).into_iter().enumerate() {
-        memory.0.insert(CODE + offset as u32, byte);
-    }
+fn run(machine: &mut Machine, name: &str, code: &str, state: &[&str]) -> Result<(), String> {
+    let start = machine.code;
+    let code = bytes(code);
+    machine.code += code.len() as u32;
+    let write = |machine: &mut Machine, address: u32, data: &[u8]| {
+        machine
+            .memory
+            .write_bytes(GuestAddress(address), data)
+            .expect("mapped test memory");
+    };
+    write(machine, start, &code);
+    write(machine, DATA, &[0; DATA_USED]);
+    write(machine, 0x1000, &[0; 0x1000]);
     let mut cpu = PpcInterpreter::default();
     cpu.state.msr = PPC_MSR_FP | PPC_MSR_VP | PPC_MSR_EE;
-    cpu.state.pc = CODE;
+    cpu.state.pc = start;
     cpu.state.lr = u64::from(RETURN);
     // Titles start with the vector unit in non-Java mode (denormals are zero).
     cpu.state.vscr = 1 << 16;
@@ -121,22 +138,12 @@ fn run(name: &str, code: &str, state: &[&str]) -> Result<(), String> {
                 }
             }
             "M" => {
-                for (offset, byte) in bytes(value).into_iter().enumerate() {
-                    memory.0.insert(word(target) as u32 + offset as u32, byte);
-                }
+                write(machine, word(target) as u32, &bytes(value));
             }
             _ => {}
         }
     }
-    for _ in 0..100_000 {
-        if cpu.state.pc == RETURN & !3 {
-            break;
-        }
-        let pc = cpu.state.pc;
-        if let Err(error) = cpu.step(&mut memory) {
-            return Err(format!("{name}: pc={pc:08X} {error:?}"));
-        }
-    }
+    execute(machine, &mut cpu).map_err(|error| format!("{name}: {error:?}"))?;
     for line in state {
         let mut fields = line.split(' ');
         let (kind, target, value) = (
@@ -146,11 +153,12 @@ fn run(name: &str, code: &str, state: &[&str]) -> Result<(), String> {
         );
         let actual = match kind {
             "O" => read_register(&cpu, target),
-            "N" => (0..value.len() as u32 / 2)
-                .map(|offset| {
-                    let address = GuestAddress(word(target) as u32 + offset);
-                    format!("{:02X}", memory.read_u8(address).unwrap_or(0))
-                })
+            "N" => machine
+                .memory
+                .read_bytes(GuestAddress(word(target) as u32), value.len() / 2)
+                .expect("mapped test memory")
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
                 .collect(),
             _ => continue,
         };
@@ -174,6 +182,23 @@ fn main() {
     let filter = arguments.next();
     let text = std::fs::read_to_string(path).expect("vector file");
     let lines: Vec<&str> = text.lines().collect();
+    let mut memory = GuestAddressSpace::new();
+    for (base, size) in [(CODE, CODE_SIZE), (DATA, 0x10_0000), (0x1000, 0x1000)] {
+        memory
+            .map(
+                GuestAddress(base),
+                size,
+                MemoryPermissions::READ_WRITE_EXECUTE,
+            )
+            .expect("test memory");
+    }
+    let jit = std::env::var_os("XENIA_VECTORS_JIT")
+        .map(|_| Jit::new(memory.flat_memory().arena().clone()).expect("supported host"));
+    let mut machine = Machine {
+        memory,
+        jit,
+        code: CODE,
+    };
     let mut totals: BTreeMap<String, (u32, u32, String)> = BTreeMap::new();
     let mut index = 0;
     while index < lines.len() {
@@ -188,7 +213,7 @@ fn main() {
         if filter.as_ref().is_none_or(|filter| *filter == group) {
             let entry = totals.entry(group).or_default();
             entry.0 += 1;
-            if let Err(message) = run(name, code, &lines[index + 1..end]) {
+            if let Err(message) = run(&mut machine, name, code, &lines[index + 1..end]) {
                 entry.1 += 1;
                 if filter.is_some() {
                     println!("{message}");

@@ -1174,6 +1174,8 @@ mod tests {
     use crate::guest_draw_snapshot::tests::{PS, VS};
 
     fn validate(words: &[u32]) {
+        // Tests run in parallel: every file needs its own name.
+        static NEXT_FILE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         crate::spirv_validation::validate_spirv_structure(words).unwrap();
         // Official validation when the tool is installed (it is in the Linux CI).
         let Ok(dir) = std::env::var("CARGO_TARGET_TMPDIR").or_else(|_| {
@@ -1187,7 +1189,7 @@ mod tests {
         let path = std::path::Path::new(&dir).join(format!(
             "xenos_translator_{}_{}.spv",
             std::process::id(),
-            words.len()
+            NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         std::fs::write(&path, bytes).unwrap();

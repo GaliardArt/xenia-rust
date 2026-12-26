@@ -1,0 +1,2958 @@
+//! Recompiler from guest PowerPC code to host code, built on Cranelift.
+//!
+//! A *region* is the code reachable from one address through direct branches, up to a size
+//! limit. Calls and returns leave the region with a tail call through a table that maps every
+//! guest address to its host entry, so guest call chains never return to the dispatcher.
+//!
+//! Registers live in [`PpcState`]; inside a basic block they are SSA values and only the changed
+//! ones are written back. Everything unusual (system calls, MMIO, reservations, rare vector
+//! operations) runs through the interpreter, one instruction at a time, from inside the
+//! recompiled code. The interpreter therefore stays the reference for behaviour.
+//!
+//! Deliberate simplifications, as in Canary: floating-point status bits are not maintained, and
+//! only the first page of an access that straddles two pages is checked.
+#![allow(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::mem::offset_of;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, AliasRegion, Block, BlockArg, Endianness, Function, InstBuilder, MemFlags, SigRef,
+    Signature, Type, UserFuncName, Value, types,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+
+use crate::cpu::{PpcError, PpcInterpreter, PpcState};
+use crate::guest_arena::{
+    GuestArena, PAGE_COMPILED, PAGE_EXECUTE, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE,
+};
+use crate::memory::GuestMemoryAccess;
+
+const CODE_SIZE: usize = 512 << 20;
+/// Host entry per guest word: 2^30 entries of 8 bytes, committed on demand.
+const TABLE_SIZE: usize = 8 << 30;
+const REGION_LIMIT: usize = 1200;
+const XER_CA: i64 = 1 << 29;
+
+/// Executes the instruction at `pc` with the interpreter. Returns nonzero to leave the
+/// recompiled code (the thread must stop, or execution does not continue at `pc + 4`).
+pub type StepFunction = unsafe extern "C" fn(run: *mut JitRun, pc: u32, budget: i64) -> u32;
+
+/// What the recompiled code needs besides the register state.
+#[repr(C)]
+pub struct JitRun {
+    pub step: StepFunction,
+    /// Owned by the implementor of `step`.
+    pub context: *mut (),
+}
+
+struct HostRange {
+    base: NonNull<u8>,
+    size: usize,
+}
+
+impl HostRange {
+    fn new(size: usize, protection: i32) -> Option<Self> {
+        // SAFETY: a fresh anonymous mapping; the result is checked.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                protection,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        (base != libc::MAP_FAILED).then(|| Self {
+            base: NonNull::new(base.cast()).expect("mmap returned a non-null address"),
+            size,
+        })
+    }
+
+    fn discard(&self) {
+        // SAFETY: the whole range is this object's private anonymous mapping.
+        unsafe { libc::madvise(self.base.as_ptr().cast(), self.size, libc::MADV_DONTNEED) };
+    }
+}
+
+impl Drop for HostRange {
+    fn drop(&mut self) {
+        // SAFETY: base/size are the mapping created in `new`.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+    }
+}
+
+// SAFETY: plain memory, only touched through the owning `Jit`.
+unsafe impl Send for HostRange {}
+
+type Enter = unsafe extern "C" fn(
+    state: *mut PpcState,
+    run: *mut JitRun,
+    memory: *mut u8,
+    pages: *const u8,
+    budget: i64,
+    pc: u32,
+    entry: *const u8,
+) -> i64;
+
+impl std::fmt::Debug for Jit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Jit({} regions)", self.regions)
+    }
+}
+
+pub struct Jit {
+    arena: Arc<GuestArena>,
+    isa: OwnedTargetIsa,
+    code: HostRange,
+    used: usize,
+    table: HostRange,
+    enter: Option<Enter>,
+    context: cranelift_codegen::Context,
+    builder: FunctionBuilderContext,
+    /// Addresses whose region could not be compiled.
+    rejected: HashSet<u32>,
+    has_fma: bool,
+    pub regions: u64,
+    flushes: u64,
+    compile_time: std::time::Duration,
+    /// Interpreted instructions by primary opcode and low 11 bits (statistics only).
+    interpreted: Vec<u64>,
+    pub instructions: u64,
+}
+
+fn region_signature() -> Signature {
+    let mut signature = Signature::new(CallConv::Tail);
+    for ty in [
+        types::I64,
+        types::I64,
+        types::I64,
+        types::I64,
+        types::I64,
+        types::I32,
+    ] {
+        signature.params.push(AbiParam::new(ty));
+    }
+    signature.returns.push(AbiParam::new(types::I64));
+    signature
+}
+
+impl Jit {
+    /// `None` when the host is not supported.
+    pub fn new(arena: Arc<GuestArena>) -> Option<Self> {
+        if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+            return None;
+        }
+        let mut flags = settings::builder();
+        flags.set("opt_level", "speed").ok()?;
+        // Tail calls need them.
+        flags.set("preserve_frame_pointers", "true").ok()?;
+        flags
+            .set(
+                "enable_verifier",
+                if cfg!(debug_assertions) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .ok()?;
+        let isa = cranelift_native::builder()
+            .ok()?
+            .finish(settings::Flags::new(flags))
+            .ok()?;
+        #[cfg(target_arch = "x86_64")]
+        let (has_fma, usable) = (
+            std::is_x86_feature_detected!("fma"),
+            std::is_x86_feature_detected!("sse4.2") && std::is_x86_feature_detected!("ssse3"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let (has_fma, usable) = (false, false);
+        if !usable {
+            return None;
+        }
+        let read_write = libc::PROT_READ | libc::PROT_WRITE;
+        let mut jit = Self {
+            arena,
+            isa,
+            code: HostRange::new(CODE_SIZE, read_write | libc::PROT_EXEC)?,
+            used: 0,
+            table: HostRange::new(TABLE_SIZE, read_write)?,
+            enter: None,
+            context: cranelift_codegen::Context::new(),
+            builder: FunctionBuilderContext::new(),
+            rejected: HashSet::new(),
+            has_fma,
+            regions: 0,
+            flushes: 0,
+            compile_time: std::time::Duration::ZERO,
+            interpreted: vec![0; 64 << 11],
+            instructions: 0,
+        };
+        jit.build_enter()?;
+        Some(jit)
+    }
+
+    pub fn arena(&self) -> &Arc<GuestArena> {
+        &self.arena
+    }
+
+    /// The host-convention function that calls a region.
+    fn build_enter(&mut self) -> Option<()> {
+        let mut signature = Signature::new(CallConv::SystemV);
+        signature.params = region_signature().params;
+        signature.params.push(AbiParam::new(types::I64));
+        signature.returns.push(AbiParam::new(types::I64));
+        self.context.func = Function::with_name_signature(UserFuncName::default(), signature);
+        let mut b = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
+        let block = b.create_block();
+        b.append_block_params_for_function_params(block);
+        b.switch_to_block(block);
+        let params = b.block_params(block).to_vec();
+        let region = b.import_signature(region_signature());
+        let call = b.ins().call_indirect(region, params[6], &params[..6]);
+        let result = b.inst_results(call)[0];
+        b.ins().return_(&[result]);
+        b.seal_all_blocks();
+        b.finalize();
+        let address = self.emit()?;
+        // SAFETY: the code at `address` was generated with exactly this signature.
+        self.enter = Some(unsafe { std::mem::transmute::<*const u8, Enter>(address) });
+        Some(())
+    }
+
+    /// Compiles `self.context` and copies the result into executable memory.
+    fn emit(&mut self) -> Option<*const u8> {
+        let result = self
+            .context
+            .compile(&*self.isa, &mut ControlPlane::default());
+        let compiled = match result {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                eprintln!("jit: {:?}", error.inner);
+                self.context.clear();
+                return None;
+            }
+        };
+        let bytes = compiled.code_buffer();
+        let start = self.used.next_multiple_of(32);
+        if !compiled.buffer.relocs().is_empty() || start + bytes.len() > CODE_SIZE {
+            self.context.clear();
+            return None;
+        }
+        // SAFETY: in bounds of the code mapping; nothing executes the fresh range yet.
+        let address = unsafe {
+            let target = self.code.base.as_ptr().add(start);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
+            target
+        };
+        self.used = start + bytes.len();
+        self.context.clear();
+        Some(address)
+    }
+
+    /// Drops all recompiled code. Must not be called while it runs.
+    pub fn flush(&mut self) {
+        self.flushes += 1;
+        self.report("flush");
+        self.table.discard();
+        self.arena.clear_compiled();
+        self.rejected.clear();
+        self.used = 0;
+        self.enter = None;
+        self.build_enter();
+    }
+
+    /// `XENIA_JIT_STATS=1`: a line per flush and per 1000 regions.
+    fn report(&self, event: &str) {
+        static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *WANTED.get_or_init(|| std::env::var_os("XENIA_JIT_STATS").is_some()) {
+            eprintln!(
+                "jit: {event}: {} regions, {} instructions, {} bytes, {:.1} s compiling, {} flushes, {} interpreted",
+                self.regions,
+                self.instructions,
+                self.used,
+                self.compile_time.as_secs_f32(),
+                self.flushes,
+                self.interpreted.iter().sum::<u64>(),
+            );
+            let mut top: Vec<_> = self.interpreted.iter().enumerate().collect();
+            top.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+            for (key, count) in top.into_iter().take(12).filter(|(_, count)| **count > 0) {
+                eprintln!(
+                    "jit:   opcode {} extended {} x{count}",
+                    key >> 11,
+                    key & 0x7FF
+                );
+            }
+        }
+    }
+
+    fn entry(&self, pc: u32) -> *const u8 {
+        // SAFETY: pc / 4 < 2^30, so the entry is inside the table.
+        unsafe {
+            self.table
+                .base
+                .as_ptr()
+                .cast::<*const u8>()
+                .add((pc >> 2) as usize)
+                .read()
+        }
+    }
+
+    /// Runs recompiled code from `state.pc` until the budget is used up, code is missing or
+    /// `run.step` asks to stop. Returns the remaining budget, or `None` if nothing can run here.
+    ///
+    /// # Safety
+    /// `state` and everything `run.context` refers to must stay valid and unaliased for the call,
+    /// and `run.step` must accept this `run`.
+    pub unsafe fn run(
+        &mut self,
+        state: *mut PpcState,
+        run: *mut JitRun,
+        budget: i64,
+    ) -> Option<i64> {
+        if self.arena.take_code_dirty() {
+            self.flush();
+        }
+        // SAFETY: valid per the contract of this function.
+        let pc = unsafe { (*state).pc };
+        let mut entry = self.entry(pc);
+        if entry.is_null() {
+            if pc & 3 != 0 || self.rejected.contains(&pc) {
+                return None;
+            }
+            if self.used + (4 << 20) > CODE_SIZE {
+                self.flush();
+            }
+            let started = std::time::Instant::now();
+            let compiled = self.compile(pc);
+            self.compile_time += started.elapsed();
+            if self.regions % 1000 == 0 {
+                self.report("progress");
+            }
+            if compiled.is_none() {
+                self.rejected.insert(pc);
+                return None;
+            }
+            entry = self.entry(pc);
+        }
+        // SAFETY: `entry` was generated for this arena; the pointers are valid per the contract.
+        Some(unsafe {
+            (self.enter?)(
+                state,
+                run,
+                self.arena.memory_base(),
+                self.arena.page_table(),
+                budget,
+                pc,
+                entry,
+            )
+        })
+    }
+
+    fn fetch(&self, pc: u32) -> Option<u32> {
+        (self.arena.page_flags(pc) & PAGE_EXECUTE != 0).then(|| {
+            u32::from_be_bytes(
+                self.arena
+                    .slice(pc, 4)
+                    .try_into()
+                    .expect("four instruction bytes"),
+            )
+        })
+    }
+
+    fn compile(&mut self, entry: u32) -> Option<()> {
+        let region = Region::scan(entry, |pc| self.fetch(pc))?;
+        self.context.func =
+            Function::with_name_signature(UserFuncName::default(), region_signature());
+        let builder = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
+        Translator::new(
+            builder,
+            &region,
+            self.table.base.as_ptr() as i64,
+            self.has_fma,
+        )
+        .translate();
+        let address = self.emit()?;
+        for page in region
+            .code
+            .keys()
+            .map(|pc| pc & !0xFFF)
+            .collect::<BTreeSet<_>>()
+        {
+            self.arena.mark_compiled(page);
+        }
+        for pc in &region.entries {
+            if *pc != entry && !self.entry(*pc).is_null() {
+                continue;
+            }
+            // SAFETY: inside the table, as in `entry`.
+            unsafe {
+                self.table
+                    .base
+                    .as_ptr()
+                    .cast::<*const u8>()
+                    .add((pc >> 2) as usize)
+                    .write(address);
+            }
+        }
+        self.regions += 1;
+        self.instructions += region.code.len() as u64;
+        Some(())
+    }
+}
+
+/// How an instruction ends a basic block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Next,
+    /// Direct branch; `bool` = conditional.
+    Branch(u32, bool),
+    /// Direct call.
+    Call(u32, bool),
+    /// bclr/bcctr.
+    Indirect(bool),
+    /// Always handled by the interpreter, which changes the pc.
+    Leave,
+}
+
+fn flow(pc: u32, instruction: u32) -> Flow {
+    let unconditional = (instruction >> 21) & 0x14 == 0x14;
+    let link = instruction & 1 != 0;
+    match instruction >> 26 {
+        16 => {
+            let offset = i32::from((instruction & 0xFFFC) as u16 as i16) as u32;
+            let target = if instruction & 2 != 0 {
+                offset
+            } else {
+                pc.wrapping_add(offset)
+            };
+            if link {
+                Flow::Call(target, !unconditional)
+            } else {
+                Flow::Branch(target, !unconditional)
+            }
+        }
+        17 => Flow::Leave,
+        18 => {
+            let offset = (((instruction & 0x03FF_FFFC) << 6) as i32 >> 6) as u32;
+            let target = if instruction & 2 != 0 {
+                offset
+            } else {
+                pc.wrapping_add(offset)
+            };
+            if link {
+                Flow::Call(target, false)
+            } else {
+                Flow::Branch(target, false)
+            }
+        }
+        19 => match (instruction >> 1) & 0x3FF {
+            16 | 528 => Flow::Indirect(!unconditional),
+            18 | 274 => Flow::Leave,
+            _ => Flow::Next,
+        },
+        _ => Flow::Next,
+    }
+}
+
+struct Region {
+    /// Instructions by address.
+    code: BTreeMap<u32, u32>,
+    leaders: BTreeSet<u32>,
+    /// Targets of backward branches.
+    loops: BTreeSet<u32>,
+    /// Addresses the region may be entered at: its start and every return address.
+    entries: Vec<u32>,
+}
+
+impl Region {
+    fn scan(entry: u32, fetch: impl Fn(u32) -> Option<u32>) -> Option<Self> {
+        let mut region = Self {
+            code: BTreeMap::new(),
+            leaders: BTreeSet::from([entry]),
+            loops: BTreeSet::new(),
+            entries: vec![entry],
+        };
+        let mut pending = std::collections::VecDeque::from([entry]);
+        while let Some(start) = pending.pop_front() {
+            let mut pc = start;
+            while !region.code.contains_key(&pc) && region.code.len() < REGION_LIMIT {
+                let Some(instruction) = fetch(pc) else { break };
+                region.code.insert(pc, instruction);
+                let next = pc.wrapping_add(4);
+                let flow = flow(pc, instruction);
+                if let Flow::Branch(target, _) = flow {
+                    region.leaders.insert(target);
+                    if target <= pc {
+                        region.loops.insert(target);
+                    }
+                    pending.push_back(target);
+                }
+                match flow {
+                    Flow::Next => {}
+                    Flow::Branch(_, conditional) => {
+                        region.leaders.insert(next);
+                        if !conditional {
+                            break;
+                        }
+                    }
+                    Flow::Call(..) | Flow::Leave => {
+                        region.leaders.insert(next);
+                        region.entries.push(next);
+                    }
+                    Flow::Indirect(conditional) => {
+                        region.leaders.insert(next);
+                        if instruction & 1 != 0 {
+                            region.entries.push(next);
+                        } else if !conditional {
+                            break;
+                        }
+                    }
+                }
+                pc = next;
+            }
+        }
+        if !region.code.contains_key(&entry) {
+            return None;
+        }
+        let code = &region.code;
+        region.leaders.retain(|pc| code.contains_key(pc));
+        region.entries.retain(|pc| code.contains_key(pc));
+        region.entries.sort_unstable();
+        region.entries.dedup();
+        Some(region)
+    }
+}
+
+/// A condition register field as known inside a block.
+#[derive(Clone, Copy)]
+enum Condition {
+    Byte(Value),
+    Integer { signed: bool, a: Value, b: Value },
+    Float { a: Value, b: Value },
+}
+
+/// A vector register: the guest byte order, and/or four native 32-bit lanes.
+#[derive(Clone, Copy, Default)]
+struct Vector {
+    raw: Option<Value>,
+    words: Option<Value>,
+}
+
+/// Register contents known inside the current block; `*_dirty` ones are not in memory yet.
+#[derive(Clone)]
+struct Cache {
+    gpr: [Option<Value>; 32],
+    gpr_dirty: u32,
+    fpr: [Option<Value>; 32],
+    fpr_dirty: u32,
+    vr: [Vector; 128],
+    vr_dirty: u128,
+    cr: [Option<Condition>; 8],
+    cr_dirty: u8,
+    xer: Option<Value>,
+    ctr: Option<Value>,
+    lr: Option<Value>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            gpr: [None; 32],
+            gpr_dirty: 0,
+            fpr: [None; 32],
+            fpr_dirty: 0,
+            vr: [Vector::default(); 128],
+            vr_dirty: 0,
+            cr: [None; 8],
+            cr_dirty: 0,
+            xer: None,
+            ctr: None,
+            lr: None,
+        }
+    }
+}
+
+/// Destination of a memory instruction whose value the interpreter may have produced.
+#[derive(Clone, Copy)]
+enum Loaded {
+    Gpr(usize),
+    Fpr(usize),
+    Vector(usize),
+}
+
+struct Translator<'a> {
+    b: FunctionBuilder<'a>,
+    region: &'a Region,
+    blocks: BTreeMap<u32, Block>,
+    table: i64,
+    has_fma: bool,
+    region_signature: SigRef,
+    step_signature: SigRef,
+    state: Value,
+    run: Value,
+    memory: Value,
+    pages: Value,
+    budget: cranelift_frontend::Variable,
+    cache: Cache,
+    pc: u32,
+    /// Instructions of the block after the current one.
+    rest: i64,
+    host: MemFlags,
+    guest: MemFlags,
+}
+
+const SWAP_WORDS: [u8; 16] = [3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12];
+
+impl<'a> Translator<'a> {
+    fn new(mut b: FunctionBuilder<'a>, region: &'a Region, table: i64, has_fma: bool) -> Self {
+        let region_signature = b.import_signature(region_signature());
+        let mut step = Signature::new(CallConv::SystemV);
+        step.params = vec![
+            AbiParam::new(types::I64),
+            AbiParam::new(types::I32),
+            AbiParam::new(types::I64),
+        ];
+        step.returns = vec![AbiParam::new(types::I32)];
+        let step_signature = b.import_signature(step);
+        let budget = cranelift_frontend::Variable::from_u32(0);
+        b.declare_var(budget, types::I64);
+        let mut host = MemFlags::trusted();
+        host.set_alias_region(Some(AliasRegion::Vmctx));
+        let mut guest = MemFlags::new().with_notrap();
+        guest.set_alias_region(Some(AliasRegion::Heap));
+        let start = b.create_block();
+        b.append_block_params_for_function_params(start);
+        b.switch_to_block(start);
+        let params = b.block_params(start).to_vec();
+        b.def_var(budget, params[4]);
+        let blocks: BTreeMap<u32, Block> = region
+            .leaders
+            .iter()
+            .map(|pc| (*pc, b.create_block()))
+            .collect();
+        let mut this = Self {
+            b,
+            region,
+            blocks,
+            table,
+            has_fma,
+            region_signature,
+            step_signature,
+            state: params[0],
+            run: params[1],
+            memory: params[2],
+            pages: params[3],
+            budget,
+            cache: Cache::default(),
+            pc: 0,
+            rest: 0,
+            host,
+            guest,
+        };
+        // Leave at once without budget, else go to the requested entry.
+        let body = this.b.create_block();
+        let stop = this.b.create_block();
+        this.b.set_cold_block(stop);
+        let enough = this
+            .b
+            .ins()
+            .icmp_imm(IntCC::SignedGreaterThan, params[4], 0);
+        this.b.ins().brif(enough, body, &[], stop, &[]);
+        this.b.switch_to_block(stop);
+        this.b.ins().store(
+            this.host,
+            params[5],
+            this.state,
+            offset_of!(PpcState, pc) as i32,
+        );
+        this.b.ins().return_(&[params[4]]);
+        this.b.switch_to_block(body);
+        if let [only] = region.entries[..] {
+            let target = this.blocks[&only];
+            this.b.ins().jump(target, &[]);
+        } else {
+            let mut switch = Switch::new();
+            for pc in &region.entries {
+                switch.set_entry(u128::from(*pc), this.blocks[pc]);
+            }
+            let first = this.blocks[&region.entries[0]];
+            switch.emit(&mut this.b, params[5], first);
+        }
+        this
+    }
+
+    fn translate(mut self) {
+        let leaders: Vec<u32> = self.region.leaders.iter().copied().collect();
+        for leader in leaders {
+            let block = self.blocks[&leader];
+            self.b.switch_to_block(block);
+            self.cache = Cache::default();
+            let mut count = 0;
+            let mut pc = leader;
+            // Length of the block, for the instruction budget.
+            while let Some(instruction) = self.region.code.get(&pc) {
+                count += 1;
+                pc = pc.wrapping_add(4);
+                if flow(pc.wrapping_sub(4), *instruction) != Flow::Next
+                    || self.region.leaders.contains(&pc)
+                {
+                    break;
+                }
+            }
+            let budget = self.b.use_var(self.budget);
+            if self.region.loops.contains(&leader) {
+                let body = self.b.create_block();
+                let stop = self.b.create_block();
+                self.b.set_cold_block(stop);
+                let enough = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, budget, 0);
+                self.b.ins().brif(enough, body, &[], stop, &[]);
+                self.b.switch_to_block(stop);
+                self.leave_at(leader, budget);
+                self.b.switch_to_block(body);
+            }
+            let left = self.b.ins().iadd_imm(budget, -count);
+            self.b.def_var(self.budget, left);
+            let mut pc = leader;
+            let mut ended = false;
+            for index in 0..count {
+                self.pc = pc;
+                self.rest = count - index - 1;
+                ended = self.instruction(self.region.code[&pc]);
+                pc = pc.wrapping_add(4);
+            }
+            if !ended {
+                self.flush();
+                self.go(pc);
+            }
+        }
+        self.b.seal_all_blocks();
+        self.b.finalize();
+    }
+
+    // --- state access -------------------------------------------------------------------------
+
+    /// Cranelift wants narrow constants zero-extended.
+    fn constant(&mut self, ty: Type, value: i64) -> Value {
+        let value = if ty == types::I32 {
+            i64::from(value as u32)
+        } else {
+            value
+        };
+        self.b.ins().iconst(ty, value)
+    }
+
+    fn load_state(&mut self, ty: Type, offset: usize) -> Value {
+        self.b.ins().load(ty, self.host, self.state, offset as i32)
+    }
+
+    fn store_state(&mut self, value: Value, offset: usize) {
+        self.b
+            .ins()
+            .store(self.host, value, self.state, offset as i32);
+    }
+
+    fn gpr_offset(register: usize) -> usize {
+        offset_of!(PpcState, gpr) + register * 8
+    }
+
+    fn fpr_offset(register: usize) -> usize {
+        offset_of!(PpcState, fpr) + register * 8
+    }
+
+    fn vr_offset(register: usize) -> usize {
+        offset_of!(PpcState, vr) + register * 16
+    }
+
+    fn gpr(&mut self, register: usize) -> Value {
+        if let Some(value) = self.cache.gpr[register] {
+            return value;
+        }
+        let value = self.load_state(types::I64, Self::gpr_offset(register));
+        self.cache.gpr[register] = Some(value);
+        value
+    }
+
+    fn gpr32(&mut self, register: usize) -> Value {
+        let value = self.gpr(register);
+        self.b.ins().ireduce(types::I32, value)
+    }
+
+    /// The register, or zero for r0 (the RA|0 operand form).
+    fn gpr_or_zero(&mut self, register: usize) -> Value {
+        if register == 0 {
+            self.b.ins().iconst(types::I64, 0)
+        } else {
+            self.gpr(register)
+        }
+    }
+
+    fn set_gpr(&mut self, register: usize, value: Value) {
+        self.cache.gpr[register] = Some(value);
+        self.cache.gpr_dirty |= 1 << register;
+    }
+
+    fn fpr(&mut self, register: usize) -> Value {
+        if let Some(value) = self.cache.fpr[register] {
+            return value;
+        }
+        let value = self.load_state(types::F64, Self::fpr_offset(register));
+        self.cache.fpr[register] = Some(value);
+        value
+    }
+
+    fn set_fpr(&mut self, register: usize, value: Value) {
+        self.cache.fpr[register] = Some(value);
+        self.cache.fpr_dirty |= 1 << register;
+    }
+
+    fn little(&self) -> MemFlags {
+        MemFlags::new().with_endianness(Endianness::Little)
+    }
+
+    fn cast(&mut self, ty: Type, value: Value) -> Value {
+        if self.b.func.dfg.value_type(value) == ty {
+            return value;
+        }
+        let flags = self.little();
+        self.b.ins().bitcast(ty, flags, value)
+    }
+
+    fn shuffle(&mut self, a: Value, b: Value, lanes: [u8; 16]) -> Value {
+        let mask = self.b.func.dfg.immediates.push(lanes.to_vec().into());
+        self.b.ins().shuffle(a, b, mask)
+    }
+
+    fn swap_words(&mut self, value: Value) -> Value {
+        let bytes = self.cast(types::I8X16, value);
+        self.shuffle(bytes, bytes, SWAP_WORDS)
+    }
+
+    /// A vector register in guest byte order (I8X16).
+    fn vector(&mut self, register: usize) -> Value {
+        if let Some(value) = self.cache.vr[register].raw {
+            return value;
+        }
+        let value = match self.cache.vr[register].words {
+            Some(words) => self.swap_words(words),
+            None => self.load_state(types::I8X16, Self::vr_offset(register)),
+        };
+        self.cache.vr[register].raw = Some(value);
+        value
+    }
+
+    /// A vector register as native words (I32X4).
+    fn words(&mut self, register: usize) -> Value {
+        if let Some(value) = self.cache.vr[register].words {
+            return value;
+        }
+        let raw = self.vector(register);
+        let swapped = self.swap_words(raw);
+        let value = self.cast(types::I32X4, swapped);
+        self.cache.vr[register].words = Some(value);
+        value
+    }
+
+    fn floats(&mut self, register: usize) -> Value {
+        let words = self.words(register);
+        self.cast(types::F32X4, words)
+    }
+
+    fn set_vector(&mut self, register: usize, value: Value) {
+        let raw = self.cast(types::I8X16, value);
+        self.cache.vr[register] = Vector {
+            raw: Some(raw),
+            words: None,
+        };
+        self.cache.vr_dirty |= 1 << register;
+    }
+
+    fn set_words(&mut self, register: usize, value: Value) {
+        let words = self.cast(types::I32X4, value);
+        self.cache.vr[register] = Vector {
+            raw: None,
+            words: Some(words),
+        };
+        self.cache.vr_dirty |= 1 << register;
+    }
+
+    fn special(&mut self, which: fn(&mut Cache) -> &mut Option<Value>, offset: usize) -> Value {
+        if let Some(value) = *which(&mut self.cache) {
+            return value;
+        }
+        let value = self.load_state(types::I64, offset);
+        *which(&mut self.cache) = Some(value);
+        value
+    }
+
+    fn xer(&mut self) -> Value {
+        self.special(|cache| &mut cache.xer, offset_of!(PpcState, xer))
+    }
+
+    fn ctr(&mut self) -> Value {
+        self.special(|cache| &mut cache.ctr, offset_of!(PpcState, ctr))
+    }
+
+    fn lr(&mut self) -> Value {
+        self.special(|cache| &mut cache.lr, offset_of!(PpcState, lr))
+    }
+
+    fn set_xer(&mut self, value: Value) {
+        self.store_state(value, offset_of!(PpcState, xer));
+        self.cache.xer = Some(value);
+    }
+
+    fn set_ctr(&mut self, value: Value) {
+        self.store_state(value, offset_of!(PpcState, ctr));
+        self.cache.ctr = Some(value);
+    }
+
+    fn set_lr(&mut self, value: Value) {
+        self.store_state(value, offset_of!(PpcState, lr));
+        self.cache.lr = Some(value);
+    }
+
+    /// The carry bit as an I64 of 0 or 1.
+    fn carry(&mut self) -> Value {
+        let xer = self.xer();
+        let shifted = self.b.ins().ushr_imm(xer, 29);
+        self.b.ins().band_imm(shifted, 1)
+    }
+
+    /// Sets the carry bit from an I64 of 0 or 1.
+    fn set_carry(&mut self, carry: Value) {
+        let xer = self.xer();
+        let cleared = self.b.ins().band_imm(xer, !XER_CA);
+        let bit = self.b.ins().ishl_imm(carry, 29);
+        let value = self.b.ins().bor(cleared, bit);
+        self.set_xer(value);
+    }
+
+    fn set_condition(&mut self, field: usize, condition: Condition) {
+        self.cache.cr[field] = Some(condition);
+        self.cache.cr_dirty |= 1 << field;
+    }
+
+    /// Record form of an integer instruction: the low word against zero.
+    fn record(&mut self, value: Value) {
+        let a = self.b.ins().ireduce(types::I32, value);
+        let b = self.b.ins().iconst(types::I32, 0);
+        self.set_condition(0, Condition::Integer { signed: true, a, b });
+    }
+
+    fn condition_byte(&mut self, field: usize) -> Value {
+        match self.cache.cr[field] {
+            Some(Condition::Byte(value)) => value,
+            None => {
+                let value = self.load_state(types::I8, offset_of!(PpcState, cr) + field);
+                self.cache.cr[field] = Some(Condition::Byte(value));
+                value
+            }
+            Some(condition) => {
+                let mut value = self.condition_bit(condition, 3);
+                for bit in 0..3 {
+                    let part = self.condition_bit(condition, bit);
+                    let shifted = self.b.ins().ishl_imm(part, 3 - bit as i64);
+                    value = self.b.ins().bor(value, shifted);
+                }
+                value
+            }
+        }
+    }
+
+    /// One bit (0 = LT, 1 = GT, 2 = EQ, 3 = SO/UN) of a field as an I8 of 0 or 1.
+    fn condition_bit(&mut self, condition: Condition, bit: usize) -> Value {
+        match condition {
+            Condition::Byte(value) => {
+                let shifted = self.b.ins().ushr_imm(value, 3 - bit as i64);
+                self.b.ins().band_imm(shifted, 1)
+            }
+            Condition::Integer { signed, a, b } => {
+                let code = match (bit, signed) {
+                    (0, true) => IntCC::SignedLessThan,
+                    (0, false) => IntCC::UnsignedLessThan,
+                    (1, true) => IntCC::SignedGreaterThan,
+                    (1, false) => IntCC::UnsignedGreaterThan,
+                    (2, _) => IntCC::Equal,
+                    _ => {
+                        let xer = self.xer();
+                        let shifted = self.b.ins().ushr_imm(xer, 31);
+                        let byte = self.b.ins().ireduce(types::I8, shifted);
+                        return self.b.ins().band_imm(byte, 1);
+                    }
+                };
+                self.b.ins().icmp(code, a, b)
+            }
+            Condition::Float { a, b } => {
+                let code = match bit {
+                    0 => FloatCC::LessThan,
+                    1 => FloatCC::GreaterThan,
+                    2 => FloatCC::Equal,
+                    _ => FloatCC::Unordered,
+                };
+                self.b.ins().fcmp(code, a, b)
+            }
+        }
+    }
+
+    fn cr_bit(&mut self, index: usize) -> Value {
+        let condition = match self.cache.cr[index / 4] {
+            Some(condition) => condition,
+            None => Condition::Byte(self.condition_byte(index / 4)),
+        };
+        self.condition_bit(condition, index % 4)
+    }
+
+    /// Writes the changed registers back. The cache keeps its values (now clean).
+    fn flush(&mut self) {
+        let mut dirty = std::mem::take(&mut self.cache.gpr_dirty);
+        while dirty != 0 {
+            let register = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let value = self.cache.gpr[register].expect("dirty register has a value");
+            self.store_state(value, Self::gpr_offset(register));
+        }
+        let mut dirty = std::mem::take(&mut self.cache.fpr_dirty);
+        while dirty != 0 {
+            let register = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let value = self.cache.fpr[register].expect("dirty register has a value");
+            self.store_state(value, Self::fpr_offset(register));
+        }
+        let mut dirty = std::mem::take(&mut self.cache.vr_dirty);
+        while dirty != 0 {
+            let register = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let value = self.vector(register);
+            self.store_state(value, Self::vr_offset(register));
+        }
+        let mut dirty = std::mem::take(&mut self.cache.cr_dirty);
+        while dirty != 0 {
+            let field = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            let value = self.condition_byte(field);
+            self.store_state(value, offset_of!(PpcState, cr) + field);
+        }
+    }
+
+    // --- control flow -------------------------------------------------------------------------
+
+    fn leave_at(&mut self, pc: u32, budget: Value) {
+        let pc = self.b.ins().iconst(types::I32, i64::from(pc));
+        self.store_state(pc, offset_of!(PpcState, pc));
+        self.b.ins().return_(&[budget]);
+    }
+
+    /// Continues at a known address. Registers are flushed.
+    fn go(&mut self, target: u32) {
+        if let Some(block) = self.blocks.get(&target) {
+            self.b.ins().jump(*block, &[]);
+        } else {
+            let pc = self.b.ins().iconst(types::I32, i64::from(target));
+            let slot = self
+                .b
+                .ins()
+                .iconst(types::I64, self.table + i64::from(target >> 2) * 8);
+            self.chain(slot, pc);
+        }
+    }
+
+    /// Continues at a computed address (I32, word aligned).
+    fn go_indirect(&mut self, pc: Value) {
+        let index = self.b.ins().uextend(types::I64, pc);
+        let offset = self.b.ins().ishl_imm(index, 1);
+        let table = self.b.ins().iconst(types::I64, self.table);
+        let slot = self.b.ins().iadd(table, offset);
+        self.chain(slot, pc);
+    }
+
+    fn chain(&mut self, slot: Value, pc: Value) {
+        let entry = self.b.ins().load(types::I64, MemFlags::trusted(), slot, 0);
+        let budget = self.b.use_var(self.budget);
+        let known = self.b.create_block();
+        let missing = self.b.create_block();
+        self.b.set_cold_block(missing);
+        self.b.ins().brif(entry, known, &[], missing, &[]);
+        self.b.switch_to_block(known);
+        let arguments = [self.state, self.run, self.memory, self.pages, budget, pc];
+        self.b
+            .ins()
+            .return_call_indirect(self.region_signature, entry, &arguments);
+        self.b.switch_to_block(missing);
+        self.store_state(pc, offset_of!(PpcState, pc));
+        self.b.ins().return_(&[budget]);
+    }
+
+    /// Runs the current instruction in the interpreter; registers must be flushed. Continues in
+    /// a new block when execution goes on at the next instruction.
+    fn call_step(&mut self) {
+        let step = self.b.ins().load(
+            types::I64,
+            MemFlags::trusted(),
+            self.run,
+            offset_of!(JitRun, step) as i32,
+        );
+        let pc = self.b.ins().iconst(types::I32, i64::from(self.pc));
+        let budget = self.b.use_var(self.budget);
+        // The block was charged in full; the instructions after this one have not run.
+        let actual = self.b.ins().iadd_imm(budget, self.rest);
+        let call = self
+            .b
+            .ins()
+            .call_indirect(self.step_signature, step, &[self.run, pc, actual]);
+        let stop = self.b.inst_results(call)[0];
+        let leave = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.set_cold_block(leave);
+        self.b.ins().brif(stop, leave, &[], next, &[]);
+        self.b.switch_to_block(leave);
+        self.b.ins().return_(&[actual]);
+        self.b.switch_to_block(next);
+    }
+
+    /// The whole instruction is left to the interpreter.
+    fn interpret(&mut self) -> bool {
+        self.flush();
+        self.call_step();
+        self.cache = Cache::default();
+        false
+    }
+
+    fn condition_of_branch(&mut self, instruction: u32, with_counter: bool) -> Option<Value> {
+        let bo = (instruction >> 21) & 0x1F;
+        let bi = ((instruction >> 16) & 0x1F) as usize;
+        let mut condition = None;
+        if bo & 4 == 0 && with_counter {
+            let ctr = self.ctr();
+            let ctr = self.b.ins().iadd_imm(ctr, -1);
+            self.set_ctr(ctr);
+            let low = self.b.ins().ireduce(types::I32, ctr);
+            let code = if bo & 2 != 0 {
+                IntCC::Equal
+            } else {
+                IntCC::NotEqual
+            };
+            condition = Some(self.b.ins().icmp_imm(code, low, 0));
+        }
+        if bo & 0x10 == 0 {
+            let mut bit = self.cr_bit(bi);
+            if bo & 8 == 0 {
+                bit = self.b.ins().bxor_imm(bit, 1);
+            }
+            condition = Some(match condition {
+                Some(other) => self.b.ins().band(other, bit),
+                None => bit,
+            });
+        }
+        condition
+    }
+
+    fn branch(&mut self, instruction: u32) -> bool {
+        let next = self.pc.wrapping_add(4);
+        let flow = flow(self.pc, instruction);
+        let opcode = instruction >> 26;
+        // The target of an indirect branch is read before LR changes.
+        let indirect = if opcode == 19 {
+            let register = if (instruction >> 1) & 0x3FF == 16 {
+                self.lr()
+            } else {
+                self.ctr()
+            };
+            let low = self.b.ins().ireduce(types::I32, register);
+            Some(self.b.ins().band_imm(low, !3))
+        } else {
+            None
+        };
+        let to_counter = opcode == 19 && (instruction >> 1) & 0x3FF == 528;
+        let condition = if opcode == 18 {
+            None
+        } else {
+            self.condition_of_branch(instruction, !to_counter)
+        };
+        if instruction & 1 != 0 {
+            let link = self.b.ins().iconst(types::I64, i64::from(next));
+            self.set_lr(link);
+        }
+        self.flush();
+        if let Some(condition) = condition {
+            let taken = self.b.create_block();
+            let other = self.b.create_block();
+            self.b.ins().brif(condition, taken, &[], other, &[]);
+            self.b.switch_to_block(other);
+            self.go(next);
+            self.b.switch_to_block(taken);
+        }
+        match (flow, indirect) {
+            (Flow::Branch(target, _) | Flow::Call(target, _), _) => self.go(target),
+            (_, Some(target)) => self.go_indirect(target),
+            _ => unreachable!("not a branch"),
+        }
+        true
+    }
+
+    // --- memory -------------------------------------------------------------------------------
+
+    fn address(&mut self, base: Value, offset: i64) -> Value {
+        let sum = self.b.ins().iadd_imm(base, offset);
+        let low = self.b.ins().ireduce(types::I32, sum);
+        self.b.ins().uextend(types::I64, low)
+    }
+
+    /// RA|0 + RB, or RA|0 + displacement, as a zero-extended 32-bit address.
+    fn indexed(&mut self, ra: usize, rb: usize) -> Value {
+        let base = self.gpr_or_zero(ra);
+        let index = self.gpr(rb);
+        let sum = self.b.ins().iadd(base, index);
+        self.address(sum, 0)
+    }
+
+    /// Emits the page check; `fast` runs on ordinary memory and gives the loaded value (if any).
+    /// Otherwise the interpreter executes the instruction.
+    fn access(
+        &mut self,
+        address: Value,
+        write: bool,
+        loaded: Option<Loaded>,
+        fast: impl FnOnce(&mut Self, Value) -> Option<Value>,
+    ) -> Option<Value> {
+        let page = self.b.ins().ushr_imm(address, 12);
+        let slot = self.b.ins().iadd(self.pages, page);
+        let flags = self.b.ins().load(types::I8, MemFlags::trusted(), slot, 0);
+        let (mask, wanted) = if write {
+            (PAGE_LOOSE_WRITE | PAGE_COMPILED, PAGE_LOOSE_WRITE)
+        } else {
+            (PAGE_LOOSE_READ, PAGE_LOOSE_READ)
+        };
+        let masked = self.b.ins().band_imm(flags, i64::from(mask));
+        let direct = self
+            .b
+            .ins()
+            .icmp_imm(IntCC::Equal, masked, i64::from(wanted));
+        let fast_block = self.b.create_block();
+        let slow_block = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(slow_block);
+        let ty = loaded.map(|target| match target {
+            Loaded::Gpr(_) => types::I64,
+            Loaded::Fpr(_) => types::F64,
+            Loaded::Vector(_) => types::I8X16,
+        });
+        if let Some(ty) = ty {
+            self.b.append_block_param(done, ty);
+        }
+        self.b.ins().brif(direct, fast_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(slow_block);
+        // The write-back below belongs to this path only.
+        let cache = self.cache.clone();
+        self.flush();
+        self.call_step();
+        let arguments: Vec<BlockArg> = loaded
+            .map(|target| match target {
+                Loaded::Gpr(register) => self.load_state(types::I64, Self::gpr_offset(register)),
+                Loaded::Fpr(register) => self.load_state(types::F64, Self::fpr_offset(register)),
+                Loaded::Vector(register) => {
+                    self.load_state(types::I8X16, Self::vr_offset(register))
+                }
+            })
+            .map(BlockArg::Value)
+            .into_iter()
+            .collect();
+        self.b.ins().jump(done, &arguments);
+        self.cache = cache;
+
+        self.b.switch_to_block(fast_block);
+        let host = self.b.ins().iadd(self.memory, address);
+        let value = fast(self, host);
+        let arguments: Vec<BlockArg> = value.map(BlockArg::Value).into_iter().collect();
+        self.b.ins().jump(done, &arguments);
+        self.b.switch_to_block(done);
+        ty.map(|_| self.b.block_params(done)[0])
+    }
+
+    fn load_gpr(&mut self, rt: usize, address: Value, ty: Type, signed: bool, reversed: bool) {
+        let value = self.access(address, false, Some(Loaded::Gpr(rt)), |this, host| {
+            let mut value = this.b.ins().load(ty, this.guest, host, 0);
+            if ty != types::I8 && !reversed {
+                value = this.b.ins().bswap(value);
+            }
+            Some(match (ty, signed) {
+                (types::I64, _) => value,
+                (_, true) => this.b.ins().sextend(types::I64, value),
+                (_, false) => this.b.ins().uextend(types::I64, value),
+            })
+        });
+        self.set_gpr(rt, value.expect("load has a value"));
+    }
+
+    fn store_gpr(&mut self, rs: usize, address: Value, ty: Type, reversed: bool) {
+        let value = self.gpr(rs);
+        self.access(address, true, None, |this, host| {
+            let mut value = if ty == types::I64 {
+                value
+            } else {
+                this.b.ins().ireduce(ty, value)
+            };
+            if ty != types::I8 && !reversed {
+                value = this.b.ins().bswap(value);
+            }
+            this.b.ins().store(this.guest, value, host, 0);
+            None
+        });
+    }
+
+    fn load_fpr(&mut self, frt: usize, address: Value, single: bool) {
+        let value = self.access(address, false, Some(Loaded::Fpr(frt)), |this, host| {
+            let (integer, float) = if single {
+                (types::I32, types::F32)
+            } else {
+                (types::I64, types::F64)
+            };
+            let raw = this.b.ins().load(integer, this.guest, host, 0);
+            let raw = this.b.ins().bswap(raw);
+            let value = this.cast(float, raw);
+            Some(if single {
+                this.b.ins().fpromote(types::F64, value)
+            } else {
+                value
+            })
+        });
+        self.set_fpr(frt, value.expect("load has a value"));
+    }
+
+    fn store_fpr(&mut self, frs: usize, address: Value, single: bool) {
+        let value = self.fpr(frs);
+        self.access(address, true, None, |this, host| {
+            let raw = if single {
+                let value = this.b.ins().fdemote(types::F32, value);
+                this.cast(types::I32, value)
+            } else {
+                this.cast(types::I64, value)
+            };
+            let raw = this.b.ins().bswap(raw);
+            this.b.ins().store(this.guest, raw, host, 0);
+            None
+        });
+    }
+
+    fn d_form_memory(&mut self, instruction: u32) -> bool {
+        let opcode = instruction >> 26;
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let (displacement, update) = match opcode {
+            58 | 62 => (
+                i64::from((instruction & 0xFFFC) as u16 as i16),
+                instruction & 3 == 1,
+            ),
+            _ => (i64::from(instruction as u16 as i16), opcode & 1 != 0),
+        };
+        let load = matches!(opcode, 32..=35 | 40..=43 | 48..=51 | 58);
+        if matches!(opcode, 46 | 47)
+            || (update && (ra == 0 || (load && opcode < 48 && ra == rt)))
+            || (matches!(opcode, 58) && (instruction & 3 == 3 || (update && ra == rt)))
+            || (opcode == 62 && instruction & 3 > 1)
+        {
+            return self.interpret();
+        }
+        let base = self.gpr_or_zero(ra);
+        let address = self.address(base, displacement);
+        match opcode {
+            32 | 33 => self.load_gpr(rt, address, types::I32, false, false),
+            34 | 35 => self.load_gpr(rt, address, types::I8, false, false),
+            40 | 41 => self.load_gpr(rt, address, types::I16, false, false),
+            42 | 43 => self.load_gpr(rt, address, types::I16, true, false),
+            58 if instruction & 3 == 2 => self.load_gpr(rt, address, types::I32, true, false),
+            58 => self.load_gpr(rt, address, types::I64, false, false),
+            36 | 37 => self.store_gpr(rt, address, types::I32, false),
+            38 | 39 => self.store_gpr(rt, address, types::I8, false),
+            44 | 45 => self.store_gpr(rt, address, types::I16, false),
+            62 => self.store_gpr(rt, address, types::I64, false),
+            48 | 49 => self.load_fpr(rt, address, true),
+            50 | 51 => self.load_fpr(rt, address, false),
+            52 | 53 => self.store_fpr(rt, address, true),
+            _ => self.store_fpr(rt, address, false),
+        }
+        if update {
+            self.set_gpr(ra, address);
+        }
+        false
+    }
+
+    // --- instructions -------------------------------------------------------------------------
+
+    /// Translates one instruction; `true` if it ended the block.
+    fn instruction(&mut self, instruction: u32) -> bool {
+        let opcode = instruction >> 26;
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let signed = i64::from(instruction as u16 as i16);
+        let unsigned = i64::from(instruction & 0xFFFF);
+        let record = instruction & 1 != 0;
+        match opcode {
+            4..=6 => return self.vector_instruction(instruction),
+            7 => {
+                let a = self.gpr(ra);
+                let value = self.b.ins().imul_imm(a, signed);
+                self.set_gpr(rt, value);
+            }
+            8 => {
+                let a = self.gpr(ra);
+                let immediate = self.b.ins().iconst(types::I64, signed);
+                let value = self.b.ins().isub(immediate, a);
+                let a_low = self.gpr32(ra);
+                // Carry of ~a + imm + 1 over 32 bits: no borrow in imm - a.
+                let borrow_free = self.b.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    a_low,
+                    i64::from(signed as i32),
+                );
+                let carry = self.b.ins().uextend(types::I64, borrow_free);
+                self.set_carry(carry);
+                self.set_gpr(rt, value);
+            }
+            10 | 11 => {
+                let field = rt >> 2;
+                let wide = rt & 1 != 0;
+                let immediate = if opcode == 10 { unsigned } else { signed };
+                let (a, ty) = if wide {
+                    (self.gpr(ra), types::I64)
+                } else {
+                    (self.gpr32(ra), types::I32)
+                };
+                let b = self.constant(ty, immediate);
+                self.set_condition(
+                    field,
+                    Condition::Integer {
+                        signed: opcode == 11,
+                        a,
+                        b,
+                    },
+                );
+            }
+            12 | 13 => {
+                let a = self.gpr(ra);
+                let value = self.b.ins().iadd_imm(a, signed);
+                let a_low = self.gpr32(ra);
+                let low = self.b.ins().ireduce(types::I32, value);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, low, a_low);
+                let carry = self.b.ins().uextend(types::I64, carry);
+                self.set_carry(carry);
+                self.set_gpr(rt, value);
+                if opcode == 13 {
+                    self.record(value);
+                }
+            }
+            14 | 15 => {
+                let immediate = if opcode == 15 { signed << 16 } else { signed };
+                let value = if ra == 0 {
+                    self.b.ins().iconst(types::I64, immediate)
+                } else {
+                    let a = self.gpr(ra);
+                    self.b.ins().iadd_imm(a, immediate)
+                };
+                self.set_gpr(rt, value);
+            }
+            16 | 18 => return self.branch(instruction),
+            17 => {
+                self.flush();
+                self.call_step();
+                self.go(self.pc.wrapping_add(4));
+                return true;
+            }
+            19 => return self.condition_instruction(instruction),
+            20 | 21 | 23 => {
+                let begin = (instruction >> 6) & 0x1F;
+                let end = (instruction >> 1) & 0x1F;
+                // MASK(MB + 32, ME + 32) over 64 bits; it wraps into the upper half.
+                let from = u64::MAX >> (begin + 32);
+                let to = u64::MAX << (31 - end);
+                let mask = if begin <= end { from & to } else { from | to };
+                let source = self.gpr32(rt);
+                let rotated = if opcode == 23 {
+                    let amount = self.gpr32(((instruction >> 11) & 0x1F) as usize);
+                    self.b.ins().rotl(source, amount)
+                } else {
+                    self.b
+                        .ins()
+                        .rotl_imm(source, i64::from((instruction >> 11) & 0x1F))
+                };
+                let word = self.b.ins().uextend(types::I64, rotated);
+                let word = if mask >> 32 != 0 {
+                    let high = self.b.ins().ishl_imm(word, 32);
+                    self.b.ins().bor(word, high)
+                } else {
+                    word
+                };
+                let mut value = self.b.ins().band_imm(word, mask as i64);
+                if opcode == 20 {
+                    let old = self.gpr(ra);
+                    let kept = self.b.ins().band_imm(old, !mask as i64);
+                    value = self.b.ins().bor(kept, value);
+                }
+                self.set_gpr(ra, value);
+                if record {
+                    self.record(value);
+                }
+            }
+            24..=29 => {
+                let source = self.gpr(rt);
+                let immediate = if opcode & 1 != 0 {
+                    unsigned << 16
+                } else {
+                    unsigned
+                };
+                let value = match opcode {
+                    24 | 25 if immediate == 0 => source,
+                    24 | 25 => self.b.ins().bor_imm(source, immediate),
+                    26 | 27 => self.b.ins().bxor_imm(source, immediate),
+                    _ => self.b.ins().band_imm(source, immediate),
+                };
+                self.set_gpr(ra, value);
+                if opcode >= 28 {
+                    self.record(value);
+                }
+            }
+            30 => self.rotate_doubleword(instruction),
+            31 => return self.integer_instruction(instruction),
+            32..=55 | 58 | 62 => return self.d_form_memory(instruction),
+            59 | 63 => return self.float_instruction(instruction),
+            _ => return self.interpret(),
+        }
+        false
+    }
+
+    fn rotate_doubleword(&mut self, instruction: u32) {
+        let rs = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let rb = ((instruction >> 11) & 0x1F) as usize;
+        let shift = ((instruction >> 11) & 0x1F) | ((instruction & 2) << 4);
+        let bound = ((instruction >> 6) & 0x1F) | (instruction & 0x20);
+        let source = self.gpr(rs);
+        let kind = (instruction >> 2) & 7;
+        let left = u64::MAX >> bound;
+        let right = u64::MAX << (63 - bound);
+        let (rotated, mask) = if kind >= 4 {
+            let amount = self.gpr(rb);
+            let rotated = self.b.ins().rotl(source, amount);
+            (rotated, if instruction & 2 != 0 { right } else { left })
+        } else {
+            let rotated = self.b.ins().rotl_imm(source, i64::from(shift));
+            let end = u64::MAX << shift;
+            let begin_to_shift = if bound <= 63 - shift {
+                left & end
+            } else {
+                left | end
+            };
+            (
+                rotated,
+                match kind {
+                    0 => left,
+                    1 => right,
+                    _ => begin_to_shift,
+                },
+            )
+        };
+        let mut value = self.b.ins().band_imm(rotated, mask as i64);
+        if kind == 3 {
+            let old = self.gpr(ra);
+            let kept = self.b.ins().band_imm(old, !mask as i64);
+            value = self.b.ins().bor(kept, value);
+        }
+        self.set_gpr(ra, value);
+        if instruction & 1 != 0 {
+            self.record(value);
+        }
+    }
+
+    fn condition_instruction(&mut self, instruction: u32) -> bool {
+        let extended = (instruction >> 1) & 0x3FF;
+        let bt = ((instruction >> 21) & 0x1F) as usize;
+        let ba = ((instruction >> 16) & 0x1F) as usize;
+        let bb = ((instruction >> 11) & 0x1F) as usize;
+        match extended {
+            16 | 528 => return self.branch(instruction),
+            150 => {}
+            0 => {
+                let value = self.condition_byte(ba >> 2);
+                self.set_condition(bt >> 2, Condition::Byte(value));
+            }
+            257 | 129 | 289 | 225 | 33 | 449 | 417 | 193 => {
+                let a = self.cr_bit(ba);
+                let b = self.cr_bit(bb);
+                let not_b = self.b.ins().bxor_imm(b, 1);
+                let bit = match extended {
+                    257 => self.b.ins().band(a, b),
+                    129 => self.b.ins().band(a, not_b),
+                    289 => self.b.ins().bxor(a, not_b),
+                    225 => {
+                        let both = self.b.ins().band(a, b);
+                        self.b.ins().bxor_imm(both, 1)
+                    }
+                    33 => {
+                        let any = self.b.ins().bor(a, b);
+                        self.b.ins().bxor_imm(any, 1)
+                    }
+                    449 => self.b.ins().bor(a, b),
+                    417 => self.b.ins().bor(a, not_b),
+                    _ => self.b.ins().bxor(a, b),
+                };
+                let field = self.condition_byte(bt / 4);
+                let position = 3 - (bt % 4) as i64;
+                let cleared = self.b.ins().band_imm(field, 0xF & !(1 << position));
+                let placed = self.b.ins().ishl_imm(bit, position);
+                let value = self.b.ins().bor(cleared, placed);
+                self.set_condition(bt / 4, Condition::Byte(value));
+            }
+            18 | 274 => {
+                self.flush();
+                self.call_step();
+                self.go(self.pc.wrapping_add(4));
+                return true;
+            }
+            _ => return self.interpret(),
+        }
+        false
+    }
+
+    /// `a + b + carry` (carry an I64 of 0/1), setting XER[CA] from the low words.
+    fn add_with_carry(&mut self, a: Value, b: Value, carry: Value) -> Value {
+        let sum = self.b.ins().iadd(a, b);
+        let value = self.b.ins().iadd(sum, carry);
+        let a_low = self.b.ins().band_imm(a, 0xFFFF_FFFF);
+        let b_low = self.b.ins().band_imm(b, 0xFFFF_FFFF);
+        let low = self.b.ins().iadd(a_low, b_low);
+        let low = self.b.ins().iadd(low, carry);
+        let out = self.b.ins().ushr_imm(low, 32);
+        self.set_carry(out);
+        value
+    }
+
+    fn divide(&mut self, a: Value, b: Value, signed: bool) -> Value {
+        let ty = self.b.func.dfg.value_type(a);
+        let mut invalid = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
+        if signed {
+            let minimum = if ty == types::I32 {
+                i64::from(i32::MIN)
+            } else {
+                i64::MIN
+            };
+            let lowest = self.b.ins().icmp_imm(IntCC::Equal, a, minimum);
+            let negative = self.b.ins().icmp_imm(IntCC::Equal, b, -1);
+            let overflow = self.b.ins().band(lowest, negative);
+            invalid = self.b.ins().bor(invalid, overflow);
+        }
+        let one = self.b.ins().iconst(ty, 1);
+        let zero = self.b.ins().iconst(ty, 0);
+        let divisor = self.b.ins().select(invalid, one, b);
+        let quotient = if signed {
+            self.b.ins().sdiv(a, divisor)
+        } else {
+            self.b.ins().udiv(a, divisor)
+        };
+        self.b.ins().select(invalid, zero, quotient)
+    }
+
+    fn integer_instruction(&mut self, instruction: u32) -> bool {
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let rb = ((instruction >> 11) & 0x1F) as usize;
+        let record = instruction & 1 != 0;
+        let extended = (instruction >> 1) & 0x3FF;
+        let zero = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+        // Results written to RT.
+        let to_rt = match extended {
+            266 => {
+                let (a, b) = (self.gpr(ra), self.gpr(rb));
+                Some(self.b.ins().iadd(a, b))
+            }
+            40 => {
+                let (a, b) = (self.gpr(ra), self.gpr(rb));
+                Some(self.b.ins().isub(b, a))
+            }
+            104 => {
+                let a = self.gpr(ra);
+                Some(self.b.ins().ineg(a))
+            }
+            10 | 138 | 202 | 234 | 8 | 136 | 200 | 232 => {
+                let subtract = matches!(extended, 8 | 136 | 200 | 232);
+                let mut a = self.gpr(ra);
+                if subtract {
+                    a = self.b.ins().bnot(a);
+                }
+                let b = match extended {
+                    202 | 200 => zero(self),
+                    234 | 232 => self.b.ins().iconst(types::I64, -1),
+                    _ => self.gpr(rb),
+                };
+                let carry = match extended {
+                    10 => zero(self),
+                    8 => self.b.ins().iconst(types::I64, 1),
+                    _ => self.carry(),
+                };
+                Some(self.add_with_carry(a, b, carry))
+            }
+            235 => {
+                let (a, b) = (self.gpr32(ra), self.gpr32(rb));
+                let a = self.b.ins().sextend(types::I64, a);
+                let b = self.b.ins().sextend(types::I64, b);
+                Some(self.b.ins().imul(a, b))
+            }
+            75 | 11 => {
+                let (a, b) = (self.gpr32(ra), self.gpr32(rb));
+                Some(if extended == 75 {
+                    let a = self.b.ins().sextend(types::I64, a);
+                    let b = self.b.ins().sextend(types::I64, b);
+                    let product = self.b.ins().imul(a, b);
+                    self.b.ins().sshr_imm(product, 32)
+                } else {
+                    let a = self.b.ins().uextend(types::I64, a);
+                    let b = self.b.ins().uextend(types::I64, b);
+                    let product = self.b.ins().imul(a, b);
+                    self.b.ins().ushr_imm(product, 32)
+                })
+            }
+            233 => {
+                let (a, b) = (self.gpr(ra), self.gpr(rb));
+                Some(self.b.ins().imul(a, b))
+            }
+            73 | 9 => {
+                let (a, b) = (self.gpr(ra), self.gpr(rb));
+                Some(if extended == 73 {
+                    self.b.ins().smulhi(a, b)
+                } else {
+                    self.b.ins().umulhi(a, b)
+                })
+            }
+            491 | 459 => {
+                let (a, b) = (self.gpr32(ra), self.gpr32(rb));
+                let value = self.divide(a, b, extended == 491);
+                Some(self.b.ins().uextend(types::I64, value))
+            }
+            489 | 457 => {
+                let (a, b) = (self.gpr(ra), self.gpr(rb));
+                Some(self.divide(a, b, extended == 489))
+            }
+            _ => None,
+        };
+        if let Some(value) = to_rt {
+            self.set_gpr(rt, value);
+            if record {
+                self.record(value);
+            }
+            return false;
+        }
+        // Results written to RA.
+        let to_ra = match extended {
+            28 | 60 | 444 | 412 | 316 | 124 | 476 | 284 => {
+                let (s, b) = (self.gpr(rt), self.gpr(rb));
+                Some(match extended {
+                    28 => self.b.ins().band(s, b),
+                    60 => self.b.ins().band_not(s, b),
+                    444 if rt == rb => s,
+                    444 => self.b.ins().bor(s, b),
+                    412 => self.b.ins().bor_not(s, b),
+                    316 => self.b.ins().bxor(s, b),
+                    124 => {
+                        let any = self.b.ins().bor(s, b);
+                        self.b.ins().bnot(any)
+                    }
+                    476 => {
+                        let both = self.b.ins().band(s, b);
+                        self.b.ins().bnot(both)
+                    }
+                    _ => {
+                        let differ = self.b.ins().bxor(s, b);
+                        self.b.ins().bnot(differ)
+                    }
+                })
+            }
+            24 | 536 => {
+                let source = self.gpr(rt);
+                let source = self.b.ins().band_imm(source, 0xFFFF_FFFF);
+                let amount = self.gpr(rb);
+                let amount = self.b.ins().band_imm(amount, 63);
+                Some(if extended == 24 {
+                    let shifted = self.b.ins().ishl(source, amount);
+                    self.b.ins().band_imm(shifted, 0xFFFF_FFFF)
+                } else {
+                    self.b.ins().ushr(source, amount)
+                })
+            }
+            27 | 539 => {
+                let source = self.gpr(rt);
+                let amount = self.gpr(rb);
+                let shifted = if extended == 27 {
+                    self.b.ins().ishl(source, amount)
+                } else {
+                    self.b.ins().ushr(source, amount)
+                };
+                let large = self.b.ins().band_imm(amount, 64);
+                let none = zero(self);
+                Some(self.b.ins().select(large, none, shifted))
+            }
+            792 | 824 | 794 | 826 | 827 => {
+                let word = matches!(extended, 792 | 824);
+                let source = if word {
+                    let low = self.gpr32(rt);
+                    self.b.ins().sextend(types::I64, low)
+                } else {
+                    self.gpr(rt)
+                };
+                let amount = match extended {
+                    824 => self.b.ins().iconst(types::I64, rb as i64),
+                    826 | 827 => self
+                        .b
+                        .ins()
+                        .iconst(types::I64, (rb as i64) | i64::from((instruction & 2) << 4)),
+                    792 => {
+                        let amount = self.gpr(rb);
+                        self.b.ins().band_imm(amount, 63)
+                    }
+                    _ => {
+                        let amount = self.gpr(rb);
+                        let amount = self.b.ins().band_imm(amount, 127);
+                        let most = self.b.ins().iconst(types::I64, 63);
+                        self.b.ins().umin(amount, most)
+                    }
+                };
+                let value = self.b.ins().sshr(source, amount);
+                // Carry: a negative source that lost one bits.
+                let back = self.b.ins().ishl(value, amount);
+                let mut lost = self.b.ins().icmp(IntCC::NotEqual, back, source);
+                if extended == 794 {
+                    let amount = self.gpr(rb);
+                    let large = self.b.ins().band_imm(amount, 64);
+                    let large = self.b.ins().icmp_imm(IntCC::NotEqual, large, 0);
+                    lost = self.b.ins().bor(lost, large);
+                }
+                let negative = self.b.ins().icmp_imm(IntCC::SignedLessThan, source, 0);
+                let carry = self.b.ins().band(lost, negative);
+                let carry = self.b.ins().uextend(types::I64, carry);
+                self.set_carry(carry);
+                Some(value)
+            }
+            954 | 922 | 986 => {
+                let source = self.gpr(rt);
+                let ty = match extended {
+                    954 => types::I8,
+                    922 => types::I16,
+                    _ => types::I32,
+                };
+                let low = self.b.ins().ireduce(ty, source);
+                Some(self.b.ins().sextend(types::I64, low))
+            }
+            26 => {
+                let source = self.gpr32(rt);
+                let count = self.b.ins().clz(source);
+                Some(self.b.ins().uextend(types::I64, count))
+            }
+            58 => {
+                let source = self.gpr(rt);
+                Some(self.b.ins().clz(source))
+            }
+            _ => None,
+        };
+        if let Some(value) = to_ra {
+            self.set_gpr(ra, value);
+            if record {
+                self.record(value);
+            }
+            return false;
+        }
+        match extended {
+            0 | 32 => {
+                let (a, b) = if rt & 1 != 0 {
+                    (self.gpr(ra), self.gpr(rb))
+                } else {
+                    (self.gpr32(ra), self.gpr32(rb))
+                };
+                self.set_condition(
+                    rt >> 2,
+                    Condition::Integer {
+                        signed: extended == 0,
+                        a,
+                        b,
+                    },
+                );
+            }
+            // Cache hints and barriers.
+            54 | 86 | 246 | 278 | 598 | 854 => {}
+            19 if instruction & (1 << 20) == 0 => {
+                let mut value = zero(self);
+                for field in 0..8 {
+                    let byte = self.condition_byte(field);
+                    let wide = self.b.ins().uextend(types::I64, byte);
+                    let placed = self.b.ins().ishl_imm(wide, 28 - 4 * field as i64);
+                    value = self.b.ins().bor(value, placed);
+                }
+                self.set_gpr(rt, value);
+            }
+            144 if instruction & (1 << 20) == 0 => {
+                let source = self.gpr(rt);
+                let fields = (instruction >> 12) & 0xFF;
+                for field in 0..8 {
+                    if fields & (0x80 >> field) != 0 {
+                        let shifted = self.b.ins().ushr_imm(source, 28 - 4 * i64::from(field));
+                        let byte = self.b.ins().ireduce(types::I8, shifted);
+                        let byte = self.b.ins().band_imm(byte, 0xF);
+                        self.set_condition(field as usize, Condition::Byte(byte));
+                    }
+                }
+            }
+            339 | 467 => {
+                let register = ra | rb << 5;
+                match (extended, register) {
+                    (339, 8) => {
+                        let value = self.lr();
+                        self.set_gpr(rt, value);
+                    }
+                    (339, 9) => {
+                        let value = self.ctr();
+                        self.set_gpr(rt, value);
+                    }
+                    (467, 8) => {
+                        let value = self.gpr(rt);
+                        self.set_lr(value);
+                    }
+                    (467, 9) => {
+                        let value = self.gpr(rt);
+                        self.set_ctr(value);
+                    }
+                    _ => return self.interpret(),
+                }
+            }
+            1014 => {
+                let size: i64 = if rt == 1 { 128 } else { 32 };
+                let address = self.indexed(ra, rb);
+                let start = self.b.ins().band_imm(address, 0xFFFF_FFFF & !(size - 1));
+                self.access(start, true, None, |this, host| {
+                    let zeroes = this.b.func.dfg.constants.insert(vec![0_u8; 16].into());
+                    let zeroes = this.b.ins().vconst(types::I8X16, zeroes);
+                    for offset in (0..size).step_by(16) {
+                        this.b.ins().store(this.guest, zeroes, host, offset as i32);
+                    }
+                    None
+                });
+            }
+            _ => return self.indexed_memory(instruction),
+        }
+        false
+    }
+
+    fn indexed_memory(&mut self, instruction: u32) -> bool {
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let rb = ((instruction >> 11) & 0x1F) as usize;
+        let extended = (instruction >> 1) & 0x3FF;
+        let load = matches!(
+            extended,
+            23 | 55 | 87 | 119 | 279 | 311 | 343 | 375 | 341 | 373 | 21 | 53
+        );
+        let update = matches!(
+            extended,
+            55 | 119 | 311 | 375 | 373 | 53 | 183 | 247 | 439 | 181 | 567 | 631 | 695 | 759
+        );
+        let known = load
+            || matches!(
+                extended,
+                151 | 183
+                    | 215
+                    | 247
+                    | 407
+                    | 439
+                    | 149
+                    | 181
+                    | 534
+                    | 662
+                    | 790
+                    | 918
+                    | 532
+                    | 660
+                    | 535
+                    | 567
+                    | 599
+                    | 631
+                    | 663
+                    | 695
+                    | 727
+                    | 759
+                    | 983
+            );
+        if !known {
+            return self.vector_memory(instruction);
+        }
+        if update && (ra == 0 || (load && ra == rt)) {
+            return self.interpret();
+        }
+        let address = self.indexed(ra, rb);
+        match extended {
+            23 | 55 => self.load_gpr(rt, address, types::I32, false, false),
+            87 | 119 => self.load_gpr(rt, address, types::I8, false, false),
+            279 | 311 => self.load_gpr(rt, address, types::I16, false, false),
+            343 | 375 => self.load_gpr(rt, address, types::I16, true, false),
+            341 | 373 => self.load_gpr(rt, address, types::I32, true, false),
+            21 | 53 => self.load_gpr(rt, address, types::I64, false, false),
+            151 | 183 => self.store_gpr(rt, address, types::I32, false),
+            215 | 247 => self.store_gpr(rt, address, types::I8, false),
+            407 | 439 => self.store_gpr(rt, address, types::I16, false),
+            149 | 181 => self.store_gpr(rt, address, types::I64, false),
+            534 => self.load_gpr(rt, address, types::I32, false, true),
+            790 => self.load_gpr(rt, address, types::I16, false, true),
+            532 => self.load_gpr(rt, address, types::I64, false, true),
+            662 => self.store_gpr(rt, address, types::I32, true),
+            918 => self.store_gpr(rt, address, types::I16, true),
+            660 => self.store_gpr(rt, address, types::I64, true),
+            535 | 567 => self.load_fpr(rt, address, true),
+            599 | 631 => self.load_fpr(rt, address, false),
+            663 | 695 => self.store_fpr(rt, address, true),
+            727 | 759 => self.store_fpr(rt, address, false),
+            _ => {
+                // stfiwx: the low word of the register, unconverted.
+                let value = self.fpr(rt);
+                self.access(address, true, None, |this, host| {
+                    let bits = this.cast(types::I64, value);
+                    let low = this.b.ins().ireduce(types::I32, bits);
+                    let low = this.b.ins().bswap(low);
+                    this.b.ins().store(this.guest, low, host, 0);
+                    None
+                });
+            }
+        }
+        if update {
+            self.set_gpr(ra, address);
+        }
+        false
+    }
+
+    // --- floating point -----------------------------------------------------------------------
+
+    fn multiply_add(&mut self, a: Value, c: Value, b: Value) -> Value {
+        if self.has_fma {
+            self.b.ins().fma(a, c, b)
+        } else {
+            let product = self.b.ins().fmul(a, c);
+            self.b.ins().fadd(product, b)
+        }
+    }
+
+    fn float_instruction(&mut self, instruction: u32) -> bool {
+        let single = instruction >> 26 == 59;
+        let frt = ((instruction >> 21) & 0x1F) as usize;
+        let fra = ((instruction >> 16) & 0x1F) as usize;
+        let frb = ((instruction >> 11) & 0x1F) as usize;
+        let frc = ((instruction >> 6) & 0x1F) as usize;
+        let long = (instruction >> 1) & 0x3FF;
+        let short = long & 0x1F;
+        if !single && matches!(long, 0 | 32) {
+            let (a, b) = (self.fpr(fra), self.fpr(frb));
+            self.set_condition(frt >> 2, Condition::Float { a, b });
+            return false;
+        }
+        // CR1 comes from the status bits, which only the interpreter maintains.
+        if instruction & 1 != 0 {
+            return self.interpret();
+        }
+        let arithmetic = match short {
+            18 | 20 | 21 | 25 | 28..=31 | 22 | 24 | 26 => true,
+            23 => !single,
+            _ => false,
+        };
+        if arithmetic {
+            let b = self.fpr(frb);
+            let value = match short {
+                18 | 20 | 21 => {
+                    let a = self.fpr(fra);
+                    match short {
+                        18 => self.b.ins().fdiv(a, b),
+                        20 => self.b.ins().fsub(a, b),
+                        _ => self.b.ins().fadd(a, b),
+                    }
+                }
+                25 => {
+                    let (a, c) = (self.fpr(fra), self.fpr(frc));
+                    self.b.ins().fmul(a, c)
+                }
+                22 => self.b.ins().sqrt(b),
+                24 | 26 => {
+                    let one = self.b.ins().f64const(1.0);
+                    let divisor = if short == 26 { self.b.ins().sqrt(b) } else { b };
+                    self.b.ins().fdiv(one, divisor)
+                }
+                23 => {
+                    let (a, c) = (self.fpr(fra), self.fpr(frc));
+                    let none = self.b.ins().f64const(0.0);
+                    let positive = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, none);
+                    self.b.ins().select(positive, c, b)
+                }
+                _ => {
+                    let (a, c) = (self.fpr(fra), self.fpr(frc));
+                    let addend = if matches!(short, 28 | 30) {
+                        self.b.ins().fneg(b)
+                    } else {
+                        b
+                    };
+                    let value = self.multiply_add(a, c, addend);
+                    if short >= 30 {
+                        self.b.ins().fneg(value)
+                    } else {
+                        value
+                    }
+                }
+            };
+            let value = if (single || short == 24) && short != 23 {
+                let narrow = self.b.ins().fdemote(types::F32, value);
+                self.b.ins().fpromote(types::F64, narrow)
+            } else {
+                value
+            };
+            self.set_fpr(frt, value);
+            return false;
+        }
+        if single {
+            return self.interpret();
+        }
+        let b = self.fpr(frb);
+        let value = match long {
+            72 => b,
+            40 => self.b.ins().fneg(b),
+            264 => self.b.ins().fabs(b),
+            136 => {
+                let positive = self.b.ins().fabs(b);
+                self.b.ins().fneg(positive)
+            }
+            12 => {
+                let narrow = self.b.ins().fdemote(types::F32, b);
+                self.b.ins().fpromote(types::F64, narrow)
+            }
+            14 | 15 | 814 | 815 => {
+                let rounded = if matches!(long, 14 | 814) {
+                    self.b.ins().nearest(b)
+                } else {
+                    b
+                };
+                let word = long < 100;
+                let (ty, invalid) = if word {
+                    (types::I32, i64::from(i32::MIN))
+                } else {
+                    (types::I64, i64::MIN)
+                };
+                let integer = self.b.ins().fcvt_to_sint_sat(ty, rounded);
+                let unordered = self.b.ins().fcmp(FloatCC::Unordered, b, b);
+                let invalid = self.constant(ty, invalid);
+                let mut integer = self.b.ins().select(unordered, invalid, integer);
+                if word {
+                    integer = self.b.ins().sextend(types::I64, integer);
+                }
+                self.cast(types::F64, integer)
+            }
+            846 => {
+                let integer = self.cast(types::I64, b);
+                self.b.ins().fcvt_from_sint(types::F64, integer)
+            }
+            _ => return self.interpret(),
+        };
+        self.set_fpr(frt, value);
+        false
+    }
+
+    // --- vectors ------------------------------------------------------------------------------
+
+    fn load_vector(&mut self, vd: usize, address: Value) {
+        let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
+        let value = self.access(aligned, false, Some(Loaded::Vector(vd)), |this, host| {
+            Some(this.b.ins().load(types::I8X16, this.guest, host, 0))
+        });
+        self.set_vector(vd, value.expect("load has a value"));
+    }
+
+    /// Bytes 0..16 plus the low four bits of the address.
+    fn shifted_bytes(&mut self, address: Value) -> Value {
+        let shift = self.b.ins().band_imm(address, 0xF);
+        let shift = self.b.ins().ireduce(types::I8, shift);
+        let shift = self.b.ins().splat(types::I8X16, shift);
+        let bytes: Vec<u8> = (0..16).collect();
+        let bytes = self.b.func.dfg.constants.insert(bytes.into());
+        let bytes = self.b.ins().vconst(types::I8X16, bytes);
+        self.b.ins().iadd(bytes, shift)
+    }
+
+    fn splat_byte(&mut self, value: u8) -> Value {
+        let constant = self.b.func.dfg.constants.insert(vec![value; 16].into());
+        self.b.ins().vconst(types::I8X16, constant)
+    }
+
+    /// lvsl/lvsr/lvx/lvlx/lvrx/stvx/stvewx on register `vd`; `selector` as in the classic
+    /// extended opcode.
+    fn vector_access(&mut self, selector: u32, vd: usize, ra: usize, rb: usize) -> bool {
+        match selector {
+            6 | 38 => {
+                let address = self.indexed(ra, rb);
+                let mut value = self.shifted_bytes(address);
+                if selector == 38 {
+                    // 16 - shift + index = 16 + 2 * index - (shift + index)
+                    let bytes: Vec<u8> = (0..16).map(|index| 16 + 2 * index).collect();
+                    let bytes = self.b.func.dfg.constants.insert(bytes.into());
+                    let bytes = self.b.ins().vconst(types::I8X16, bytes);
+                    value = self.b.ins().isub(bytes, value);
+                }
+                self.set_vector(vd, value);
+            }
+            7 | 39 | 71 | 103 | 359 => {
+                let address = self.indexed(ra, rb);
+                self.load_vector(vd, address);
+            }
+            519 | 775 | 551 | 807 => {
+                let left = matches!(selector, 519 | 775);
+                let address = self.indexed(ra, rb);
+                let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
+                let value = self.access(aligned, false, Some(Loaded::Vector(vd)), |this, host| {
+                    let line = this.b.ins().load(types::I8X16, this.guest, host, 0);
+                    let mut lanes = this.shifted_bytes(address);
+                    if !left {
+                        let sixteen = this.splat_byte(16);
+                        lanes = this.b.ins().isub(lanes, sixteen);
+                    }
+                    Some(this.b.ins().swizzle(line, lanes))
+                });
+                self.set_vector(vd, value.expect("load has a value"));
+            }
+            231 | 487 => {
+                let address = self.indexed(ra, rb);
+                let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
+                let value = self.vector(vd);
+                self.access(aligned, true, None, |this, host| {
+                    this.b.ins().store(this.guest, value, host, 0);
+                    None
+                });
+            }
+            199 => {
+                let address = self.indexed(ra, rb);
+                let aligned = self.b.ins().band_imm(address, 0xFFFF_FFFC);
+                let value = self.vector(vd);
+                self.store_state(value, Self::vr_offset(vd));
+                let state = self.state;
+                self.access(aligned, true, None, |this, host| {
+                    let lane = this.b.ins().band_imm(address, 0xC);
+                    let source = this.b.ins().iadd(state, lane);
+                    let word = this.b.ins().load(
+                        types::I32,
+                        this.host,
+                        source,
+                        Self::vr_offset(vd) as i32,
+                    );
+                    this.b.ins().store(this.guest, word, host, 0);
+                    None
+                });
+            }
+            _ => return self.interpret(),
+        }
+        false
+    }
+
+    fn vector_memory(&mut self, instruction: u32) -> bool {
+        self.vector_access(
+            (instruction >> 1) & 0x3FF,
+            ((instruction >> 21) & 0x1F) as usize,
+            ((instruction >> 16) & 0x1F) as usize,
+            ((instruction >> 11) & 0x1F) as usize,
+        )
+    }
+
+    fn permute(&mut self, a: Value, b: Value, control: Value) -> Value {
+        let mask = self.splat_byte(0x1F);
+        let lanes = self.b.ins().band(control, mask);
+        let sixteen = self.splat_byte(16);
+        let upper = self.b.ins().isub(lanes, sixteen);
+        // Out-of-range lanes give zero, so each half contributes only its own bytes.
+        let from_a = self.b.ins().swizzle(a, lanes);
+        let from_b = self.b.ins().swizzle(b, upper);
+        self.b.ins().bor(from_a, from_b)
+    }
+
+    fn shift_double(&mut self, vd: usize, va: usize, vb: usize, shift: u32) {
+        let (a, b) = (self.vector(va), self.vector(vb));
+        let lanes = std::array::from_fn(|index| index as u8 + shift as u8);
+        let value = self.shuffle(a, b, lanes);
+        self.set_vector(vd, value);
+    }
+
+    fn splat_word(&mut self, vd: usize, vb: usize, lane: u32) {
+        let b = self.vector(vb);
+        let lanes = std::array::from_fn(|index| ((lane & 3) * 4) as u8 + (index as u8 & 3));
+        let value = self.shuffle(b, b, lanes);
+        self.set_vector(vd, value);
+    }
+
+    fn splat_immediate(&mut self, vd: usize, immediate: u32) {
+        let value = (immediate << 27) as i32 >> 27;
+        let word = self.constant(types::I32, i64::from(value));
+        let value = self.b.ins().splat(types::I32X4, word);
+        self.set_words(vd, value);
+    }
+
+    fn merge(&mut self, vd: usize, va: usize, vb: usize, width: u8, high: bool) {
+        let (a, b) = (self.vector(va), self.vector(vb));
+        let lanes = std::array::from_fn(|index| {
+            let index = index as u8;
+            let element = index / width;
+            element / 2 * width
+                + index % width
+                + if high { 0 } else { 8 }
+                + if element % 2 == 1 { 16 } else { 0 }
+        });
+        let value = self.shuffle(a, b, lanes);
+        self.set_vector(vd, value);
+    }
+
+    fn bitwise(
+        &mut self,
+        vd: usize,
+        va: usize,
+        vb: usize,
+        operation: impl FnOnce(&mut Self, Value, Value) -> Value,
+    ) {
+        let native = |this: &Self, register: usize| this.cache.vr[register].words.is_some();
+        if native(self, va) || native(self, vb) {
+            let (a, b) = (self.words(va), self.words(vb));
+            let value = operation(self, a, b);
+            self.set_words(vd, value);
+        } else {
+            let (a, b) = (self.vector(va), self.vector(vb));
+            let value = operation(self, a, b);
+            self.set_vector(vd, value);
+        }
+    }
+
+    /// Sets CR6 from a comparison mask (I32X4).
+    fn record_vector(&mut self, mask: Value) {
+        let all = self.b.ins().vall_true(mask);
+        let any = self.b.ins().vany_true(mask);
+        let none = self.b.ins().bxor_imm(any, 1);
+        let all = self.b.ins().ishl_imm(all, 3);
+        let none = self.b.ins().ishl_imm(none, 1);
+        let value = self.b.ins().bor(all, none);
+        self.set_condition(6, Condition::Byte(value));
+    }
+
+    fn compare_floats(&mut self, vd: usize, va: usize, vb: usize, code: FloatCC, record: bool) {
+        let (a, b) = (self.floats(va), self.floats(vb));
+        let mask = self.b.ins().fcmp(code, a, b);
+        self.set_words(vd, mask);
+        if record {
+            self.record_vector(mask);
+        }
+    }
+
+    fn compare_words(&mut self, vd: usize, va: usize, vb: usize, code: IntCC, record: bool) {
+        let (a, b) = (self.words(va), self.words(vb));
+        let mask = self.b.ins().icmp(code, a, b);
+        self.set_words(vd, mask);
+        if record {
+            self.record_vector(mask);
+        }
+    }
+
+    fn scale(&mut self, exponent: i32) -> Value {
+        let factor = self.b.ins().f32const(2.0_f32.powi(exponent));
+        self.b.ins().splat(types::F32X4, factor)
+    }
+
+    fn integer_to_float(&mut self, vd: usize, vb: usize, scale: u32, signed: bool) {
+        let words = self.words(vb);
+        let mut value = if signed {
+            self.b.ins().fcvt_from_sint(types::F32X4, words)
+        } else {
+            self.b.ins().fcvt_from_uint(types::F32X4, words)
+        };
+        if scale != 0 {
+            let factor = self.scale(-(scale as i32));
+            value = self.b.ins().fmul(value, factor);
+        }
+        self.set_words(vd, value);
+    }
+
+    fn float_to_integer(&mut self, vd: usize, vb: usize, scale: u32, signed: bool) {
+        let mut value = self.floats(vb);
+        if scale != 0 {
+            let factor = self.scale(scale as i32);
+            value = self.b.ins().fmul(value, factor);
+        }
+        let value = if signed {
+            self.b.ins().fcvt_to_sint_sat(types::I32X4, value)
+        } else {
+            self.b.ins().fcvt_to_uint_sat(types::I32X4, value)
+        };
+        self.set_words(vd, value);
+    }
+
+    fn reciprocal(&mut self, vd: usize, vb: usize, square_root: bool) {
+        let mut value = self.floats(vb);
+        if square_root {
+            value = self.b.ins().sqrt(value);
+        }
+        let one = self.scale(0);
+        let value = self.b.ins().fdiv(one, value);
+        self.set_words(vd, value);
+    }
+
+    fn round(&mut self, vd: usize, vb: usize, kind: u32) {
+        let b = self.floats(vb);
+        let value = match kind {
+            0 => self.b.ins().nearest(b),
+            1 => self.b.ins().trunc(b),
+            2 => self.b.ins().ceil(b),
+            _ => self.b.ins().floor(b),
+        };
+        self.set_words(vd, value);
+    }
+
+    /// `a * c + b`, or its fused negative-subtract form `-(a * c - b)`.
+    fn vector_multiply_add(&mut self, vd: usize, va: usize, vc: usize, vb: usize, negate: bool) {
+        let (a, c, b) = (self.floats(va), self.floats(vc), self.floats(vb));
+        let value = if negate {
+            let addend = self.b.ins().fneg(b);
+            let difference = self.multiply_add(a, c, addend);
+            self.b.ins().fneg(difference)
+        } else {
+            self.multiply_add(a, c, b)
+        };
+        self.set_words(vd, value);
+    }
+
+    fn dot_product(&mut self, vd: usize, va: usize, vb: usize, lanes: u8) {
+        let (a, b) = (self.floats(va), self.floats(vb));
+        let products = self.b.ins().fmul(a, b);
+        let mut sum = self.b.ins().extractlane(products, 0);
+        for lane in 1..lanes {
+            let product = self.b.ins().extractlane(products, lane);
+            sum = self.b.ins().fadd(sum, product);
+        }
+        let value = self.b.ins().splat(types::F32X4, sum);
+        self.set_words(vd, value);
+    }
+
+    /// Per-word shifts: 0 = left, 1 = logical right, 2 = arithmetic right.
+    fn shift_words(&mut self, vd: usize, va: usize, vb: usize, kind: u32) {
+        let (a, b) = (self.words(va), self.words(vb));
+        let mut value = a;
+        for lane in 0..4 {
+            let source = self.b.ins().extractlane(a, lane);
+            // Host 32-bit shifts use the low five bits, like the guest.
+            let amount = self.b.ins().extractlane(b, lane);
+            let shifted = match kind {
+                0 => self.b.ins().ishl(source, amount),
+                1 => self.b.ins().ushr(source, amount),
+                _ => self.b.ins().sshr(source, amount),
+            };
+            value = self.b.ins().insertlane(value, shifted, lane);
+        }
+        self.set_words(vd, value);
+    }
+
+    fn vector_instruction(&mut self, instruction: u32) -> bool {
+        match instruction >> 26 {
+            4 if instruction & 0x10 != 0 => self.vsldoi128(instruction),
+            4 if instruction & 0x33 == 3 => self.extended_memory(instruction),
+            4 => self.classic_vector(instruction),
+            5 => self.vmx128_op5(instruction),
+            _ => self.vmx128_op6(instruction),
+        }
+    }
+
+    /// The VMX128 load/store forms.
+    fn extended_memory(&mut self, instruction: u32) -> bool {
+        let vd = ((instruction >> 21) & 0x1F) | ((instruction & 0xC) << 3);
+        let selector = match instruction & 0x7F3 {
+            0x003 => 6,
+            0x043 => 38,
+            0x083 => 71,
+            0x0C3 | 0x2C3 => 103,
+            0x183 => 199,
+            0x1C3 | 0x3C3 => 231,
+            0x403 | 0x603 => 519,
+            0x443 | 0x643 => 551,
+            _ => return self.interpret(),
+        };
+        self.vector_access(
+            selector,
+            vd as usize,
+            ((instruction >> 16) & 0x1F) as usize,
+            ((instruction >> 11) & 0x1F) as usize,
+        )
+    }
+
+    fn vsldoi128(&mut self, instruction: u32) -> bool {
+        let (vd, va, vb) = vmx128_registers(instruction);
+        self.shift_double(vd, va, vb, (instruction >> 6) & 0xF);
+        false
+    }
+
+    fn classic_vector(&mut self, instruction: u32) -> bool {
+        let vd = ((instruction >> 21) & 0x1F) as usize;
+        let va = ((instruction >> 16) & 0x1F) as usize;
+        let vb = ((instruction >> 11) & 0x1F) as usize;
+        let vc = ((instruction >> 6) & 0x1F) as usize;
+        match instruction & 0x3F {
+            42 => {
+                let b = self.vector(vb);
+                let c = self.vector(vc);
+                let a = self.vector(va);
+                let value = self.b.ins().bitselect(c, b, a);
+                self.set_vector(vd, value);
+                return false;
+            }
+            43 => {
+                let (a, b, c) = (self.vector(va), self.vector(vb), self.vector(vc));
+                let value = self.permute(a, b, c);
+                self.set_vector(vd, value);
+                return false;
+            }
+            44 => {
+                self.shift_double(vd, va, vb, vc as u32 & 0xF);
+                return false;
+            }
+            46 | 47 => {
+                self.vector_multiply_add(vd, va, vc, vb, instruction & 1 != 0);
+                return false;
+            }
+            _ => {}
+        }
+        let extended = instruction & 0x7FF;
+        let record = instruction & (1 << 10) != 0;
+        match extended & 0x3FF {
+            134 => self.compare_words(vd, va, vb, IntCC::Equal, record),
+            646 => self.compare_words(vd, va, vb, IntCC::UnsignedGreaterThan, record),
+            902 => self.compare_words(vd, va, vb, IntCC::SignedGreaterThan, record),
+            198 => self.compare_floats(vd, va, vb, FloatCC::Equal, record),
+            454 => self.compare_floats(vd, va, vb, FloatCC::GreaterThanOrEqual, record),
+            710 => self.compare_floats(vd, va, vb, FloatCC::GreaterThan, record),
+            _ => match extended {
+                10 | 74 => {
+                    let (a, b) = (self.floats(va), self.floats(vb));
+                    let value = if extended == 10 {
+                        self.b.ins().fadd(a, b)
+                    } else {
+                        self.b.ins().fsub(a, b)
+                    };
+                    self.set_words(vd, value);
+                }
+                128 | 1152 => {
+                    let (a, b) = (self.words(va), self.words(vb));
+                    let value = if extended == 128 {
+                        self.b.ins().iadd(a, b)
+                    } else {
+                        self.b.ins().isub(a, b)
+                    };
+                    self.set_words(vd, value);
+                }
+                1028 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().band(a, b)),
+                1092 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().band_not(a, b)),
+                1156 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().bor(a, b)),
+                1220 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().bxor(a, b)),
+                1284 => self.bitwise(vd, va, vb, |t, a, b| {
+                    let any = t.b.ins().bor(a, b);
+                    t.b.ins().bnot(any)
+                }),
+                12 | 76 | 140 | 268 | 332 | 396 => {
+                    let width = 1 << ((extended >> 6) & 3);
+                    self.merge(vd, va, vb, width, extended < 256);
+                }
+                524 | 588 => {
+                    let b = self.vector(vb);
+                    let width = if extended == 524 { 1 } else { 2 };
+                    let element = (va as u8 & (16 / width - 1)) * width;
+                    let lanes = std::array::from_fn(|index| element + index as u8 % width);
+                    let value = self.shuffle(b, b, lanes);
+                    self.set_vector(vd, value);
+                }
+                652 => self.splat_word(vd, vb, va as u32),
+                908 => self.splat_immediate(vd, va as u32),
+                780 => {
+                    let value = self.splat_byte((((va as u8) << 3) as i8 >> 3) as u8);
+                    self.set_vector(vd, value);
+                }
+                388 => self.shift_words(vd, va, vb, 0),
+                644 => self.shift_words(vd, va, vb, 1),
+                900 => self.shift_words(vd, va, vb, 2),
+                266 => self.reciprocal(vd, vb, false),
+                330 => self.reciprocal(vd, vb, true),
+                522 | 586 | 650 | 714 => self.round(vd, vb, (extended - 522) >> 6),
+                778 => self.integer_to_float(vd, vb, va as u32, false),
+                842 => self.integer_to_float(vd, vb, va as u32, true),
+                906 => self.float_to_integer(vd, vb, va as u32, false),
+                970 => self.float_to_integer(vd, vb, va as u32, true),
+                _ => return self.interpret(),
+            },
+        }
+        false
+    }
+
+    fn vmx128_op5(&mut self, instruction: u32) -> bool {
+        let (vd, va, vb) = vmx128_registers(instruction);
+        if instruction & 0x210 == 0 {
+            // vperm128
+            let control = ((instruction >> 6) & 7) as usize;
+            let (a, b, c) = (self.vector(va), self.vector(vb), self.vector(control));
+            let value = self.permute(a, b, c);
+            self.set_vector(vd, value);
+            return false;
+        }
+        match instruction & 0x3D0 {
+            0x010 | 0x050 | 0x090 => {
+                let (a, b) = (self.floats(va), self.floats(vb));
+                let value = match instruction & 0x3D0 {
+                    0x010 => self.b.ins().fadd(a, b),
+                    0x050 => self.b.ins().fsub(a, b),
+                    _ => self.b.ins().fmul(a, b),
+                };
+                self.set_words(vd, value);
+            }
+            0x0D0 => self.vector_multiply_add(vd, va, vb, vd, false),
+            0x110 => self.vector_multiply_add(vd, va, vd, vb, false),
+            0x150 => self.vector_multiply_add(vd, va, vb, vd, true),
+            0x190 => self.dot_product(vd, va, vb, 3),
+            0x1D0 => self.dot_product(vd, va, vb, 4),
+            0x210 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().band(a, b)),
+            0x250 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().band_not(a, b)),
+            0x290 => self.bitwise(vd, va, vb, |t, a, b| {
+                let any = t.b.ins().bor(a, b);
+                t.b.ins().bnot(any)
+            }),
+            0x2D0 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().bor(a, b)),
+            0x310 => self.bitwise(vd, va, vb, |t, a, b| t.b.ins().bxor(a, b)),
+            0x350 => {
+                let mask = self.vector(vd);
+                let (a, b) = (self.vector(va), self.vector(vb));
+                let value = self.b.ins().bitselect(mask, b, a);
+                self.set_vector(vd, value);
+            }
+            _ => return self.interpret(),
+        }
+        false
+    }
+
+    fn vmx128_op6(&mut self, instruction: u32) -> bool {
+        let (vd, va, vb) = vmx128_registers(instruction);
+        let immediate = (instruction >> 16) & 0x1F;
+        // Unary forms use the VA field as an immediate.
+        match instruction & 0x7F0 {
+            0x230 => {
+                self.float_to_integer(vd, vb, immediate, true);
+                return false;
+            }
+            0x270 => {
+                self.float_to_integer(vd, vb, immediate, false);
+                return false;
+            }
+            0x2B0 => {
+                self.integer_to_float(vd, vb, immediate, true);
+                return false;
+            }
+            0x2F0 => {
+                self.integer_to_float(vd, vb, immediate, false);
+                return false;
+            }
+            0x330 => {
+                self.round(vd, vb, 3);
+                return false;
+            }
+            0x370 => {
+                self.round(vd, vb, 0);
+                return false;
+            }
+            0x3B0 => {
+                self.round(vd, vb, 2);
+                return false;
+            }
+            0x3F0 => {
+                self.round(vd, vb, 1);
+                return false;
+            }
+            0x630 => {
+                self.reciprocal(vd, vb, false);
+                return false;
+            }
+            0x670 => {
+                self.reciprocal(vd, vb, true);
+                return false;
+            }
+            0x730 => {
+                self.splat_word(vd, vb, immediate);
+                return false;
+            }
+            0x770 => {
+                self.splat_immediate(vd, immediate);
+                return false;
+            }
+            _ => {}
+        }
+        if instruction & 0x630 == 0x210 {
+            // vpermwi128
+            let order = immediate | ((instruction >> 6) & 7) << 5;
+            let b = self.vector(vb);
+            let lanes = std::array::from_fn(|index| {
+                let word = (order >> (6 - 2 * (index as u32 / 4))) & 3;
+                (word * 4) as u8 + (index as u8 & 3)
+            });
+            let value = self.shuffle(b, b, lanes);
+            self.set_vector(vd, value);
+            return false;
+        }
+        if instruction & 0x730 == 0x710 {
+            // vrlimi128: VB rotated left by whole words, blended into VD.
+            let rotate = (instruction >> 6) & 3;
+            let (d, b) = (self.vector(vd), self.vector(vb));
+            let lanes = std::array::from_fn(|index| {
+                let word = index as u32 / 4;
+                let byte = index as u8 & 3;
+                if immediate & (8 >> word) != 0 {
+                    ((word + rotate) & 3) as u8 * 4 + byte
+                } else {
+                    16 + index as u8
+                }
+            });
+            let value = self.shuffle(b, d, lanes);
+            self.set_vector(vd, value);
+            return false;
+        }
+        let record = instruction & 0x40 != 0;
+        match instruction & 0x390 {
+            0x000 => self.compare_floats(vd, va, vb, FloatCC::Equal, record),
+            0x080 => self.compare_floats(vd, va, vb, FloatCC::GreaterThanOrEqual, record),
+            0x100 => self.compare_floats(vd, va, vb, FloatCC::GreaterThan, record),
+            0x200 => self.compare_words(vd, va, vb, IntCC::Equal, record),
+            _ => match instruction & 0x3D0 {
+                0x0D0 => self.shift_words(vd, va, vb, 0),
+                0x150 => self.shift_words(vd, va, vb, 2),
+                0x1D0 => self.shift_words(vd, va, vb, 1),
+                0x300 => self.merge(vd, va, vb, 4, true),
+                0x340 => self.merge(vd, va, vb, 4, false),
+                _ => return self.interpret(),
+            },
+        }
+        false
+    }
+}
+
+/// The interpreter and memory behind [`JitRun::context`] in [`Jit::execute`].
+struct Stepper<'a, M> {
+    interpreter: *mut PpcInterpreter,
+    memory: &'a mut M,
+    arena: &'a GuestArena,
+    /// Time base at the start and the budget of the current run.
+    time_base: u64,
+    budget: i64,
+    error: Option<PpcError>,
+    interpreted: *mut u64,
+}
+
+unsafe extern "C" fn step<M>(run: *mut JitRun, pc: u32, budget: i64) -> u32
+where
+    M: GuestMemoryAccess,
+    M::Error: Into<PpcError>,
+{
+    // SAFETY: `execute` built this context for exactly this function. The recompiled code that
+    // called us touches the interpreter only through the state pointer, and not during the call.
+    let (stepper, interpreter) = unsafe {
+        let stepper = &mut *(*run).context.cast::<Stepper<'_, M>>();
+        let interpreter = &mut *stepper.interpreter;
+        (stepper, interpreter)
+    };
+    interpreter.state.pc = pc;
+    interpreter.set_time_base(
+        stepper
+            .time_base
+            .wrapping_add((stepper.budget - budget).max(0) as u64),
+    );
+    stepper.memory.set_instruction_pc(pc);
+    if let Some(instruction) = stepper.memory.flat_memory().and_then(|flat| flat.fetch(pc)) {
+        let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
+        // SAFETY: the table has 64 * 2048 entries and belongs to the running `Jit`.
+        unsafe { *stepper.interpreted.add(index) += 1 };
+    }
+    if let Err(error) = interpreter.step(stepper.memory) {
+        stepper.error = Some(error);
+        return 1;
+    }
+    u32::from(
+        interpreter.state.pc != pc.wrapping_add(4)
+            || !interpreter.plain_execution()
+            || stepper.arena.code_dirty(),
+    )
+}
+
+impl Jit {
+    /// Runs the interpreter's thread for about `limit` instructions, or until an instruction
+    /// fails, `stop_pc` is reached or the state needs the per-instruction checks of the
+    /// interpreter. Returns the completed instructions and the error of the failed one.
+    pub fn execute<M>(
+        &mut self,
+        interpreter: &mut PpcInterpreter,
+        memory: &mut M,
+        limit: usize,
+        stop_pc: u32,
+    ) -> (usize, Option<PpcError>)
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+    {
+        let arena = Arc::clone(&self.arena);
+        let start = interpreter.time_base_value();
+        let limit = limit as i64;
+        let mut remaining = limit;
+        let mut error = None;
+        while remaining > 0
+            && error.is_none()
+            && interpreter.state.pc != stop_pc
+            && interpreter.plain_execution()
+        {
+            let time_base = start.wrapping_add((limit - remaining) as u64);
+            interpreter.set_time_base(time_base);
+            let interpreter = &raw mut *interpreter;
+            let mut stepper = Stepper {
+                interpreter,
+                memory,
+                arena: &arena,
+                time_base,
+                budget: remaining,
+                error: None,
+                interpreted: self.interpreted.as_mut_ptr(),
+            };
+            let mut run = JitRun {
+                step: step::<M>,
+                context: (&raw mut stepper).cast(),
+            };
+            // SAFETY: the interpreter and the stepper outlive the call and are not used
+            // otherwise meanwhile; `step::<M>` expects this context.
+            let left = unsafe { self.run(&raw mut (*interpreter).state, &mut run, remaining) };
+            error = stepper.error;
+            match left {
+                Some(left) => remaining = left + i64::from(error.is_some()),
+                None => {
+                    // Not compilable (no executable page here): the interpreter reports it.
+                    // SAFETY: nothing else refers to the interpreter now.
+                    let interpreter = unsafe { &mut *interpreter };
+                    memory.set_instruction_pc(interpreter.state.pc);
+                    error = interpreter.step(memory).map_err(Into::into).err();
+                    remaining -= i64::from(error.is_none());
+                }
+            }
+        }
+        let done = limit - remaining;
+        interpreter.set_time_base(start.wrapping_add(done as u64));
+        (done as usize, error)
+    }
+}
+
+/// VD, VA and VB of the common VMX128 form.
+fn vmx128_registers(instruction: u32) -> (usize, usize, usize) {
+    let vd = ((instruction >> 21) & 0x1F) | ((instruction & 0xC) << 3);
+    let va = ((instruction >> 16) & 0x1F) | (instruction & 0x20) | ((instruction & 0x400) >> 4);
+    let vb = ((instruction >> 11) & 0x1F) | ((instruction & 3) << 5);
+    (vd as usize, va as usize, vb as usize)
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::GuestAddress;
+    use crate::address_space::{GuestAddressSpace, MemoryPermissions};
+
+    const CODE: u32 = 0x8200_0000;
+    const DATA: u32 = 0x1000_0000;
+
+    fn machine(code: &[u32]) -> (GuestAddressSpace, Jit, PpcInterpreter) {
+        let mut memory = GuestAddressSpace::new();
+        for base in [CODE, DATA] {
+            memory
+                .map(
+                    GuestAddress(base),
+                    0x1000,
+                    MemoryPermissions::READ_WRITE_EXECUTE,
+                )
+                .unwrap();
+        }
+        for (index, word) in code.iter().enumerate() {
+            memory
+                .write_u32_be(GuestAddress(CODE + index as u32 * 4), *word)
+                .unwrap();
+        }
+        let jit = Jit::new(Arc::clone(memory.flat_memory().arena())).unwrap();
+        let mut cpu = PpcInterpreter::default();
+        cpu.state.msr = crate::cpu::PPC_MSR_FP | crate::cpu::PPC_MSR_VP;
+        cpu.state.pc = CODE;
+        (memory, jit, cpu)
+    }
+
+    #[test]
+    fn loops_and_calls_match_the_interpreter() {
+        let code = [
+            0x3860_0000, // li r3,0
+            0x3880_0064, // li r4,100
+            0x7C89_03A6, // mtctr r4
+            0x4800_0015, // loop: bl add
+            0x4200_FFFC, // bdnz loop
+            0x9065_0000, // stw r3,0(r5)
+            0x80C5_0000, // lwz r6,0(r5)
+            0x4400_0002, // sc
+            0x3863_0003, // add: addi r3,r3,3
+            0x4E80_0020, // blr
+        ];
+        let (mut memory, mut jit, mut cpu) = machine(&code);
+        cpu.state.gpr[5] = u64::from(DATA);
+        let mut reference = cpu.clone();
+        let (done, error) = jit.execute(&mut cpu, &mut memory, 100_000, 0);
+        assert!(matches!(error, Some(PpcError::SystemCall { .. })));
+        assert_eq!(cpu.state.gpr[6], 300);
+        let mut steps = 0;
+        while reference.step(&mut memory).is_ok() {
+            steps += 1;
+        }
+        assert_eq!(done, steps);
+        assert_eq!(cpu.state, reference.state);
+    }
+
+    #[test]
+    fn a_spent_budget_stops_an_endless_loop() {
+        let (mut memory, mut jit, mut cpu) = machine(&[0x3863_0001, 0x4BFF_FFFC]);
+        let (done, error) = jit.execute(&mut cpu, &mut memory, 1000, 0);
+        assert!(error.is_none());
+        assert_eq!(done, 1000);
+        assert_eq!(cpu.state.gpr[3], 500);
+        assert_eq!(cpu.state.pc, CODE);
+    }
+
+    #[test]
+    fn rewritten_code_is_compiled_again() {
+        // li r3,1; sc
+        let (mut memory, mut jit, mut cpu) = machine(&[0x3860_0001, 0x4400_0002]);
+        jit.execute(&mut cpu, &mut memory, 10, 0);
+        assert_eq!(cpu.state.gpr[3], 1);
+        memory
+            .write_u32_be(GuestAddress(CODE), 0x3860_0002)
+            .unwrap();
+        cpu.state.pc = CODE;
+        jit.execute(&mut cpu, &mut memory, 10, 0);
+        assert_eq!(cpu.state.gpr[3], 2);
+    }
+
+    #[test]
+    fn an_unmapped_access_is_reported_at_its_instruction() {
+        // nop; lwz r3,0(r4)
+        let (mut memory, mut jit, mut cpu) = machine(&[0x6000_0000, 0x8064_0000]);
+        cpu.state.gpr[4] = 0x7000_0000;
+        let (done, error) = jit.execute(&mut cpu, &mut memory, 10, 0);
+        assert_eq!(done, 1);
+        assert!(error.is_some());
+        assert_eq!(cpu.state.pc, CODE + 4);
+    }
+}

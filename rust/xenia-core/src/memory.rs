@@ -171,6 +171,11 @@ pub trait GuestMemoryAccess {
     /// backends that do not need instruction provenance may ignore it.
     fn set_instruction_pc(&mut self, _pc: u32) {}
 
+    /// The flat memory behind this view, if recompiled code may access it directly.
+    fn flat_memory(&self) -> Option<&crate::guest_arena::FlatMemory> {
+        None
+    }
+
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error>;
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error>;

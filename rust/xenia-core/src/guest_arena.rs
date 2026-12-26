@@ -19,6 +19,11 @@ pub const PAGE_WRITE: u8 = 2;
 pub const PAGE_EXECUTE: u8 = 4;
 /// The page holds guest code that has been recompiled: a write to it must invalidate that code.
 pub const PAGE_COMPILED: u8 = 8;
+/// Some mapped region of the page is readable/writable and none forbids it. Unlike `PAGE_READ`
+/// and `PAGE_WRITE` this holds for pages a region covers only partly; recompiled code uses it,
+/// like the console, whose protection is per page.
+pub const PAGE_LOOSE_READ: u8 = 16;
+pub const PAGE_LOOSE_WRITE: u8 = 32;
 
 const SPACE: usize = 1 << 32;
 /// Room after the last guest byte, so an access that starts in bounds never leaves the mapping.
@@ -146,6 +151,10 @@ impl GuestArena {
     pub fn mark_compiled(&self, address: u32) {
         self.page((address / PAGE_SIZE) as usize)
             .fetch_or(PAGE_COMPILED, Ordering::AcqRel);
+    }
+
+    pub fn code_dirty(&self) -> bool {
+        self.code_dirty.load(Ordering::Relaxed)
     }
 
     pub fn take_code_dirty(&self) -> bool {

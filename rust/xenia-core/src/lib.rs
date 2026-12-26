@@ -10,6 +10,7 @@ pub mod guest_arena;
 pub mod guest_printf;
 pub mod imports;
 pub mod input;
+pub mod jit;
 pub mod kernel;
 pub mod kernel_abi;
 pub mod kernel_exports;

@@ -2409,6 +2409,8 @@ fn trace_calls_enabled() -> bool {
 
 /// Instructions a quiet thread may run back to back between full per-step checks.
 const PLAIN_BATCH_INSTRUCTIONS: usize = 128;
+/// The same for recompiled code; between batches the quantum's time limit is checked.
+const RECOMPILED_BATCH_INSTRUCTIONS: usize = 50_000;
 
 struct FaultTrackingMemory<'a, M> {
     inner: &'a mut M,
@@ -2441,6 +2443,10 @@ where
     M::Error: Into<PpcError>,
 {
     type Error = PpcError;
+
+    fn flat_memory(&self) -> Option<&crate::guest_arena::FlatMemory> {
+        self.inner.flat_memory()
+    }
 
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
         self.inner.read_u8(address).map_err(|error| {
@@ -2523,6 +2529,10 @@ impl GuestMemoryAccess for ProcessGuestMemory<'_> {
 
     fn set_instruction_pc(&mut self, pc: u32) {
         self.instruction_pc = pc;
+    }
+
+    fn flat_memory(&self) -> Option<&crate::guest_arena::FlatMemory> {
+        (!self.trace_physical_cpu_writes).then_some(&self.flat)
     }
 
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error> {
@@ -2661,6 +2671,8 @@ struct SchedulerInner {
     /// another ready thread of the CPU is picked ahead of them whatever its priority, so a
     /// high-priority worker polling an unsignaled event cannot starve a lower-priority thread.
     polling: HashSet<ThreadId>,
+    /// Real-time mode: when a polling thread is worth running again.
+    parked: HashMap<ThreadId, ParkedThread>,
     /// Quanta each hardware thread has completed without its guest thread blocking.
     busy_quanta: [u32; XENON_HARDWARE_THREADS as usize],
     /// The next pick of the hardware thread goes to a polling thread, if it has one.
@@ -2670,12 +2682,41 @@ struct SchedulerInner {
     preempted: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
 }
 
+/// A blocked thread in real-time mode. It runs again when its deadline passes, when some kernel
+/// call may have signaled what it waits for, or after a millisecond (timers and APCs).
+#[derive(Clone, Copy, Debug)]
+struct ParkedThread {
+    since: u64,
+    deadline: Option<u64>,
+    /// `GuestScheduler::signals` at the last try; `None` for a plain sleep.
+    signals: Option<u64>,
+}
+
+impl ParkedThread {
+    fn due(&self, now: u64, signals: u64) -> bool {
+        const RECHECK_TICKS: u64 = XENON_TIME_BASE_HZ / 1000;
+        now >= self.since + RECHECK_TICKS
+            || self.deadline.is_some_and(|deadline| now >= deadline)
+            || self.signals.is_some_and(|seen| seen != signals)
+    }
+}
+
+impl SchedulerInner {
+    fn due(&self, id: ThreadId, signals: u64) -> bool {
+        self.parked
+            .get(&id)
+            .is_none_or(|parked| parked.due(crate::cpu::host_clock_ticks(), signals))
+    }
+}
+
 /// Deterministic cooperative scheduler model for the six Xenon hardware
 /// threads. It manages guest state only; PPC context switching is a separate
 /// integration step in the emulator processor.
 #[derive(Clone, Default)]
 pub struct GuestScheduler {
     inner: Arc<Mutex<SchedulerInner>>,
+    /// Counts completed kernel calls, any of which may have signaled an object.
+    signals: Arc<AtomicU64>,
 }
 
 impl GuestScheduler {
@@ -2871,6 +2912,35 @@ impl GuestScheduler {
         }
     }
 
+    /// Real-time mode: the thread just marked as polling rests until it is due again.
+    fn park(&self, id: ThreadId, deadline: Option<u64>, sleeping: bool) {
+        let parked = ParkedThread {
+            since: crate::cpu::host_clock_ticks(),
+            deadline,
+            signals: (!sleeping).then(|| self.signals.load(Ordering::Relaxed)),
+        };
+        self.inner
+            .lock()
+            .expect("guest scheduler poisoned")
+            .parked
+            .insert(id, parked);
+    }
+
+    fn note_signal(&self) {
+        self.signals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether some thread is only waiting for its time to come (see [`Self::park`]).
+    fn has_parked_threads(&self) -> bool {
+        let inner = self.inner.lock().expect("guest scheduler poisoned");
+        inner.parked.keys().any(|id| {
+            inner
+                .threads
+                .get(id)
+                .is_some_and(|thread| thread.state == GuestThreadState::Ready)
+        })
+    }
+
     pub fn make_ready(&self, id: ThreadId) -> Result<(), KernelError> {
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         inner
@@ -2913,6 +2983,7 @@ impl GuestScheduler {
     fn preempt_at_quantum_end(&self, id: ThreadId) -> bool {
         const POLLING_PERIOD: u32 = 4;
         const LOW_PRIORITY_PERIOD: u32 = 16;
+        let signals = self.signals.load(Ordering::Relaxed);
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         let Some(core) = inner
             .running
@@ -2933,7 +3004,10 @@ impl GuestScheduler {
         let quanta = inner.busy_quanta[core];
         let (mut ready, mut polling) = (false, false);
         for thread in inner.threads.values() {
-            if thread.state != GuestThreadState::Ready || thread.affinity_mask & (1 << core) == 0 {
+            if thread.state != GuestThreadState::Ready
+                || thread.affinity_mask & (1 << core) == 0
+                || !inner.due(thread.id, signals)
+            {
                 continue;
             }
             if inner.polling.contains(&thread.id) {
@@ -2962,6 +3036,7 @@ impl GuestScheduler {
         if core >= XENON_HARDWARE_THREADS as usize {
             return Err(KernelError::InvalidParameter);
         }
+        let signals = self.signals.load(Ordering::Relaxed);
         let mut inner = self.inner.lock().expect("guest scheduler poisoned");
         if let Some(current) = inner.running[core] {
             inner.recently_running.insert(current);
@@ -2979,6 +3054,7 @@ impl GuestScheduler {
                         thread.state == GuestThreadState::Ready
                             && thread.affinity_mask & (1u32 << hardware_thread) != 0
                             && inner.polling.contains(&thread.id)
+                            && inner.due(thread.id, signals)
                     })
                     .map(|thread| thread.id)
                     .min_by_key(|id| (inner.last_polled[core].is_some_and(|last| *id <= last), *id))
@@ -2996,6 +3072,7 @@ impl GuestScheduler {
                 .filter(|thread| {
                     thread.state == GuestThreadState::Ready
                         && thread.affinity_mask & (1u32 << hardware_thread) != 0
+                        && inner.due(thread.id, signals)
                 })
                 .min_by(|left, right| {
                     inner
@@ -3026,6 +3103,7 @@ impl GuestScheduler {
         });
         if let Some(id) = selected {
             inner.polling.remove(&id);
+            inner.parked.remove(&id);
             let thread = inner.threads.get_mut(&id).expect("selected thread exists");
             thread.state = GuestThreadState::Running;
             thread.active_cpu = hardware_thread;
@@ -4186,6 +4264,8 @@ struct CooperativeWaits {
     enabled: Arc<AtomicBool>,
     deadlines: Arc<Mutex<HashMap<ThreadId, u64>>>,
     retry: Arc<Mutex<std::collections::HashSet<ThreadId>>>,
+    /// Threads whose pending retry is a sleep: no signal can end it.
+    sleeping: Arc<Mutex<std::collections::HashSet<ThreadId>>>,
     ticks: Arc<AtomicU64>,
 }
 
@@ -4221,6 +4301,21 @@ impl CooperativeWaits {
             .lock()
             .expect("wait retry set poisoned")
             .insert(thread);
+    }
+
+    fn deadline_of(&self, thread: ThreadId) -> Option<u64> {
+        self.deadlines
+            .lock()
+            .expect("wait deadlines poisoned")
+            .get(&thread)
+            .copied()
+    }
+
+    fn take_sleeping(&self, thread: ThreadId) -> bool {
+        self.sleeping
+            .lock()
+            .expect("sleeping set poisoned")
+            .remove(&thread)
     }
 
     fn take_retry(&self, thread: ThreadId) -> bool {
@@ -4724,10 +4819,17 @@ fn delay_guest_thread(
     if let Some(waits) = cooperative.filter(|waits| waits.active()) {
         // Sleeping is a deadline in guest ticks: until it passes the call is retried and the
         // other guest threads run in the meantime.
+        let started = waits.deadline_of(thread_id).is_none();
         let deadline = waits.deadline(thread_id, Some(timeout));
-        if waits.expired(deadline) {
+        // Even a zero delay gives up the CPU once.
+        if waits.expired(deadline) && !started {
             waits.finish(thread_id);
         } else {
+            waits
+                .sleeping
+                .lock()
+                .expect("sleeping set poisoned")
+                .insert(thread_id);
             waits.request_retry(thread_id);
         }
         return Ok(WaitResult::Timeout);
@@ -5121,6 +5223,9 @@ pub struct KernelRuntime {
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
+    /// The recompiler, once enabled; created for the address space of the running title.
+    jit: Arc<Mutex<Option<crate::jit::Jit>>>,
+    jit_enabled: Arc<AtomicBool>,
     deterministic_interrupts: Arc<AtomicBool>,
     /// Last half-frame (1/120 s) of the kernel clock for which a display
     /// interrupt was raised.
@@ -5479,6 +5584,8 @@ impl KernelRuntime {
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
             audio_thread: Arc::new(AtomicU32::new(0)),
             guest_ticks: virtual_ticks,
+            jit: Arc::new(Mutex::new(None)),
+            jit_enabled: Arc::new(AtomicBool::new(false)),
             deterministic_interrupts: virtual_enabled,
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
@@ -5789,6 +5896,24 @@ impl KernelRuntime {
                     implemented: *implemented,
                 },
             )
+    }
+
+    /// Runs guest code through the recompiler, with guest time following the host clock.
+    pub fn enable_jit(&self) {
+        crate::cpu::POLL_CLOCK_TICKS.store(crate::cpu::POLL_CLOCK_HOST, Ordering::Relaxed);
+        self.jit_enabled.store(true, Ordering::Release);
+    }
+
+    /// After no hardware thread had anything to run: rests briefly and returns `true` if a guest
+    /// thread is only waiting for time to pass.
+    pub fn rest_while_parked(&self) -> bool {
+        let parked = self.scheduler.has_parked_threads();
+        if parked {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        self.guest_ticks
+            .store(crate::cpu::host_clock_ticks(), Ordering::Release);
+        parked
     }
 
     /// Diagnostic: guest `mftb` advances `step` ticks per controller poll (see the input module).
@@ -15509,7 +15634,13 @@ impl KernelRuntime {
                 && executed < instruction_budget
                 && quantum_started.elapsed() < quantum_duration
             {
-                let limit = (instruction_budget - executed).min(PLAIN_BATCH_INSTRUCTIONS);
+                let limit = (instruction_budget - executed).min(
+                    if self.jit_enabled.load(Ordering::Relaxed) {
+                        RECOMPILED_BATCH_INSTRUCTIONS
+                    } else {
+                        PLAIN_BATCH_INSTRUCTIONS
+                    },
+                );
                 let (done, error) = self.run_plain_batch(
                     interpreter,
                     &mut memory,
@@ -15548,8 +15679,13 @@ impl KernelRuntime {
                 .filter(|value| *value > 0)
                 .unwrap_or(1)
         });
-        self.guest_ticks
-            .fetch_add(executed as u64 / divisor, Ordering::AcqRel);
+        if self.jit_enabled.load(Ordering::Relaxed) {
+            self.guest_ticks
+                .store(crate::cpu::host_clock_ticks(), Ordering::Release);
+        } else {
+            self.guest_ticks
+                .fetch_add(executed as u64 / divisor, Ordering::AcqRel);
+        }
         if executed > 0 {
             self.advance_thread_run_counter(interpreter, thread_id);
         }
@@ -15784,7 +15920,46 @@ impl KernelRuntime {
         F: FnMut(u32, u8) -> Result<u32, NtStatus>,
     {
         let mut done = 0;
-        while done < limit {
+        if self.jit_enabled.load(Ordering::Relaxed)
+            && interpreter.plain_execution()
+            && let Some(flat) = memory.flat_memory()
+            && let Ok(mut slot) = self.jit.lock()
+        {
+            if !slot
+                .as_ref()
+                .is_some_and(|jit| Arc::ptr_eq(jit.arena(), flat.arena()))
+            {
+                *slot = crate::jit::Jit::new(Arc::clone(flat.arena()));
+            }
+            if let Some(jit) = slot.as_mut() {
+                let (completed, error, memory_fault) = {
+                    let mut tracked_memory = FaultTrackingMemory::new(memory);
+                    let (completed, error) = jit.execute(
+                        interpreter,
+                        &mut tracked_memory,
+                        limit,
+                        THREAD_EXIT_TRAMPOLINE,
+                    );
+                    (completed, error, tracked_memory.fault())
+                };
+                drop(slot);
+                done = completed;
+                if let Some(error) = error {
+                    if done > 0 && thread_id != self.audio_thread.load(Ordering::Relaxed) {
+                        self.idle_retry_streak.store(0, Ordering::Relaxed);
+                    }
+                    return self.finish_batch(
+                        interpreter,
+                        thread_id,
+                        done,
+                        Err(error),
+                        memory_fault,
+                        resolve_syscall,
+                    );
+                }
+            }
+        }
+        while done < limit.min(PLAIN_BATCH_INSTRUCTIONS) {
             if interpreter.state.pc == THREAD_EXIT_TRAMPOLINE {
                 break;
             }
@@ -15800,23 +15975,14 @@ impl KernelRuntime {
                 done += 1;
                 continue;
             }
-            // Publish the context the full path expects, then complete the failed step.
-            if let Err(error) = self
-                .scheduler
-                .save_interpreter_state(thread_id, interpreter)
-            {
-                return (done, Some(KernelExecutionError::Kernel(error)));
-            }
-            return match self.finish_step(
+            return self.finish_batch(
                 interpreter,
                 thread_id,
+                done,
                 step_result,
                 memory_fault,
                 resolve_syscall,
-            ) {
-                Ok(()) => (done + 1, None),
-                Err(error) => (done, Some(error)),
-            };
+            );
         }
         if done > 0 {
             if thread_id != self.audio_thread.load(Ordering::Relaxed) {
@@ -15830,6 +15996,38 @@ impl KernelRuntime {
             }
         }
         (done, None)
+    }
+
+    /// Ends a batch whose last step failed: publishes the context the full path expects, then
+    /// completes that step.
+    fn finish_batch<F>(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+        done: usize,
+        step_result: Result<(), PpcError>,
+        memory_fault: Option<GuestMemoryFault>,
+        resolve_syscall: &mut F,
+    ) -> (usize, Option<KernelExecutionError>)
+    where
+        F: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
+        if let Err(error) = self
+            .scheduler
+            .save_interpreter_state(thread_id, interpreter)
+        {
+            return (done, Some(KernelExecutionError::Kernel(error)));
+        }
+        match self.finish_step(
+            interpreter,
+            thread_id,
+            step_result,
+            memory_fault,
+            resolve_syscall,
+        ) {
+            Ok(()) => (done + 1, None),
+            Err(error) => (done, Some(error)),
+        }
     }
 
     /// Completes one interpreter step: saves the context and routes traps, faults and pending
@@ -15903,7 +16101,12 @@ impl KernelRuntime {
                     // executed in between (every thread is blocked: an idle console), the credit
                     // jumps so the clock fast-forwards to the next deadline.
                     let streak = self.idle_retry_streak.fetch_add(1, Ordering::Relaxed);
-                    let credit = if streak >= IDLE_RETRY_STREAK {
+                    let credit = if self.jit_enabled.load(Ordering::Relaxed) {
+                        // Real time passes by itself.
+                        self.guest_ticks
+                            .store(crate::cpu::host_clock_ticks(), Ordering::Release);
+                        0
+                    } else if streak >= IDLE_RETRY_STREAK {
                         IDLE_RETRY_TICKS
                     } else {
                         COOPERATIVE_RETRY_TICKS
@@ -15914,6 +16117,11 @@ impl KernelRuntime {
                         .save_interpreter_state(thread_id, interpreter)
                         .map_err(KernelExecutionError::Kernel)?;
                     self.scheduler.mark_polling(thread_id);
+                    if self.jit_enabled.load(Ordering::Relaxed) {
+                        let deadline = self.cooperative.deadline_of(thread_id);
+                        let sleeping = self.cooperative.take_sleeping(thread_id);
+                        self.scheduler.park(thread_id, deadline, sleeping);
+                    }
                     // A wait on a guest dispatcher object has already taken the thread off its
                     // hardware thread (wait, then wake leaves it Ready); only a thread that is
                     // still Running has a CPU to give up.
@@ -15928,6 +16136,7 @@ impl KernelRuntime {
                     }
                     return Ok(());
                 }
+                self.scheduler.note_signal();
                 let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
                 interpreter.advance_time_base(credit);
                 self.guest_ticks.fetch_add(credit, Ordering::AcqRel);

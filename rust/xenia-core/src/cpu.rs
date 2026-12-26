@@ -10,6 +10,18 @@ use core::cmp::Ordering;
 pub static POLL_CLOCK_TICKS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(POLL_CLOCK_OFF);
 pub const POLL_CLOCK_OFF: u64 = u64::MAX;
+/// `POLL_CLOCK_TICKS` value that makes `mftb` read the host clock: real time for playing.
+pub const POLL_CLOCK_HOST: u64 = u64::MAX - 1;
+
+/// 50 MHz ticks of host time since the first call.
+pub fn host_clock_ticks() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos()
+        / 20) as u64
+}
 
 use crate::address_space::AddressSpaceError;
 use crate::memory::{GuestAddress, GuestMemoryAccess, MemoryError};
@@ -815,6 +827,7 @@ impl PpcInterpreter {
     fn read_time_base(&self) -> u64 {
         match POLL_CLOCK_TICKS.load(std::sync::atomic::Ordering::Relaxed) {
             POLL_CLOCK_OFF => self.time_base,
+            POLL_CLOCK_HOST => host_clock_ticks(),
             ticks => ticks,
         }
     }
@@ -1883,6 +1896,26 @@ impl PpcInterpreter {
             ),
             _ => false,
         }
+    }
+
+    /// Whether recompiled code may run in this state: nothing is pending that the interpreter
+    /// checks per instruction, and the floating-point environment is the default one.
+    pub fn plain_execution(&self) -> bool {
+        const NEEDED: u64 = PPC_MSR_FP | PPC_MSR_VP;
+        const FORBIDDEN: u64 = PPC_MSR_SE | PPC_MSR_BE | PPC_MSR_FE0 | PPC_MSR_FE1;
+        self.pending_exception.is_none()
+            && !self.system_reset_pending
+            && !self.machine_check_pending
+            && !self.trace_pending
+            && !self.maintenance_pending
+            && !self.external_interrupt_pending
+            && !self.performance_monitor_pending
+            && !self.decrementer_interrupt_pending
+            && !self.thermal_pending
+            && self.hypervisor_decrementer & 0x8000_0000 == 0
+            && self.instruction_address_breakpoint.is_none()
+            && self.state.msr & (NEEDED | FORBIDDEN) == NEEDED
+            && self.state.fpscr & 0xFB == 0
     }
 
     /// Executes one instruction, then recognizes pending hardware exceptions

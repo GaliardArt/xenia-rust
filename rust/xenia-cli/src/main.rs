@@ -276,6 +276,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_audio_callbacks = false;
             let mut diagnostic_deterministic = false;
             let mut diagnostic_all_cpus = false;
+            let mut jit = false;
             let mut press_back_at: Option<usize> = None;
             // Button mask injected at `press_back_at` (default XINPUT_GAMEPAD_BACK).
             let mut press_mask: u16 = 0x0020;
@@ -408,6 +409,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             io::Error::new(ErrorKind::InvalidInput, "invalid instruction count")
                         })?);
                     }
+                    "--jit" if !jit => jit = true,
                     "--diagnostic-all-cpus" if !diagnostic_all_cpus => {
                         diagnostic_all_cpus = true;
                     }
@@ -555,9 +557,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
-            runtime
-                .guest_gpu_state()
-                .enable_guest_physical_cpu_write_trace();
+            if jit {
+                runtime.enable_jit();
+            } else {
+                // Tracing every write needs the interpreter.
+                runtime
+                    .guest_gpu_state()
+                    .enable_guest_physical_cpu_write_trace();
+            }
             runtime.set_display_interrupts_enabled(diagnostic_display_interrupts);
             runtime.set_audio_callbacks_enabled(diagnostic_audio_callbacks);
             runtime.set_deterministic_interrupts(diagnostic_deterministic);
@@ -872,7 +879,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if quanta_completed < 100_000 || (trace_hot_loop && hot_trace_remaining > 0) {
                         1
                     } else {
-                        8192.min(instruction_limit - quanta_completed)
+                        (if jit { 200_000 } else { 8192 }).min(instruction_limit - quanta_completed)
                     };
                 lowest_stack_pointer = lowest_stack_pointer.min(interpreter.state.gpr[1]);
                 if press_back_at.is_some_and(|at| quanta_completed >= at) {
@@ -1453,6 +1460,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     Ok(Some((_, executed))) if executed > 0 => {
                         quanta_completed += executed;
                     }
+                    Ok(None) if jit && runtime.rest_while_parked() => {}
                     Ok(_) => {
                         stop_reason = if runtime
                             .processes

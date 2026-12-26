@@ -11,6 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 libc = "0.2"
+# The last release line that builds with the workspace's minimum Rust version (1.85).
+cranelift-codegen = "=0.121.2"
+cranelift-frontend = "=0.121.2"
+cranelift-native = "=0.121.2"
 
 # `unsafe` is denied by default; the flat guest memory and the recompiler opt in per module.
 [lints.rust]
