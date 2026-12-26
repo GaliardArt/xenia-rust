@@ -28,6 +28,11 @@ use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
 const FRAMES: usize = 2;
 const EDRAM_TILES: u32 = 2048;
 const MAX_TARGET_HEIGHT: u32 = 2048;
+/// The host viewport, in pixels, of every draw whatever its targets are. Titles draw a surface
+/// first to depth alone and then to color, and compare depths for equality: were the viewport as
+/// large as the targets, it would differ between the two, and so would the rounding of the
+/// positions. A power of two scales without rounding at all. The scissor keeps to the targets.
+const VIEWPORT: u32 = 8192;
 
 mod register {
     pub const RB_SURFACE_INFO: usize = 0x2000;
@@ -1564,7 +1569,7 @@ impl Renderer {
         self.fill_system(
             registers,
             &mut system,
-            (pass.width, pass.height),
+            (VIEWPORT, VIEWPORT),
             index_base,
             index_offset,
         );
@@ -1601,7 +1606,6 @@ impl Renderer {
             return self.skip("pipeline");
         };
         let sets = self.texture_sets(counts, &bound)?;
-        let (width, height) = (pass.width, pass.height);
         if self.capturing() {
             let words = |first: usize, count: usize| -> Vec<String> {
                 registers[first..first + count]
@@ -1653,7 +1657,7 @@ impl Renderer {
             .then(|| Self::edram_fill(registers, &vertex_info.vertex_fetches, &list, read))
             .flatten();
         self.begin_pass(pass)?;
-        self.set_state(registers, scissor, (width, height), class, mode);
+        self.set_state(registers, scissor, (VIEWPORT, VIEWPORT), class, mode);
         let commands = self.draws();
         let frame = &self.frames[self.current];
         let device = &self.gpu.device;

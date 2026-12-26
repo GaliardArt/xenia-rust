@@ -105,14 +105,16 @@ impl Drop for Device {
     }
 }
 
-/// Front left and right, center, bass, back left and right to stereo.
+/// Front left and right, center, bass, back left and right to stereo, without the bass and at a
+/// level that cannot clip.
 fn mix(frame: &[f32]) -> Vec<f32> {
     const SIDE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const LEVEL: f32 = 1.0 / (1.0 + 2.0 * SIDE);
     let mut stereo = Vec::with_capacity(FRAME_SAMPLES * 2);
     for sample in frame.chunks_exact(FRAME_CHANNELS) {
-        let shared = sample[2] * SIDE + sample[3] * 0.5;
+        let shared = sample[2] * SIDE;
         for side in 0..2 {
-            let value = sample[side] + shared + sample[4 + side] * SIDE;
+            let value = (sample[side] + shared + sample[4 + side] * SIDE) * LEVEL;
             stereo.push(if value.is_finite() {
                 value.clamp(-1.0, 1.0)
             } else {
@@ -164,11 +166,12 @@ mod tests {
     fn six_channels_become_two() {
         let mut frame = vec![0.0; FRAME_SAMPLES * FRAME_CHANNELS];
         frame[0] = 0.25;
-        frame[6 + 1] = 2.0;
+        frame[6 + 1] = 3.0;
         frame[12 + 2] = 0.5;
         let stereo = mix(&frame);
         assert_eq!(stereo.len(), FRAME_SAMPLES * 2);
-        assert_eq!(&stereo[..4], &[0.25, 0.0, 0.0, 1.0]);
-        assert!((stereo[4] - 0.353_553).abs() < 1e-5 && stereo[4] == stereo[5]);
+        assert!((stereo[0] - 0.103_553).abs() < 1e-5);
+        assert_eq!(&stereo[1..4], &[0.0, 0.0, 1.0]);
+        assert!((stereo[4] - 0.146_447).abs() < 1e-5 && stereo[4] == stereo[5]);
     }
 }

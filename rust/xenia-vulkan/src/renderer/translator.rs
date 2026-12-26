@@ -1179,8 +1179,47 @@ pub fn compile(wgsl: &str) -> Result<Vec<u32>, TranslateError> {
         buffer: naga::proc::BoundsCheckPolicy::Unchecked,
         ..Default::default()
     };
-    naga::back::spv::write_vec(&module, &info, &options, None)
-        .map_err(|error| TranslateError::Compile(error.to_string()))
+    let mut spirv = naga::back::spv::write_vec(&module, &info, &options, None)
+        .map_err(|error| TranslateError::Compile(error.to_string()))?;
+    if module
+        .entry_points
+        .iter()
+        .any(|entry| entry.stage == naga::ShaderStage::Vertex)
+    {
+        forbid_contraction(&mut spirv);
+    }
+    Ok(spirv)
+}
+
+/// Titles draw the same surface in several passes and compare depth for equality. Different
+/// shaders must then compute the very same position, so the driver may not fuse a multiplication
+/// and an addition in one and not in the other. (WGSL cannot say this; `@invariant` alone does
+/// not reach the arithmetic behind the position.)
+fn forbid_contraction(spirv: &mut Vec<u32>) {
+    const HEADER: usize = 5;
+    const OP_DECORATE: u32 = 71;
+    const NO_CONTRACTION: u32 = 42;
+    let mut decorations = Vec::new();
+    let mut first_type = None;
+    let mut at = HEADER;
+    while at < spirv.len() {
+        let (opcode, length) = (spirv[at] & 0xFFFF, (spirv[at] >> 16) as usize);
+        match opcode {
+            // OpTypeVoid to OpTypeFunction: the annotations end before the first of them.
+            19..=33 => {
+                first_type.get_or_insert(at);
+            }
+            // FNegate, FAdd, FSub, FMul, FDiv, FRem, FMod, and the vector and matrix products.
+            127 | 129 | 131 | 133 | 136 | 140..=148 => {
+                decorations.extend([3 << 16 | OP_DECORATE, spirv[at + 2], NO_CONTRACTION]);
+            }
+            _ => {}
+        }
+        at += length.max(1);
+    }
+    if let Some(at) = first_type {
+        spirv.splice(at..at, decorations);
+    }
 }
 
 #[cfg(test)]
@@ -1230,6 +1269,32 @@ mod tests {
         ] {
             assert_compiles(ShaderStage::Vertex, &words, mode);
         }
+    }
+
+    #[test]
+    fn vertex_arithmetic_is_not_contracted() {
+        let count = |words: &[u32]| {
+            let (mut arithmetic, mut decorated, mut at) = (0, 0, 5);
+            while at < words.len() {
+                match words[at] & 0xFFFF {
+                    127 | 129 | 131 | 133 | 136 | 140..=148 => arithmetic += 1,
+                    71 if words[at + 2] == 42 => decorated += 1,
+                    _ => {}
+                }
+                at += (words[at] >> 16) as usize;
+            }
+            (arithmetic, decorated)
+        };
+        // Vector multiply-add to the position.
+        let words = program([
+            50 << 26 | 0xF << 16 | 1 << 15 | 62,
+            0,
+            0b111 << 29 | 11 << 24 | 1 << 16 | 2 << 8 | 3,
+        ]);
+        let vertex = assert_compiles(ShaderStage::Vertex, &words, VertexMode::Rectangle);
+        let (arithmetic, decorated) = count(&compile(&vertex.wgsl).unwrap());
+        assert!(arithmetic > 10);
+        assert_eq!(arithmetic, decorated);
     }
 
     #[test]

@@ -17700,7 +17700,8 @@ mod tests {
         assert_eq!(runtime.audio_frame_counts(), (1, 0));
         let frames = runtime.take_audio_frames();
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0][16], 2.0);
+        // Sample 16 of the first channel; the host gets the channels interleaved.
+        assert_eq!(frames[0][16 * crate::apu::FRAME_CHANNELS], 2.0);
         assert!(runtime.take_audio_frames().is_empty());
         assert_eq!(
             call("XAudioSubmitRenderDriverFrame", &[0x4155_0005, 0x11000]),

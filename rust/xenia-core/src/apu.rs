@@ -1,7 +1,8 @@
 //! XAudio render-driver client protocol.
 //!
-//! Titles register a callback, then hand over one frame of 256 samples x 6
-//! channels of big-endian f32 per submit. This models the driver side only:
+//! Titles register a callback, then hand over one frame per submit: six channels
+//! of 256 big-endian f32 samples, one whole channel after the other. The host
+//! gets them interleaved. This models the driver side only:
 //! clients, submitted frames and what the host can drain. It does not call
 //! the guest callback on a timer and does not play anything.
 
@@ -126,22 +127,22 @@ impl AudioDriver {
         due
     }
 
-    /// Accepts one frame of guest bytes (big-endian f32, interleaved). The
+    /// Accepts one frame of guest bytes (big-endian f32, channel after channel). The
     /// oldest frame is dropped, and counted, if the host is not draining.
     pub fn submit(&mut self, handle: u32, bytes: &[u8]) -> Result<(), u64> {
         if self.client(handle).is_none() || bytes.len() != FRAME_BYTES {
             return Err(X_E_INVALIDARG);
         }
-        let frame: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|word| f32::from_bits(u32::from_be_bytes([word[0], word[1], word[2], word[3]])))
-            .collect();
+        let mut frame = vec![0.0; FRAME_SAMPLES * FRAME_CHANNELS];
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            let (channel, sample) = (index / FRAME_SAMPLES, index % FRAME_SAMPLES);
+            let value = f32::from_bits(u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
+            self.fingerprint.add(value);
+            frame[sample * FRAME_CHANNELS + channel] = value;
+        }
         if self.frames.len() == MAX_BUFFERED_FRAMES {
             self.frames.pop_front();
             self.dropped += 1;
-        }
-        for sample in &frame {
-            self.fingerprint.add(*sample);
         }
         self.frames.push_back(frame);
         self.submitted += 1;
@@ -201,6 +202,28 @@ mod tests {
         (0..FRAME_SAMPLES * FRAME_CHANNELS)
             .flat_map(|_| value.to_bits().to_be_bytes())
             .collect()
+    }
+
+    #[test]
+    fn channels_arrive_one_after_the_other_and_leave_interleaved() {
+        let mut driver = AudioDriver::default();
+        let handle = driver
+            .register(AudioClient {
+                callback: 1,
+                argument: 0,
+                context_address: 0,
+                process_id: 1,
+            })
+            .unwrap();
+        let bytes: Vec<u8> = (0..FRAME_SAMPLES * FRAME_CHANNELS)
+            .flat_map(|index| (index as f32).to_bits().to_be_bytes())
+            .collect();
+        driver.submit(handle, &bytes).unwrap();
+        let frame = &driver.take_frames()[0];
+        assert_eq!(
+            &frame[..7],
+            &[0.0, 256.0, 512.0, 768.0, 1024.0, 1280.0, 1.0]
+        );
     }
 
     #[test]
