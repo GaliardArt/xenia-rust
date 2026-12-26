@@ -1,0 +1,2551 @@
+//! General Vulkan renderer for titles: persistent render targets, a full shader translator and
+//! texture/pipeline caches. The proven per-draw paths in [`crate::gpu_draw_bridge`] stay the
+//! default; this one is opt-in and approximates where they would refuse:
+//!
+//! * every surface is rendered with one sample per pixel, whatever its guest MSAA mode;
+//! * EDRAM is a set of independent images keyed by base, pitch and format; only a change of
+//!   format at the same base carries contents over;
+//! * resolves stay on the GPU (as in Canary's default configuration): guest memory is not
+//!   written, and a texture fetch from a resolved address samples the resolved image;
+//! * memory export and tessellation are ignored.
+
+pub mod backend;
+mod device;
+pub mod texture;
+pub mod translator;
+
+use crate::shader::ShaderStage;
+use ash::vk;
+use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use texture::{Conversion, Dimension, TextureKey};
+use translator::{FetchDimension, TextureSlot, TranslatedShader, VertexMode};
+use xenia_core::GuestSwapFrame;
+use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
+
+const FRAMES: usize = 2;
+const EDRAM_TILES: u32 = 2048;
+const MAX_TARGET_HEIGHT: u32 = 2048;
+
+mod register {
+    pub const RB_SURFACE_INFO: usize = 0x2000;
+    pub const RB_COLOR_INFO: [usize; 4] = [0x2001, 0x2003, 0x2004, 0x2005];
+    pub const RB_DEPTH_INFO: usize = 0x2002;
+    pub const PA_SC_WINDOW_OFFSET: usize = 0x2080;
+    pub const PA_SC_WINDOW_SCISSOR_TL: usize = 0x2081;
+    pub const PA_SC_WINDOW_SCISSOR_BR: usize = 0x2082;
+    pub const VGT_INDX_OFFSET: usize = 0x2102;
+    pub const VGT_MULTI_PRIM_IB_RESET_INDX: usize = 0x2103;
+    pub const RB_COLOR_MASK: usize = 0x2104;
+    pub const RB_BLEND_RED: usize = 0x2105;
+    pub const RB_STENCILREFMASK_BF: usize = 0x210C;
+    pub const RB_STENCILREFMASK: usize = 0x210D;
+    pub const RB_ALPHA_REF: usize = 0x210E;
+    pub const PA_CL_VPORT_XSCALE: usize = 0x210F;
+    pub const SQ_PROGRAM_CNTL: usize = 0x2180;
+    pub const SQ_CONTEXT_MISC: usize = 0x2181;
+    pub const RB_DEPTHCONTROL: usize = 0x2200;
+    pub const RB_BLENDCONTROL: [usize; 4] = [0x2201, 0x2209, 0x220A, 0x220B];
+    pub const RB_COLORCONTROL: usize = 0x2202;
+    pub const PA_CL_CLIP_CNTL: usize = 0x2204;
+    pub const PA_SU_SC_MODE_CNTL: usize = 0x2205;
+    pub const PA_CL_VTE_CNTL: usize = 0x2206;
+    pub const RB_MODECONTROL: usize = 0x2208;
+    pub const PA_SU_POINT_SIZE: usize = 0x2280;
+    pub const PA_SU_VTX_CNTL: usize = 0x2302;
+    pub const RB_COPY_CONTROL: usize = 0x2318;
+    pub const RB_COPY_DEST_BASE: usize = 0x2319;
+    pub const RB_COPY_DEST_PITCH: usize = 0x231A;
+    pub const RB_COPY_DEST_INFO: usize = 0x231B;
+    pub const RB_DEPTH_CLEAR: usize = 0x231D;
+    pub const RB_COLOR_CLEAR: usize = 0x231E;
+    pub const RB_COLOR_CLEAR_LO: usize = 0x231F;
+    pub const PA_SU_POLY_OFFSET_FRONT_SCALE: usize = 0x2380;
+    pub const VERTEX_CONSTANTS: usize = 0x4000;
+    pub const PIXEL_CONSTANTS: usize = 0x4400;
+    pub const FETCH_CONSTANTS: usize = 0x4800;
+    pub const BOOL_CONSTANTS: usize = 0x4900;
+    pub const LOOP_CONSTANTS: usize = 0x4908;
+}
+use register as reg;
+
+/// Guest physical memory as the renderer needs it: copies bytes, returns how many were mapped.
+pub type ReadMemory<'a> = &'a dyn Fn(u32, &mut [u8]) -> usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TargetKey {
+    base: u32,
+    pitch: u32,
+    samples: u32,
+    /// `None` for depth/stencil.
+    color: Option<u8>,
+}
+
+struct Resolved {
+    image: Image,
+    /// Guest format of the destination.
+    format: u8,
+    swap_red_blue: bool,
+    /// 2^exponent the guest applies on resolve; applied when sampling instead.
+    scale: f32,
+    fingerprint: u64,
+    generation: u64,
+    /// Copies with the exact size a fetch constant asks for.
+    sized: HashMap<(u32, u32), (Image, u64)>,
+}
+
+struct CachedTexture {
+    image: Image,
+    swizzle: [u8; 4],
+    fingerprint: u64,
+    checked_frame: u64,
+    used_frame: u64,
+    bytes: u64,
+}
+
+struct Shader {
+    module: vk::ShaderModule,
+    info: TranslatedShader,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SamplerKey {
+    clamp: [u8; 3],
+    mag: u8,
+    min: u8,
+    mip: u8,
+    aniso: u8,
+    max_level: u8,
+    min_level: u8,
+    white_border: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    vertex: (u64, VertexMode),
+    pixel: Option<u64>,
+    class: u8,
+    colors: [Option<vk::Format>; 4],
+    depth: bool,
+    blend: [u32; 4],
+    mask: u32,
+    depth_clamp: bool,
+}
+
+struct Layout {
+    pipeline: vk::PipelineLayout,
+    textures: [vk::DescriptorSetLayout; 2],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Pass {
+    colors: [Option<TargetKey>; 4],
+    depth: Option<TargetKey>,
+    width: u32,
+    height: u32,
+}
+
+/// Counters for diagnostics (`XENIA_RENDER_STATS=1` prints them every 60 swaps).
+#[derive(Default)]
+struct Stats {
+    draws: u64,
+    resolves: u64,
+    skipped: HashMap<&'static str, u64>,
+    uploads: u64,
+}
+
+pub struct Renderer {
+    gpu: Gpu,
+    frames: Vec<Frame>,
+    current: usize,
+    frame_number: u64,
+    recording: bool,
+    pass: Option<Pass>,
+    targets: HashMap<TargetKey, Image>,
+    /// Which color format last rendered at an EDRAM base and pitch.
+    owners: HashMap<(u32, u32, u32), TargetKey>,
+    textures: HashMap<TextureKey, CachedTexture>,
+    texture_bytes: u64,
+    resolved: HashMap<u32, Resolved>,
+    generation: u64,
+    /// 1x1 black: 2D, 3D, cube.
+    fallback: Vec<Image>,
+    samplers: HashMap<SamplerKey, vk::Sampler>,
+    shaders: HashMap<(u64, ShaderStage2, VertexMode), Option<Shader>>,
+    pipelines: HashMap<PipelineKey, Option<vk::Pipeline>>,
+    system_layout: vk::DescriptorSetLayout,
+    layouts: HashMap<(usize, usize), Layout>,
+    /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
+    vertex_uploads: HashMap<(u32, u32), u64>,
+    constants: [Option<(Vec<u32>, u64)>; 2],
+    stats: Stats,
+    print_stats: bool,
+    scratch: Vec<u8>,
+    /// Holds depth texels on their way to a color image.
+    depth_buffer: Buffer,
+}
+
+/// `ShaderStage` as a hash key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ShaderStage2 {
+    Vertex,
+    Pixel,
+}
+
+fn fnv(bytes: &[u8], seed: u64) -> u64 {
+    let mut chunks = bytes.chunks_exact(8);
+    let mut hash = seed ^ 0xCBF2_9CE4_8422_2325;
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        hash = (hash ^ word)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29);
+    }
+    for byte in chunks.remainder() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// A cheap content check of guest ranges: everything if small, spread samples if large.
+fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>) -> u64 {
+    const SAMPLE: u32 = 128;
+    const SAMPLES: u32 = 96;
+    let mut hash = 0;
+    let mut buffer = [0_u8; 4096];
+    for &(address, length) in ranges {
+        if length <= SAMPLE * SAMPLES {
+            let mut at = 0;
+            while at < length {
+                let size = (length - at).min(4096);
+                read(address + at, &mut buffer[..size as usize]);
+                hash = fnv(&buffer[..size as usize], hash);
+                at += size;
+            }
+        } else {
+            let step = (length - SAMPLE) / (SAMPLES - 1);
+            for sample in 0..SAMPLES {
+                let at = (address + sample * step) & !15;
+                read(at, &mut buffer[..SAMPLE as usize]);
+                hash = fnv(&buffer[..SAMPLE as usize], hash);
+            }
+        }
+    }
+    hash
+}
+
+fn sign_extend(value: u32, bits: u32) -> i32 {
+    ((value << (32 - bits)) as i32) >> (32 - bits)
+}
+
+/// Render target format without its gamma and blending variants.
+fn storage_format(format: u32) -> u8 {
+    match format & 0xF {
+        1 => 0,
+        10 => 2,
+        12 => 3,
+        other => other as u8,
+    }
+}
+
+fn color_format(format: u8) -> vk::Format {
+    match format {
+        2 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        4 | 6 => vk::Format::R16G16_SFLOAT,
+        3 | 5 | 7 => vk::Format::R16G16B16A16_SFLOAT,
+        14 => vk::Format::R32_SFLOAT,
+        15 => vk::Format::R32G32_SFLOAT,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    }
+}
+
+fn float_7e3(value: u32) -> f32 {
+    let (exponent, mantissa) = (value >> 7 & 7, value & 0x7F);
+    if exponent == 0 {
+        mantissa as f32 / 128.0 / 4.0
+    } else {
+        (1.0 + mantissa as f32 / 128.0) * f32::from(exponent as u16).exp2() / 8.0
+    }
+}
+
+fn component_swizzle(select: u8) -> vk::ComponentSwizzle {
+    match select {
+        0 => vk::ComponentSwizzle::R,
+        1 => vk::ComponentSwizzle::G,
+        2 => vk::ComponentSwizzle::B,
+        3 => vk::ComponentSwizzle::A,
+        5 => vk::ComponentSwizzle::ONE,
+        _ => vk::ComponentSwizzle::ZERO,
+    }
+}
+
+fn mapping(swizzle: [u8; 4]) -> vk::ComponentMapping {
+    vk::ComponentMapping {
+        r: component_swizzle(swizzle[0]),
+        g: component_swizzle(swizzle[1]),
+        b: component_swizzle(swizzle[2]),
+        a: component_swizzle(swizzle[3]),
+    }
+}
+
+const IDENTITY: [u8; 4] = [0, 1, 2, 3];
+
+/// Triangle, line or point indices after decomposing strips, fans and quads.
+fn list_indices(primitive: u8, indices: &[u32], reset: Option<u32>) -> Option<(u8, Vec<u32>)> {
+    let mut out = Vec::with_capacity(indices.len() * 3);
+    let runs = |index: &u32| Some(*index) == reset;
+    match primitive {
+        1 => out.extend_from_slice(indices),
+        2 => out.extend_from_slice(&indices[..indices.len() & !1]),
+        3 | 12 => {
+            for run in indices.split(runs) {
+                for pair in run.windows(2) {
+                    out.extend_from_slice(pair);
+                }
+                if primitive == 12 && run.len() > 2 {
+                    out.extend_from_slice(&[run[run.len() - 1], run[0]]);
+                }
+            }
+        }
+        4 | 8 => out.extend_from_slice(&indices[..indices.len() / 3 * 3]),
+        5 => {
+            for run in indices.split(runs).filter(|run| run.len() > 2) {
+                for pair in run[1..].windows(2) {
+                    out.extend_from_slice(&[run[0], pair[0], pair[1]]);
+                }
+            }
+        }
+        6 => {
+            for run in indices.split(runs) {
+                for (at, triangle) in run.windows(3).enumerate() {
+                    let [a, b, c] = [triangle[0], triangle[1], triangle[2]];
+                    out.extend_from_slice(&if at % 2 == 0 { [a, b, c] } else { [b, a, c] });
+                }
+            }
+        }
+        13 => {
+            for quad in indices.chunks_exact(4) {
+                out.extend_from_slice(&[quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
+            }
+        }
+        14 => {
+            for run in indices.split(runs).filter(|run| run.len() > 3) {
+                for at in (0..run.len() - 3).step_by(2) {
+                    let [a, b, c, d] = [run[at], run[at + 1], run[at + 2], run[at + 3]];
+                    out.extend_from_slice(&[a, b, d, a, d, c]);
+                }
+            }
+        }
+        _ => return None,
+    }
+    let class = match primitive {
+        1 => 0,
+        2 | 3 | 12 => 1,
+        _ => 2,
+    };
+    Some((class, out))
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self, String> {
+        let gpu = Gpu::new()?;
+        let failed = |error: vk::Result| format!("renderer setup: {error}");
+        let mut frames = Vec::new();
+        for _ in 0..FRAMES {
+            frames.push(gpu.frame().map_err(failed)?);
+        }
+        let kinds = [
+            vk::ImageViewType::TYPE_2D,
+            vk::ImageViewType::TYPE_3D,
+            vk::ImageViewType::CUBE,
+        ];
+        let mut fallback = Vec::new();
+        for kind in kinds {
+            fallback.push(
+                gpu.image(&ImageRequest {
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                    kind,
+                    levels: 1,
+                    usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                })
+                .map_err(failed)?,
+            );
+        }
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        let binding = |index, kind| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(index)
+                .descriptor_type(kind)
+                .descriptor_count(1)
+                .stage_flags(stages)
+        };
+        let dynamic = vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC;
+        let bindings = [
+            binding(0, dynamic),
+            binding(1, dynamic),
+            binding(2, dynamic),
+            binding(3, vk::DescriptorType::STORAGE_BUFFER),
+        ];
+        // SAFETY: a live device and a borrowed binding array.
+        let system_layout = unsafe {
+            gpu.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }
+        .map_err(failed)?;
+        let depth_buffer = gpu
+            .buffer(
+                32 << 20,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                false,
+            )
+            .map_err(failed)?;
+        let mut renderer = Self {
+            depth_buffer,
+            gpu,
+            frames,
+            current: 0,
+            frame_number: 0,
+            recording: false,
+            pass: None,
+            targets: HashMap::new(),
+            owners: HashMap::new(),
+            textures: HashMap::new(),
+            texture_bytes: 0,
+            resolved: HashMap::new(),
+            generation: 0,
+            fallback,
+            samplers: HashMap::new(),
+            shaders: HashMap::new(),
+            pipelines: HashMap::new(),
+            system_layout,
+            layouts: HashMap::new(),
+            vertex_uploads: HashMap::new(),
+            constants: [None, None],
+            stats: Stats::default(),
+            print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
+            scratch: Vec::new(),
+        };
+        renderer.begin().map_err(failed)?;
+        for index in 0..3 {
+            let (image, format) = (
+                renderer.fallback[index].image,
+                renderer.fallback[index].format,
+            );
+            renderer.clear_new(image, format);
+        }
+        Ok(renderer)
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.gpu.name
+    }
+
+    fn draws(&self) -> vk::CommandBuffer {
+        self.frames[self.current].draws
+    }
+
+    fn begin(&mut self) -> GpuResult<()> {
+        if self.recording {
+            return Ok(());
+        }
+        let device = &self.gpu.device;
+        let frame = &mut self.frames[self.current];
+        // SAFETY: the frame's previous submission has completed before its objects are reset.
+        unsafe {
+            if frame.submitted {
+                device.wait_for_fences(&[frame.fence], true, u64::MAX)?;
+                device.reset_fences(&[frame.fence])?;
+                frame.submitted = false;
+            }
+            device.reset_command_pool(frame.pool, vk::CommandPoolResetFlags::empty())?;
+            device
+                .reset_descriptor_pool(frame.descriptors, vk::DescriptorPoolResetFlags::empty())?;
+            let once = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            device.begin_command_buffer(frame.uploads, &once)?;
+            device.begin_command_buffer(frame.draws, &once)?;
+        }
+        for image in std::mem::take(&mut frame.garbage) {
+            self.gpu.destroy_image(image);
+        }
+        (frame.used, frame.sets, frame.images) = (0, 1, 0);
+        let layouts = [self.system_layout];
+        // SAFETY: the pool was reset above; the buffer infos cover live ranges of `upload`.
+        unsafe {
+            frame.system_set = device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(frame.descriptors)
+                    .set_layouts(&layouts),
+            )?[0];
+            let info = |range| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(frame.upload.buffer)
+                    .offset(0)
+                    .range(range)]
+            };
+            let (system, constants, guest) = (info(2048), info(4096), info(vk::WHOLE_SIZE));
+            let write = |binding, kind, info| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(frame.system_set)
+                    .dst_binding(binding)
+                    .descriptor_type(kind)
+                    .buffer_info(info)
+            };
+            let dynamic = vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC;
+            device.update_descriptor_sets(
+                &[
+                    write(0, dynamic, &system),
+                    write(1, dynamic, &constants),
+                    write(2, dynamic, &constants),
+                    write(3, vk::DescriptorType::STORAGE_BUFFER, &guest),
+                ],
+                &[],
+            );
+        }
+        self.vertex_uploads.clear();
+        self.constants = [None, None];
+        self.recording = true;
+        Ok(())
+    }
+
+    /// Submits what was recorded and moves on to the next frame's resources.
+    fn submit(&mut self) -> GpuResult<()> {
+        if !self.recording {
+            return Ok(());
+        }
+        self.end_pass();
+        let device = &self.gpu.device;
+        let frame = &mut self.frames[self.current];
+        // SAFETY: both command buffers are in the recording state and outside a pass.
+        unsafe {
+            device.end_command_buffer(frame.uploads)?;
+            device.end_command_buffer(frame.draws)?;
+            let buffers = [frame.uploads, frame.draws];
+            let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+            device.queue_submit(self.gpu.queue, &[submit], frame.fence)?;
+        }
+        frame.submitted = true;
+        self.recording = false;
+        self.current = (self.current + 1) % FRAMES;
+        Ok(())
+    }
+
+    fn barrier(&self, commands: vk::CommandBuffer) {
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        // SAFETY: recording command buffer, outside a pass.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                commands,
+                all,
+                all,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    fn transition(
+        &self,
+        commands: vk::CommandBuffer,
+        image: vk::Image,
+        format: vk::Format,
+        from: vk::ImageLayout,
+        to: vk::ImageLayout,
+    ) {
+        let barrier = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(whole(format))];
+        let all = vk::PipelineStageFlags::ALL_COMMANDS;
+        // SAFETY: recording command buffer, outside a pass.
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                commands,
+                all,
+                all,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+        }
+    }
+
+    /// Moves a new image to the general layout and zeroes it, ahead of this frame's draws.
+    fn clear_new(&self, image: vk::Image, format: vk::Format) {
+        let commands = self.frames[self.current].uploads;
+        let general = vk::ImageLayout::GENERAL;
+        self.transition(commands, image, format, vk::ImageLayout::UNDEFINED, general);
+        let range = [whole(format)];
+        // SAFETY: the image was just moved to the general layout and allows transfers.
+        unsafe {
+            if format == vk::Format::D32_SFLOAT_S8_UINT {
+                self.gpu.device.cmd_clear_depth_stencil_image(
+                    commands,
+                    image,
+                    general,
+                    &vk::ClearDepthStencilValue::default(),
+                    &range,
+                );
+            } else {
+                self.gpu.device.cmd_clear_color_image(
+                    commands,
+                    image,
+                    general,
+                    &vk::ClearColorValue::default(),
+                    &range,
+                );
+            }
+        }
+        self.barrier(commands);
+    }
+
+    fn end_pass(&mut self) {
+        if self.pass.take().is_some() {
+            let commands = self.draws();
+            // SAFETY: a rendering pass is active in this command buffer.
+            unsafe { self.gpu.device.cmd_end_rendering(commands) };
+            self.barrier(commands);
+        }
+    }
+
+    fn discard(&mut self, image: Image) {
+        self.frames[self.current].garbage.push(image);
+    }
+
+    // ----- Render targets -------------------------------------------------------------------
+
+    fn target_key(registers: &[u32], color: Option<usize>) -> TargetKey {
+        let surface = registers[reg::RB_SURFACE_INFO];
+        let (base, format) = match color {
+            Some(index) => {
+                let info = registers[reg::RB_COLOR_INFO[index]];
+                (info & 0xFFF, Some(storage_format(info >> 16)))
+            }
+            None => (registers[reg::RB_DEPTH_INFO] & 0xFFF, None),
+        };
+        TargetKey {
+            base: base % EDRAM_TILES,
+            pitch: (surface & 0x3FFF).max(1),
+            samples: (surface >> 16 & 3).min(2),
+            color: format,
+        }
+    }
+
+    /// Creates the image of `key` if needed and carries contents over a format change.
+    fn target(&mut self, key: TargetKey) -> GpuResult<()> {
+        if !self.targets.contains_key(&key) {
+            let wide = matches!(key.color, Some(5 | 7 | 15));
+            let samples_wide = key.pitch << u32::from(key.samples == 2);
+            let row_tiles = samples_wide.div_ceil(80) << u32::from(wide);
+            let rows = (EDRAM_TILES - key.base).div_ceil(row_tiles.max(1));
+            let height = (rows * 16 >> u32::from(key.samples != 0)).clamp(16, MAX_TARGET_HEIGHT);
+            let usage = if key.color.is_some() {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            };
+            let format = key
+                .color
+                .map_or(vk::Format::D32_SFLOAT_S8_UINT, color_format);
+            let image = self.gpu.image(&ImageRequest {
+                format,
+                width: key.pitch.next_multiple_of(8),
+                height,
+                depth: 1,
+                kind: vk::ImageViewType::TYPE_2D,
+                levels: 1,
+                usage: usage
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
+            })?;
+            self.clear_new(image.image, format);
+            self.targets.insert(key, image);
+        }
+        if key.color.is_some() {
+            let place = (key.base, key.pitch, key.samples);
+            let previous = self.owners.insert(place, key);
+            if let Some(previous) = previous.filter(|previous| *previous != key) {
+                self.end_pass();
+                let (from, to) = (&self.targets[&previous], &self.targets[&key]);
+                let extent = (from.width.min(to.width), from.height.min(to.height));
+                self.blit(from, to, (0, 0), (0, 0), extent);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies a rectangle between general-layout color images, converting the format.
+    fn blit(
+        &self,
+        from: &Image,
+        to: &Image,
+        source: (u32, u32),
+        destination: (u32, u32),
+        extent: (u32, u32),
+    ) {
+        let commands = self.draws();
+        let corner = |(x, y): (u32, u32), z| vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z,
+        };
+        let layer = first_layer(vk::ImageAspectFlags::COLOR);
+        let region = [vk::ImageBlit {
+            src_subresource: layer,
+            src_offsets: [
+                corner(source, 0),
+                corner((source.0 + extent.0, source.1 + extent.1), 1),
+            ],
+            dst_subresource: layer,
+            dst_offsets: [
+                corner(destination, 0),
+                corner((destination.0 + extent.0, destination.1 + extent.1), 1),
+            ],
+        }];
+        let general = vk::ImageLayout::GENERAL;
+        // SAFETY: callers keep the rectangle inside both images and ended the pass.
+        unsafe {
+            self.gpu.device.cmd_blit_image(
+                commands,
+                from.image,
+                general,
+                to.image,
+                general,
+                &region,
+                vk::Filter::NEAREST,
+            );
+        }
+        self.barrier(commands);
+    }
+
+    fn begin_pass(&mut self, pass: Pass) -> GpuResult<()> {
+        if self.pass.as_ref() == Some(&pass) {
+            return Ok(());
+        }
+        self.end_pass();
+        let identity = mapping(IDENTITY);
+        let mut views = [vk::ImageView::null(); 5];
+        for (slot, key) in pass.colors.iter().chain([&pass.depth]).enumerate() {
+            if let Some(image) = key.and_then(|key| self.targets.get_mut(&key)) {
+                views[slot] = self.gpu.view(image, identity)?;
+            }
+        }
+        let attachment = |view| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+        };
+        let count = pass
+            .colors
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1);
+        let colors: Vec<_> = views[..count]
+            .iter()
+            .map(|view| attachment(*view))
+            .collect();
+        let depth = attachment(views[4]);
+        let mut info = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D {
+                    width: pass.width,
+                    height: pass.height,
+                },
+            })
+            .layer_count(1)
+            .color_attachments(&colors);
+        if pass.depth.is_some() {
+            info = info.depth_attachment(&depth).stencil_attachment(&depth);
+        }
+        // SAFETY: attachments are live general-layout images at least as large as the area.
+        unsafe { self.gpu.device.cmd_begin_rendering(self.draws(), &info) };
+        self.pass = Some(pass);
+        Ok(())
+    }
+
+    // ----- Shaders and pipelines ------------------------------------------------------------
+
+    /// Translates and compiles on first use; returns the cache key, or `None` if it failed.
+    fn shader(
+        &mut self,
+        stage: ShaderStage,
+        microcode: &[u32],
+        mode: VertexMode,
+    ) -> Option<(u64, ShaderStage2, VertexMode)> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        microcode.hash(&mut hasher);
+        let kind = match stage {
+            ShaderStage::Vertex => ShaderStage2::Vertex,
+            ShaderStage::Pixel => ShaderStage2::Pixel,
+        };
+        let key = (hasher.finish(), kind, mode);
+        if !self.shaders.contains_key(&key) {
+            let compiled = translator::translate(stage, microcode, mode)
+                .and_then(|info| translator::compile(&info.wgsl).map(|spirv| (info, spirv)));
+            let shader = match compiled {
+                Ok((info, spirv)) => {
+                    let create = vk::ShaderModuleCreateInfo::default().code(&spirv);
+                    // SAFETY: validated SPIR-V from naga.
+                    unsafe { self.gpu.device.create_shader_module(&create, None) }
+                        .ok()
+                        .map(|module| Shader { module, info })
+                }
+                Err(error) => {
+                    eprintln!("renderer: {stage:?} shader {:016x}: {error:?}", key.0);
+                    None
+                }
+            };
+            self.shaders.insert(key, shader);
+        }
+        self.shaders[&key].is_some().then_some(key)
+    }
+
+    fn layout(&mut self, counts: (usize, usize)) -> GpuResult<()> {
+        if self.layouts.contains_key(&counts) {
+            return Ok(());
+        }
+        let device = &self.gpu.device;
+        let set = |count: usize| {
+            let bindings: Vec<_> = (0..count * 2)
+                .map(|index| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(index as u32)
+                        .descriptor_type(if index % 2 == 0 {
+                            vk::DescriptorType::SAMPLED_IMAGE
+                        } else {
+                            vk::DescriptorType::SAMPLER
+                        })
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                })
+                .collect();
+            // SAFETY: a live device and a borrowed binding array.
+            unsafe {
+                device.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+            }
+        };
+        let textures = [set(counts.0)?, set(counts.1)?];
+        let sets = [self.system_layout, textures[0], textures[1]];
+        // SAFETY: the set layouts were just created on this device.
+        let pipeline = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&sets),
+                None,
+            )?
+        };
+        self.layouts.insert(counts, Layout { pipeline, textures });
+        Ok(())
+    }
+
+    fn pipeline(&mut self, key: PipelineKey, layout: vk::PipelineLayout) -> Option<vk::Pipeline> {
+        if let Some(pipeline) = self.pipelines.get(&key) {
+            return *pipeline;
+        }
+        let vertex = self.shaders[&(key.vertex.0, ShaderStage2::Vertex, key.vertex.1)]
+            .as_ref()?
+            .module;
+        let stage = |stage, module| {
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(stage)
+                .module(module)
+                .name(c"main")
+        };
+        let mut stages = vec![stage(vk::ShaderStageFlags::VERTEX, vertex)];
+        if let Some(pixel) = key.pixel {
+            let pixel = self.shaders[&(pixel, ShaderStage2::Pixel, VertexMode::Indexed)]
+                .as_ref()?
+                .module;
+            stages.push(stage(vk::ShaderStageFlags::FRAGMENT, pixel));
+        }
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(match key.class {
+                1 => vk::PrimitiveTopology::LINE_LIST,
+                _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+            });
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(key.depth_clamp)
+            .line_width(1.0);
+        let samples = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+        let count = key
+            .colors
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |last| last + 1);
+        let blends: Vec<_> = (0..count)
+            .map(|index| blend_state(key.blend[index], key.mask >> (4 * index) & 0xF))
+            .collect();
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
+            vk::DynamicState::DEPTH_TEST_ENABLE,
+            vk::DynamicState::DEPTH_WRITE_ENABLE,
+            vk::DynamicState::DEPTH_COMPARE_OP,
+            vk::DynamicState::DEPTH_BIAS_ENABLE,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::STENCIL_TEST_ENABLE,
+            vk::DynamicState::STENCIL_OP,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let formats: Vec<_> = key.colors[..count]
+            .iter()
+            .map(|format| format.unwrap_or(vk::Format::UNDEFINED))
+            .collect();
+        let depth_format = if key.depth {
+            vk::Format::D32_SFLOAT_S8_UINT
+        } else {
+            vk::Format::UNDEFINED
+        };
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&formats)
+            .depth_attachment_format(depth_format)
+            .stencil_attachment_format(depth_format);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&samples)
+            .depth_stencil_state(&depth)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .push_next(&mut rendering);
+        // SAFETY: every referenced state object outlives the call; modules match the layout.
+        let pipeline = unsafe {
+            self.gpu
+                .device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+        };
+        let pipeline = match pipeline {
+            Ok(pipelines) => Some(pipelines[0]),
+            Err((_, error)) => {
+                eprintln!("renderer: pipeline creation failed: {error}");
+                None
+            }
+        };
+        self.pipelines.insert(key, pipeline);
+        pipeline
+    }
+
+    // ----- Textures -------------------------------------------------------------------------
+
+    fn sampler(
+        &mut self,
+        words: &[u32; 6],
+        slot: &TextureSlot,
+        levels: u32,
+    ) -> GpuResult<vk::Sampler> {
+        let choose = |instruction: u8, constant: u32| {
+            if instruction == 3 {
+                constant as u8
+            } else {
+                instruction
+            }
+        };
+        let aniso = if slot.aniso_filter == 7 {
+            (words[3] >> 25 & 7) as u8
+        } else {
+            slot.aniso_filter
+        };
+        let mip = choose(slot.mip_filter, words[3] >> 23 & 3);
+        let key = SamplerKey {
+            clamp: [
+                (words[0] >> 10 & 7) as u8,
+                (words[0] >> 13 & 7) as u8,
+                (words[0] >> 16 & 7) as u8,
+            ],
+            mag: choose(slot.mag_filter, words[3] >> 19 & 3),
+            min: choose(slot.min_filter, words[3] >> 21 & 3),
+            mip,
+            aniso,
+            max_level: if mip == 2 { 0 } else { (levels - 1) as u8 },
+            min_level: (words[4] >> 2 & 0xF).min(levels - 1) as u8,
+            white_border: words[5] & 3 == 1,
+        };
+        if let Some(sampler) = self.samplers.get(&key) {
+            return Ok(*sampler);
+        }
+        let clamp = |mode| match mode {
+            0 => vk::SamplerAddressMode::REPEAT,
+            1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            3 | 5 | 7 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+            6 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+            _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        };
+        let filter = |mode| {
+            if mode == 1 {
+                vk::Filter::LINEAR
+            } else {
+                vk::Filter::NEAREST
+            }
+        };
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(filter(key.mag))
+            .min_filter(filter(key.min))
+            .mipmap_mode(if mip == 1 {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
+            .address_mode_u(clamp(key.clamp[0]))
+            .address_mode_v(clamp(key.clamp[1]))
+            .address_mode_w(clamp(key.clamp[2]))
+            .anisotropy_enable((2..=5).contains(&key.aniso) && key.min == 1)
+            .max_anisotropy(f32::from(1_u16 << key.aniso.clamp(1, 5) >> 1))
+            .min_lod(f32::from(key.min_level))
+            .max_lod(f32::from(key.max_level) + 0.25)
+            .border_color(if key.white_border {
+                vk::BorderColor::FLOAT_OPAQUE_WHITE
+            } else {
+                vk::BorderColor::FLOAT_TRANSPARENT_BLACK
+            });
+        // SAFETY: plain creation on a live device with supported features.
+        let sampler = unsafe { self.gpu.device.create_sampler(&info, None)? };
+        self.samplers.insert(key, sampler);
+        Ok(sampler)
+    }
+
+    /// Uploads a texture ahead of this frame's draws.
+    fn load_texture(
+        &mut self,
+        key: &TextureKey,
+        read: ReadMemory<'_>,
+        fingerprint: u64,
+    ) -> GpuResult<Option<CachedTexture>> {
+        let Some(host) = texture::host_format(key.format, key.signed) else {
+            *self.stats.skipped.entry("texture-format").or_default() += 1;
+            return Ok(None);
+        };
+        let mut staging = std::mem::take(&mut self.scratch);
+        staging.clear();
+        let levels = texture::load(key, &host, read, &mut staging);
+        if !self.frames[self.current].has_room(staging.len() as u64) {
+            self.scratch = staging;
+            return Ok(None);
+        }
+        let image = self.gpu.image(&ImageRequest {
+            format: host.format,
+            width: key.width,
+            height: key.height,
+            depth: key.depth,
+            kind: match key.dimension {
+                Dimension::D2 => vk::ImageViewType::TYPE_2D,
+                Dimension::D3 => vk::ImageViewType::TYPE_3D,
+                Dimension::Cube => vk::ImageViewType::CUBE,
+            },
+            levels: key.levels,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        })?;
+        let (offset, target) = self.frames[self.current].reserve(staging.len(), 16);
+        target.copy_from_slice(&staging);
+        let expanded = matches!(host.conversion, Conversion::Dxt3Alpha | Conversion::Ctx1);
+        let regions: Vec<_> = levels
+            .iter()
+            .enumerate()
+            .map(|(index, level)| {
+                let size = |value: u32| (value >> index).max(1);
+                let volume = key.dimension == Dimension::D3;
+                vk::BufferImageCopy {
+                    buffer_offset: offset + level.offset as u64,
+                    buffer_row_length: if expanded { level.width } else { 0 },
+                    buffer_image_height: if expanded { level.height } else { 0 },
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: index as u32,
+                        base_array_layer: 0,
+                        layer_count: if volume { 1 } else { level.depth },
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D {
+                        width: size(key.width),
+                        height: size(key.height),
+                        depth: if volume { level.depth } else { 1 },
+                    },
+                }
+            })
+            .collect();
+        let commands = self.frames[self.current].uploads;
+        let general = vk::ImageLayout::GENERAL;
+        let undefined = vk::ImageLayout::UNDEFINED;
+        self.transition(commands, image.image, host.format, undefined, general);
+        // SAFETY: the regions describe `levels`, which fit the staging range and the image.
+        unsafe {
+            self.gpu.device.cmd_copy_buffer_to_image(
+                commands,
+                self.frames[self.current].upload.buffer,
+                image.image,
+                general,
+                &regions,
+            );
+        }
+        self.barrier(commands);
+        self.stats.uploads += 1;
+        let bytes = staging.len() as u64;
+        self.scratch = staging;
+        Ok(Some(CachedTexture {
+            image,
+            swizzle: host.swizzle,
+            fingerprint,
+            checked_frame: self.frame_number,
+            used_frame: self.frame_number,
+            bytes,
+        }))
+    }
+
+    /// The view a fetch constant selects, its data-component mapping and an extra scale.
+    fn texture_view(
+        &mut self,
+        words: &[u32; 6],
+        dimension: FetchDimension,
+        read: ReadMemory<'_>,
+    ) -> GpuResult<Option<(vk::ImageView, u32, bool, f32)>> {
+        let Some(key) = texture::decode_fetch(words) else {
+            return Ok(None);
+        };
+        let compatible = matches!(
+            (dimension, key.dimension),
+            (FetchDimension::D2, Dimension::D2)
+                | (FetchDimension::D3, Dimension::D3)
+                | (FetchDimension::Cube, Dimension::Cube)
+        );
+        if !compatible {
+            return Ok(None);
+        }
+        let guest: [u8; 4] = std::array::from_fn(|index| (words[3] >> (1 + 3 * index) & 7) as u8);
+        let compose = |data: [u8; 4]| -> [u8; 4] {
+            guest.map(|select| match select {
+                0..=3 => data[usize::from(select)],
+                other => other,
+            })
+        };
+        if key.dimension == Dimension::D2 {
+            if let Some(resolved) = self.resolved.get(&key.base) {
+                let range = resolved_range(key.base, &resolved.image, resolved.format);
+                if fingerprint(&[range], read) != resolved.fingerprint {
+                    // The CPU reused the memory for something else.
+                    let resolved = self.resolved.remove(&key.base).expect("just found");
+                    self.discard_resolved(resolved);
+                }
+            }
+            if self.resolved.contains_key(&key.base) {
+                return self.resolved_view(&key, compose);
+            }
+        }
+        let frame = self.frame_number;
+        let cached = self.textures.get_mut(&key);
+        let stale = match cached {
+            Some(cached) => {
+                cached.used_frame = frame;
+                if cached.checked_frame == frame {
+                    None
+                } else {
+                    cached.checked_frame = frame;
+                    let current = fingerprint(&texture::memory_ranges(&key), read);
+                    (current != cached.fingerprint).then_some(current)
+                }
+            }
+            None => Some(fingerprint(&texture::memory_ranges(&key), read)),
+        };
+        if let Some(fingerprint) = stale {
+            let Some(loaded) = self.load_texture(&key, read, fingerprint)? else {
+                return Ok(None);
+            };
+            self.texture_bytes += loaded.bytes;
+            if let Some(old) = self.textures.insert(key, loaded) {
+                self.texture_bytes -= old.bytes;
+                self.discard(old.image);
+            }
+        }
+        let cached = self.textures.get_mut(&key).expect("loaded above");
+        let components = mapping(compose(cached.swizzle));
+        let levels = cached.image.levels;
+        let view = self.gpu.view(&mut cached.image, components)?;
+        let snorm = key.signed && !matches!(key.format, 3 | 4 | 7 | 15 | 18 | 19 | 20 | 54);
+        Ok(Some((view, levels, snorm, 1.0)))
+    }
+
+    fn resolved_view(
+        &mut self,
+        key: &TextureKey,
+        compose: impl Fn([u8; 4]) -> [u8; 4],
+    ) -> GpuResult<Option<(vk::ImageView, u32, bool, f32)>> {
+        let size = (key.width, key.height);
+        let resolved = &self.resolved[&key.base];
+        let exact = (resolved.image.width, resolved.image.height) == size;
+        let generation = resolved.generation;
+        if !exact
+            && resolved
+                .sized
+                .get(&size)
+                .is_none_or(|(_, copied)| *copied != generation)
+        {
+            self.end_pass();
+            if !self.resolved[&key.base].sized.contains_key(&size) {
+                let image = self.resolve_image(self.resolved[&key.base].image.format, size)?;
+                let resolved = self.resolved.get_mut(&key.base).expect("checked");
+                resolved.sized.insert(size, (image, 0));
+            }
+            let resolved = &self.resolved[&key.base];
+            let copy = &resolved.sized[&size].0;
+            let extent = (
+                size.0.min(resolved.image.width),
+                size.1.min(resolved.image.height),
+            );
+            self.blit(&resolved.image, copy, (0, 0), (0, 0), extent);
+            let resolved = self.resolved.get_mut(&key.base).expect("checked");
+            resolved.sized.get_mut(&size).expect("inserted").1 = generation;
+        }
+        let resolved = self.resolved.get_mut(&key.base).expect("checked");
+        let host = texture::host_format(resolved.format, false);
+        // The image holds decoded components in RGBA order whatever the guest packing was.
+        let mut data = match host.map(|host| host.swizzle) {
+            Some([0, 0, 0, 0]) => [0; 4],
+            Some([0, 1, 1, 1]) => [0, 1, 1, 1],
+            _ => IDENTITY,
+        };
+        if resolved.swap_red_blue {
+            data.swap(0, 2);
+        }
+        let scale = resolved.scale;
+        let image = if exact {
+            &mut resolved.image
+        } else {
+            &mut resolved.sized.get_mut(&size).expect("inserted").0
+        };
+        let view = self.gpu.view(image, mapping(compose(data)))?;
+        Ok(Some((view, 1, false, scale)))
+    }
+
+    fn resolve_image(&self, format: vk::Format, size: (u32, u32)) -> GpuResult<Image> {
+        let image = self.gpu.image(&ImageRequest {
+            format,
+            width: size.0,
+            height: size.1,
+            depth: 1,
+            kind: vk::ImageViewType::TYPE_2D,
+            levels: 1,
+            usage: vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        })?;
+        self.clear_new(image.image, format);
+        Ok(image)
+    }
+
+    fn discard_resolved(&mut self, resolved: Resolved) {
+        self.discard(resolved.image);
+        for (_, (image, _)) in resolved.sized {
+            self.discard(image);
+        }
+    }
+
+    /// Drops the textures unused for longest when the cache outgrows its budget.
+    fn trim_textures(&mut self) {
+        const BUDGET: u64 = 1 << 30;
+        if self.texture_bytes < BUDGET {
+            return;
+        }
+        let limit = self.frame_number.saturating_sub(30);
+        let old: Vec<_> = self
+            .textures
+            .iter()
+            .filter(|(_, texture)| texture.used_frame < limit)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in old {
+            let texture = self.textures.remove(&key).expect("listed above");
+            self.texture_bytes -= texture.bytes;
+            self.discard(texture.image);
+        }
+    }
+
+    // ----- Draws ----------------------------------------------------------------------------
+
+    fn skip(&mut self, reason: &'static str) -> GpuResult<()> {
+        *self.stats.skipped.entry(reason).or_default() += 1;
+        Ok(())
+    }
+
+    pub fn draw(
+        &mut self,
+        command: &GpuDrawCommand,
+        vertex_microcode: &[u32],
+        pixel_microcode: &[u32],
+        indices: &[u32],
+        registers: &[u32],
+        read: ReadMemory<'_>,
+    ) -> GpuResult<()> {
+        if registers.len() < reg::LOOP_CONSTANTS + 32 {
+            return self.skip("registers");
+        }
+        match registers[reg::RB_MODECONTROL] & 7 {
+            6 => return self.resolve(registers, read),
+            4 | 5 => {}
+            _ => return self.skip("mode"),
+        }
+        self.begin()?;
+        let raster = registers[reg::PA_SU_SC_MODE_CNTL];
+        if registers[reg::RB_SURFACE_INFO] & 0x3FFF == 0 {
+            return self.skip("no-surface");
+        }
+        let reset = (raster >> 21 & 1 != 0).then_some({
+            let index = registers[reg::VGT_MULTI_PRIM_IB_RESET_INDX];
+            if command.index_size_bytes == 2 {
+                index & 0xFFFF
+            } else {
+                index
+            }
+        });
+        let Some((class, list)) = list_indices(command.primitive_type, indices, reset) else {
+            return self.skip("primitive");
+        };
+        if list.is_empty() {
+            return Ok(());
+        }
+        // Both faces culled: nothing but side effects this renderer does not model.
+        if class == 2 && command.primitive_type != 8 && raster & 3 == 3 {
+            return Ok(());
+        }
+        let mode = match command.primitive_type {
+            1 => VertexMode::Point,
+            8 => VertexMode::Rectangle,
+            _ => VertexMode::Indexed,
+        };
+        let Some(vertex) = self.shader(ShaderStage::Vertex, vertex_microcode, mode) else {
+            return self.skip("vertex-shader");
+        };
+        let pixel = if registers[reg::RB_MODECONTROL] & 7 == 4 && !pixel_microcode.is_empty() {
+            match self.shader(ShaderStage::Pixel, pixel_microcode, VertexMode::Indexed) {
+                Some(key) => Some(key),
+                None => return self.skip("pixel-shader"),
+            }
+        } else {
+            None
+        };
+        // Attachments: only targets the shader exports to and the mask lets through.
+        let exports = pixel.map_or(0, |key| {
+            self.shaders[&key]
+                .as_ref()
+                .map_or(0, |shader| shader.info.color_exports)
+        });
+        let mut pass = Pass {
+            colors: [None; 4],
+            depth: None,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        let mut mask = 0;
+        for index in 0..4 {
+            let bits = registers[reg::RB_COLOR_MASK] >> (4 * index) & 0xF;
+            if bits != 0 && exports >> index & 1 != 0 {
+                pass.colors[index] = Some(Self::target_key(registers, Some(index)));
+                mask |= bits << (4 * index);
+            }
+        }
+        let depth_control = registers[reg::RB_DEPTHCONTROL];
+        if depth_control & 3 != 0 {
+            pass.depth = Some(Self::target_key(registers, None));
+        }
+        let keys: Vec<_> = pass.colors.iter().chain([&pass.depth]).copied().collect();
+        if keys.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        for key in keys.into_iter().flatten() {
+            self.target(key)?;
+            let image = &self.targets[&key];
+            pass.width = pass.width.min(image.width);
+            pass.height = pass.height.min(image.height);
+        }
+        let Some(scissor) = scissor(registers, pass.width, pass.height) else {
+            return Ok(());
+        };
+
+        // Everything this draw uploads must land in one frame.
+        let vertex_info = self.shaders[&vertex]
+            .as_ref()
+            .expect("checked")
+            .info
+            .clone();
+        let (low, high) = list.iter().fold((u32::MAX, 0), |(low, high), index| {
+            (low.min(*index), high.max(*index))
+        });
+        let index_offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24);
+        let mut ranges = Vec::new();
+        let mut bytes = list.len() as u64 * 4 + 16384;
+        for fetch in &vertex_info.vertex_fetches {
+            let at = reg::FETCH_CONSTANTS + usize::from(fetch.constant) * 2;
+            let (address, info) = (registers[at] & 0x1FFF_FFFC, registers[at + 1]);
+            let size = (info >> 2 & 0xFF_FFFF) * 4;
+            // Large buffers: only the vertices the indices reach.
+            let (start, end) = if size > 65536 && fetch.stride != 0 {
+                let vertex = |index: u32| {
+                    (i64::from(index) + i64::from(index_offset)).max(0) as u64
+                        * u64::from(fetch.stride)
+                        * 4
+                };
+                let start = vertex(low).min(u64::from(size)) as u32;
+                let end = (vertex(high) + u64::from(fetch.extent) * 4).min(u64::from(size));
+                (start, end as u32)
+            } else {
+                (0, size)
+            };
+            let length = end.saturating_sub(start);
+            bytes += u64::from(length) + 16;
+            ranges.push((fetch.constant, address, start, length, info & 3));
+        }
+        if !self.frames[self.current].has_room(bytes + (64 << 20))
+            && self.frames[self.current].used != 0
+        {
+            self.submit()?;
+            self.begin()?;
+        }
+        if !self.frames[self.current].has_room(bytes) {
+            return self.skip("too-large");
+        }
+
+        let mut system = [0_u32; 512];
+        for (constant, address, start, length, endian) in ranges {
+            let offset = self.upload_vertices(address + start, length, read);
+            let entry = 64 + usize::from(constant / 2) * 4 + usize::from(constant % 2) * 2;
+            // Shader addresses count from the start of the whole buffer.
+            system[entry] = ((offset / 4) as u32).wrapping_sub(start / 4);
+            system[entry + 1] = endian;
+        }
+        let index_base = self.frames[self.current].upload_words(&list, 16);
+
+        // Textures come before the pass begins: loading one may have to end it.
+        let pixel_info =
+            pixel.map(|key| self.shaders[&key].as_ref().expect("checked").info.clone());
+        let mut bound = [Vec::new(), Vec::new()];
+        let stages = [Some(&vertex_info), pixel_info.as_ref()];
+        for (stage, info) in stages.into_iter().enumerate() {
+            for slot in info.map_or(&[][..], |info| &info.textures) {
+                bound[stage].push(self.bind_texture(registers, slot, &mut system, read)?);
+            }
+        }
+        self.fill_system(
+            registers,
+            &mut system,
+            (pass.width, pass.height),
+            index_base,
+            index_offset,
+        );
+        let system_offset = self.frames[self.current].upload_words(&system, 256);
+        let constants = [
+            self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS),
+            self.upload_constants(registers, 1, reg::PIXEL_CONSTANTS),
+        ];
+
+        let counts = (bound[0].len(), bound[1].len());
+        self.layout(counts)?;
+        let layout = self.layouts[&counts].pipeline;
+        let key = PipelineKey {
+            vertex: (vertex.0, mode),
+            pixel: pixel.map(|key| key.0),
+            class,
+            colors: std::array::from_fn(|index| {
+                pass.colors[index]
+                    .and_then(|key| key.color)
+                    .map(color_format)
+            }),
+            depth: pass.depth.is_some(),
+            blend: std::array::from_fn(|index| {
+                if pass.colors[index].is_some() {
+                    registers[reg::RB_BLENDCONTROL[index]] & 0x1FFF_1FFF
+                } else {
+                    0
+                }
+            }),
+            mask,
+            depth_clamp: registers[reg::PA_CL_CLIP_CNTL] >> 16 & 1 != 0,
+        };
+        let Some(pipeline) = self.pipeline(key, layout) else {
+            return self.skip("pipeline");
+        };
+        let sets = self.texture_sets(counts, &bound)?;
+        let (width, height) = (pass.width, pass.height);
+        self.begin_pass(pass)?;
+        self.set_state(registers, scissor, (width, height), class, mode);
+        let commands = self.draws();
+        let frame = &self.frames[self.current];
+        let device = &self.gpu.device;
+        // SAFETY: a pass is active, and every bound object matches `layout` and stays alive
+        // until the frame's fence signals.
+        unsafe {
+            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                commands,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[frame.system_set, sets[0], sets[1]],
+                &[
+                    system_offset as u32,
+                    constants[0] as u32,
+                    constants[1] as u32,
+                ],
+            );
+            match mode {
+                VertexMode::Indexed => {
+                    device.cmd_bind_index_buffer(
+                        commands,
+                        frame.upload.buffer,
+                        index_base,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(commands, list.len() as u32, 1, 0, 0, 0);
+                }
+                VertexMode::Rectangle => {
+                    device.cmd_draw(commands, list.len() as u32 / 3 * 6, 1, 0, 0);
+                }
+                VertexMode::Point => device.cmd_draw(commands, list.len() as u32 * 6, 1, 0, 0),
+            }
+        }
+        self.stats.draws += 1;
+        Ok(())
+    }
+
+    fn upload_vertices(&mut self, address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
+        if let Some(offset) = self.vertex_uploads.get(&(address, length)) {
+            return *offset;
+        }
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        bytes.resize(length as usize, 0);
+        read(address, &mut bytes);
+        let (offset, target) = self.frames[self.current].reserve(bytes.len(), 16);
+        target.copy_from_slice(&bytes);
+        self.scratch = bytes;
+        // Small buffers are often rewritten between draws; copying them again is cheap.
+        if length > 16384 {
+            self.vertex_uploads.insert((address, length), offset);
+        }
+        offset
+    }
+
+    fn upload_constants(&mut self, registers: &[u32], bank: usize, first: usize) -> u64 {
+        let words = &registers[first..first + 1024];
+        if let Some((known, offset)) = &self.constants[bank] {
+            if known == words {
+                return *offset;
+            }
+        }
+        let offset = self.frames[self.current].upload_words(words, 256);
+        self.constants[bank] = Some((words.to_vec(), offset));
+        offset
+    }
+
+    fn bind_texture(
+        &mut self,
+        registers: &[u32],
+        slot: &TextureSlot,
+        system: &mut [u32; 512],
+        read: ReadMemory<'_>,
+    ) -> GpuResult<(vk::ImageView, vk::Sampler)> {
+        let constant = usize::from(slot.fetch_constant);
+        let at = reg::FETCH_CONSTANTS + constant * 6;
+        let words: [u32; 6] = registers[at..at + 6].try_into().expect("six words");
+        let (view, levels, snorm, scale) = match self.texture_view(&words, slot.dimension, read)? {
+            Some(found) => found,
+            None => {
+                let index = match slot.dimension {
+                    FetchDimension::D2 => 0,
+                    FetchDimension::D3 => 1,
+                    FetchDimension::Cube => 2,
+                };
+                let view = self
+                    .gpu
+                    .view(&mut self.fallback[index], mapping(IDENTITY))?;
+                (view, 1, false, 1.0)
+            }
+        };
+        let (width, height, depth) = texture::decode_fetch(&words)
+            .map_or((1, 1, 1), |key| (key.width, key.height, key.depth));
+        // Component signs follow the data through the swizzle.
+        let mut signs = 0;
+        for component in 0..4 {
+            let select = words[3] >> (1 + 3 * component) & 7;
+            if select < 4 {
+                let sign = words[0] >> (2 + 2 * select) & 3;
+                if !(sign == 1 && snorm) {
+                    signs |= sign << (2 * component);
+                }
+            }
+        }
+        let exponent = sign_extend(words[3] >> 13, 6) as f32;
+        let size = 256 + constant * 4;
+        system[size] = (width as f32).to_bits();
+        system[size + 1] = (height as f32).to_bits();
+        system[size + 2] = (depth as f32).to_bits();
+        system[size + 3] = (scale * exponent.exp2()).to_bits();
+        system[size + 128] = signs;
+        system[size + 129] = (sign_extend(words[4] >> 12, 10) as f32 / 32.0).to_bits();
+        Ok((view, self.sampler(&words, slot, levels)?))
+    }
+
+    fn texture_sets(
+        &mut self,
+        counts: (usize, usize),
+        bound: &[Vec<(vk::ImageView, vk::Sampler)>; 2],
+    ) -> GpuResult<[vk::DescriptorSet; 2]> {
+        let layouts = self.layouts[&counts].textures;
+        let frame = &mut self.frames[self.current];
+        frame.sets += 2;
+        frame.images += (counts.0 + counts.1) as u32;
+        // SAFETY: `has_room` keeps the pool from running out.
+        let sets = unsafe {
+            self.gpu.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(frame.descriptors)
+                    .set_layouts(&layouts),
+            )?
+        };
+        let mut infos = Vec::new();
+        for (set, textures) in sets.iter().zip(bound) {
+            for (index, (view, sampler)) in textures.iter().enumerate() {
+                infos.push((
+                    *set,
+                    index as u32 * 2,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    [vk::DescriptorImageInfo::default()
+                        .image_view(*view)
+                        .image_layout(vk::ImageLayout::GENERAL)],
+                ));
+                infos.push((
+                    *set,
+                    index as u32 * 2 + 1,
+                    vk::DescriptorType::SAMPLER,
+                    [vk::DescriptorImageInfo::default().sampler(*sampler)],
+                ));
+            }
+        }
+        let writes: Vec<_> = infos
+            .iter()
+            .map(|(set, binding, kind, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(*binding)
+                    .descriptor_type(*kind)
+                    .image_info(info)
+            })
+            .collect();
+        // SAFETY: the sets were just allocated and the infos outlive the call.
+        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        Ok([sets[0], sets[1]])
+    }
+
+    fn fill_system(
+        &self,
+        registers: &[u32],
+        system: &mut [u32; 512],
+        (width, height): (u32, u32),
+        index_base: u64,
+        index_offset: i32,
+    ) {
+        let float = |index: usize| f32::from_bits(registers[index]);
+        let vte = registers[reg::PA_CL_VTE_CNTL];
+        let scale = |bit: u32, index: usize| {
+            if vte >> bit & 1 != 0 {
+                float(reg::PA_CL_VPORT_XSCALE + index)
+            } else {
+                1.0
+            }
+        };
+        let offset = |bit: u32, index: usize| {
+            if vte >> bit & 1 != 0 {
+                float(reg::PA_CL_VPORT_XSCALE + index)
+            } else {
+                0.0
+            }
+        };
+        let (mut add_x, mut add_y) = window_offset(registers);
+        if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
+            // Direct3D 9 pixel centers sit at integer coordinates.
+            add_x += 0.5;
+            add_y += 0.5;
+        }
+        let (pixel_x, pixel_y) = (2.0 / width as f32, 2.0 / height as f32);
+        let mut put = |at: usize, values: [f32; 4]| {
+            for (target, value) in system[at..at + 4].iter_mut().zip(values) {
+                *target = value.to_bits();
+            }
+        };
+        put(
+            0,
+            [
+                scale(0, 0) * pixel_x,
+                scale(2, 2) * pixel_y,
+                scale(4, 4),
+                pixel_x,
+            ],
+        );
+        put(
+            4,
+            [
+                (offset(1, 1) + add_x) * pixel_x - 1.0,
+                (offset(3, 3) + add_y) * pixel_y - 1.0,
+                offset(5, 5),
+                pixel_y,
+            ],
+        );
+        let point = registers[reg::PA_SU_POINT_SIZE];
+        let radius = |size: u32, pixel: f32| size as f32 / 16.0 * pixel;
+        put(
+            12,
+            [
+                float(reg::RB_ALPHA_REF),
+                radius(point >> 16, pixel_x),
+                radius(point & 0xFFFF, pixel_y),
+                0.0,
+            ],
+        );
+        put(
+            16,
+            std::array::from_fn(|index| {
+                let info = registers[reg::RB_COLOR_INFO[index]];
+                (sign_extend(info >> 20, 6) as f32).exp2()
+            }),
+        );
+        let color_control = registers[reg::RB_COLORCONTROL];
+        let program = registers[reg::SQ_PROGRAM_CNTL];
+        system[8] = vte >> 8 & 7;
+        system[9] = if color_control & 8 != 0 {
+            color_control & 7
+        } else {
+            8
+        };
+        system[10] = (index_base / 4) as u32;
+        system[11] = index_offset as u32;
+        system[20] = (0..4)
+            .filter(|index| registers[reg::RB_COLOR_INFO[*index]] >> 16 & 0xF == 1)
+            .fold(0, |mask, index| mask | 1 << index);
+        system[21] = if program >> 18 & 1 != 0 {
+            registers[reg::SQ_CONTEXT_MISC] >> 8 & 0xFF
+        } else {
+            255
+        };
+        system[22] = ((program >> 8 & 0x3F) + 1).min((program >> 20 & 0xF) + 1);
+        system[24..32].copy_from_slice(&registers[reg::BOOL_CONSTANTS..reg::BOOL_CONSTANTS + 8]);
+        system[32..64].copy_from_slice(&registers[reg::LOOP_CONSTANTS..reg::LOOP_CONSTANTS + 32]);
+    }
+
+    fn set_state(
+        &self,
+        registers: &[u32],
+        scissor: vk::Rect2D,
+        (width, height): (u32, u32),
+        class: u8,
+        mode: VertexMode,
+    ) {
+        let commands = self.draws();
+        let device = &self.gpu.device;
+        let raster = registers[reg::PA_SU_SC_MODE_CNTL];
+        let depth = registers[reg::RB_DEPTHCONTROL];
+        let float = |index: usize| f32::from_bits(registers[index]);
+        let cull = if class == 2 && mode == VertexMode::Indexed {
+            vk::CullModeFlags::from_raw(raster & 3)
+        } else {
+            vk::CullModeFlags::NONE
+        };
+        let front_face = if raster & 4 != 0 {
+            vk::FrontFace::CLOCKWISE
+        } else {
+            vk::FrontFace::COUNTER_CLOCKWISE
+        };
+        let z_enable = depth & 2 != 0;
+        // The front offset, or the back one when only back faces use it.
+        let front_bias = raster >> 11 & 1 != 0;
+        let biased = class == 2 && raster >> 11 & 3 != 0;
+        let bias = reg::PA_SU_POLY_OFFSET_FRONT_SCALE + if front_bias { 0 } else { 2 };
+        let stencil = |face, shift: u32, reference: u32| {
+            let op = |at: u32| vk::StencilOp::from_raw((depth >> (at + shift) & 7) as i32);
+            // SAFETY: recording command buffer; Vulkan's enumerations match the console's.
+            unsafe {
+                device.cmd_set_stencil_op(
+                    commands,
+                    face,
+                    op(11),
+                    op(14),
+                    op(17),
+                    vk::CompareOp::from_raw((depth >> (8 + shift) & 7) as i32),
+                );
+                device.cmd_set_stencil_reference(commands, face, reference & 0xFF);
+                device.cmd_set_stencil_compare_mask(commands, face, reference >> 8 & 0xFF);
+                device.cmd_set_stencil_write_mask(commands, face, reference >> 16 & 0xFF);
+            }
+        };
+        let front = registers[reg::RB_STENCILREFMASK];
+        if depth >> 7 & 1 != 0 {
+            stencil(vk::StencilFaceFlags::FRONT, 0, front);
+            let back = registers[reg::RB_STENCILREFMASK_BF];
+            stencil(vk::StencilFaceFlags::BACK, 12, back);
+        } else {
+            stencil(vk::StencilFaceFlags::FRONT_AND_BACK, 0, front);
+        }
+        // SAFETY: recording command buffer; all of this is dynamic state of every pipeline.
+        unsafe {
+            device.cmd_set_viewport(
+                commands,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            device.cmd_set_scissor(commands, 0, &[scissor]);
+            device.cmd_set_cull_mode(commands, cull);
+            device.cmd_set_front_face(commands, front_face);
+            device.cmd_set_depth_test_enable(commands, z_enable);
+            device.cmd_set_depth_write_enable(commands, z_enable && depth & 4 != 0);
+            device.cmd_set_depth_compare_op(
+                commands,
+                vk::CompareOp::from_raw((depth >> 4 & 7) as i32),
+            );
+            device.cmd_set_stencil_test_enable(commands, depth & 1 != 0);
+            device.cmd_set_depth_bias_enable(commands, biased);
+            // Offsets are in depth units; the constant factor counts float ULPs near one.
+            device.cmd_set_depth_bias(
+                commands,
+                float(bias + 1) * 8_388_608.0,
+                0.0,
+                float(bias) / 16.0,
+            );
+            device.cmd_set_blend_constants(
+                commands,
+                &std::array::from_fn(|index| float(reg::RB_BLEND_RED + index)),
+            );
+        }
+    }
+
+    // ----- Resolves and presentation --------------------------------------------------------
+
+    /// Copies a rectangle of a render target to a texture, then clears it if asked to.
+    fn resolve(&mut self, registers: &[u32], read: ReadMemory<'_>) -> GpuResult<()> {
+        self.begin()?;
+        let Some((x0, y0, x1, y1)) = resolve_rectangle(registers, read) else {
+            return self.skip("resolve-rectangle");
+        };
+        let control = registers[reg::RB_COPY_CONTROL];
+        let source = (control & 7) as usize;
+        let depth = source >= 4;
+        let key = Self::target_key(registers, (!depth).then_some(source));
+        self.target(key)?;
+        self.end_pass();
+        let (width, height) = (self.targets[&key].width, self.targets[&key].height);
+        let (x1, y1) = (x1.min(width), y1.min(height));
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let extent = (x1 - x0, y1 - y0);
+        if control >> 20 & 3 != 3 {
+            self.resolve_copy(registers, key, (x0, y0), extent, read)?;
+        }
+        if control & 0x300 != 0 {
+            self.resolve_clear(registers, key, (x0, y0), extent)?;
+        }
+        self.stats.resolves += 1;
+        Ok(())
+    }
+
+    fn resolve_copy(
+        &mut self,
+        registers: &[u32],
+        key: TargetKey,
+        origin: (u32, u32),
+        extent: (u32, u32),
+        read: ReadMemory<'_>,
+    ) -> GpuResult<()> {
+        let info = registers[reg::RB_COPY_DEST_INFO];
+        let pitch = registers[reg::RB_COPY_DEST_PITCH];
+        let (dest_pitch, dest_height) = (pitch & 0x3FFF, pitch >> 16 & 0x3FFF);
+        let base = registers[reg::RB_COPY_DEST_BASE] & 0x1FFF_FFFF;
+        if info >> 3 & 1 != 0 {
+            return self.skip("resolve-array");
+        }
+        if base == 0 || dest_pitch == 0 {
+            return self.skip("resolve-destination");
+        }
+        let depth = key.color.is_none();
+        let format = if depth {
+            22 + (registers[reg::RB_DEPTH_INFO] >> 16 & 1) as u8
+        } else {
+            (info >> 7 & 0x3F) as u8
+        };
+        let host = if depth {
+            vk::Format::R32_SFLOAT
+        } else {
+            match texture::host_format(format, false) {
+                // Packed 16-bit formats do not need their exact packing on the host.
+                Some(host) if host.bytes == 2 && matches!(format, 3 | 4 | 5 | 15) => {
+                    vk::Format::R8G8B8A8_UNORM
+                }
+                Some(host) => host.format,
+                None => return self.skip("resolve-format"),
+            }
+        };
+        let size = (dest_pitch, dest_height.max(origin.1 + extent.1));
+        // A later tile of a surface resolved in parts lands inside the first one's texture.
+        let (_, bytes_log2) = texture::block_layout(format);
+        let row_tiles = dest_pitch.div_ceil(32);
+        let parent = self.resolved.iter().find_map(|(address, resolved)| {
+            let tile = base.checked_sub(*address)? >> (10 + bytes_log2);
+            let position = (tile % row_tiles * 32, tile / row_tiles * 32);
+            (resolved.format == format
+                && resolved.image.width == dest_pitch
+                && tile != 0
+                && position.0 + origin.0 + extent.0 <= resolved.image.width.next_multiple_of(32)
+                && position.1 + origin.1 < resolved.image.height)
+                .then_some((*address, position))
+        });
+        let (address, position) = parent.unwrap_or((base, (0, 0)));
+        let reusable = self.resolved.get(&address).is_some_and(|resolved| {
+            resolved.format == format
+                && resolved.image.width == dest_pitch
+                && (address != base || resolved.image.height >= size.1)
+        });
+        if !reusable {
+            let image = self.resolve_image(host, size)?;
+            let new = Resolved {
+                image,
+                format,
+                swap_red_blue: false,
+                scale: 1.0,
+                fingerprint: 0,
+                generation: 0,
+                sized: HashMap::new(),
+            };
+            if let Some(old) = self.resolved.insert(address, new) {
+                self.discard_resolved(old);
+            }
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let resolved = self.resolved.get_mut(&address).expect("inserted above");
+        resolved.swap_red_blue = !depth && info >> 24 & 1 != 0;
+        resolved.scale = if depth {
+            1.0
+        } else {
+            (sign_extend(info >> 16, 6) as f32).exp2()
+        };
+        resolved.generation = generation;
+        let range = resolved_range(address, &resolved.image, format);
+        resolved.fingerprint = fingerprint(&[range], read);
+        let resolved = &self.resolved[&address];
+        let target = &self.targets[&key];
+        let to = (position.0 + origin.0, position.1 + origin.1);
+        let extent = (
+            extent.0.min(resolved.image.width.saturating_sub(to.0)),
+            extent.1.min(resolved.image.height.saturating_sub(to.1)),
+        );
+        if extent.0 == 0 || extent.1 == 0 {
+            return Ok(());
+        }
+        if depth {
+            self.copy_depth(target.image, resolved.image.image, origin, to, extent);
+        } else {
+            self.blit(target, &resolved.image, origin, to, extent);
+        }
+        Ok(())
+    }
+
+    /// Depth to a 32-bit float color image, through the frame's buffer.
+    fn copy_depth(
+        &self,
+        from: vk::Image,
+        to: vk::Image,
+        origin: (u32, u32),
+        position: (u32, u32),
+        extent: (u32, u32),
+    ) {
+        let region = |aspect, (x, y): (u32, u32)| {
+            [vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: first_layer(aspect),
+                image_offset: vk::Offset3D {
+                    x: x as i32,
+                    y: y as i32,
+                    z: 0,
+                },
+                image_extent: vk::Extent3D {
+                    width: extent.0,
+                    height: extent.1,
+                    depth: 1,
+                },
+            }]
+        };
+        let general = vk::ImageLayout::GENERAL;
+        let commands = self.draws();
+        let buffer = &self.depth_buffer;
+        if u64::from(extent.0) * u64::from(extent.1) * 4 > buffer.size {
+            return;
+        }
+        // SAFETY: the rectangle lies inside both images and its texels fit the buffer.
+        unsafe {
+            self.gpu.device.cmd_copy_image_to_buffer(
+                commands,
+                from,
+                general,
+                buffer.buffer,
+                &region(vk::ImageAspectFlags::DEPTH, origin),
+            );
+            self.barrier(commands);
+            self.gpu.device.cmd_copy_buffer_to_image(
+                commands,
+                buffer.buffer,
+                to,
+                general,
+                &region(vk::ImageAspectFlags::COLOR, position),
+            );
+        }
+        self.barrier(commands);
+    }
+
+    fn resolve_clear(
+        &mut self,
+        registers: &[u32],
+        source: TargetKey,
+        origin: (u32, u32),
+        extent: (u32, u32),
+    ) -> GpuResult<()> {
+        let control = registers[reg::RB_COPY_CONTROL];
+        let color = source.color.filter(|_| control & 0x100 != 0);
+        let depth = (control & 0x200 != 0).then(|| Self::target_key(registers, None));
+        if let Some(depth) = depth {
+            self.target(depth)?;
+        }
+        let mut pass = Pass {
+            colors: [color.map(|_| source), None, None, None],
+            depth,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        for key in pass.colors.iter().chain([&pass.depth]).flatten() {
+            pass.width = pass.width.min(self.targets[key].width);
+            pass.height = pass.height.min(self.targets[key].height);
+        }
+        if color.is_none() && depth.is_none() {
+            return Ok(());
+        }
+        let (width, height) = (pass.width, pass.height);
+        self.begin_pass(pass)?;
+        let mut clears = Vec::new();
+        if let Some(format) = color {
+            let value = clear_color(
+                format,
+                registers[reg::RB_COLOR_CLEAR],
+                registers[reg::RB_COLOR_CLEAR_LO],
+            );
+            clears.push(vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    color: vk::ClearColorValue { float32: value },
+                },
+            });
+        }
+        if depth.is_some() {
+            let raw = registers[reg::RB_DEPTH_CLEAR];
+            let float = registers[reg::RB_DEPTH_INFO] >> 16 & 1 != 0;
+            clears.push(vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: texture::depth24(raw >> 8, float).clamp(0.0, 1.0),
+                        stencil: raw & 0xFF,
+                    },
+                },
+            });
+        }
+        let rectangle = [vk::ClearRect {
+            rect: vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: origin.0 as i32,
+                    y: origin.1 as i32,
+                },
+                extent: vk::Extent2D {
+                    width: extent.0.min(width.saturating_sub(origin.0)).max(1),
+                    height: extent.1.min(height.saturating_sub(origin.1)).max(1),
+                },
+            },
+            base_array_layer: 0,
+            layer_count: 1,
+        }];
+        // SAFETY: a pass with exactly these attachments is active; the rectangle is inside.
+        unsafe {
+            self.gpu
+                .device
+                .cmd_clear_attachments(self.draws(), &clears, &rectangle);
+        }
+        Ok(())
+    }
+
+    /// Ends the frame at a guest swap. Returns the image of the *previous* swap, which has
+    /// left the GPU by now, so the CPU rarely waits.
+    pub fn swap(
+        &mut self,
+        request: &GpuSwapRequest,
+        read: ReadMemory<'_>,
+    ) -> GpuResult<Option<GuestSwapFrame>> {
+        self.begin()?;
+        self.end_pass();
+        let size = (request.width, request.height);
+        let address = request.frontbuffer_physical_address;
+        let mut select = request.texture_fetch.map_or(IDENTITY, |words| {
+            std::array::from_fn(|index| (words[3] >> (1 + 3 * index) & 7) as u8)
+        });
+        if let Some(resolved) = self.resolved.get(&address) {
+            if resolved.swap_red_blue {
+                select = select.map(|component| match component {
+                    0 => 2,
+                    2 => 0,
+                    other => other,
+                });
+            }
+            let source = (
+                resolved.image.width.min(size.0),
+                resolved.image.height.min(size.1),
+            );
+            self.record_readback(source, size, select, address)?;
+        } else {
+            let frame = xenia_core::read_guest_swap_frame_rgba8(request, |address| {
+                let mut word = [0; 4];
+                (read(address, &mut word) == 4).then(|| u32::from_be_bytes(word))
+            });
+            if let Ok(frame) = frame {
+                self.finish_frame()?;
+                return Ok(Some(frame));
+            }
+        }
+        self.finish_frame()?;
+        // `current` now names the older frame, which holds the previous swap.
+        let frame = &mut self.frames[self.current];
+        if frame.submitted {
+            // SAFETY: the fence belongs to that submission; `begin` resets it.
+            unsafe {
+                self.gpu
+                    .device
+                    .wait_for_fences(&[frame.fence], true, u64::MAX)?;
+            }
+        }
+        let Some(readback) = frame.readback.as_mut().filter(|readback| readback.pending) else {
+            return Ok(None);
+        };
+        readback.pending = false;
+        let length = readback.width as usize * readback.height as usize * 4;
+        // SAFETY: the GPU has finished writing the mapped, coherent buffer.
+        let texels = unsafe { std::slice::from_raw_parts(readback.buffer.mapped, length) };
+        let mut pixels = vec![255_u8; length];
+        for (target, source) in pixels.chunks_exact_mut(4).zip(texels.chunks_exact(4)) {
+            for (component, select) in readback.swizzle[..3].iter().enumerate() {
+                target[component] = match select {
+                    0..=3 => source[usize::from(*select)],
+                    5 => 255,
+                    _ => 0,
+                };
+            }
+        }
+        Ok(Some(GuestSwapFrame {
+            physical_base: address,
+            width: readback.width,
+            height: readback.height,
+            pitch_bytes: readback.width * 4,
+            pixels_rgba8: pixels,
+        }))
+    }
+
+    fn finish_frame(&mut self) -> GpuResult<()> {
+        self.submit()?;
+        self.frame_number += 1;
+        if self.print_stats && self.frame_number % 60 == 0 {
+            eprintln!(
+                "renderer: frame {}: {} draws, {} resolves, {} texture uploads, {} textures ({} MiB), {} targets, {} pipelines, skipped {:?}",
+                self.frame_number,
+                self.stats.draws,
+                self.stats.resolves,
+                self.stats.uploads,
+                self.textures.len(),
+                self.texture_bytes >> 20,
+                self.targets.len(),
+                self.pipelines.len(),
+                self.stats.skipped,
+            );
+            self.stats = Stats::default();
+        }
+        self.trim_textures();
+        Ok(())
+    }
+
+    /// Records the copy of the front buffer into this frame's host-visible buffer.
+    fn record_readback(
+        &mut self,
+        source: (u32, u32),
+        size: (u32, u32),
+        swizzle: [u8; 4],
+        address: u32,
+    ) -> GpuResult<()> {
+        let staging = self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?;
+        self.blit(
+            &self.resolved[&address].image,
+            &staging,
+            (0, 0),
+            (0, 0),
+            source,
+        );
+        let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+        let frame = &mut self.frames[self.current];
+        if frame
+            .readback
+            .as_ref()
+            .is_none_or(|readback| readback.buffer.size < bytes)
+        {
+            if let Some(old) = frame.readback.take() {
+                self.gpu.destroy_buffer(&old.buffer);
+            }
+            frame.readback = Some(Readback {
+                buffer: self
+                    .gpu
+                    .buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?,
+                width: 0,
+                height: 0,
+                swizzle: IDENTITY,
+                pending: false,
+            });
+        }
+        let readback = frame.readback.as_mut().expect("created above");
+        (readback.width, readback.height) = size;
+        readback.swizzle = swizzle;
+        readback.pending = true;
+        let region = [vk::BufferImageCopy {
+            image_subresource: first_layer(vk::ImageAspectFlags::COLOR),
+            image_extent: vk::Extent3D {
+                width: size.0,
+                height: size.1,
+                depth: 1,
+            },
+            ..Default::default()
+        }];
+        // SAFETY: the buffer holds `size` texels and the image is in the general layout.
+        unsafe {
+            self.gpu.device.cmd_copy_image_to_buffer(
+                frame.draws,
+                staging.image,
+                vk::ImageLayout::GENERAL,
+                readback.buffer.buffer,
+                &region,
+            );
+        }
+        self.barrier(self.draws());
+        self.discard(staging);
+        Ok(())
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let device = &self.gpu.device;
+        // SAFETY: the device is idle before anything is destroyed, each object once.
+        unsafe {
+            let _ = device.device_wait_idle();
+            for pipeline in self.pipelines.values().flatten() {
+                device.destroy_pipeline(*pipeline, None);
+            }
+            for layout in self.layouts.values() {
+                device.destroy_pipeline_layout(layout.pipeline, None);
+                for set in layout.textures {
+                    device.destroy_descriptor_set_layout(set, None);
+                }
+            }
+            device.destroy_descriptor_set_layout(self.system_layout, None);
+            for shader in self.shaders.values().flatten() {
+                device.destroy_shader_module(shader.module, None);
+            }
+            for sampler in self.samplers.values() {
+                device.destroy_sampler(*sampler, None);
+            }
+        }
+        for (_, image) in self.targets.drain() {
+            self.gpu.destroy_image(image);
+        }
+        for image in self.fallback.drain(..) {
+            self.gpu.destroy_image(image);
+        }
+        for (_, texture) in self.textures.drain() {
+            self.gpu.destroy_image(texture.image);
+        }
+        for (_, resolved) in self.resolved.drain() {
+            self.gpu.destroy_image(resolved.image);
+            for (_, (image, _)) in resolved.sized {
+                self.gpu.destroy_image(image);
+            }
+        }
+        for frame in self.frames.drain(..) {
+            self.gpu.destroy_frame(frame);
+        }
+        self.gpu.destroy_buffer(&self.depth_buffer);
+    }
+}
+
+fn resolved_range(address: u32, image: &Image, format: u8) -> (u32, u32) {
+    let (block, bytes_log2) = texture::block_layout(format);
+    let texels = image.width.next_multiple_of(32) * image.height.next_multiple_of(32);
+    (address, texels / (block * block) << bytes_log2)
+}
+
+fn window_offset(registers: &[u32]) -> (f32, f32) {
+    if registers[reg::PA_SU_SC_MODE_CNTL] >> 16 & 1 == 0 {
+        return (0.0, 0.0);
+    }
+    let offset = registers[reg::PA_SC_WINDOW_OFFSET];
+    (
+        sign_extend(offset, 15) as f32,
+        sign_extend(offset >> 16, 15) as f32,
+    )
+}
+
+/// Window scissor with its offset, clamped to the surface; `None` if empty.
+fn scissor(registers: &[u32], width: u32, height: u32) -> Option<vk::Rect2D> {
+    let (tl, br) = (
+        registers[reg::PA_SC_WINDOW_SCISSOR_TL],
+        registers[reg::PA_SC_WINDOW_SCISSOR_BR],
+    );
+    let (offset_x, offset_y) = if tl >> 31 == 0 {
+        let offset = registers[reg::PA_SC_WINDOW_OFFSET];
+        (sign_extend(offset, 15), sign_extend(offset >> 16, 15))
+    } else {
+        (0, 0)
+    };
+    let place = |value: u32, offset: i32, limit: u32| {
+        ((value & 0x3FFF) as i32 + offset).clamp(0, limit as i32) as u32
+    };
+    let (left, top) = (
+        place(tl, offset_x, width),
+        place(tl >> 16, offset_y, height),
+    );
+    let (right, bottom) = (
+        place(br, offset_x, width),
+        place(br >> 16, offset_y, height),
+    );
+    (left < right && top < bottom).then(|| vk::Rect2D {
+        offset: vk::Offset2D {
+            x: left as i32,
+            y: top as i32,
+        },
+        extent: vk::Extent2D {
+            width: right - left,
+            height: bottom - top,
+        },
+    })
+}
+
+/// The pixels a resolve covers: Direct3D 9 writes the rectangle's three vertices to vf0.
+fn resolve_rectangle(registers: &[u32], read: ReadMemory<'_>) -> Option<(u32, u32, u32, u32)> {
+    let (address, info) = (
+        registers[reg::FETCH_CONSTANTS],
+        registers[reg::FETCH_CONSTANTS + 1],
+    );
+    if address & 3 != 3 || info >> 2 & 0xFF_FFFF != 6 {
+        return None;
+    }
+    let mut bytes = [0_u8; 24];
+    if read(address & 0x1FFF_FFFC, &mut bytes) != 24 {
+        return None;
+    }
+    let half = if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
+        0.5
+    } else {
+        0.0
+    };
+    let (offset_x, offset_y) = window_offset(registers);
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (index, word) in bytes.chunks_exact(4).enumerate() {
+        let word = [word[0], word[1], word[2], word[3]];
+        let value = f32::from_bits(match info & 3 {
+            2 => u32::from_be_bytes(word),
+            _ => u32::from_le_bytes(word),
+        }) + half
+            + if index % 2 == 0 { offset_x } else { offset_y };
+        low[index % 2] = low[index % 2].min(value);
+        high[index % 2] = high[index % 2].max(value);
+    }
+    // Top-left rule: a pixel is covered when its center is.
+    let edge = |value: f32| (value - 0.5).ceil().clamp(0.0, 8192.0) as u32;
+    let bounds = scissor(registers, 8192, 8192)?;
+    let (left, top) = (bounds.offset.x as u32, bounds.offset.y as u32);
+    let (right, bottom) = (left + bounds.extent.width, top + bounds.extent.height);
+    let (x0, y0) = (
+        edge(low[0]).clamp(left, right),
+        edge(low[1]).clamp(top, bottom),
+    );
+    let (x1, y1) = (
+        edge(high[0]).clamp(left, right),
+        edge(high[1]).clamp(top, bottom),
+    );
+    // Resolves work on 8x8 blocks.
+    Some((
+        x0 & !7,
+        y0 & !7,
+        x1.next_multiple_of(8),
+        y1.next_multiple_of(8),
+    ))
+}
+
+/// The clear value register interpreted in the render target's own packing.
+fn clear_color(format: u8, high: u32, low: u32) -> [f32; 4] {
+    let bits = |value: u32, shift: u32, count: u32| value >> shift & ((1 << count) - 1);
+    let half = |value: u32| half_to_f32((value & 0xFFFF) as u16);
+    match format {
+        0 => std::array::from_fn(|index| bits(high, 8 * index as u32, 8) as f32 / 255.0),
+        2 => [
+            bits(high, 0, 10) as f32 / 1023.0,
+            bits(high, 10, 10) as f32 / 1023.0,
+            bits(high, 20, 10) as f32 / 1023.0,
+            (high >> 30) as f32 / 3.0,
+        ],
+        3 => [
+            float_7e3(bits(high, 0, 10)),
+            float_7e3(bits(high, 10, 10)),
+            float_7e3(bits(high, 20, 10)),
+            (high >> 30) as f32 / 3.0,
+        ],
+        6 => [half(high), half(high >> 16), 0.0, 0.0],
+        7 => [half(high), half(high >> 16), half(low), half(low >> 16)],
+        14 => [f32::from_bits(high), 0.0, 0.0, 0.0],
+        15 => [f32::from_bits(high), f32::from_bits(low), 0.0, 0.0],
+        _ => [0.0; 4],
+    }
+}
+
+fn half_to_f32(value: u16) -> f32 {
+    let sign = if value >> 15 != 0 { -1.0 } else { 1.0 };
+    let (exponent, mantissa) = (i32::from(value >> 10 & 31), f32::from(value & 0x3FF));
+    if exponent == 0 {
+        sign * mantissa * 2_f32.powi(-24)
+    } else {
+        sign * (1.0 + mantissa / 1024.0) * 2_f32.powi(exponent - 15)
+    }
+}
+
+fn blend_state(control: u32, mask: u32) -> vk::PipelineColorBlendAttachmentState {
+    let factor = |value: u32| match value & 0x1F {
+        1 => vk::BlendFactor::ONE,
+        4 => vk::BlendFactor::SRC_COLOR,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        6 => vk::BlendFactor::SRC_ALPHA,
+        7 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        8 => vk::BlendFactor::DST_COLOR,
+        9 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        10 => vk::BlendFactor::DST_ALPHA,
+        11 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        12 => vk::BlendFactor::CONSTANT_COLOR,
+        13 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        14 => vk::BlendFactor::CONSTANT_ALPHA,
+        15 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+        16 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        _ => vk::BlendFactor::ZERO,
+    };
+    let operation = |value: u32| match value & 7 {
+        1 => vk::BlendOp::SUBTRACT,
+        2 => vk::BlendOp::MIN,
+        3 => vk::BlendOp::MAX,
+        4 => vk::BlendOp::REVERSE_SUBTRACT,
+        _ => vk::BlendOp::ADD,
+    };
+    vk::PipelineColorBlendAttachmentState {
+        // One, zero, add on both halves is a plain write.
+        blend_enable: u32::from(control != 0x0001_0001 && control != 0),
+        src_color_blend_factor: factor(control),
+        dst_color_blend_factor: factor(control >> 8),
+        color_blend_op: operation(control >> 5),
+        src_alpha_blend_factor: factor(control >> 16),
+        dst_alpha_blend_factor: factor(control >> 24),
+        alpha_blend_op: operation(control >> 21),
+        color_write_mask: vk::ColorComponentFlags::from_raw(mask),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_fans_and_quads_become_lists() {
+        let strip = list_indices(6, &[0, 1, 2, 3], None).unwrap();
+        assert_eq!(strip, (2, vec![0, 1, 2, 2, 1, 3]));
+        let restarted = list_indices(6, &[0, 1, 2, 0xFFFF, 3, 4, 5], Some(0xFFFF)).unwrap();
+        assert_eq!(restarted.1, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            list_indices(5, &[7, 8, 9, 10], None).unwrap().1,
+            [7, 8, 9, 7, 9, 10]
+        );
+        assert_eq!(
+            list_indices(13, &[0, 1, 2, 3], None).unwrap().1,
+            [0, 1, 2, 0, 2, 3]
+        );
+        assert!(list_indices(0x11, &[0], None).is_none());
+    }
+
+    #[test]
+    fn clear_values_follow_the_target_packing() {
+        assert_eq!(clear_color(0, 0xFF00_00FF, 0), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(clear_color(7, 0x3C00_0000, 0x3C00), [0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(float_7e3(0x180), 1.0);
+    }
+
+    #[test]
+    fn the_scissor_follows_the_window_offset() {
+        let mut registers = vec![0; 0x5000];
+        registers[reg::PA_SC_WINDOW_SCISSOR_BR] = 1280 | 720 << 16;
+        let whole = scissor(&registers, 1280, 1024).unwrap();
+        assert_eq!((whole.extent.width, whole.extent.height), (1280, 720));
+        // A second tile starts 352 lines down.
+        registers[reg::PA_SC_WINDOW_OFFSET] = ((-352_i32) as u32 & 0x7FFF) << 16;
+        assert_eq!(scissor(&registers, 1280, 1024).unwrap().extent.height, 368);
+    }
+}

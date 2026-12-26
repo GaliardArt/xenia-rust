@@ -42,6 +42,7 @@ pub mod rectangle_list;
 pub mod rectangle_list_preflight;
 pub mod rectangle_list_spirv;
 pub mod rectangle_list_vertex_stream;
+pub mod renderer;
 pub mod sampled_texture;
 pub mod scalar_alu;
 pub mod shader;

@@ -1,0 +1,456 @@
+//! Vulkan 1.3 device, images and per-frame resources of the general renderer.
+
+use ash::{Device, Entry, Instance, vk};
+
+pub type GpuResult<T> = Result<T, vk::Result>;
+
+/// Bytes each frame may upload before the renderer has to submit and wait.
+pub const UPLOAD_BYTES: u64 = 128 << 20;
+const DESCRIPTOR_SETS: u32 = 8192;
+const DESCRIPTOR_IMAGES: u32 = 65536;
+
+pub struct Gpu {
+    _entry: Entry,
+    instance: Instance,
+    pub device: Device,
+    pub queue: vk::Queue,
+    pub family: u32,
+    pub name: String,
+    memory: vk::PhysicalDeviceMemoryProperties,
+}
+
+pub struct Image {
+    pub image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub kind: vk::ImageViewType,
+    pub levels: u32,
+    views: Vec<(vk::ComponentMapping, vk::ImageView)>,
+}
+
+pub struct Buffer {
+    pub buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub mapped: *mut u8,
+    pub size: u64,
+}
+
+// SAFETY: the mapping is owned by the buffer and only reached through `&mut Renderer`.
+unsafe impl Send for Buffer {}
+
+pub struct ImageRequest {
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub kind: vk::ImageViewType,
+    pub levels: u32,
+    pub usage: vk::ImageUsageFlags,
+}
+
+impl Gpu {
+    pub fn new() -> Result<Self, String> {
+        // SAFETY: plain loader and instance creation; every handle is owned by the result.
+        unsafe {
+            let entry = Entry::load().map_err(|error| format!("Vulkan loader: {error}"))?;
+            let application = vk::ApplicationInfo::default()
+                .application_name(c"Xenia Rust")
+                .api_version(vk::API_VERSION_1_3);
+            let instance = entry
+                .create_instance(
+                    &vk::InstanceCreateInfo::default().application_info(&application),
+                    None,
+                )
+                .map_err(|error| format!("Vulkan instance: {error}"))?;
+            let devices = instance
+                .enumerate_physical_devices()
+                .map_err(|error| format!("Vulkan devices: {error}"))?;
+            let mut best: Option<(u32, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> =
+                None;
+            for physical in devices {
+                let properties = instance.get_physical_device_properties(physical);
+                if properties.api_version < vk::API_VERSION_1_3 {
+                    continue;
+                }
+                let family = instance
+                    .get_physical_device_queue_family_properties(physical)
+                    .iter()
+                    .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS));
+                let rank = match properties.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                    _ => 2,
+                };
+                if let Some(family) = family {
+                    if best.as_ref().is_none_or(|best| rank < best.0) {
+                        best = Some((rank, physical, family as u32, properties));
+                    }
+                }
+            }
+            let (_, physical, family, properties) = best.ok_or("no Vulkan 1.3 graphics device")?;
+            let supported = instance.get_physical_device_features(physical);
+            let features = vk::PhysicalDeviceFeatures::default()
+                .independent_blend(supported.independent_blend != 0)
+                .depth_clamp(supported.depth_clamp != 0)
+                .depth_bias_clamp(supported.depth_bias_clamp != 0)
+                .sampler_anisotropy(supported.sampler_anisotropy != 0)
+                .texture_compression_bc(supported.texture_compression_bc != 0);
+            let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(true)
+                .synchronization2(true);
+            let mut features12 =
+                vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(true);
+            let priorities = [1.0];
+            let queues = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(family)
+                .queue_priorities(&priorities)];
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&queues)
+                        .enabled_features(&features)
+                        .push_next(&mut features12)
+                        .push_next(&mut features13),
+                    None,
+                )
+                .map_err(|error| format!("Vulkan device: {error}"))?;
+            Ok(Self {
+                queue: device.get_device_queue(family, 0),
+                memory: instance.get_physical_device_memory_properties(physical),
+                name: properties.device_name_as_c_str().map_or_else(
+                    |_| "?".to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                ),
+                _entry: entry,
+                instance,
+                device,
+                family,
+            })
+        }
+    }
+
+    fn allocate(
+        &self,
+        requirements: vk::MemoryRequirements,
+        wanted: vk::MemoryPropertyFlags,
+        required: vk::MemoryPropertyFlags,
+    ) -> GpuResult<vk::DeviceMemory> {
+        let find = |flags: vk::MemoryPropertyFlags| {
+            (0..self.memory.memory_type_count).find(|&index| {
+                requirements.memory_type_bits & (1 << index) != 0
+                    && self.memory.memory_types[index as usize]
+                        .property_flags
+                        .contains(flags)
+            })
+        };
+        let mut result = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        for flags in [wanted, required] {
+            let Some(index) = find(flags) else { continue };
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(index);
+            // SAFETY: the type index was reported by this device.
+            result = unsafe { self.device.allocate_memory(&info, None) };
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
+    }
+
+    pub fn image(&self, request: &ImageRequest) -> GpuResult<Image> {
+        let volume = request.kind == vk::ImageViewType::TYPE_3D;
+        let cube = request.kind == vk::ImageViewType::CUBE;
+        let info = vk::ImageCreateInfo::default()
+            .flags(if cube {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            })
+            .image_type(if volume {
+                vk::ImageType::TYPE_3D
+            } else {
+                vk::ImageType::TYPE_2D
+            })
+            .format(request.format)
+            .extent(vk::Extent3D {
+                width: request.width,
+                height: request.height,
+                depth: if volume { request.depth } else { 1 },
+            })
+            .mip_levels(request.levels)
+            .array_layers(if cube { 6 } else { 1 })
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(request.usage);
+        // SAFETY: creation, binding and failure cleanup of handles this function owns.
+        unsafe {
+            let image = self.device.create_image(&info, None)?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let memory = match self.allocate(requirements, local, vk::MemoryPropertyFlags::empty())
+            {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.device.destroy_image(image, None);
+                    return Err(error);
+                }
+            };
+            self.device.bind_image_memory(image, memory, 0)?;
+            Ok(Image {
+                image,
+                memory,
+                format: request.format,
+                width: request.width,
+                height: request.height,
+                kind: request.kind,
+                levels: request.levels,
+                views: Vec::new(),
+            })
+        }
+    }
+
+    /// The view of `image` with the given component mapping, created on first use.
+    pub fn view(
+        &self,
+        image: &mut Image,
+        components: vk::ComponentMapping,
+    ) -> GpuResult<vk::ImageView> {
+        let same = |known: &vk::ComponentMapping| {
+            (known.r, known.g, known.b, known.a)
+                == (components.r, components.g, components.b, components.a)
+        };
+        if let Some((_, view)) = image.views.iter().find(|(known, _)| same(known)) {
+            return Ok(*view);
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.image)
+            .view_type(image.kind)
+            .format(image.format)
+            .components(components)
+            .subresource_range(whole(image.format));
+        // SAFETY: the image is alive and the range covers it.
+        let view = unsafe { self.device.create_image_view(&info, None)? };
+        image.views.push((components, view));
+        Ok(view)
+    }
+
+    pub fn destroy_image(&self, image: Image) {
+        // SAFETY: callers only pass images no submitted work uses any more.
+        unsafe {
+            for (_, view) in image.views {
+                self.device.destroy_image_view(view, None);
+            }
+            self.device.destroy_image(image.image, None);
+            self.device.free_memory(image.memory, None);
+        }
+    }
+
+    pub fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, read: bool) -> GpuResult<Buffer> {
+        let info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let wanted = if read {
+            host | vk::MemoryPropertyFlags::HOST_CACHED
+        } else {
+            host
+        };
+        // SAFETY: creation, binding and mapping of handles this function owns.
+        unsafe {
+            let buffer = self.device.create_buffer(&info, None)?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let memory = self.allocate(requirements, wanted, host)?;
+            self.device.bind_buffer_memory(buffer, memory, 0)?;
+            let mapped =
+                self.device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            Ok(Buffer {
+                buffer,
+                memory,
+                mapped: mapped.cast(),
+                size,
+            })
+        }
+    }
+
+    pub fn destroy_buffer(&self, buffer: &Buffer) {
+        // SAFETY: callers only pass buffers no submitted work uses any more.
+        unsafe {
+            self.device.destroy_buffer(buffer.buffer, None);
+            self.device.free_memory(buffer.memory, None);
+        }
+    }
+
+    pub fn frame(&self) -> GpuResult<Frame> {
+        // SAFETY: plain creation of handles owned by the frame.
+        unsafe {
+            let pool = self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.family)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                None,
+            )?;
+            let commands = self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(2),
+            )?;
+            let sizes = [
+                size(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, 16),
+                size(vk::DescriptorType::STORAGE_BUFFER, 16),
+                size(vk::DescriptorType::SAMPLED_IMAGE, DESCRIPTOR_IMAGES),
+                size(vk::DescriptorType::SAMPLER, DESCRIPTOR_IMAGES),
+            ];
+            let descriptors = self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(DESCRIPTOR_SETS)
+                    .pool_sizes(&sizes),
+                None,
+            )?;
+            Ok(Frame {
+                pool,
+                uploads: commands[0],
+                draws: commands[1],
+                fence: self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)?,
+                descriptors,
+                upload: self.buffer(
+                    UPLOAD_BYTES,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::INDEX_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC,
+                    false,
+                )?,
+                used: 0,
+                sets: 0,
+                images: 0,
+                system_set: vk::DescriptorSet::null(),
+                garbage: Vec::new(),
+                readback: None,
+                submitted: false,
+            })
+        }
+    }
+
+    pub fn destroy_frame(&self, frame: Frame) {
+        // SAFETY: called with the device idle.
+        unsafe {
+            self.device.destroy_command_pool(frame.pool, None);
+            self.device.destroy_fence(frame.fence, None);
+            self.device.destroy_descriptor_pool(frame.descriptors, None);
+        }
+        self.destroy_buffer(&frame.upload);
+        for image in frame.garbage {
+            self.destroy_image(image);
+        }
+        if let Some(readback) = frame.readback {
+            self.destroy_buffer(&readback.buffer);
+        }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: the renderer destroyed everything created from the device first.
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn size(kind: vk::DescriptorType, count: u32) -> vk::DescriptorPoolSize {
+    vk::DescriptorPoolSize::default()
+        .ty(kind)
+        .descriptor_count(count)
+}
+
+/// A guest frame on its way back to the host for presentation.
+pub struct Readback {
+    pub buffer: Buffer,
+    pub width: u32,
+    pub height: u32,
+    /// Source component of each output channel (4 = zero, 5 = one).
+    pub swizzle: [u8; 4],
+    pub pending: bool,
+}
+
+pub struct Frame {
+    pub pool: vk::CommandPool,
+    /// Texture uploads, submitted ahead of `draws`.
+    pub uploads: vk::CommandBuffer,
+    pub draws: vk::CommandBuffer,
+    pub fence: vk::Fence,
+    pub descriptors: vk::DescriptorPool,
+    pub upload: Buffer,
+    pub used: u64,
+    pub sets: u32,
+    pub images: u32,
+    pub system_set: vk::DescriptorSet,
+    /// Images replaced while this frame may still use them.
+    pub garbage: Vec<Image>,
+    pub readback: Option<Readback>,
+    pub submitted: bool,
+}
+
+impl Frame {
+    /// Whether `bytes` more uploads and one more draw fit.
+    pub fn has_room(&self, bytes: u64) -> bool {
+        self.used + bytes + 4096 <= self.upload.size
+            && self.sets + 2 <= DESCRIPTOR_SETS
+            && self.images + 64 <= DESCRIPTOR_IMAGES
+    }
+
+    /// Reserves upload space; the caller has checked [`Self::has_room`].
+    pub fn reserve(&mut self, bytes: usize, alignment: u64) -> (u64, &mut [u8]) {
+        let offset = self.used.next_multiple_of(alignment);
+        self.used = offset + bytes as u64;
+        assert!(self.used <= self.upload.size, "upload buffer overflow");
+        // SAFETY: the range lies inside the mapping and is handed out once per frame.
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(self.upload.mapped.add(offset as usize), bytes)
+        };
+        (offset, slice)
+    }
+
+    pub fn upload_words(&mut self, words: &[u32], alignment: u64) -> u64 {
+        let (offset, target) = self.reserve(words.len() * 4, alignment);
+        for (target, word) in target.chunks_exact_mut(4).zip(words) {
+            target.copy_from_slice(&word.to_le_bytes());
+        }
+        offset
+    }
+}
+
+pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
+    if format == vk::Format::D32_SFLOAT_S8_UINT {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::COLOR
+    }
+}
+
+/// Every level and layer of an image of `format`.
+pub fn whole(format: vk::Format) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: aspect(format),
+        base_mip_level: 0,
+        level_count: vk::REMAINING_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: vk::REMAINING_ARRAY_LAYERS,
+    }
+}
+
+/// Level 0, layer 0 of one aspect.
+pub fn first_layer(aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers {
+        aspect_mask: aspect,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}

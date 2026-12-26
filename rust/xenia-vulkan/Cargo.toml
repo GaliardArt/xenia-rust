@@ -8,6 +8,7 @@ description = "Vulkan graphics device backend for the Rust Xenia core"
 
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["loaded", "std", "debug"] }
+naga = { version = "=26.0.0", features = ["wgsl-in", "spv-out"] }
 xenia-core = { path = "../xenia-core" }
 
 # Vulkan uses a native driver API. Keep unsafe FFI isolated to this crate;

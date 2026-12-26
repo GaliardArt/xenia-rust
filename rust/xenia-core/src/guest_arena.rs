@@ -287,6 +287,33 @@ impl FlatMemory {
         })
     }
 
+    /// Copies out as many bytes as lie in readable pages from `address` on; returns the count.
+    pub fn copy_out(&self, address: u32, out: &mut [u8]) -> usize {
+        let mut done = 0;
+        while done < out.len() {
+            let Some(at) = u32::try_from(done)
+                .ok()
+                .and_then(|done| address.checked_add(done))
+            else {
+                break;
+            };
+            if self.arena.page_flags(at) & PAGE_LOOSE_READ == 0 {
+                break;
+            }
+            let length = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(out.len() - done);
+            // SAFETY: the page is mapped and `length` stays inside it; `out` is host memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.arena.memory.base.as_ptr().add(at as usize),
+                    out[done..].as_mut_ptr(),
+                    length,
+                );
+            }
+            done += length;
+        }
+        done
+    }
+
     #[inline(always)]
     pub fn write<const N: usize>(&self, address: u32, data: [u8; N]) -> bool {
         let allowed = self.allowed(address, N, PAGE_WRITE, PAGE_COMPILED);

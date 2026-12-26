@@ -277,6 +277,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut diagnostic_deterministic = false;
             let mut diagnostic_all_cpus = false;
             let mut jit = false;
+            let mut renderer = false;
             let mut press_back_at: Option<usize> = None;
             // Button mask injected at `press_back_at` (default XINPUT_GAMEPAD_BACK).
             let mut press_mask: u16 = 0x0020;
@@ -410,6 +411,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         })?);
                     }
                     "--jit" if !jit => jit = true,
+                    "--renderer" if !renderer => renderer = true,
                     "--diagnostic-all-cpus" if !diagnostic_all_cpus => {
                         diagnostic_all_cpus = true;
                     }
@@ -647,7 +649,37 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut bridge_handle: Option<
                 Arc<xenia_vulkan::gpu_draw_bridge::SynchronizedVulkanDrawBackend>,
             > = None;
-            if diagnostic_gpu_vulkan {
+            if renderer {
+                // The general renderer replaces the proven per-draw paths.
+                let sink: Option<xenia_vulkan::renderer::backend::FrameSink> =
+                    if diagnostic_gpu_present {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let presenter =
+                                xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
+                                    1280,
+                                    720,
+                                    "Xenia Rust",
+                                )
+                                .map_err(io::Error::other)?;
+                            Some(Box::new(move |frame| {
+                                if let Err(error) = presenter.present_frame(frame) {
+                                    eprintln!("presentation failed: {error}");
+                                }
+                            }))
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        None
+                    } else {
+                        None
+                    };
+                let backend = xenia_vulkan::renderer::backend::RendererBackend::new(sink)
+                    .map_err(io::Error::other)?;
+                println!("probe-title: renderer device={:?}", backend.device_name());
+                runtime
+                    .guest_gpu_state()
+                    .set_draw_backend(Some(Arc::new(backend)));
+            } else if diagnostic_gpu_vulkan {
                 let backend = xenia_vulkan::VulkanBackend::new()?;
                 let device = backend.device_info();
                 println!(

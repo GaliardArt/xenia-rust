@@ -58,6 +58,19 @@ impl<'a> GuestPhysicalMemory<'a> {
             .map_err(PhysicalGuestMemoryError::Mapping)
     }
 
+    /// Copies raw guest bytes from `physical` on, stopping at the first unmapped page; returns
+    /// how many were copied. For bulk texture and vertex data.
+    pub fn read_bytes(&self, physical: u32, out: &mut [u8]) -> usize {
+        let Ok(address) = gpu_physical_to_guest_address(physical) else {
+            return 0;
+        };
+        let available = (GPU_PHYSICAL_APERTURE_SIZE - physical) as usize;
+        let length = out.len().min(available);
+        self.address_space
+            .flat_memory()
+            .copy_out(address.0, &mut out[..length])
+    }
+
     /// The mapped region containing `physical`, or an error if it is unmapped.
     pub fn region(&self, physical: u32) -> Result<PhysicalRegionInfo, PhysicalGuestMemoryError> {
         let address = gpu_physical_to_guest_address(physical)?;
