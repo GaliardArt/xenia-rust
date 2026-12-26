@@ -5,7 +5,7 @@
 //! XE_SWAP completion, scanout, vblank, or guest fence evidence.
 
 use ash::{Entry, Instance, vk};
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
@@ -39,7 +39,38 @@ type XStoreName = unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char) -> c
 type XMapWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XSync = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type XDestroyWindow = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XSelectInput = unsafe extern "C" fn(*mut c_void, c_ulong, c_long) -> c_int;
+type XPending = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XNextEvent = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
+type XLookupKeysym = unsafe extern "C" fn(*mut XEvent, c_int) -> c_ulong;
+type XInternAtom = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+type XSetWMProtocols = unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_ulong, c_int) -> c_int;
+type XkbSetDetectableAutoRepeat = unsafe extern "C" fn(*mut c_void, c_int, *mut c_int) -> c_int;
 type XCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+/// Xlib's event union: 24 longs, with the fields this module reads at their LP64 offsets.
+#[repr(C, align(8))]
+struct XEvent([u8; 192]);
+
+impl XEvent {
+    fn kind(&self) -> i32 {
+        i32::from_ne_bytes(self.0[..4].try_into().expect("four bytes"))
+    }
+
+    /// `data.l[0]` of a client message.
+    fn message(&self) -> u64 {
+        u64::from_ne_bytes(self.0[56..64].try_into().expect("eight bytes"))
+    }
+}
+
+/// What the user did to the window since the last poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowEvent {
+    /// X keysym of the unshifted key, and whether it went down.
+    Key(u32, bool),
+    FocusLost,
+    CloseRequested,
+}
 
 #[derive(Clone, Copy)]
 struct XlibApi {
@@ -53,6 +84,13 @@ struct XlibApi {
     sync: XSync,
     destroy_window: XDestroyWindow,
     close_display: XCloseDisplay,
+    select_input: XSelectInput,
+    pending: XPending,
+    next_event: XNextEvent,
+    lookup_keysym: XLookupKeysym,
+    intern_atom: XInternAtom,
+    set_wm_protocols: XSetWMProtocols,
+    set_detectable_auto_repeat: XkbSetDetectableAutoRepeat,
 }
 
 unsafe fn load_symbol<T: Copy>(library: *mut c_void, name: &CStr) -> Result<T, String> {
@@ -90,6 +128,16 @@ impl XlibApi {
                     sync: load_symbol(library, c"XSync")?,
                     destroy_window: load_symbol(library, c"XDestroyWindow")?,
                     close_display: load_symbol(library, c"XCloseDisplay")?,
+                    select_input: load_symbol(library, c"XSelectInput")?,
+                    pending: load_symbol(library, c"XPending")?,
+                    next_event: load_symbol(library, c"XNextEvent")?,
+                    lookup_keysym: load_symbol(library, c"XLookupKeysym")?,
+                    intern_atom: load_symbol(library, c"XInternAtom")?,
+                    set_wm_protocols: load_symbol(library, c"XSetWMProtocols")?,
+                    set_detectable_auto_repeat: load_symbol(
+                        library,
+                        c"XkbSetDetectableAutoRepeat",
+                    )?,
                 })
             }
         })();
@@ -105,9 +153,37 @@ struct XlibWindow {
     api: XlibApi,
     display: *mut c_void,
     window: c_ulong,
+    delete_window: c_ulong,
 }
 
 impl XlibWindow {
+    fn poll_events(&mut self) -> Vec<WindowEvent> {
+        const KEY_PRESS: i32 = 2;
+        const KEY_RELEASE: i32 = 3;
+        const FOCUS_OUT: i32 = 10;
+        const CLIENT_MESSAGE: i32 = 33;
+        let mut events = Vec::new();
+        // SAFETY: the display is live and used only by this thread; XNextEvent does not block
+        // while XPending reports events, and it fills the whole union.
+        while unsafe { (self.api.pending)(self.display) } > 0 {
+            let mut event = XEvent([0; 192]);
+            unsafe { (self.api.next_event)(self.display, &mut event) };
+            match event.kind() {
+                kind @ (KEY_PRESS | KEY_RELEASE) => {
+                    // SAFETY: the event is a key event, as XLookupKeysym requires.
+                    let key = unsafe { (self.api.lookup_keysym)(&mut event, 0) };
+                    events.push(WindowEvent::Key(key as u32, kind == KEY_PRESS));
+                }
+                FOCUS_OUT => events.push(WindowEvent::FocusLost),
+                CLIENT_MESSAGE if event.message() == self.delete_window as u64 => {
+                    events.push(WindowEvent::CloseRequested);
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+
     fn new(width: u32, height: u32, title: &str) -> Result<Self, String> {
         if width == 0 || height == 0 {
             return Err("Xlib window extent must be nonzero".to_owned());
@@ -150,13 +226,25 @@ impl XlibWindow {
         // SAFETY: The window belongs to this display; title is NUL-terminated.
         unsafe {
             (api.store_name)(display, window, title.as_ptr());
+        }
+        // Key press, key release and focus change.
+        const EVENTS: c_long = 1 | 2 | 1 << 21;
+        // SAFETY: As above; the atom name is static and the protocol list is one local atom.
+        let delete_window = unsafe {
+            let mut atom = (api.intern_atom)(display, c"WM_DELETE_WINDOW".as_ptr(), 0);
+            (api.set_wm_protocols)(display, window, &mut atom, 1);
+            (api.select_input)(display, window, EVENTS);
+            // Held keys then repeat presses only, without fake releases in between.
+            (api.set_detectable_auto_repeat)(display, 1, ptr::null_mut());
             (api.map_window)(display, window);
             (api.sync)(display, 0);
-        }
+            atom
+        };
         Ok(Self {
             api,
             display,
             window,
+            delete_window,
         })
     }
 }
@@ -1051,6 +1139,10 @@ impl XlibVulkanPresenter {
         })
     }
 
+    pub fn poll_events(&mut self) -> Vec<WindowEvent> {
+        self.window.poll_events()
+    }
+
     pub fn hold_window(&self, duration: Duration) {
         std::thread::sleep(duration);
         let _keep_window_alive = &self.window.window;
@@ -1060,7 +1152,7 @@ impl XlibVulkanPresenter {
 
 /// Aspect-fit nearest-neighbor scaling into the negotiated WSI extent.
 /// Guest memory remains untouched; letterbox pixels are opaque black.
-fn scale_rgba8_to_extent(
+pub(crate) fn scale_rgba8_to_extent(
     source: &[u8],
     source_width: u32,
     source_height: u32,

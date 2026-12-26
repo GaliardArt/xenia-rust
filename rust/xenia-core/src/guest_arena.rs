@@ -69,9 +69,9 @@ impl Mapping {
         }
     }
 
-    /// Replaces `[offset, offset + length)` of this mapping with the same range of `other`.
-    fn mirror(&self, other: &Self, offset: usize, length: usize) -> io::Result<()> {
-        assert!(offset + length <= self.size && offset + length <= other.size);
+    /// Replaces `[offset, offset + length)` of this mapping with a range of `other`.
+    fn mirror(&self, offset: usize, other: &Self, source: usize, length: usize) -> io::Result<()> {
+        assert!(offset + length <= self.size && source + length <= other.size);
         // SAFETY: the target range lies inside this mapping, which this object owns.
         let result = unsafe {
             libc::mmap(
@@ -80,7 +80,7 @@ impl Mapping {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE,
                 other.file.as_raw_fd(),
-                offset as libc::off_t,
+                source as libc::off_t,
             )
         };
         if result == libc::MAP_FAILED {
@@ -122,11 +122,23 @@ impl GuestArena {
 
     /// Makes a 16 MiB aligned range show the memory and page flags of another arena.
     pub fn mirror_from(&self, other: &Self, base: u32, length: usize) -> io::Result<()> {
-        assert!(base & 0xFF_FFFF == 0 && length & 0xFF_FFFF == 0);
-        self.memory.mirror(&other.memory, base as usize, length)?;
+        self.show(base, other, base, length)
+    }
+
+    /// Makes a range of this arena a second view of another one: same bytes, same page flags.
+    pub fn alias(&self, view: u32, target: u32, length: usize) -> io::Result<()> {
+        self.show(view, self, target, length)
+    }
+
+    fn show(&self, view: u32, other: &Self, target: u32, length: usize) -> io::Result<()> {
+        assert!((view | target) & 0xFF_FFFF == 0 && length & 0xFF_FFFF == 0);
+        let page = |address: u32| (address / PAGE_SIZE) as usize;
+        self.memory
+            .mirror(view as usize, &other.memory, target as usize, length)?;
         self.pages.mirror(
+            page(view),
             &other.pages,
-            (base / PAGE_SIZE) as usize,
+            page(target),
             length / PAGE_SIZE as usize,
         )
     }

@@ -20,6 +20,8 @@ pub mod draw_resources;
 pub mod edram_persistence;
 pub mod edram_tiled;
 pub use diagnostic_pipeline::DiagnosticDrawError;
+#[cfg(target_os = "linux")]
+pub mod game_window;
 pub mod gpu_draw_bridge;
 pub mod guest_color_target;
 pub mod guest_draw_preflight;

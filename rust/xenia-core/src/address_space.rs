@@ -1,7 +1,8 @@
 //! Region-based guest address space with explicit permissions.
 //!
-//! MMIO routing, page-level protection changes, aliases, physical mappings, and
-//! invalidation callbacks are intentionally not implemented yet.
+//! Physical memory appears twice, as on the console: at 0xA0000000 (64 KiB pages), where its
+//! regions live, and at 0xC0000000 (16 MiB pages). The third view, at 0xE0000000, is offset by
+//! one page there and is not implemented; nothing hands out addresses in it.
 
 use core::fmt;
 
@@ -138,10 +139,28 @@ pub struct GuestAddressSpace {
 #[derive(Debug, Default)]
 struct LastRegion(std::sync::atomic::AtomicUsize);
 
+/// First address of the second view of physical memory, the first view, and their length.
+const PHYSICAL_VIEW: u32 = 0xC000_0000;
+const PHYSICAL_BASE: u32 = 0xA000_0000;
+const PHYSICAL_SIZE: u32 = 0x1000_0000;
+
+/// Moves an address in the second view of physical memory to the first, where regions are kept.
+pub fn canonical(address: GuestAddress) -> GuestAddress {
+    if (PHYSICAL_VIEW..PHYSICAL_VIEW + PHYSICAL_SIZE).contains(&address.0) {
+        GuestAddress(address.0 - PHYSICAL_VIEW + PHYSICAL_BASE)
+    } else {
+        address
+    }
+}
+
 impl Default for GuestAddressSpace {
     fn default() -> Self {
+        let arena = GuestArena::new().expect("host cannot reserve a guest address space");
+        arena
+            .alias(PHYSICAL_VIEW, PHYSICAL_BASE, PHYSICAL_SIZE as usize)
+            .expect("host cannot alias physical memory");
         Self {
-            arena: Arc::new(GuestArena::new().expect("host cannot reserve a guest address space")),
+            arena: Arc::new(arena),
             regions: Vec::new(),
             last_region: LastRegion::default(),
         }
@@ -610,6 +629,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         size: usize,
     ) -> Result<&[u8], AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
@@ -627,6 +647,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         bytes: &[u8],
     ) -> Result<(), AddressSpaceError> {
+        let address = canonical(address);
         // Adjacent committed regions are one contiguous range to the guest (a loader's 64 KiB
         // allocations back to back), so a buffer may span them. Every piece is checked before
         // the first byte is written.
@@ -667,6 +688,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         size: usize,
     ) -> Result<Vec<u8>, AddressSpaceError> {
+        let address = canonical(address);
         let mut out = Vec::with_capacity(size);
         let mut cursor = u64::from(address.0);
         let end = cursor + size as u64;
@@ -763,6 +785,7 @@ impl GuestAddressSpace {
         &self,
         address: GuestAddress,
     ) -> Result<GuestMemoryRegionInfo, AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         Ok(GuestMemoryRegionInfo {
             base: region.base,
@@ -807,6 +830,7 @@ impl GuestAddressSpace {
     }
 
     pub fn read_u8(&self, address: GuestAddress) -> Result<u8, AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
@@ -820,6 +844,7 @@ impl GuestAddressSpace {
     }
 
     pub fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region_mut(address)?;
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
@@ -834,6 +859,7 @@ impl GuestAddressSpace {
     }
 
     pub fn read_u16_be(&self, address: GuestAddress) -> Result<u16, AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
@@ -852,6 +878,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         value: u16,
     ) -> Result<(), AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region_mut(address)?;
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
@@ -866,6 +893,7 @@ impl GuestAddressSpace {
     }
 
     pub fn read_u32_be(&self, address: GuestAddress) -> Result<u32, AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
@@ -886,6 +914,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         value: u32,
     ) -> Result<(), AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region_mut(address)?;
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
@@ -900,6 +929,7 @@ impl GuestAddressSpace {
     }
 
     pub fn read_u64_be(&self, address: GuestAddress) -> Result<u64, AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {
             return Err(AddressSpaceError::PermissionDenied);
@@ -920,6 +950,7 @@ impl GuestAddressSpace {
         address: GuestAddress,
         value: u64,
     ) -> Result<(), AddressSpaceError> {
+        let address = canonical(address);
         let region = self.find_region_mut(address)?;
         if !region.permissions.write {
             return Err(AddressSpaceError::PermissionDenied);
@@ -1396,5 +1427,33 @@ mod tests {
             Err(AddressSpaceError::UnmappedAddress)
         );
         assert_eq!(space.read_u32_be(GuestAddress(0x1000)), Ok(0x1234_5678));
+    }
+
+    #[test]
+    fn physical_memory_shows_through_both_views() {
+        let mut space = GuestAddressSpace::new();
+        space
+            .map(
+                GuestAddress(0xA000_1000),
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        space
+            .write_u32_be(GuestAddress(0xC000_1010), 0x1234_5678)
+            .unwrap();
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA000_1010)),
+            Ok(0x1234_5678)
+        );
+        let flat = space.flat_memory();
+        assert_eq!(flat.read(0xC000_1010), Some([0x12, 0x34, 0x56, 0x78]));
+        assert!(flat.write(0xC000_1014, [1, 2, 3, 4]));
+        assert_eq!(
+            space.read_u32_be(GuestAddress(0xA000_1014)),
+            Ok(0x0102_0304)
+        );
+        assert!(space.read_u32_be(GuestAddress(0xC000_2000)).is_err());
+        assert_eq!(flat.read::<4>(0xC000_2000), None);
     }
 }

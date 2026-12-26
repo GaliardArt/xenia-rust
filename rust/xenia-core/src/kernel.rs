@@ -4,7 +4,9 @@
 //! and bounded PPC thread quanta. The emulator's outer CPU loop still owns quantum
 //! cadence, import resolution and hardware exception entry/return.
 
-use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions};
+mod title_exports;
+
+use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions, canonical};
 use crate::cpu::{
     PPC_MSR_FP, PPC_MSR_VP, PpcError, PpcException, PpcInterpreter, PpcMemoryAccess, PpcState,
 };
@@ -23,7 +25,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Handle = u32;
@@ -3694,10 +3696,23 @@ impl KernelExportTable {
             .map_err(|_| STATUS_NOT_SUPPORTED)?
             .get(&syscall_id)
             .cloned();
-        match call {
+        let result = match call {
             Some(call) => call(context, arguments),
             None => self.dispatch_syscall(syscall_id, arguments),
+        };
+        // `XENIA_PROBE_TRACE_XAM=1`: every XAM call but the per-frame ones.
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("XENIA_PROBE_TRACE_XAM").is_some())
+            && syscall_id >> 16 == 2
+            && !matches!(syscall_id & 0xFFFF, 0x191 | 0x192 | 0x210 | 0x28B)
+        {
+            eprintln!(
+                "probe-title: xam ordinal={:#06x} thread={} {arguments:X?} -> {result:X?}",
+                syscall_id & 0xFFFF,
+                context.thread_id
+            );
         }
+        result
     }
 }
 
@@ -5237,8 +5252,11 @@ pub struct KernelRuntime {
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
     user_profile: Arc<Mutex<Option<UserProfile>>>,
     execution_info_address: Arc<Mutex<Option<u32>>>,
-    device_enumerators: Arc<Mutex<HashMap<u32, usize>>>,
-    content_enumerators: Arc<Mutex<HashMap<u32, std::collections::VecDeque<Vec<u8>>>>>,
+    content_enumerators: title_exports::Enumerators,
+    notify_queues: title_exports::NotifyQueues,
+    profile_settings: title_exports::ProfileSettings,
+    /// Exports with arguments on the stack, found once: syscall ids per kind.
+    stack_argument_calls: Arc<OnceLock<StackArgumentCalls>>,
     /// Keep a runnable thread on its hardware thread across quanta instead of yielding it.
     sticky_cpu: Arc<AtomicBool>,
     cooperative: CooperativeWaits,
@@ -5388,6 +5406,41 @@ fn read_file_byte_offset(
     Ok(u64::try_from(value).ok())
 }
 
+/// Syscall ids of the exports that take arguments beyond the eight in registers.
+struct StackArgumentCalls {
+    nine: Vec<u32>,
+    ten: Vec<u32>,
+    variadic: Vec<u32>,
+}
+
+impl StackArgumentCalls {
+    fn find(modules: &KernelModuleRegistry) -> Self {
+        let ids = |exports: &[(&str, &str)]| {
+            exports
+                .iter()
+                .filter_map(|(library, name)| {
+                    modules
+                        .resolve(library, &KernelImportSymbol::Name((*name).to_owned()))
+                        .ok()
+                })
+                .map(|export| export.syscall_id)
+                .collect()
+        };
+        Self {
+            nine: ids(&[
+                ("xam.xex", "XamContentCreateEx"),
+                ("xam.xex", "XamShowMessageBoxUI"),
+                ("xam.xex", "XamUserReadProfileSettings"),
+            ]),
+            ten: ids(&[
+                ("xboxkrnl.exe", "VdSwap"),
+                ("xam.xex", "XamShowMessageBoxUIEx"),
+            ]),
+            variadic: ids(&[("xboxkrnl.exe", "_snprintf"), ("xboxkrnl.exe", "sprintf")]),
+        }
+    }
+}
+
 /// A signed-in local profile for user 0.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserProfile {
@@ -5467,7 +5520,6 @@ const HDD_DEVICE_TYPE: u32 = 1;
 const HDD_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const HDD_NAME: &str = "Hard Drive";
 const CONTENT_DEVICE_DATA_SIZE: usize = 80;
-const ERROR_NO_MORE_ITEMS: u64 = 0x103;
 const ERROR_NO_MORE_FILES: u64 = 0x12;
 /// XCONTENT_DATA: device, type, 256-byte display name, 42-byte file name, 2 padding.
 const CONTENT_ITEM_SIZE: usize = 308;
@@ -5594,8 +5646,10 @@ impl KernelRuntime {
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             user_profile: Arc::new(Mutex::new(None)),
             execution_info_address: Arc::new(Mutex::new(None)),
-            device_enumerators: Arc::new(Mutex::new(HashMap::new())),
             content_enumerators: Arc::new(Mutex::new(HashMap::new())),
+            notify_queues: Arc::new(Mutex::new(HashMap::new())),
+            profile_settings: Arc::new(Mutex::new(HashMap::new())),
+            stack_argument_calls: Arc::new(OnceLock::new()),
             sticky_cpu: Arc::new(AtomicBool::new(false)),
             cooperative: CooperativeWaits {
                 ticks: virtual_ticks_for_waits,
@@ -5630,6 +5684,7 @@ impl KernelRuntime {
         runtime.register_default_xam_shims()?;
         runtime.register_default_video_query_shims()?;
         runtime.register_default_runtime_support_shims()?;
+        runtime.register_title_exports()?;
         Ok(runtime)
     }
 
@@ -5945,6 +6000,11 @@ impl KernelRuntime {
 
     /// Connects controller 0 if needed and applies the full input. The packet
     /// number advances whenever anything changes, as on hardware.
+    /// The pad itself, for host threads that feed it while the guest runs.
+    pub fn gamepad(&self) -> Arc<Mutex<crate::input::Gamepad>> {
+        Arc::clone(&self.gamepad)
+    }
+
     pub fn set_gamepad_input(&self, input: crate::input::PadInput) {
         self.gamepad.lock().expect("gamepad poisoned").update(input);
     }
@@ -6774,7 +6834,10 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let allocations = self.physical_allocations.clone();
         let get_physical_address: ContextualKernelCall = Arc::new(move |context, arguments| {
-            let address = *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32;
+            let address = canonical(GuestAddress(
+                *arguments.first().ok_or(STATUS_INVALID_PARAMETER)? as u32,
+            ))
+            .0;
             if !(0xA000_0000..0xB000_0000).contains(&address) {
                 return Ok(0);
             }
@@ -8180,7 +8243,8 @@ impl KernelRuntime {
                 );
                 let existed = vfs.package_exists(&prefix);
                 // 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING, 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING.
-                let (create, truncate) = match flags {
+                // The bits above are options (profile transfer, device id use) with no effect here.
+                let (create, truncate) = match flags & 0xF {
                     1 if existed => return (ERROR_FUNCTION_FAILED, 0x8007_00B7, 0),
                     1 => (true, false),
                     2 => (true, true),
@@ -8342,7 +8406,7 @@ impl KernelRuntime {
         )?;
 
         let objects = self.objects.clone();
-        let enumerators = self.device_enumerators.clone();
+        let enumerators = self.content_enumerators.clone();
         let device_processes = self.processes.clone();
         let create_device_enumerator: ContextualKernelCall = Arc::new(move |context, arguments| {
             // (content_type, flags, items, buffer_bytes*, handle*)
@@ -8358,7 +8422,14 @@ impl KernelRuntime {
             enumerators
                 .lock()
                 .map_err(|_| STATUS_INVALID_PARAMETER)?
-                .insert(handle, 0);
+                .insert(
+                    handle,
+                    title_exports::Enumerator {
+                        items: VecDeque::from([hdd_device_data().to_vec()]),
+                        // ERROR_NO_MORE_ITEMS, as measured on a console.
+                        exhausted: 0x103,
+                    },
+                );
             device_processes
                 .write_memory(
                     context.process_id,
@@ -8466,7 +8537,7 @@ impl KernelRuntime {
                 enumerators
                     .lock()
                     .map_err(|_| STATUS_INVALID_PARAMETER)?
-                    .insert(handle, packages);
+                    .insert(handle, title_exports::Enumerator::new(packages));
                 enum_processes
                     .write_memory(
                         context.process_id,
@@ -8493,8 +8564,7 @@ impl KernelRuntime {
         // XAM notification listeners: a listener is a manual-reset event that is signalled
         // while notifications are queued (Canary `XNotifyListener`). The first listener that
         // asks for system / live notifications gets the start-up ones Canary also queues.
-        type NotifyQueues = Arc<Mutex<HashMap<Handle, std::collections::VecDeque<(u32, u32)>>>>;
-        let notify_queues: NotifyQueues = Arc::new(Mutex::new(HashMap::new()));
+        let notify_queues = self.notify_queues.clone();
         let notify_startup = Arc::new(AtomicU32::new(0));
         let objects_for_notify = self.objects.clone();
         let profile_for_notify = self.user_profile.clone();
@@ -8627,93 +8697,6 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamContentGetLicenseMask".to_owned()),
             license_mask,
-        )?;
-
-        // XamUserReadProfileSettings(title, user, xuid_count, xuids*, setting_count, ids*,
-        // buffer_size*, buffer*, overlapped*): Canary's size negotiation and layout (an 8-byte
-        // header, then 40-byte `X_USER_PROFILE_SETTING`s, then variable data). No profile values
-        // are stored, so every requested setting is returned as "not set" (source 0, zeroed
-        // data), which titles treat as "use the default".
-        let profile_processes = self.processes.clone();
-        let profile_objects = self.objects.clone();
-        let read_profile_settings: ContextualKernelCall = Arc::new(move |context, arguments| {
-            const SETTING_SIZE: u32 = 40;
-            const HEADER_SIZE: u32 = 8;
-            const ERROR_INSUFFICIENT_BUFFER: u64 = 0x7A;
-            let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
-            let (xuid_count, xuids, setting_count) = (argument(2), argument(3), argument(4));
-            let (ids, size_pointer, buffer, overlapped) =
-                (argument(5), argument(6), argument(7), argument(8));
-            if !(1..=32).contains(&setting_count) || size_pointer == 0 {
-                return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
-            }
-            let pid = context.process_id;
-            let buffer_size = profile_processes
-                .read_memory(pid, GuestAddress(size_pointer))
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if buffer_size != 0 && buffer == 0 {
-                return Ok(u64::from(ERROR_INVALID_PARAMETER_WIN32));
-            }
-            let raw_ids = profile_processes
-                .read_guest_bytes(pid, GuestAddress(ids), setting_count as usize * 4)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let setting_ids: Vec<u32> = raw_ids
-                .chunks_exact(4)
-                .map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
-                .collect();
-            let (mut header_size, mut data_size) = (0_u32, 0_u32);
-            for id in &setting_ids {
-                header_size += SETTING_SIZE;
-                // Key layout: id 16 bits, size 12 bits, type 4 bits; WSTRING (4) and BINARY (6)
-                // carry `size` bytes of extra data.
-                if matches!(id >> 28, 4 | 6) {
-                    data_size += (id >> 16) & 0xFFF;
-                }
-            }
-            if xuids != 0 {
-                header_size = header_size.saturating_mul(xuid_count);
-                data_size = data_size.saturating_mul(xuid_count);
-            }
-            let needed = header_size
-                .saturating_add(HEADER_SIZE)
-                .saturating_add(data_size);
-            if buffer == 0 || buffer_size < needed {
-                if buffer_size == 0 {
-                    profile_processes
-                        .write_guest_bytes(pid, GuestAddress(size_pointer), &needed.to_be_bytes())
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                }
-                return Ok(ERROR_INSUFFICIENT_BUFFER);
-            }
-            let mut block = vec![0_u8; (HEADER_SIZE + setting_count * SETTING_SIZE) as usize];
-            block[0..4].copy_from_slice(&setting_count.to_be_bytes());
-            block[4..8].copy_from_slice(&(buffer + HEADER_SIZE).to_be_bytes());
-            for (index, id) in setting_ids.iter().enumerate() {
-                let at = (HEADER_SIZE + index as u32 * SETTING_SIZE) as usize;
-                block[at + 8..at + 12].copy_from_slice(&id.to_be_bytes());
-            }
-            profile_processes
-                .write_guest_bytes(pid, GuestAddress(buffer), &block)
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if overlapped == 0 {
-                return Ok(0);
-            }
-            complete_xam_overlapped(
-                &profile_processes,
-                &profile_objects,
-                pid,
-                overlapped,
-                0,
-                0,
-                0,
-            )?;
-            Ok(ERROR_IO_PENDING)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xam.xex",
-            &KernelImportSymbol::Name("XamUserReadProfileSettings".to_owned()),
-            read_profile_settings,
         )?;
 
         // XamShowMessageBoxUI / XamShowMessageBoxUIEx: with no UI to show, behave like Canary's
@@ -8853,82 +8836,6 @@ impl KernelRuntime {
             "xam.xex",
             &KernelImportSymbol::Name("XamContentDelete".to_owned()),
             delete_content,
-        )?;
-
-        let enumerators = self.device_enumerators.clone();
-        let content_lists = self.content_enumerators.clone();
-        let device_processes = self.processes.clone();
-        let enumerate: ContextualKernelCall = Arc::new(move |context, arguments| {
-            // (handle, flags, buffer, buffer_bytes, items*, overlapped*)
-            let handle = arguments.first().copied().unwrap_or(0) as u32;
-            let buffer = arguments.get(2).copied().unwrap_or(0) as u32;
-            let capacity = arguments.get(3).copied().unwrap_or(0) as usize;
-            let items_pointer = arguments.get(4).copied().unwrap_or(0) as u32;
-            if buffer == 0 {
-                return Ok(X_E_INVALIDARG);
-            }
-            {
-                let mut lists = content_lists.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
-                if let Some(pending) = lists.get_mut(&handle) {
-                    // Each pass hands over as many whole items as the buffer holds.
-                    let fit = capacity / CONTENT_ITEM_SIZE;
-                    if fit == 0 {
-                        return Ok(X_E_INVALIDARG);
-                    }
-                    if pending.is_empty() {
-                        if items_pointer != 0 {
-                            device_processes
-                                .write_memory(context.process_id, GuestAddress(items_pointer), 0)
-                                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                        }
-                        return Ok(ERROR_NO_MORE_FILES);
-                    }
-                    let take = fit.min(pending.len());
-                    let mut bytes = Vec::with_capacity(take * CONTENT_ITEM_SIZE);
-                    for record in pending.drain(..take) {
-                        bytes.extend_from_slice(&record);
-                    }
-                    device_processes
-                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                    if items_pointer != 0 {
-                        device_processes
-                            .write_memory(
-                                context.process_id,
-                                GuestAddress(items_pointer),
-                                take as u32,
-                            )
-                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                    }
-                    return Ok(0);
-                }
-            }
-            let mut enumerators = enumerators.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
-            let Some(delivered) = enumerators.get_mut(&handle) else {
-                return Ok(ERROR_DEVICE_NOT_CONNECTED);
-            };
-            if *delivered >= 1 {
-                return Ok(ERROR_NO_MORE_ITEMS);
-            }
-            if capacity < CONTENT_DEVICE_DATA_SIZE {
-                return Ok(X_E_INVALIDARG);
-            }
-            device_processes
-                .write_guest_bytes(context.process_id, GuestAddress(buffer), &hdd_device_data())
-                .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            if items_pointer != 0 {
-                device_processes
-                    .write_memory(context.process_id, GuestAddress(items_pointer), 1)
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            }
-            *delivered = 1;
-            Ok(0)
-        });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xam.xex",
-            &KernelImportSymbol::Name("XamEnumerate".to_owned()),
-            enumerate,
         )?;
 
         let device_processes = self.processes.clone();
@@ -14113,18 +14020,13 @@ impl KernelRuntime {
             .ok_or(STATUS_INVALID_HANDLE)
             .and_then(|process_id| {
                 let mut arguments = context.gpr[3..11].to_vec();
-                let is_export = |library: &str, name: &str| {
-                    self.modules
-                        .resolve(library, &KernelImportSymbol::Name(name.to_owned()))
-                        .is_ok_and(|export| export.syscall_id == syscall_id)
-                };
+                let calls = self
+                    .stack_argument_calls
+                    .get_or_init(|| StackArgumentCalls::find(&self.modules));
                 // Calls whose last two arguments sit in 8-byte stack slots (r1 + 0x54, +0x5C).
-                let is_vd_swap = is_export("xboxkrnl.exe", "VdSwap")
-                    || is_export("xam.xex", "XamShowMessageBoxUIEx");
+                let is_vd_swap = calls.ten.contains(&syscall_id);
                 // Calls with a ninth argument in the first stack slot.
-                let is_content_create_ex = is_export("xam.xex", "XamContentCreateEx")
-                    || is_export("xam.xex", "XamShowMessageBoxUI")
-                    || is_export("xam.xex", "XamUserReadProfileSettings");
+                let is_content_create_ex = calls.nine.contains(&syscall_id);
                 if is_content_create_ex {
                     // The ninth argument (the XAM_OVERLAPPED*) is the first stack slot.
                     let stack_address = (context.gpr[1] as u32)
@@ -14138,7 +14040,7 @@ impl KernelRuntime {
                         word.try_into().expect("four-byte stack argument"),
                     )));
                 }
-                if is_export("xboxkrnl.exe", "_snprintf") || is_export("xboxkrnl.exe", "sprintf") {
+                if calls.variadic.contains(&syscall_id) {
                     // Variadic arguments beyond r10 live in 8-byte stack slots (low word at +4).
                     for slot in 0..8_u32 {
                         let address = (context.gpr[1] as u32).wrapping_add(0x50 + slot * 8);
@@ -21372,6 +21274,10 @@ mod tests {
             kernel.dispatch_ppc_syscall_for_thread(&mut state, 921, descriptor.syscall_id);
             state.gpr[3]
         };
+        kernel.set_user_profile(Some(UserProfile {
+            gamertag: "Player".to_owned(),
+            xuid: 0xE000_0000_0000_0001,
+        }));
         write(0xA000, &0_u32.to_be_bytes());
         // Size query: 8 (header) + 2 * 40 (settings) + 0x20 (the WSTRING's data).
         assert_eq!(call(0), 0x7A);
@@ -21389,12 +21295,12 @@ mod tests {
             .unwrap();
         assert_eq!(&filled[0..4], &2_u32.to_be_bytes());
         assert_eq!(&filled[4..8], &(0xB000_u32 - 0x400 + 8).to_be_bytes());
-        assert_eq!(&filled[8 + 8..8 + 12], &0x1004_0001_u32.to_be_bytes());
+        assert_eq!(&filled[8 + 16..8 + 20], &0x1004_0001_u32.to_be_bytes());
         assert_eq!(
-            &filled[8 + 40 + 8..8 + 40 + 12],
+            &filled[8 + 40 + 16..8 + 40 + 20],
             &0x4020_0002_u32.to_be_bytes()
         );
-        assert_eq!(&filled[8..12], &[0; 4], "source 0: not set");
+        assert_eq!(&filled[8..12], &[0, 0, 0, 1], "source 1: default");
     }
 
     #[test]

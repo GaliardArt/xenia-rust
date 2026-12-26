@@ -507,6 +507,9 @@ struct PreparedIndirectSegment {
     /// EVENT_WRITE_SHD counter stores: (index into `physical`, endian flags); the word is
     /// filled with the live vblank counter when the segment commits.
     counter_writes: Vec<(usize, u32)>,
+    /// EVENT_WRITE_ZPD reports: index into `physical` of the first of their eight words,
+    /// filled with the running sample counter when the segment commits.
+    sample_reports: Vec<usize>,
     /// A WAIT_REG_MEM that does not hold yet: (offset dwords, header, words). Everything
     /// before it is complete and commits; the list resumes at the wait.
     wait: Option<(u32, u32, Vec<u32>)>,
@@ -611,6 +614,7 @@ where
         bin_writes: Vec::new(),
         interrupts: Vec::new(),
         counter_writes: Vec::new(),
+        sample_reports: Vec::new(),
         wait: None,
     };
     let mut register_values = register_snapshot.to_vec();
@@ -984,6 +988,22 @@ where
                 prepared.last_event = Some((args[0] & 0x3F) as u8);
             }
             GpuPm4PacketKind::Command {
+                opcode: 0x5B,
+                predicated: false,
+            } if args.len() == 1 => {
+                let physical = register_values[RB_SAMPLE_COUNT_ADDR] & !3 & 0x1FFF_FFFF;
+                if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 32 {
+                    return Err(IndirectDecodeFailure::Physical(physical));
+                }
+                if physical != 0 {
+                    prepared.sample_reports.push(prepared.physical.len());
+                    prepared
+                        .physical
+                        .extend((0..8).map(|word| (physical + word * 4, 0)));
+                }
+                prepared.last_event = Some((args[0] & 0x3F) as u8);
+            }
+            GpuPm4PacketKind::Command {
                 opcode: 0x46,
                 predicated: false,
             } if args.len() == 1 => {
@@ -1203,6 +1223,9 @@ fn scratch_writeback(registers: &[u32], register: usize) -> Option<(u32, u32)> {
         registers[register],
     ))
 }
+
+/// Guest address EVENT_WRITE_ZPD stores its sample counters at.
+const RB_SAMPLE_COUNT_ADDR: usize = 0x2325;
 
 fn event_word_for_guest_memory(value: u32, endian: u32) -> u32 {
     xenos_gpu_swap32(value, endian).swap_bytes()
@@ -1479,6 +1502,21 @@ struct GpuCommandEngine {
     bin_words: [Option<u32>; 4],
     /// CPU masks of PM4_INTERRUPT packets the kernel has not yet turned into callbacks.
     pending_interrupts: Vec<u32>,
+    /// Samples "passed" so far, as occlusion queries see it.
+    passed_samples: u32,
+}
+
+impl GpuCommandEngine {
+    /// The next EVENT_WRITE_ZPD report (`xe_gpu_depth_sample_counts`): total, depth failed,
+    /// depth passed and stencil failed, each split over two little-endian words. Draws are not
+    /// counted; like Canary's fake mode, 100 more samples pass before every report, so whatever
+    /// a query encloses is visible.
+    fn next_sample_report(&mut self) -> [u32; 8] {
+        self.passed_samples = self.passed_samples.wrapping_add(100);
+        let half = self.passed_samples >> 1;
+        let (a, b) = ((self.passed_samples - half).swap_bytes(), half.swap_bytes());
+        [a, b, 0, 0, a, b, 0, 0]
+    }
 }
 
 impl GpuPm4Packet {
@@ -3092,6 +3130,14 @@ impl GuestGpuState {
                             prepared.physical[slot].1 =
                                 event_word_for_guest_memory(counter, endian);
                         }
+                        for slot in std::mem::take(&mut prepared.sample_reports) {
+                            for (target, value) in prepared.physical[slot..slot + 8]
+                                .iter_mut()
+                                .zip(engine.next_sample_report())
+                            {
+                                target.1 = value;
+                            }
+                        }
                         if !prepared.physical.is_empty()
                             && context
                                 .borrow_mut()
@@ -3255,6 +3301,27 @@ impl GuestGpuState {
                     opcode: 0x46,
                     predicated: false,
                 } if arguments.len() == 1 => {
+                    engine.progress.last_event_initiator = Some((arguments[0] & 0x3F) as u8);
+                }
+                GpuPm4PacketKind::Command {
+                    opcode: 0x5B,
+                    predicated: false,
+                } if arguments.len() == 1 => {
+                    let physical = self.registers.lock().expect("GPU registers poisoned")
+                        [RB_SAMPLE_COUNT_ADDR]
+                        & !3
+                        & 0x1FFF_FFFF;
+                    let report = engine.next_sample_report();
+                    if physical != 0
+                        && !report
+                            .into_iter()
+                            .zip((physical..).step_by(4))
+                            .all(|(value, address)| write_physical(address, value))
+                    {
+                        engine.progress.stalled =
+                            Some(GpuCommandBlocker::InvalidPhysicalAddress(physical));
+                        break;
+                    }
                     engine.progress.last_event_initiator = Some((arguments[0] & 0x3F) as u8);
                 }
                 GpuPm4PacketKind::Command {

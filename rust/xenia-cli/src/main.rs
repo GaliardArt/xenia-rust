@@ -1,9 +1,12 @@
+mod host_input;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use xenia_core::{
@@ -80,6 +83,10 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
             "--diagnostic-display-interrupts",
             "--lenient-edram",
             "--virtual-gamepad",
+            "--jit",
+            "--renderer",
+            "--profile",
+            "Player",
         ]
         .map(str::to_owned),
     );
@@ -292,6 +299,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut xex_keys: Vec<[u8; 16]> = Vec::new();
             let mut game_dir: Option<String> = None;
             let mut content_dir: Option<String> = None;
+            let mut profile: Option<String> = None;
             let mut instruction_limit = 1_000_000_usize;
             let mut custom_instruction_limit = false;
             // `--diagnostic-stop-after-swap N` ends the run N instructions after the first
@@ -320,6 +328,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--diagnostic-gpu-present" if !diagnostic_gpu_present => {
                         diagnostic_gpu_present = true;
+                    }
+                    "--profile" if profile.is_none() => {
+                        profile = Some(args.next().ok_or_else(|| {
+                            io::Error::new(ErrorKind::InvalidInput, "missing --profile name")
+                        })?);
                     }
                     "--content-dir" if content_dir.is_none() => {
                         content_dir = Some(args.next().ok_or_else(|| {
@@ -612,10 +625,24 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: mounted {mounted} file(s) from the host directory at game:\\ (read-only copy)"
                 );
             }
+            if let Some(gamertag) = profile {
+                // Offline XUIDs start with 0xE; it only has to stay the same between runs,
+                // because saved games are filed under it.
+                runtime.set_user_profile(Some(xenia_core::kernel::UserProfile {
+                    gamertag: gamertag.chars().take(15).collect(),
+                    xuid: 0xE000_0000_0000_0001,
+                }));
+            }
             if press_back_at.is_some() || virtual_gamepad {
                 // Controller 0 present with no buttons (until the scripted press, if any). Titles
                 // that find no pad connected stop at a "reconnect controller" screen or quit.
                 runtime.set_gamepad_buttons(Some(0));
+            }
+            let host_input = host_input::HostInput::new(runtime.gamepad());
+            let input_script = host_input::InputScript::from_environment();
+            let window_closed = Arc::new(AtomicBool::new(false));
+            if renderer && diagnostic_gpu_present {
+                host_input.watch_joystick()?;
             }
             if let Some(script) = poll_script {
                 runtime.set_gamepad_poll_script(script);
@@ -655,18 +682,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                     if diagnostic_gpu_present {
                         #[cfg(target_os = "linux")]
                         {
-                            let presenter =
-                                xenia_vulkan::present_xlib::XlibVulkanPresenterService::new(
-                                    1280,
-                                    720,
-                                    "Xenia Rust",
-                                )
-                                .map_err(io::Error::other)?;
-                            Some(Box::new(move |frame| {
-                                if let Err(error) = presenter.present_frame(frame) {
-                                    eprintln!("presentation failed: {error}");
-                                }
-                            }))
+                            let keys = Arc::clone(&host_input);
+                            let closed = Arc::clone(&window_closed);
+                            let window = xenia_vulkan::game_window::GameWindow::open(
+                                (1280, 720),
+                                "Xenia Rust",
+                                move |pad| keys.set(host_input::Source::Keyboard, pad),
+                                move || closed.store(true, Ordering::Relaxed),
+                            )
+                            .map_err(io::Error::other)?;
+                            Some(Box::new(move |frame| window.show(frame)))
                         }
                         #[cfg(not(target_os = "linux"))]
                         None
@@ -893,6 +918,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut reentry_hits = [0_usize; 5];
             let mut swap_seen = false;
             while quanta_completed < instruction_limit {
+                if window_closed.load(Ordering::Relaxed) {
+                    println!("probe-title: window closed at instructions={quanta_completed}");
+                    break;
+                }
+                if let Some(script) = &input_script {
+                    let swaps = runtime
+                        .guest_gpu_state()
+                        .command_progress()
+                        .observed_swap_requests_total;
+                    host_input.set(host_input::Source::Script, script.at(swaps));
+                }
                 if let Some(extra) = stop_after_swap
                     && !swap_seen
                     && runtime
@@ -997,7 +1033,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                         interpreter.state.gpr[1],
                         lowest_stack_pointer,
                     );
-                    next_progress = (quanta_completed / 100_000 + 1) * 100_000;
+                    let every = if jit { 100_000_000 } else { 100_000 };
+                    next_progress = (quanta_completed / every + 1) * every;
                     let checkpoint = (interpreter.state.pc, interpreter.state.gpr[1]);
                     if last_checkpoint == Some(checkpoint) && stall_keys.len() < 8 {
                         // PPC32 SysV back-chain: [sp] is the caller frame and
