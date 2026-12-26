@@ -35,5 +35,5 @@ Outros jogos ainda não foram verificados com o renderizador novo.
 ## Limitações conhecidas
 
 - Os arquivos do jogo ficam na memória; de um disco (XISO) com mais de 3 GiB, os maiores não são montados.
-- Alterações nas configurações do perfil e as conquistas não são guardadas.
+- As conquistas não são guardadas.
 - Só Linux.

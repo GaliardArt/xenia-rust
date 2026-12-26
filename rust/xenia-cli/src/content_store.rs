@@ -1,5 +1,7 @@
-//! Saved games on the host: the guest's content packages, one directory each.
+//! Saved games on the host: the guest's content packages, one directory each, and what titles
+//! store in the profile.
 
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,6 +18,9 @@ pub struct ContentStore {
     /// The revision seen last, and when it was first seen.
     latest: (u64, Instant),
     next_look: Instant,
+    /// One file per profile setting of this title.
+    settings_directory: PathBuf,
+    settings: BTreeMap<u32, Vec<u8>>,
 }
 
 impl ContentStore {
@@ -26,8 +31,13 @@ impl ContentStore {
     /// Loads the directory into the guest.
     pub fn open(
         directory: PathBuf,
+        title: u32,
         runtime: &KernelRuntime,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Outside the four levels of a content package, so never taken for one.
+        let settings_directory = directory.join(format!("profile-settings/{title:08x}"));
+        let settings = read_settings(&settings_directory)?;
+        runtime.restore_profile_settings(&settings);
         let saved = read_content_directory(&directory)?;
         runtime
             .restore_guest_content(&saved)
@@ -45,6 +55,8 @@ impl ContentStore {
             saved_revision: revision,
             latest: (revision, now),
             next_look: now,
+            settings_directory,
+            settings,
         })
     }
 
@@ -55,6 +67,7 @@ impl ContentStore {
             return Ok(());
         }
         self.next_look = now + Self::LOOK_EVERY;
+        self.save_settings(runtime)?;
         let revision = runtime.guest_content_revision();
         if revision != self.latest.0 {
             self.latest = (revision, now);
@@ -64,8 +77,18 @@ impl ContentStore {
         Ok(())
     }
 
+    fn save_settings(&mut self, runtime: &KernelRuntime) -> io::Result<()> {
+        let settings = runtime.profile_settings();
+        if settings != self.settings {
+            write_settings(&self.settings_directory, &self.settings, &settings)?;
+            self.settings = settings;
+        }
+        Ok(())
+    }
+
     /// Makes the directory match the guest's content.
     pub fn save(&mut self, runtime: &KernelRuntime) -> Result<(), Box<dyn std::error::Error>> {
+        self.save_settings(runtime)?;
         let revision = runtime.guest_content_revision();
         if revision == self.saved_revision {
             return Ok(());
@@ -108,6 +131,45 @@ fn update_content_directory(
     for package in &old.packages {
         if !new.packages.contains(package) {
             remove_empty_directories(&host_path(root, package)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_settings(directory: &Path) -> io::Result<BTreeMap<u32, Vec<u8>>> {
+    let mut settings = BTreeMap::new();
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(settings),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let id = name
+            .strip_suffix(".bin")
+            .and_then(|id| u32::from_str_radix(id, 16).ok());
+        if let Some(id) = id
+            && entry.file_type()?.is_file()
+        {
+            settings.insert(id, std::fs::read(entry.path())?);
+        }
+    }
+    Ok(settings)
+}
+
+/// Writes the settings that differ from `old`; titles cannot remove one.
+fn write_settings(
+    directory: &Path,
+    old: &BTreeMap<u32, Vec<u8>>,
+    new: &BTreeMap<u32, Vec<u8>>,
+) -> io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    for (id, value) in new {
+        if old.get(id) != Some(value) {
+            let target = directory.join(format!("{id:08x}.bin"));
+            let temporary = target.with_extension("tmp");
+            std::fs::write(&temporary, value)?;
+            std::fs::rename(&temporary, &target)?;
         }
     }
     Ok(())
@@ -241,6 +303,24 @@ mod tests {
         assert!(!root.join("../escape").exists());
         let _ = std::fs::remove_dir_all(&root);
         assert!(read_content_directory(&root).unwrap().packages.is_empty());
+    }
+
+    #[test]
+    fn profile_settings_survive_and_are_not_taken_for_saves() {
+        let root = std::env::temp_dir().join(format!("xenia-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let directory = root.join("profile-settings/584107e5");
+        assert!(read_settings(&directory).unwrap().is_empty());
+        let mut settings =
+            BTreeMap::from([(0x63E8_3FFF, vec![1, 2, 3]), (0x1004_0018, vec![0; 8])]);
+        write_settings(&directory, &BTreeMap::new(), &settings).unwrap();
+        let old = settings.clone();
+        settings.insert(0x63E8_3FFF, vec![9]);
+        write_settings(&directory, &old, &settings).unwrap();
+        assert_eq!(read_settings(&directory).unwrap(), settings);
+        let content = read_content_directory(&root).unwrap();
+        assert!(content.packages.is_empty() && content.files.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

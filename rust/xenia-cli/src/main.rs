@@ -628,7 +628,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             runtime.set_cooperative_waits(diagnostic_all_cpus);
             let mut cpu_cursor: usize = 0;
             let mut content = content_dir
-                .map(|directory| content_store::ContentStore::open(directory.into(), &runtime))
+                .map(|directory| {
+                    let title = image.execution_info.map_or(0, |info| info.title_id);
+                    content_store::ContentStore::open(directory.into(), title, &runtime)
+                })
                 .transpose()?;
             if !stfs_files.is_empty() {
                 let count = stfs_files.len();

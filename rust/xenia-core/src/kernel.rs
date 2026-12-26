@@ -24,7 +24,7 @@ use crate::loader::{XexLoadError, XexLoadedImage, XexResolvedImport, load_xex2_i
 use crate::memory::{GuestAddress, GuestMemoryAccess};
 use crate::vfs::GuestVfs;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -5892,6 +5892,27 @@ impl KernelRuntime {
     /// The caller provides the bytes; the VFS never reads the host.
     pub fn mount_guest_virtual_file(&self, guest_path: &str, bytes: Vec<u8>) -> Result<(), i32> {
         self.vfs.mount_file(guest_path, bytes)
+    }
+
+    /// What the title stored in the profile, by setting id, for the host to keep.
+    pub fn profile_settings(&self) -> BTreeMap<u32, Vec<u8>> {
+        let settings = self.profile_settings.lock();
+        settings.map_or_else(
+            |_| BTreeMap::new(),
+            |settings| {
+                settings
+                    .iter()
+                    .map(|(id, value)| (*id, value.clone()))
+                    .collect()
+            },
+        )
+    }
+
+    /// Gives back settings kept from an earlier run.
+    pub fn restore_profile_settings(&self, saved: &BTreeMap<u32, Vec<u8>>) {
+        if let Ok(mut settings) = self.profile_settings.lock() {
+            settings.extend(saved.iter().map(|(id, value)| (*id, value.clone())));
+        }
     }
 
     /// Differs from an earlier value if the guest has changed its saved content since.

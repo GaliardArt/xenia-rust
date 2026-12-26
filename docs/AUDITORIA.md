@@ -61,4 +61,4 @@ Resultado medido no RoboBlitz, em jogo: de ~14 para 30 quadros por segundo, que 
 - O VFS copia os dados a cada leitura, e `is_directory` percorre todos os arquivos.
 - STFS: arquivos fragmentados em pacotes de leitura e escrita não são suportados.
 - Falta o espelho físico `0xE0000000`.
-- Conquistas e configurações do perfil não são guardadas. Cerca de 8 imports do RoboBlitz não têm implementação; o jogo não os chamou nos testes.
+- As conquistas não são guardadas. Cerca de 8 imports do RoboBlitz não têm implementação; o jogo não os chamou nos testes.
