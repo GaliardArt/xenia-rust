@@ -1574,6 +1574,11 @@ impl<'a> Translator<'a> {
             return self.interpret();
         }
         match opcode {
+            3 if rt != 0x1F => {
+                let a = self.gpr32(ra);
+                let b = self.b.ins().iconst(types::I32, signed & 0xFFFF_FFFF);
+                self.trap(rt, a, b);
+            }
             4..=6 => return self.vector_instruction(instruction),
             7 => {
                 let a = self.gpr(ra);
@@ -1837,6 +1842,82 @@ impl<'a> Translator<'a> {
         self.b.ins().select(invalid, zero, quotient)
     }
 
+    /// tw/twi: the interpreter raises the exception.
+    fn trap(&mut self, conditions: usize, a: Value, b: Value) {
+        let mut trapped = None;
+        for (bit, code) in [
+            (0x10, IntCC::SignedLessThan),
+            (0x08, IntCC::SignedGreaterThan),
+            (0x04, IntCC::Equal),
+            (0x02, IntCC::UnsignedLessThan),
+            (0x01, IntCC::UnsignedGreaterThan),
+        ] {
+            if conditions & bit != 0 {
+                let holds = self.b.ins().icmp(code, a, b);
+                trapped = Some(match trapped {
+                    Some(other) => self.b.ins().bor(other, holds),
+                    None => holds,
+                });
+            }
+        }
+        let Some(trapped) = trapped else { return };
+        let raise = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.set_cold_block(raise);
+        self.b.ins().brif(trapped, raise, &[], done, &[]);
+        self.b.switch_to_block(raise);
+        // The write-back below belongs to this path only.
+        let cache = self.cache.clone();
+        self.flush();
+        self.call_step();
+        self.b.ins().jump(done, &[]);
+        self.cache = cache;
+        self.b.switch_to_block(done);
+    }
+
+    /// tw, mfcr/mfocrf and mtcrf/mtocrf.
+    fn trap_or_condition_move(&mut self, instruction: u32) -> bool {
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let extended = (instruction >> 1) & 0x3FF;
+        if extended == 4 {
+            if rt == 0x1F {
+                return self.interpret();
+            }
+            let a = self.gpr32(((instruction >> 16) & 0x1F) as usize);
+            let b = self.gpr32(((instruction >> 11) & 0x1F) as usize);
+            self.trap(rt, a, b);
+            return false;
+        }
+        let one = instruction & (1 << 20) != 0;
+        let mut fields = (instruction >> 12) & 0xFF;
+        if one && fields.count_ones() != 1 {
+            return self.interpret();
+        }
+        if extended == 19 && !one {
+            fields = 0xFF;
+        }
+        let selected = (0..8_usize).filter(|field| fields & (0x80 >> field) != 0);
+        if extended == 19 {
+            let mut value = self.b.ins().iconst(types::I64, 0);
+            for field in selected {
+                let bits = self.condition_byte(field);
+                let bits = self.b.ins().uextend(types::I64, bits);
+                let bits = self.b.ins().ishl_imm(bits, 28 - 4 * field as i64);
+                value = self.b.ins().bor(value, bits);
+            }
+            self.set_gpr(rt, value);
+        } else {
+            let source = self.gpr32(rt);
+            for field in selected {
+                let bits = self.b.ins().ushr_imm(source, 28 - 4 * field as i64);
+                let bits = self.b.ins().ireduce(types::I8, bits);
+                let bits = self.b.ins().band_imm(bits, 0xF);
+                self.set_condition(field, Condition::Byte(bits));
+            }
+        }
+        false
+    }
+
     fn integer_instruction(&mut self, instruction: u32) -> bool {
         let rt = ((instruction >> 21) & 0x1F) as usize;
         let ra = ((instruction >> 16) & 0x1F) as usize;
@@ -1844,6 +1925,9 @@ impl<'a> Translator<'a> {
         let record = instruction & 1 != 0;
         let extended = (instruction >> 1) & 0x3FF;
         let zero = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
+        if !record && matches!(extended, 4 | 19 | 144) {
+            return self.trap_or_condition_move(instruction);
+        }
         // Results written to RT.
         let to_rt = match extended {
             266 => {
@@ -2410,6 +2494,37 @@ impl<'a> Translator<'a> {
                     None
                 });
             }
+            647 | 903 | 679 | 935 => {
+                // The part of the register on this side of the address; the rest of the line
+                // keeps its bytes.
+                let left = matches!(selector, 647 | 903);
+                let address = self.indexed(ra, rb);
+                let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
+                let value = self.vector(vd);
+                self.access(aligned, true, None, |this, host| {
+                    let zero = this.b.ins().iconst(types::I64, 0);
+                    let bytes = this.shifted_bytes(zero);
+                    let offset = this.b.ins().band_imm(address, 0xF);
+                    let offset = this.b.ins().ireduce(types::I8, offset);
+                    let offset = this.b.ins().splat(types::I8X16, offset);
+                    let mut lanes = this.b.ins().isub(bytes, offset);
+                    if !left {
+                        let sixteen = this.splat_byte(16);
+                        lanes = this.b.ins().iadd(lanes, sixteen);
+                    }
+                    let code = if left {
+                        IntCC::SignedGreaterThanOrEqual
+                    } else {
+                        IntCC::SignedLessThan
+                    };
+                    let mask = this.b.ins().icmp(code, bytes, offset);
+                    let new = this.b.ins().swizzle(value, lanes);
+                    let old = this.b.ins().load(types::I8X16, this.guest, host, 0);
+                    let line = this.b.ins().bitselect(mask, new, old);
+                    this.b.ins().store(this.guest, line, host, 0);
+                    None
+                });
+            }
             199 => {
                 let address = self.indexed(ra, rb);
                 let aligned = self.b.ins().band_imm(address, 0xFFFF_FFFC);
@@ -2517,6 +2632,59 @@ impl<'a> Translator<'a> {
         let none = self.b.ins().ishl_imm(none, 1);
         let value = self.b.ins().bor(all, none);
         self.set_condition(6, Condition::Byte(value));
+    }
+
+    fn float_extreme(&mut self, vd: usize, va: usize, vb: usize, maximum: bool) {
+        let (a, b) = (self.floats(va), self.floats(vb));
+        let value = if maximum {
+            self.b.ins().fmax(a, b)
+        } else {
+            self.b.ins().fmin(a, b)
+        };
+        self.set_words(vd, value);
+    }
+
+    /// vupkhsh/vupklsh: four halfwords, sign-extended.
+    fn unpack_halfwords(&mut self, vd: usize, vb: usize, high: bool) {
+        let b = self.vector(vb);
+        let zero = self.splat_byte(0);
+        let first = if high { 0 } else { 8 };
+        let lanes = std::array::from_fn(|index| {
+            let halfword = first + index as u8 / 4 * 2;
+            [16, 16, halfword + 1, halfword][index % 4]
+        });
+        let value = self.shuffle(b, zero, lanes);
+        let value = self.cast(types::I32X4, value);
+        let value = self.b.ins().sshr_imm(value, 16);
+        self.set_words(vd, value);
+    }
+
+    /// vsl/vsr: the whole register by up to seven bits.
+    fn shift_bits(&mut self, vd: usize, va: usize, vb: usize, left: bool) {
+        let (a, b) = (self.vector(va), self.vector(vb));
+        let count = self.b.ins().extractlane(b, 15);
+        let count = self.b.ins().uextend(types::I32, count);
+        let count = self.b.ins().band_imm(count, 7);
+        let rest = self.b.ins().bxor_imm(count, 7);
+        let one = self.b.ins().iconst(types::I32, 1);
+        let zero = self.splat_byte(0);
+        let value = if left {
+            let next = std::array::from_fn(|index| index as u8 + 1);
+            let next = self.shuffle(a, zero, next);
+            let carried = self.b.ins().ushr(next, rest);
+            let carried = self.b.ins().ushr(carried, one);
+            let shifted = self.b.ins().ishl(a, count);
+            self.b.ins().bor(shifted, carried)
+        } else {
+            let previous =
+                std::array::from_fn(|index| if index == 0 { 16 } else { index as u8 - 1 });
+            let previous = self.shuffle(a, zero, previous);
+            let carried = self.b.ins().ishl(previous, rest);
+            let carried = self.b.ins().ishl(carried, one);
+            let shifted = self.b.ins().ushr(a, count);
+            self.b.ins().bor(shifted, carried)
+        };
+        self.set_vector(vd, value);
     }
 
     fn compare_floats(&mut self, vd: usize, va: usize, vb: usize, code: FloatCC, record: bool) {
@@ -2656,6 +2824,8 @@ impl<'a> Translator<'a> {
             0x1C3 | 0x3C3 => 231,
             0x403 | 0x603 => 519,
             0x443 | 0x643 => 551,
+            0x503 | 0x703 => 647,
+            0x543 | 0x743 => 679,
             _ => return self.interpret(),
         };
         self.vector_access(
@@ -2764,6 +2934,12 @@ impl<'a> Translator<'a> {
                 522 | 586 | 650 | 714 => self.round(vd, vb, (extended - 522) >> 6),
                 778 => self.integer_to_float(vd, vb, va as u32, false),
                 842 => self.integer_to_float(vd, vb, va as u32, true),
+                1034 => self.float_extreme(vd, va, vb, true),
+                1098 => self.float_extreme(vd, va, vb, false),
+                590 => self.unpack_halfwords(vd, vb, true),
+                718 => self.unpack_halfwords(vd, vb, false),
+                452 => self.shift_bits(vd, va, vb, true),
+                708 => self.shift_bits(vd, va, vb, false),
                 906 => self.float_to_integer(vd, vb, va as u32, false),
                 970 => self.float_to_integer(vd, vb, va as u32, true),
                 _ => return self.interpret(),
@@ -2910,6 +3086,8 @@ impl<'a> Translator<'a> {
                 0x0D0 => self.shift_words(vd, va, vb, 0),
                 0x150 => self.shift_words(vd, va, vb, 2),
                 0x1D0 => self.shift_words(vd, va, vb, 1),
+                0x280 => self.float_extreme(vd, va, vb, true),
+                0x2C0 => self.float_extreme(vd, va, vb, false),
                 0x300 => self.merge(vd, va, vb, 4, true),
                 0x340 => self.merge(vd, va, vb, 4, false),
                 _ => return self.interpret(),
@@ -2960,7 +3138,11 @@ where
     );
     stepper.memory.set_instruction_pc(pc);
     crate::kernel::trace_pc_hit(0, interpreter);
-    if let Some(instruction) = stepper.memory.flat_memory().and_then(|flat| flat.fetch(pc)) {
+    let instruction = match stepper.memory.flat_memory() {
+        Some(flat) => flat.fetch(pc),
+        None => stepper.memory.read_u32_be(crate::GuestAddress(pc)).ok(),
+    };
+    if let Some(instruction) = instruction {
         let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
         // SAFETY: the table has 64 * 2048 entries and belongs to the running `Jit`.
         unsafe { *stepper.interpreted.add(index) += 1 };
@@ -3150,6 +3332,86 @@ mod tests {
         }
         assert_eq!(done, steps);
         assert_eq!(cpu.state, reference.state);
+    }
+
+    /// Instructions the external vectors do not cover, against the interpreter.
+    #[test]
+    fn uncovered_instructions_match_the_interpreter() {
+        let x = |rt: u32, ra: u32, rb: u32, xo: u32| {
+            31 << 26 | rt << 21 | ra << 16 | rb << 11 | xo << 1
+        };
+        let vx = |xo: u32| 4 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | xo;
+        let mut cases = vec![
+            vx(452),                                // vsl
+            vx(708),                                // vsr
+            x(6, 0, 0, 19),                         // mfcr r6
+            x(6, 0, 0, 19) | 1 << 20 | 0x20 << 12,  // mfocrf r6,cr2
+            x(7, 0, 0, 144) | 0xA5 << 12,           // mtcrf 0xA5,r7
+            x(7, 0, 0, 144) | 1 << 20 | 0x01 << 12, // mtocrf cr7,r7
+        ];
+        for conditions in 0..32 {
+            cases.push(x(conditions, 8, 9, 4)); // tw
+            for immediate in [0_u32, 5, 0xFFFB] {
+                cases.push(3 << 26 | conditions << 21 | 8 << 16 | immediate); // twi
+            }
+        }
+        for xo in [647, 903, 679, 935] {
+            cases.push(x(2, 4, 5, xo)); // stvlx, stvlxl, stvrx, stvrxl
+        }
+        let mut trapped = 0;
+        for case in cases {
+            let (mut memory, mut jit, start) = machine(&[case, 0x4400_0002]);
+            for variant in 0..16_u32 {
+                let mut cpu = start.clone();
+                jit.interpreted.fill(0);
+                for word in 0..12 {
+                    memory
+                        .write_u32_be(GuestAddress(DATA + word * 4), 0xC0C1_C2C3 + word)
+                        .unwrap();
+                }
+                cpu.state.gpr[4] = u64::from(DATA + 16);
+                cpu.state.gpr[5] = u64::from(variant);
+                cpu.state.gpr[7] = 0x1234_5678_9ABC_DEF0 >> variant;
+                cpu.state.gpr[8] = [5, 0xFFFF_FFFB, 0, 0x1_0000_0005][variant as usize % 4];
+                cpu.state.gpr[9] = [5, 0, 0xFFFF_FFFB, 7][variant as usize / 4];
+                for (field, bits) in cpu.state.cr.iter_mut().enumerate() {
+                    *bits = ((variant as usize + field * 3) & 0xF) as u8;
+                }
+                cpu.state.vr[2] = std::array::from_fn(|index| (index as u8 + 1) * 0x1D);
+                cpu.state.vr[3] = [variant as u8; 16];
+                let mut reference = cpu.clone();
+                let mut expected = memory.clone();
+                let (done, error) = jit.execute(&mut cpu, &mut memory, 10, 0);
+                let mut steps = 0;
+                let failure = loop {
+                    match reference.step(&mut expected) {
+                        Ok(()) => steps += 1,
+                        Err(failure) => break failure,
+                    }
+                };
+                let place = format!("{case:08X}, variant {variant}");
+                trapped += usize::from(steps == 0);
+                // Only the failing instruction (the trap or the sc) was left to the interpreter.
+                assert_eq!(jit.cold, 0, "{place}");
+                assert_eq!(jit.interpreted.iter().sum::<u64>(), 1, "{place}");
+                assert_eq!(done, steps, "{place}");
+                assert_eq!(
+                    format!("{error:?}"),
+                    format!("{:?}", Some(failure)),
+                    "{place}"
+                );
+                assert_eq!(cpu.state, reference.state, "{place}");
+                for word in 0..12 {
+                    let address = GuestAddress(DATA + word * 4);
+                    assert_eq!(
+                        memory.read_u32_be(address).unwrap(),
+                        expected.read_u32_be(address).unwrap(),
+                        "{place}, word {word}"
+                    );
+                }
+            }
+        }
+        assert!(trapped > 0);
     }
 
     #[test]

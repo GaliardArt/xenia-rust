@@ -278,8 +278,8 @@ impl GuestDrawSnapshot {
         Ok(Self {
             draw: pending.draw,
             registers,
-            vertex_microcode: pending.vertex_microcode.clone(),
-            pixel_microcode: pending.pixel_microcode.clone(),
+            vertex_microcode: pending.vertex_microcode.to_vec(),
+            pixel_microcode: pending.pixel_microcode.to_vec(),
             indirect_base,
             indirect_words: indirect_words.to_vec(),
             memory,
@@ -515,9 +515,9 @@ pub(crate) mod tests {
                 viz_query_condition: None,
                 index_source: GpuDrawIndexSource::AutoIndex,
             },
-            registers: draw_registers(patches),
-            vertex_microcode: VS.to_vec(),
-            pixel_microcode: PS.to_vec(),
+            registers: draw_registers(patches).into(),
+            vertex_microcode: VS.to_vec().into(),
+            pixel_microcode: PS.to_vec().into(),
         }
     }
 

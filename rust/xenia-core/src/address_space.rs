@@ -903,6 +903,11 @@ impl GuestAddressSpace {
     }
 
     pub fn read_u32_be(&self, address: GuestAddress) -> Result<u32, AddressSpaceError> {
+        // The common case: a page of plain readable memory.
+        if address.0 & 3 == 0 && self.arena.page_flags(address.0) & PAGE_READ != 0 {
+            let bytes = self.arena.slice(address.0, 4);
+            return Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        }
         let address = canonical(address);
         let region = self.find_region(address)?;
         if !region.permissions.read {

@@ -918,8 +918,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                     ))
                 });
             let mut trace_ordinal_shown = 0_usize;
-            let mut syscall_counts: std::collections::BTreeMap<(String, u16), u64> =
-                std::collections::BTreeMap::new();
+            // Imported functions by the address of their stub, with the calls made so far.
+            let mut import_calls: std::collections::HashMap<u32, (usize, u64)> = boot
+                .imports
+                .iter()
+                .enumerate()
+                .filter(|(_, import)| import.variable_address.is_none())
+                .map(|(index, import)| (import.record_address, (index, 0)))
+                .collect();
             let mut seen_syscall_results = BTreeSet::new();
             let mut allocation_calls = 0_usize;
             let mut trace_after_reserve = 0_usize;
@@ -968,19 +974,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 if let Some(script) = &input_script {
-                    let swaps = runtime
-                        .guest_gpu_state()
-                        .command_progress()
-                        .observed_swap_requests_total;
+                    let swaps = runtime.guest_gpu_state().observed_swap_requests();
                     host_input.set(host_input::Source::Script, script.at(swaps));
                 }
                 if let Some(extra) = stop_after_swap
                     && !swap_seen
-                    && runtime
-                        .guest_gpu_state()
-                        .command_progress()
-                        .observed_swap_requests_total
-                        > 0
+                    && runtime.guest_gpu_state().observed_swap_requests() > 0
                 {
                     swap_seen = true;
                     instruction_limit = instruction_limit.min(quanta_completed + extra);
@@ -1371,9 +1370,18 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let call_lr = interpreter.state.lr;
                 let mut resolve = |pc: u32, level: u8| {
                     if level == 2 {
-                        if let Some(import) = boot.imports.iter().find(|import| {
-                            import.record_address == pc && import.variable_address.is_none()
-                        }) {
+                        if let Some((index, calls)) = import_calls.get_mut(&pc) {
+                            let import = &boot.imports[*index];
+                            *calls += 1;
+                            // Everything below reports first calls or is for a trace.
+                            if *calls > 1
+                                && import.implemented
+                                && quantum_budget > 1
+                                && trace_ordinal.is_none()
+                                && !trace_xsdk_reentry
+                            {
+                                return Ok(import.syscall_id);
+                            }
                             if let Some((wanted, limit)) = &trace_ordinal
                                 && import.library_name.eq_ignore_ascii_case("xboxkrnl.exe")
                                 && import.ordinal == *wanted
@@ -1387,9 +1395,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     &call_registers[3..8]
                                 );
                             }
-                            *syscall_counts
-                                .entry((import.library_name.clone(), import.ordinal))
-                                .or_insert(0) += 1;
                             if seen_syscalls.insert((import.library_name.clone(), import.ordinal)) {
                                 println!(
                                     "probe-title: syscall LEV2 at pc=0x{pc:08X}; library={}, ordinal=0x{:04X}, implemented={}, id={}",
@@ -2585,6 +2590,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             if std::env::var_os("XENIA_PROBE_SYSCALL_COUNTS").is_some() {
+                let mut syscall_counts = BTreeMap::<(String, u16), u64>::new();
+                for (index, calls) in import_calls.values().filter(|(_, calls)| *calls > 0) {
+                    let import = &boot.imports[*index];
+                    *syscall_counts
+                        .entry((import.library_name.clone(), import.ordinal))
+                        .or_default() += calls;
+                }
                 let mut counts: Vec<_> = syscall_counts.iter().collect();
                 counts.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
                 for ((library, ordinal), count) in counts.iter().take(25) {

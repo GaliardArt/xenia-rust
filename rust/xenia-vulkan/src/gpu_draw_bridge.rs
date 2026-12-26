@@ -1171,9 +1171,9 @@ impl SynchronizedVulkanDrawBackend {
             ))?;
         let pending = xenia_core::gpu::GpuPendingDrawDiagnostic {
             draw: *draw,
-            registers: registers.to_vec(),
-            vertex_microcode: vertex_microcode.to_vec(),
-            pixel_microcode: pixel_microcode.to_vec(),
+            registers: registers.to_vec().into(),
+            vertex_microcode: vertex_microcode.to_vec().into(),
+            pixel_microcode: pixel_microcode.to_vec().into(),
         };
         let typed = GuestDrawSnapshot::capture(
             &pending,

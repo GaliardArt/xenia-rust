@@ -538,16 +538,38 @@ fn prepare_indirect_list<R>(
 where
     R: FnMut(u32) -> Option<u32>,
 {
-    prepare_indirect_list_with_bins(
+    let mut prepared = prepare_indirect_list_with_bins(
         base,
         count,
         cursor,
         read_physical,
         register_snapshot,
-        active_vertex_shader,
-        active_pixel_shader,
+        &active_vertex_shader.to_vec().into(),
+        &active_pixel_shader.to_vec().into(),
         [None; 4],
+    )?;
+    if let Some(draw) = &mut prepared.pending_draw {
+        draw.registers = with_writes(register_snapshot, &prepared.registers).into();
+    }
+    Ok(prepared)
+}
+
+/// A register as the packets of a segment left it: its last write there, or its value before.
+fn effective(before: &[u32], writes: &[(usize, u32)], register: usize) -> u32 {
+    let written = writes.iter().rev().find(|(index, _)| *index == register);
+    written.map_or_else(
+        || before.get(register).copied().unwrap_or(0),
+        |(_, value)| *value,
     )
+}
+
+fn with_writes(before: &[u32], writes: &[(usize, u32)]) -> Vec<u32> {
+    let mut registers = before.to_vec();
+    registers.resize(XENON_GPU_REGISTER_COUNT, 0);
+    for (register, value) in writes {
+        registers[*register] = *value;
+    }
+    registers
 }
 
 /// `bin_words` are the guest's last bin mask/select words (lo/hi each); `None` means every bin
@@ -559,8 +581,8 @@ fn prepare_indirect_list_with_bins<R>(
     cursor: u32,
     read_physical: &mut R,
     register_snapshot: &[u32],
-    active_vertex_shader: &[u32],
-    active_pixel_shader: &[u32],
+    active_vertex_shader: &SharedWords,
+    active_pixel_shader: &SharedWords,
     mut bin_words: [Option<u32>; 4],
 ) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
 where
@@ -617,10 +639,8 @@ where
         sample_reports: Vec::new(),
         wait: None,
     };
-    let mut register_values = register_snapshot.to_vec();
-    register_values.resize(XENON_GPU_REGISTER_COUNT, 0);
-    let mut vertex_shader = active_vertex_shader.to_vec();
-    let mut pixel_shader = active_pixel_shader.to_vec();
+    let mut vertex_shader = active_vertex_shader.clone();
+    let mut pixel_shader = active_pixel_shader.clone();
     while packet_cursor < remaining {
         let packet_offset = packet_cursor as usize;
         let header_address = segment_base + packet_cursor * 4;
@@ -686,8 +706,10 @@ where
                 for (offset, value) in args.iter().copied().enumerate() {
                     let target = index + if repeated { 0 } else { offset };
                     prepared.registers.push((target, value));
-                    register_values[target] = value;
-                    if let Some(write) = scratch_writeback(&register_values, target) {
+                    if let Some(write) = scratch_writeback(
+                        |index| effective(register_snapshot, &prepared.registers, index),
+                        target,
+                    ) {
                         prepared.physical.push(write);
                     }
                 }
@@ -711,7 +733,11 @@ where
                 let destination = (args[0] & 0x1FFF) as usize;
                 let source = |flag: u32, value: u32| {
                     if args[0] & flag != 0 {
-                        register_values.get((value & 0x1FFF) as usize).copied()
+                        Some(effective(
+                            register_snapshot,
+                            &prepared.registers,
+                            (value & 0x1FFF) as usize,
+                        ))
                     } else {
                         Some(value)
                     }
@@ -719,7 +745,7 @@ where
                 let (Some(lhs), Some(rhs), true) = (
                     source(0x8000_0000, args[1]),
                     source(0x4000_0000, args[2]),
-                    destination < register_values.len(),
+                    destination < XENON_GPU_REGISTER_COUNT,
                 ) else {
                     return Err(IndirectDecodeFailure::Unsupported {
                         offset_dwords: Some(cursor + packet.offset_dwords as u32),
@@ -727,9 +753,9 @@ where
                         words,
                     });
                 };
-                let value = (register_values[destination] & lhs) | rhs;
+                let value =
+                    (effective(register_snapshot, &prepared.registers, destination) & lhs) | rhs;
                 prepared.registers.push((destination, value));
-                register_values[destination] = value;
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x27,
@@ -782,8 +808,8 @@ where
                     microcode.push(value);
                 }
                 match stage {
-                    GpuShaderStage::Vertex => vertex_shader = microcode.clone(),
-                    GpuShaderStage::Pixel => pixel_shader = microcode.clone(),
+                    GpuShaderStage::Vertex => vertex_shader = microcode.clone().into(),
+                    GpuShaderStage::Pixel => pixel_shader = microcode.clone().into(),
                 }
                 prepared.shaders.push((stage, microcode));
             }
@@ -817,9 +843,8 @@ where
                     let physical = address.wrapping_add(dword * 4);
                     let value =
                         read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
-                    if register < register_values.len() {
+                    if register < XENON_GPU_REGISTER_COUNT {
                         prepared.registers.push((register, value));
-                        register_values[register] = value;
                     }
                 }
             }
@@ -836,7 +861,8 @@ where
                 if prepared.pending_draw.is_none() {
                     prepared.pending_draw = Some(GpuPendingDrawDiagnostic {
                         draw,
-                        registers: register_values.clone(),
+                        // Those in effect once this segment is committed: the caller's.
+                        registers: SharedWords::default(),
                         vertex_microcode: vertex_shader.clone(),
                         pixel_microcode: pixel_shader.clone(),
                     });
@@ -883,7 +909,7 @@ where
                             words,
                         });
                     }
-                    let mut observed = register_values[register];
+                    let mut observed = effective(register_snapshot, &prepared.registers, register);
                     if register == 0x0A31 && observed & 0x8000_0000 != 0 {
                         // Defer the actual device barrier until the complete
                         // indirect list has passed validation. The temporary
@@ -892,7 +918,6 @@ where
                         // subsequently confirms the barrier.
                         prepared.requires_coherence = true;
                         observed &= !0x8000_0000;
-                        register_values[register] = observed;
                         prepared.registers.push((register, observed));
                     }
                     observed
@@ -942,7 +967,7 @@ where
                     if register >= XENON_GPU_REGISTER_COUNT {
                         return Err(unsupported(words));
                     }
-                    register_values[register]
+                    effective(register_snapshot, &prepared.registers, register)
                 };
                 if gpu_wait_condition(value & mask, reference, wait_info) {
                     if wait_info & 0x100 != 0 {
@@ -959,8 +984,10 @@ where
                             return Err(unsupported(words));
                         }
                         prepared.registers.push((register, data));
-                        register_values[register] = data;
-                        if let Some(write) = scratch_writeback(&register_values, register) {
+                        if let Some(write) = scratch_writeback(
+                            |index| effective(register_snapshot, &prepared.registers, index),
+                            register,
+                        ) {
                             prepared.physical.push(write);
                         }
                     }
@@ -991,7 +1018,10 @@ where
                 opcode: 0x5B,
                 predicated: false,
             } if args.len() == 1 => {
-                let physical = register_values[RB_SAMPLE_COUNT_ADDR] & !3 & 0x1FFF_FFFF;
+                let physical =
+                    effective(register_snapshot, &prepared.registers, RB_SAMPLE_COUNT_ADDR)
+                        & !3
+                        & 0x1FFF_FFFF;
                 if physical > crate::physical_memory::GPU_PHYSICAL_APERTURE_SIZE - 32 {
                     return Err(IndirectDecodeFailure::Physical(physical));
                 }
@@ -1029,10 +1059,10 @@ where
                 }
                 let microcode = args[2..].to_vec();
                 let stage = if shader_type == 0 {
-                    vertex_shader = microcode.clone();
+                    vertex_shader = microcode.clone().into();
                     GpuShaderStage::Vertex
                 } else {
-                    pixel_shader = microcode.clone();
+                    pixel_shader = microcode.clone().into();
                     GpuShaderStage::Pixel
                 };
                 prepared.shaders.push((stage, microcode));
@@ -1071,7 +1101,10 @@ where
                     frontbuffer,
                     width,
                     height,
-                    capture_swap_texture_fetch(&register_values),
+                    capture_swap_texture_fetch(&with_writes(
+                        register_snapshot,
+                        &prepared.registers,
+                    )),
                 ));
             }
             GpuPm4PacketKind::Nop => {}
@@ -1211,16 +1244,16 @@ const GPU_SCRATCH_ADDR: usize = 0x01DD;
 /// also stores the value, as a plain (big-endian) guest word, at SCRATCH_ADDR + 4 * n. The
 /// D3D runtime polls those words with WAIT_REG_MEM to synchronise with the command stream.
 /// `registers` must already hold the new value of `register`.
-fn scratch_writeback(registers: &[u32], register: usize) -> Option<(u32, u32)> {
+fn scratch_writeback(registers: impl Fn(usize) -> u32, register: usize) -> Option<(u32, u32)> {
     let index = register.checked_sub(GPU_SCRATCH_REG0)?;
-    if index >= GPU_SCRATCH_REG_COUNT || registers[GPU_SCRATCH_UMSK] & (1 << index) == 0 {
+    if index >= GPU_SCRATCH_REG_COUNT || registers(GPU_SCRATCH_UMSK) & (1 << index) == 0 {
         return None;
     }
     // Canary's TranslatePhysical keeps the low 29 bits: a title may program SCRATCH_ADDR with
     // a 0xA/0xC-based alias of the physical page. The masked address is still range-checked.
     Some((
-        registers[GPU_SCRATCH_ADDR].wrapping_add(index as u32 * 4) & 0x1FFF_FFFF,
-        registers[register],
+        registers(GPU_SCRATCH_ADDR).wrapping_add(index as u32 * 4) & 0x1FFF_FFFF,
+        registers(register),
     ))
 }
 
@@ -1449,13 +1482,37 @@ pub struct GpuIndirectBufferSource {
     pub dwords: u32,
 }
 
+/// Words that are cheap to clone; a clone is copied only when one of the holders writes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharedWords(Arc<Vec<u32>>);
+
+impl From<Vec<u32>> for SharedWords {
+    fn from(words: Vec<u32>) -> Self {
+        Self(Arc::new(words))
+    }
+}
+
+impl std::ops::Deref for SharedWords {
+    type Target = Vec<u32>;
+
+    fn deref(&self) -> &Vec<u32> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedWords {
+    fn deref_mut(&mut self) -> &mut Vec<u32> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 /// Read-only state observed at a blocked guest draw. Never completes PM4.
 #[derive(Clone, Debug)]
 pub struct GpuPendingDrawDiagnostic {
     pub draw: GpuDrawCommand,
-    pub registers: Vec<u32>,
-    pub vertex_microcode: Vec<u32>,
-    pub pixel_microcode: Vec<u32>,
+    pub registers: SharedWords,
+    pub vertex_microcode: SharedWords,
+    pub pixel_microcode: SharedWords,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1494,8 +1551,8 @@ struct IndirectResume {
 struct GpuCommandEngine {
     progress: GpuCommandProgress,
     micro_engine_data: Vec<u32>,
-    active_vertex_shader: Vec<u32>,
-    active_pixel_shader: Vec<u32>,
+    active_vertex_shader: SharedWords,
+    active_pixel_shader: SharedWords,
     pending_draw_diagnostic: Option<GpuPendingDrawDiagnostic>,
     indirect_resume: Option<IndirectResume>,
     /// Bin mask/select words last written by the guest; unwritten means every bin selected.
@@ -1712,7 +1769,7 @@ pub struct GuestGpuState {
     // Each GPU register is 32-bit, represented in the guest's native
     // big-endian byte ordering. This is the register-bank foundation:
     // command processor side effects and rendering remain unimplemented.
-    registers: Arc<Mutex<Vec<u32>>>,
+    registers: Arc<Mutex<SharedWords>>,
     /// Scratch-register write-backs caused by CPU MMIO writes; the command processor, which
     /// owns the physical-memory access, stores them the next time it runs.
     pending_scratch_writes: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -2209,7 +2266,7 @@ impl GuestGpuState {
                     _ => {}
                 }
             }
-            if let Some(write) = scratch_writeback(&registers, offset / 4) {
+            if let Some(write) = scratch_writeback(|index| registers[index], offset / 4) {
                 self.pending_scratch_writes
                     .lock()
                     .expect("GPU scratch writes poisoned")
@@ -2499,7 +2556,7 @@ impl GuestGpuState {
                     for (i, value) in arguments.iter().copied().enumerate() {
                         let target = base_index + if repeated { 0 } else { i };
                         registers[target] = value;
-                        if let Some(write) = scratch_writeback(&registers, target) {
+                        if let Some(write) = scratch_writeback(|index| registers[index], target) {
                             scratch_writes.push(write);
                         }
                     }
@@ -2611,11 +2668,11 @@ impl GuestGpuState {
                     let stage = stage.expect("validated IM_LOAD shader stage");
                     match stage {
                         GpuShaderStage::Vertex => {
-                            engine.active_vertex_shader = code.clone();
+                            engine.active_vertex_shader = code.clone().into();
                             engine.progress.vertex_shader_dwords = code.len();
                         }
                         GpuShaderStage::Pixel => {
-                            engine.active_pixel_shader = code.clone();
+                            engine.active_pixel_shader = code.clone().into();
                             engine.progress.pixel_shader_dwords = code.len();
                         }
                     }
@@ -2648,11 +2705,11 @@ impl GuestGpuState {
                     }
                     let code = arguments[2..].to_vec();
                     let stage = if shader_type == 0 {
-                        engine.active_vertex_shader = code.clone();
+                        engine.active_vertex_shader = code.clone().into();
                         engine.progress.vertex_shader_dwords = size;
                         GpuShaderStage::Vertex
                     } else {
-                        engine.active_pixel_shader = code.clone();
+                        engine.active_pixel_shader = code.clone().into();
                         engine.progress.pixel_shader_dwords = size;
                         GpuShaderStage::Pixel
                     };
@@ -3113,6 +3170,9 @@ impl GuestGpuState {
                             }
                         };
 
+                        // Or the writes below would have to copy the registers.
+                        drop(register_snapshot);
+
                         if prepared.requires_coherence
                             && !backend
                                 .as_ref()
@@ -3157,19 +3217,25 @@ impl GuestGpuState {
                             if registers.is_empty() {
                                 registers.resize(XENON_GPU_REGISTER_COUNT, 0);
                             }
-                            for (register, value) in prepared.registers.drain(..) {
-                                registers[register] = value;
+                            if !prepared.registers.is_empty() {
+                                let registers: &mut Vec<u32> = &mut registers;
+                                for (register, value) in prepared.registers.drain(..) {
+                                    registers[register] = value;
+                                }
+                            }
+                            if let Some(draw) = &mut prepared.pending_draw {
+                                draw.registers = registers.clone();
                             }
                         }
 
                         for (stage, microcode) in prepared.shaders.drain(..) {
                             match stage {
                                 GpuShaderStage::Vertex => {
-                                    engine.active_vertex_shader = microcode.clone();
+                                    engine.active_vertex_shader = microcode.clone().into();
                                     engine.progress.vertex_shader_dwords = microcode.len();
                                 }
                                 GpuShaderStage::Pixel => {
-                                    engine.active_pixel_shader = microcode.clone();
+                                    engine.active_pixel_shader = microcode.clone().into();
                                     engine.progress.pixel_shader_dwords = microcode.len();
                                 }
                             }
@@ -3585,6 +3651,11 @@ impl GuestGpuState {
         )
     }
 
+    pub fn observed_swap_requests(&self) -> u64 {
+        let engine = self.command_engine.lock().expect("GPU processor poisoned");
+        engine.progress.observed_swap_requests_total
+    }
+
     pub fn command_progress(&self) -> GpuCommandProgress {
         self.command_engine
             .lock()
@@ -3602,7 +3673,7 @@ impl GuestGpuState {
             .lock()
             .expect("GPU processor poisoned")
             .active_pixel_shader
-            .clone()
+            .to_vec()
     }
 
     pub fn active_vertex_shader_diagnostic(&self) -> Vec<u32> {
@@ -3610,7 +3681,7 @@ impl GuestGpuState {
             .lock()
             .expect("GPU processor poisoned")
             .active_vertex_shader
-            .clone()
+            .to_vec()
     }
 
     pub fn pending_draw_diagnostic(&self) -> Option<GpuPendingDrawDiagnostic> {
@@ -3983,14 +4054,20 @@ mod tests {
         let mut registers = vec![0_u32; XENON_GPU_REGISTER_COUNT];
         registers[GPU_SCRATCH_ADDR] = 0x1FCA_7000;
         registers[GPU_SCRATCH_REG0 + 3] = 0x0BAD_F00D;
-        assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3), None);
+        assert_eq!(
+            scratch_writeback(|index| registers[index], GPU_SCRATCH_REG0 + 3),
+            None
+        );
         registers[GPU_SCRATCH_UMSK] = 1 << 3;
         assert_eq!(
-            scratch_writeback(&registers, GPU_SCRATCH_REG0 + 3),
+            scratch_writeback(|index| registers[index], GPU_SCRATCH_REG0 + 3),
             Some((0x1FCA_700C, 0x0BAD_F00D))
         );
-        assert_eq!(scratch_writeback(&registers, GPU_SCRATCH_REG0 + 8), None);
-        assert_eq!(scratch_writeback(&registers, 0x100), None);
+        assert_eq!(
+            scratch_writeback(|index| registers[index], GPU_SCRATCH_REG0 + 8),
+            None
+        );
+        assert_eq!(scratch_writeback(|index| registers[index], 0x100), None);
     }
 
     #[test]
@@ -4000,7 +4077,7 @@ mod tests {
         registers[GPU_SCRATCH_ADDR] = 0xC000_0100;
         registers[GPU_SCRATCH_REG0] = 7;
         assert_eq!(
-            scratch_writeback(&registers, GPU_SCRATCH_REG0),
+            scratch_writeback(|index| registers[index], GPU_SCRATCH_REG0),
             Some((0x0000_0100, 7))
         );
     }
@@ -4104,8 +4181,8 @@ mod tests {
                 0,
                 &mut |address| rmw.get((address.checked_sub(base)? / 4) as usize).copied(),
                 &[],
-                &[],
-                &[],
+                &SharedWords::default(),
+                &SharedWords::default(),
                 bins,
             )
         };
@@ -4704,7 +4781,7 @@ mod tests {
         assert_eq!(diagnostic.draw.index_count, 3);
         assert_eq!(diagnostic.draw.index_source, GpuDrawIndexSource::AutoIndex);
         assert_eq!(diagnostic.registers[0x2000], 0x1234_5678);
-        assert_eq!(diagnostic.vertex_microcode, shader);
+        assert_eq!(**diagnostic.vertex_microcode, shader);
         assert!(diagnostic.pixel_microcode.is_empty());
     }
 
@@ -5682,8 +5759,8 @@ mod tests {
         assert_eq!(progress.pixel_shader_dwords, 1);
         assert_eq!(progress.stalled, None);
         let state = gpu.command_engine.lock().unwrap();
-        assert_eq!(state.active_vertex_shader, [0xDEAD_BEEF, 0xABCD_0123]);
-        assert_eq!(state.active_pixel_shader, [0x1020_3040]);
+        assert_eq!(**state.active_vertex_shader, [0xDEAD_BEEF, 0xABCD_0123]);
+        assert_eq!(**state.active_pixel_shader, [0x1020_3040]);
     }
 
     #[test]
