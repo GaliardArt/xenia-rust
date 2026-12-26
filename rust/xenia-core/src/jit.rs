@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, AliasRegion, Block, BlockArg, Endianness, Function, InstBuilder, MemFlags, SigRef,
-    Signature, Type, UserFuncName, Value, types,
+    AbiParam, AliasRegion, Block, Endianness, Function, InstBuilder, MemFlags, SigRef, Signature,
+    Type, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -661,6 +661,8 @@ struct Region {
     loops: BTreeSet<u32>,
     /// Addresses the region may be entered at: its start and every return address.
     entries: Vec<u32>,
+    /// Leaders that only one place in the region leads to.
+    single_way: BTreeSet<u32>,
 }
 
 impl Region {
@@ -670,6 +672,7 @@ impl Region {
             leaders: BTreeSet::from([entry]),
             loops: BTreeSet::new(),
             entries: vec![entry],
+            single_way: BTreeSet::new(),
         };
         let mut pending = std::collections::VecDeque::from([entry]);
         while let Some(start) = pending.pop_front() {
@@ -718,6 +721,30 @@ impl Region {
         region.entries.retain(|pc| code.contains_key(pc));
         region.entries.sort_unstable();
         region.entries.dedup();
+        let mut ways = BTreeMap::<u32, u32>::new();
+        for pc in &region.entries {
+            *ways.entry(*pc).or_default() += 2;
+        }
+        for (pc, instruction) in &region.code {
+            let (target, falls_through) = match flow(*pc, *instruction) {
+                Flow::Next => (None, true),
+                Flow::Branch(target, conditional) | Flow::Call(target, conditional) => {
+                    (Some(target), conditional)
+                }
+                Flow::Indirect(conditional) => (None, conditional),
+                Flow::Leave => (None, false),
+            };
+            let next = falls_through.then_some(pc.wrapping_add(4));
+            for pc in target.into_iter().chain(next) {
+                *ways.entry(pc).or_default() += 1;
+            }
+        }
+        region.single_way = region
+            .leaders
+            .iter()
+            .copied()
+            .filter(|pc| ways.get(pc) == Some(&1))
+            .collect();
         Some(region)
     }
 }
@@ -751,6 +778,21 @@ struct Cache {
     xer: Option<Value>,
     ctr: Option<Value>,
     lr: Option<Value>,
+    /// Addresses (register value, displacement, for writing) whose pages were found accessible.
+    checked: Vec<(Value, i64, bool)>,
+}
+
+impl Cache {
+    /// Whether an access close to an earlier one with the same base needs no check of its own.
+    /// Structures do not straddle ordinary memory and registers, and memory is only unmapped by
+    /// system calls, which end a block.
+    fn is_checked(&self, (base, displacement): (Value, i64), write: bool) -> bool {
+        self.checked.iter().any(|(known, at, for_writing)| {
+            *known == base
+                && (*for_writing || !write)
+                && (displacement - at).unsigned_abs() < 0x1000
+        })
+    }
 }
 
 impl Default for Cache {
@@ -767,16 +809,9 @@ impl Default for Cache {
             xer: None,
             ctr: None,
             lr: None,
+            checked: Vec::new(),
         }
     }
-}
-
-/// Destination of a memory instruction whose value the interpreter may have produced.
-#[derive(Clone, Copy)]
-enum Loaded {
-    Gpr(usize),
-    Fpr(usize),
-    Vector(usize),
 }
 
 struct Translator<'a> {
@@ -793,6 +828,10 @@ struct Translator<'a> {
     pages: Value,
     budget: cranelift_frontend::Variable,
     cache: Cache,
+    /// Caches (clean) at the end of the only way into a block still to be translated.
+    inherited: BTreeMap<u32, Cache>,
+    /// Base and displacement of the address the next memory access uses.
+    origin: Option<(Value, i64)>,
     pc: u32,
     /// Instructions of the block after the current one.
     rest: i64,
@@ -843,6 +882,8 @@ impl<'a> Translator<'a> {
             pages: params[3],
             budget,
             cache: Cache::default(),
+            inherited: BTreeMap::new(),
+            origin: None,
             pc: 0,
             rest: 0,
             host,
@@ -885,7 +926,7 @@ impl<'a> Translator<'a> {
         for leader in leaders {
             let block = self.blocks[&leader];
             self.b.switch_to_block(block);
-            self.cache = Cache::default();
+            self.cache = self.inherited.remove(&leader).unwrap_or_default();
             let mut count = 0;
             let mut pc = leader;
             // Length of the block, for the instruction budget.
@@ -1245,6 +1286,9 @@ impl<'a> Translator<'a> {
     fn go(&mut self, target: u32) {
         if let Some(block) = self.blocks.get(&target) {
             self.b.ins().jump(*block, &[]);
+            if self.region.single_way.contains(&target) {
+                self.inherited.insert(target, self.cache.clone());
+            }
         } else {
             let pc = self.b.ins().iconst(types::I32, i64::from(target));
             let slot = self
@@ -1284,6 +1328,18 @@ impl<'a> Translator<'a> {
     /// Runs the current instruction in the interpreter; registers must be flushed. Continues in
     /// a new block when execution goes on at the next instruction.
     fn call_step(&mut self) {
+        let (stop, actual) = self.step();
+        let leave = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.set_cold_block(leave);
+        self.b.ins().brif(stop, leave, &[], next, &[]);
+        self.b.switch_to_block(leave);
+        self.b.ins().return_(&[actual]);
+        self.b.switch_to_block(next);
+    }
+
+    /// The call into the interpreter: whether the region must be left, and the budget left then.
+    fn step(&mut self) -> (Value, Value) {
         let step = self.b.ins().load(
             types::I64,
             MemFlags::trusted(),
@@ -1298,14 +1354,7 @@ impl<'a> Translator<'a> {
             .b
             .ins()
             .call_indirect(self.step_signature, step, &[self.run, pc, actual]);
-        let stop = self.b.inst_results(call)[0];
-        let leave = self.b.create_block();
-        let next = self.b.create_block();
-        self.b.set_cold_block(leave);
-        self.b.ins().brif(stop, leave, &[], next, &[]);
-        self.b.switch_to_block(leave);
-        self.b.ins().return_(&[actual]);
-        self.b.switch_to_block(next);
+        (self.b.inst_results(call)[0], actual)
     }
 
     /// The whole instruction is left to the interpreter.
@@ -1405,87 +1454,69 @@ impl<'a> Translator<'a> {
     }
 
     /// Emits the page check; `fast` runs on ordinary memory and gives the loaded value (if any).
-    /// Otherwise the interpreter executes the instruction.
-    fn access(
+    /// Otherwise the interpreter executes the instruction and the region is left: what follows
+    /// may rely on the check.
+    fn access<T>(
         &mut self,
         address: Value,
         write: bool,
-        loaded: Option<Loaded>,
-        fast: impl FnOnce(&mut Self, Value) -> Option<Value>,
-    ) -> Option<Value> {
-        let page = self.b.ins().ushr_imm(address, 12);
-        let slot = self.b.ins().iadd(self.pages, page);
-        let flags = self.b.ins().load(types::I8, MemFlags::trusted(), slot, 0);
-        let (mask, wanted) = if write {
-            (PAGE_LOOSE_WRITE | PAGE_COMPILED, PAGE_LOOSE_WRITE)
-        } else {
-            (PAGE_LOOSE_READ, PAGE_LOOSE_READ)
-        };
-        let masked = self.b.ins().band_imm(flags, i64::from(mask));
-        let direct = self
-            .b
-            .ins()
-            .icmp_imm(IntCC::Equal, masked, i64::from(wanted));
-        let fast_block = self.b.create_block();
-        let slow_block = self.b.create_block();
-        let done = self.b.create_block();
-        self.b.set_cold_block(slow_block);
-        let ty = loaded.map(|target| match target {
-            Loaded::Gpr(_) => types::I64,
-            Loaded::Fpr(_) => types::F64,
-            Loaded::Vector(_) => types::I8X16,
-        });
-        if let Some(ty) = ty {
-            self.b.append_block_param(done, ty);
+        fast: impl FnOnce(&mut Self, Value) -> T,
+    ) -> T {
+        let origin = self.origin.take();
+        if !origin.is_some_and(|origin| self.cache.is_checked(origin, write)) {
+            let page = self.b.ins().ushr_imm(address, 12);
+            let slot = self.b.ins().iadd(self.pages, page);
+            let flags = self.b.ins().load(types::I8, MemFlags::trusted(), slot, 0);
+            let (mask, wanted) = if write {
+                (PAGE_LOOSE_WRITE | PAGE_COMPILED, PAGE_LOOSE_WRITE)
+            } else {
+                (PAGE_LOOSE_READ, PAGE_LOOSE_READ)
+            };
+            let masked = self.b.ins().band_imm(flags, i64::from(mask));
+            let direct = self
+                .b
+                .ins()
+                .icmp_imm(IntCC::Equal, masked, i64::from(wanted));
+            let fast_block = self.b.create_block();
+            let slow_block = self.b.create_block();
+            self.b.set_cold_block(slow_block);
+            self.b.ins().brif(direct, fast_block, &[], slow_block, &[]);
+
+            self.b.switch_to_block(slow_block);
+            // The write-back below belongs to this path only.
+            let cache = self.cache.clone();
+            self.flush();
+            let (_, left) = self.step();
+            self.b.ins().return_(&[left]);
+            self.cache = cache;
+
+            self.b.switch_to_block(fast_block);
+            if let Some((base, displacement)) = origin {
+                self.cache.checked.push((base, displacement, write));
+            }
         }
-        self.b.ins().brif(direct, fast_block, &[], slow_block, &[]);
-
-        self.b.switch_to_block(slow_block);
-        // The write-back below belongs to this path only.
-        let cache = self.cache.clone();
-        self.flush();
-        self.call_step();
-        let arguments: Vec<BlockArg> = loaded
-            .map(|target| match target {
-                Loaded::Gpr(register) => self.load_state(types::I64, Self::gpr_offset(register)),
-                Loaded::Fpr(register) => self.load_state(types::F64, Self::fpr_offset(register)),
-                Loaded::Vector(register) => {
-                    self.load_state(types::I8X16, Self::vr_offset(register))
-                }
-            })
-            .map(BlockArg::Value)
-            .into_iter()
-            .collect();
-        self.b.ins().jump(done, &arguments);
-        self.cache = cache;
-
-        self.b.switch_to_block(fast_block);
         let host = self.b.ins().iadd(self.memory, address);
-        let value = fast(self, host);
-        let arguments: Vec<BlockArg> = value.map(BlockArg::Value).into_iter().collect();
-        self.b.ins().jump(done, &arguments);
-        self.b.switch_to_block(done);
-        ty.map(|_| self.b.block_params(done)[0])
+        fast(self, host)
     }
 
     fn load_gpr(&mut self, rt: usize, address: Value, ty: Type, signed: bool, reversed: bool) {
-        let value = self.access(address, false, Some(Loaded::Gpr(rt)), |this, host| {
+        let value = self.access(address, false, |this, host| {
             let mut value = this.b.ins().load(ty, this.guest, host, 0);
             if ty != types::I8 && !reversed {
                 value = this.b.ins().bswap(value);
             }
-            Some(match (ty, signed) {
+            match (ty, signed) {
                 (types::I64, _) => value,
                 (_, true) => this.b.ins().sextend(types::I64, value),
                 (_, false) => this.b.ins().uextend(types::I64, value),
-            })
+            }
         });
-        self.set_gpr(rt, value.expect("load has a value"));
+        self.set_gpr(rt, value);
     }
 
     fn store_gpr(&mut self, rs: usize, address: Value, ty: Type, reversed: bool) {
         let value = self.gpr(rs);
-        self.access(address, true, None, |this, host| {
+        self.access(address, true, |this, host| {
             let mut value = if ty == types::I64 {
                 value
             } else {
@@ -1495,12 +1526,11 @@ impl<'a> Translator<'a> {
                 value = this.b.ins().bswap(value);
             }
             this.b.ins().store(this.guest, value, host, 0);
-            None
         });
     }
 
     fn load_fpr(&mut self, frt: usize, address: Value, single: bool) {
-        let value = self.access(address, false, Some(Loaded::Fpr(frt)), |this, host| {
+        let value = self.access(address, false, |this, host| {
             let (integer, float) = if single {
                 (types::I32, types::F32)
             } else {
@@ -1509,18 +1539,18 @@ impl<'a> Translator<'a> {
             let raw = this.b.ins().load(integer, this.guest, host, 0);
             let raw = this.b.ins().bswap(raw);
             let value = this.cast(float, raw);
-            Some(if single {
+            if single {
                 this.b.ins().fpromote(types::F64, value)
             } else {
                 value
-            })
+            }
         });
-        self.set_fpr(frt, value.expect("load has a value"));
+        self.set_fpr(frt, value);
     }
 
     fn store_fpr(&mut self, frs: usize, address: Value, single: bool) {
         let value = self.fpr(frs);
-        self.access(address, true, None, |this, host| {
+        self.access(address, true, |this, host| {
             let raw = if single {
                 let value = this.b.ins().fdemote(types::F32, value);
                 this.cast(types::I32, value)
@@ -1529,7 +1559,6 @@ impl<'a> Translator<'a> {
             };
             let raw = this.b.ins().bswap(raw);
             this.b.ins().store(this.guest, raw, host, 0);
-            None
         });
     }
 
@@ -1554,6 +1583,7 @@ impl<'a> Translator<'a> {
         }
         let base = self.gpr_or_zero(ra);
         let address = self.address(base, displacement);
+        self.origin = Some((base, displacement));
         match opcode {
             32 | 33 => self.load_gpr(rt, address, types::I32, false, false),
             34 | 35 => self.load_gpr(rt, address, types::I8, false, false),
@@ -2212,13 +2242,12 @@ impl<'a> Translator<'a> {
                 let size: i64 = if rt == 1 { 128 } else { 32 };
                 let address = self.indexed(ra, rb);
                 let start = self.b.ins().band_imm(address, 0xFFFF_FFFF & !(size - 1));
-                self.access(start, true, None, |this, host| {
+                self.access(start, true, |this, host| {
                     let zeroes = this.b.func.dfg.constants.insert(vec![0_u8; 16].into());
                     let zeroes = this.b.ins().vconst(types::I8X16, zeroes);
                     for offset in (0..size).step_by(16) {
                         this.b.ins().store(this.guest, zeroes, host, offset as i32);
                     }
-                    None
                 });
             }
             _ => return self.indexed_memory(instruction),
@@ -2296,12 +2325,11 @@ impl<'a> Translator<'a> {
             _ => {
                 // stfiwx: the low word of the register, unconverted.
                 let value = self.fpr(rt);
-                self.access(address, true, None, |this, host| {
+                self.access(address, true, |this, host| {
                     let bits = this.cast(types::I64, value);
                     let low = this.b.ins().ireduce(types::I32, bits);
                     let low = this.b.ins().bswap(low);
                     this.b.ins().store(this.guest, low, host, 0);
-                    None
                 });
             }
         }
@@ -2446,10 +2474,10 @@ impl<'a> Translator<'a> {
 
     fn load_vector(&mut self, vd: usize, address: Value) {
         let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
-        let value = self.access(aligned, false, Some(Loaded::Vector(vd)), |this, host| {
-            Some(this.b.ins().load(types::I8X16, this.guest, host, 0))
+        let value = self.access(aligned, false, |this, host| {
+            this.b.ins().load(types::I8X16, this.guest, host, 0)
         });
-        self.set_vector(vd, value.expect("load has a value"));
+        self.set_vector(vd, value);
     }
 
     /// Bytes 0..16 plus the low four bits of the address.
@@ -2492,24 +2520,23 @@ impl<'a> Translator<'a> {
                 let left = matches!(selector, 519 | 775);
                 let address = self.indexed(ra, rb);
                 let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
-                let value = self.access(aligned, false, Some(Loaded::Vector(vd)), |this, host| {
+                let value = self.access(aligned, false, |this, host| {
                     let line = this.b.ins().load(types::I8X16, this.guest, host, 0);
                     let mut lanes = this.shifted_bytes(address);
                     if !left {
                         let sixteen = this.splat_byte(16);
                         lanes = this.b.ins().isub(lanes, sixteen);
                     }
-                    Some(this.b.ins().swizzle(line, lanes))
+                    this.b.ins().swizzle(line, lanes)
                 });
-                self.set_vector(vd, value.expect("load has a value"));
+                self.set_vector(vd, value);
             }
             231 | 487 => {
                 let address = self.indexed(ra, rb);
                 let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
                 let value = self.vector(vd);
-                self.access(aligned, true, None, |this, host| {
+                self.access(aligned, true, |this, host| {
                     this.b.ins().store(this.guest, value, host, 0);
-                    None
                 });
             }
             647 | 903 | 679 | 935 => {
@@ -2519,7 +2546,7 @@ impl<'a> Translator<'a> {
                 let address = self.indexed(ra, rb);
                 let aligned = self.b.ins().band_imm(address, 0xFFFF_FFF0);
                 let value = self.vector(vd);
-                self.access(aligned, true, None, |this, host| {
+                self.access(aligned, true, |this, host| {
                     let zero = this.b.ins().iconst(types::I64, 0);
                     let bytes = this.shifted_bytes(zero);
                     let offset = this.b.ins().band_imm(address, 0xF);
@@ -2540,7 +2567,6 @@ impl<'a> Translator<'a> {
                     let old = this.b.ins().load(types::I8X16, this.guest, host, 0);
                     let line = this.b.ins().bitselect(mask, new, old);
                     this.b.ins().store(this.guest, line, host, 0);
-                    None
                 });
             }
             199 => {
@@ -2549,7 +2575,7 @@ impl<'a> Translator<'a> {
                 let value = self.vector(vd);
                 self.store_state(value, Self::vr_offset(vd));
                 let state = self.state;
-                self.access(aligned, true, None, |this, host| {
+                self.access(aligned, true, |this, host| {
                     let lane = this.b.ins().band_imm(address, 0xC);
                     let source = this.b.ins().iadd(state, lane);
                     let word = this.b.ins().load(
@@ -2559,7 +2585,6 @@ impl<'a> Translator<'a> {
                         Self::vr_offset(vd) as i32,
                     );
                     this.b.ins().store(this.guest, word, host, 0);
-                    None
                 });
             }
             _ => return self.interpret(),
@@ -3350,6 +3375,97 @@ mod tests {
         }
         assert_eq!(done, steps);
         assert_eq!(cpu.state, reference.state);
+    }
+
+    /// Random programs with branches, loops and memory accesses, against the interpreter: what
+    /// one block knows about registers and pages must hold in the next.
+    #[test]
+    fn random_programs_match_the_interpreter() {
+        const PROGRAM: u32 = 0x100;
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = |limit: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % limit
+        };
+        let mut branches_taken = 0;
+        for _ in 0..12 {
+            let (mut memory, mut jit, start) = machine(&[]);
+            for program in 0..0x1000 / PROGRAM {
+                let base = CODE + program * PROGRAM;
+                let count = 40;
+                let mut code = Vec::new();
+                for index in 0..count {
+                    // r3..r10 hold values, r11 points to data, r12 counts the loop.
+                    let (a, b, c) = (3 + random(8), 3 + random(8), 3 + random(8));
+                    let vector = random(4);
+                    let word = 4 * random(64);
+                    let forward = 4 * (1 + random((count - index).min(9)));
+                    code.push(match random(16) {
+                        0 => 14 << 26 | a << 21 | b << 16 | random(0x1_0000), // addi
+                        1 => 31 << 26 | a << 21 | b << 16 | c << 11 | 266 << 1 | 1, // add.
+                        2 => 31 << 26 | a << 21 | b << 16 | c << 11 | 40 << 1, // subf
+                        3 => 11 << 26 | random(8) << 23 | a << 16 | random(0x1_0000), // cmpwi
+                        4 => 10 << 26 | random(8) << 23 | a << 16 | random(0x1_0000), // cmplwi
+                        5 | 6 => 32 << 26 | a << 21 | 11 << 16 | word,        // lwz
+                        7 | 8 => 36 << 26 | a << 21 | 11 << 16 | word,        // stw
+                        9 => 42 << 26 | a << 21 | 11 << 16 | word,            // lha
+                        10 => 38 << 26 | a << 21 | 11 << 16 | (word + random(4)), // stb
+                        11 => 31 << 26 | vector << 21 | 11 << 16 | 13 << 11 | 103 << 1, // lvx
+                        12 => 31 << 26 | vector << 21 | 11 << 16 | 13 << 11 | 231 << 1, // stvx
+                        // bc: on a set or clear condition bit, forward.
+                        _ => 16 << 26 | (4 + 8 * random(2)) << 21 | random(32) << 16 | forward,
+                    });
+                }
+                // addic. r12,r12,-1; bne start; sc
+                code.push(13 << 26 | 12 << 21 | 12 << 16 | 0xFFFF);
+                code.push(16 << 26 | 4 << 21 | 2 << 16 | (0x1_0000 - 4 * (count + 1)));
+                code.push(0x4400_0002);
+                for (address, word) in (base..).step_by(4).zip(&code) {
+                    memory.write_u32_be(GuestAddress(address), *word).unwrap();
+                }
+                for word in 0..64 {
+                    memory
+                        .write_u32_be(GuestAddress(DATA + 4 * word), random(u32::MAX))
+                        .unwrap();
+                }
+                let mut cpu = start.clone();
+                cpu.state.pc = base;
+                for register in &mut cpu.state.gpr[3..11] {
+                    *register = u64::from(random(u32::MAX));
+                }
+                cpu.state.gpr[11] = u64::from(DATA);
+                cpu.state.gpr[12] = 3;
+                cpu.state.gpr[13] = u64::from(16 * random(4));
+                let mut reference = cpu.clone();
+                let mut expected = memory.clone();
+                let (done, error) = jit.execute(&mut cpu, &mut memory, 10_000, 0);
+                let mut steps = 0;
+                let mut last = base;
+                while reference.step(&mut expected).is_ok() {
+                    steps += 1;
+                    branches_taken += usize::from(reference.state.pc != last + 4);
+                    last = reference.state.pc;
+                }
+                let place = format!("{code:08X?}");
+                assert!(
+                    matches!(error, Some(PpcError::SystemCall { .. })),
+                    "{place}"
+                );
+                assert_eq!(jit.cold, 0);
+                assert_eq!(done, steps, "{place}");
+                assert_eq!(cpu.state, reference.state, "{place}");
+                let bytes = |memory: &GuestAddressSpace| {
+                    memory
+                        .read_bytes(GuestAddress(DATA), 0x200)
+                        .unwrap()
+                        .to_vec()
+                };
+                assert_eq!(bytes(&memory), bytes(&expected), "{place}");
+            }
+        }
+        assert!(branches_taken > 1000, "{branches_taken}");
     }
 
     /// Instructions the external vectors do not cover, against the interpreter.
