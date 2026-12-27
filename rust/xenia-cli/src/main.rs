@@ -969,6 +969,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 && !trace_xsdk_reentry
                 && std::env::var_os("XENIA_ONE_CPU").is_none();
             let gpu_state = runtime.guest_gpu_state();
+            let mut audio_until: Option<std::time::Instant> = None;
             let mut parallel: Option<ParallelCpus> = None;
             while quanta_completed < instruction_limit {
                 if window_closed.load(Ordering::Relaxed) {
@@ -980,6 +981,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 if audio {
                     for frame in runtime.take_audio_frames() {
+                        // How long the sound would have stopped with 100 ms of it in reserve.
+                        let now = std::time::Instant::now();
+                        let length = std::time::Duration::from_nanos(5_333_333);
+                        let empty = audio_until.unwrap_or(now);
+                        if empty < now {
+                            xenia_core::stall::note("silence", 0, now - empty);
+                            audio_until = Some(now + std::time::Duration::from_millis(100));
+                        } else {
+                            let most = now + std::time::Duration::from_millis(100);
+                            audio_until = Some((empty + length).min(most));
+                        }
                         #[cfg(target_os = "linux")]
                         if let Some(output) = &audio_output {
                             output.play(&frame);

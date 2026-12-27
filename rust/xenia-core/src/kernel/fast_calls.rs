@@ -135,7 +135,7 @@ impl FastCalls {
     /// Returns the previous IRQL.
     fn set_irql(&self, thread: ThreadId, kpcr: u32, irql: u8, flat: &FlatMemory) -> Option<u64> {
         let mut irqls = self.irqls.lock().ok()?;
-        if !flat.write(
+        if !flat.write_loose(
             kpcr.wrapping_add(GUEST_KPCR_CURRENT_IRQL_OFFSET as u32),
             [irql],
         ) {
@@ -205,11 +205,11 @@ impl FastCalls {
 }
 
 fn word(flat: &FlatMemory, address: u32) -> Option<u32> {
-    flat.read(address).map(u32::from_be_bytes)
+    flat.read_loose(address).map(u32::from_be_bytes)
 }
 
 fn put(flat: &FlatMemory, address: u32, value: u32) -> bool {
-    flat.write(address, value.to_be_bytes())
+    flat.write_loose(address, value.to_be_bytes())
 }
 
 /// Lock count, recursion count and owner of an initialized critical section.
@@ -217,7 +217,9 @@ fn section_words(flat: &FlatMemory, section: u32) -> Option<(u32, u32, u32)> {
     if section == 0 || section & 3 != 0 {
         return None;
     }
-    let bytes = flat.read::<0x1C>(section).filter(|bytes| bytes[0] == 1)?;
+    let bytes = flat
+        .read_loose::<0x1C>(section)
+        .filter(|bytes| bytes[0] == 1)?;
     let word =
         |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Some((word(0x10), word(0x14), word(0x18)))
@@ -234,5 +236,5 @@ fn put_section(
     bytes[..4].copy_from_slice(&count.to_be_bytes());
     bytes[4..8].copy_from_slice(&recursion.to_be_bytes());
     bytes[8..].copy_from_slice(&owner.to_be_bytes());
-    flat.write(section + 0x10, bytes).then_some(0)
+    flat.write_loose(section + 0x10, bytes).then_some(0)
 }

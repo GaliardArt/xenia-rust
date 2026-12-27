@@ -5,13 +5,21 @@
 
 use crate::apu::{FRAME_CHANNELS, FRAME_SAMPLES, SAMPLE_RATE};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
-/// Frames waiting for the device before new ones are dropped: about 45 ms. After a hiccup the title
-/// catches up and fills the queue, which then stays full: its length is a lasting delay.
-const QUEUE: usize = 8;
-/// What the device itself buffers, in microseconds.
-const LATENCY: c_uint = 60_000;
+/// Frames waiting for the device before new ones are dropped: about 130 ms.
+const QUEUE: usize = 24;
+/// What the device itself buffers, in microseconds: how long a hiccup may last unheard.
+const LATENCY: c_uint = 100_000;
+/// Frames that always wait in the queue only delay the sound. The title catches up after a hiccup
+/// that was too long, and leaves them there.
+const SPARE: usize = 2;
+/// Over how many frames the queue is watched for that.
+const WATCH: usize = 48;
+/// Samples of a frame while the delay is being worked off: two in a hundred less, too few to hear.
+const SHORT_FRAME: usize = FRAME_SAMPLES - 5;
 
 type Open = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
 type SetParams =
@@ -126,8 +134,57 @@ fn mix(frame: &[f32]) -> Vec<f32> {
     stereo
 }
 
-fn run(mut device: Device, frames: &Receiver<Vec<f32>>) {
-    while let Ok(frame) = frames.recv() {
+/// The same sound in fewer samples.
+fn shorten(stereo: &[f32], samples: usize) -> Vec<f32> {
+    let last = stereo.len() / 2 - 1;
+    let step = last as f32 / (samples - 1) as f32;
+    (0..samples)
+        .flat_map(|index| {
+            let place = index as f32 * step;
+            let before = (place as usize).min(last);
+            let (after, part) = ((before + 1).min(last), place - before as f32);
+            [0, 1].map(|side| {
+                let (from, to) = (stereo[before * 2 + side], stereo[after * 2 + side]);
+                from + (to - from) * part
+            })
+        })
+        .collect()
+}
+
+/// Tells when the queue holds more than it needs to.
+struct Excess {
+    seen: usize,
+    lowest: usize,
+    found: bool,
+}
+
+impl Excess {
+    fn new() -> Self {
+        Self {
+            seen: 0,
+            lowest: usize::MAX,
+            found: false,
+        }
+    }
+
+    /// Called for each frame with the number still waiting behind it.
+    fn note(&mut self, waiting: usize) -> bool {
+        self.lowest = self.lowest.min(waiting);
+        self.seen += 1;
+        if self.seen == WATCH {
+            self.found = self.lowest > SPARE;
+            (self.seen, self.lowest) = (0, usize::MAX);
+        }
+        self.found
+    }
+}
+
+fn run(mut device: Device, frames: &Receiver<Vec<f32>>, waiting: &AtomicUsize) {
+    let mut excess = Excess::new();
+    while let Ok(mut frame) = frames.recv() {
+        if excess.note(waiting.fetch_sub(1, Ordering::AcqRel) - 1) {
+            frame = shorten(&frame, SHORT_FRAME);
+        }
         if !device.play(&frame) {
             eprintln!("audio: the sound device stopped working");
             return;
@@ -138,23 +195,29 @@ fn run(mut device: Device, frames: &Receiver<Vec<f32>>) {
 /// Plays frames of 256 samples by 6 channels, as titles submit them.
 pub struct AudioOutput {
     frames: SyncSender<Vec<f32>>,
+    waiting: Arc<AtomicUsize>,
 }
 
 impl AudioOutput {
     pub fn open() -> Result<Self, String> {
         let device = Device::open()?;
         let (frames, receiver) = sync_channel(QUEUE);
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&waiting);
         std::thread::Builder::new()
             .name("audio".to_owned())
-            .spawn(move || run(device, &receiver))
+            .spawn(move || run(device, &receiver, &counter))
             .map_err(|error| error.to_string())?;
-        Ok(Self { frames })
+        Ok(Self { frames, waiting })
     }
 
     /// Queues a frame without waiting; drops it if the device is far behind.
     pub fn play(&self, frame: &[f32]) {
-        match self.frames.try_send(mix(frame)) {
-            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+            self.frames.try_send(mix(frame))
+        {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -162,6 +225,29 @@ impl AudioOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_frame_keeps_its_ends_and_its_shape() {
+        let ramp: Vec<f32> = (0..FRAME_SAMPLES)
+            .flat_map(|index| [index as f32, -(index as f32)])
+            .collect();
+        let short = shorten(&ramp, SHORT_FRAME);
+        assert_eq!(short.len(), SHORT_FRAME * 2);
+        assert_eq!(short[0], 0.0);
+        assert!((short[SHORT_FRAME * 2 - 2] - (FRAME_SAMPLES - 1) as f32).abs() < 1e-2);
+        assert!(short.chunks(2).all(|pair| pair[0] == -pair[1]));
+        assert!(short.chunks(2).is_sorted_by(|a, b| a[0] < b[0]));
+    }
+
+    #[test]
+    fn only_frames_that_always_wait_are_an_excess() {
+        let mut excess = Excess::new();
+        assert!(!(0..WATCH * 2).any(|frame| excess.note(if frame % 40 == 0 { 0 } else { 9 })));
+        let mut excess = Excess::new();
+        assert_eq!((0..WATCH).filter(|_| excess.note(9)).count(), 1);
+        assert!(excess.note(9));
+        assert!((0..WATCH * 2).any(|_| !excess.note(1)));
+    }
 
     #[test]
     fn six_channels_become_two() {

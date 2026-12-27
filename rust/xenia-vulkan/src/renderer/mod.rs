@@ -10,6 +10,7 @@
 //! * memory export and tessellation are ignored.
 
 pub mod backend;
+mod compiler;
 mod device;
 mod edram;
 pub mod texture;
@@ -18,12 +19,13 @@ pub mod translator;
 
 use crate::shader::ShaderStage;
 use ash::vk;
+use compiler::{Finished, ShaderFiles, Workers};
 use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
 use edram::Edram;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
-use translator::{FetchDimension, TextureSlot, TranslatedShader, VertexMode};
+use translator::{FetchDimension, TextureSlot, TranslateError, TranslatedShader, VertexMode};
 use xenia_core::GuestSwapFrame;
 use xenia_core::fast_hash::{FastHasher, FastMap, FastSet};
 use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
@@ -122,7 +124,8 @@ struct CachedTexture {
 }
 
 struct Shader {
-    module: vk::ShaderModule,
+    /// `None` until a worker has made it.
+    module: Option<vk::ShaderModule>,
     info: Arc<TranslatedShader>,
 }
 
@@ -137,6 +140,8 @@ struct SamplerKey {
     min_level: u8,
     white_border: bool,
 }
+
+type ShaderKey = (u64, ShaderStage2, VertexMode);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
@@ -196,8 +201,12 @@ pub struct Renderer {
     /// 1x1 black: 2D, 3D, cube.
     fallback: Vec<Image>,
     samplers: FastMap<SamplerKey, vk::Sampler>,
-    shaders: FastMap<(u64, ShaderStage2, VertexMode), Option<Shader>>,
+    shaders: FastMap<ShaderKey, Option<Shader>>,
     pipelines: FastMap<PipelineKey, Option<vk::Pipeline>>,
+    workers: Workers,
+    shader_files: ShaderFiles,
+    new_shaders: Finished<(ShaderKey, Result<vk::ShaderModule, TranslateError>)>,
+    new_pipelines: Finished<(PipelineKey, Option<vk::Pipeline>)>,
     system_layout: vk::DescriptorSetLayout,
     layouts: FastMap<(usize, usize), Layout>,
     /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
@@ -541,6 +550,10 @@ impl Renderer {
             samplers: FastMap::default(),
             shaders: FastMap::default(),
             pipelines: FastMap::default(),
+            workers: Workers::new(),
+            shader_files: ShaderFiles::new(),
+            new_shaders: Finished::new(),
+            new_pipelines: Finished::new(),
             system_layout,
             layouts: FastMap::default(),
             vertex_uploads: FastMap::default(),
@@ -581,7 +594,9 @@ impl Renderer {
         // SAFETY: the frame's previous submission has completed before its objects are reset.
         unsafe {
             if frame.submitted {
-                device.wait_for_fences(&[frame.fence], true, u64::MAX)?;
+                xenia_core::stall::watch("wait for GPU", 0, || {
+                    device.wait_for_fences(&[frame.fence], true, u64::MAX)
+                })?;
                 device.reset_fences(&[frame.fence])?;
                 frame.submitted = false;
             }
@@ -1066,19 +1081,24 @@ impl Renderer {
             ShaderStage::Pixel => ShaderStage2::Pixel,
         };
         let key = (hasher.finish(), kind, mode);
+        self.take_compiled();
         if !self.shaders.contains_key(&key) {
-            let compiled = translator::translate(stage, microcode, mode)
-                .and_then(|info| translator::compile(&info.wgsl).map(|spirv| (info, spirv)));
-            let shader = match compiled {
-                Ok((info, spirv)) => {
-                    let create = vk::ShaderModuleCreateInfo::default().code(&spirv);
-                    // SAFETY: validated SPIR-V from naga.
-                    unsafe { self.gpu.device.create_shader_module(&create, None) }
-                        .ok()
-                        .map(|module| Shader {
-                            module,
-                            info: Arc::new(info),
-                        })
+            let shader = match translator::translate(stage, microcode, mode) {
+                Ok(info) => {
+                    let module = self
+                        .shader_files
+                        .load(&info.wgsl)
+                        .and_then(|spirv| compiler::module(&self.gpu.device, &spirv));
+                    let info = Arc::new(info);
+                    if module.is_none() {
+                        let (device, files) = (self.gpu.device.clone(), self.shader_files.clone());
+                        let (sender, info) = (self.new_shaders.sender(), Arc::clone(&info));
+                        self.workers.run(move || {
+                            let module = compiler::build(&device, &files, &info.wgsl);
+                            let _ = sender.send((key, module));
+                        });
+                    }
+                    Some(Shader { module, info })
                 }
                 Err(error) => {
                     eprintln!("renderer: {stage:?} shader {:016x}: {error:?}", key.0);
@@ -1088,6 +1108,26 @@ impl Renderer {
             self.shaders.insert(key, shader);
         }
         self.shaders[&key].is_some().then_some(key)
+    }
+
+    /// Puts what the workers have made into the tables.
+    fn take_compiled(&mut self) {
+        while let Some((key, module)) = self.new_shaders.take() {
+            match module {
+                Ok(module) => {
+                    if let Some(Some(shader)) = self.shaders.get_mut(&key) {
+                        shader.module = Some(module);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("renderer: shader {:016x}: {error:?}", key.0);
+                    self.shaders.insert(key, None);
+                }
+            }
+        }
+        while let Some((key, pipeline)) = self.new_pipelines.take() {
+            self.pipelines.insert(key, pipeline);
+        }
     }
 
     fn layout(&mut self, counts: (usize, usize)) -> GpuResult<()> {
@@ -1130,102 +1170,44 @@ impl Renderer {
         Ok(())
     }
 
+    /// `None` while its parts are being made, or if that failed.
     fn pipeline(&mut self, key: PipelineKey, layout: vk::PipelineLayout) -> Option<vk::Pipeline> {
         if let Some(pipeline) = self.pipelines.get(&key) {
             return *pipeline;
         }
         let vertex = self.shaders[&(key.vertex.0, ShaderStage2::Vertex, key.vertex.1)]
             .as_ref()?
-            .module;
-        let stage = |stage, module| {
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(stage)
-                .module(module)
-                .name(c"main")
+            .module?;
+        let pixel = match key.pixel {
+            Some(pixel) => Some(
+                self.shaders[&(pixel, ShaderStage2::Pixel, VertexMode::Indexed)]
+                    .as_ref()?
+                    .module?,
+            ),
+            None => None,
         };
-        let mut stages = vec![stage(vk::ShaderStageFlags::VERTEX, vertex)];
-        if let Some(pixel) = key.pixel {
-            let pixel = self.shaders[&(pixel, ShaderStage2::Pixel, VertexMode::Indexed)]
-                .as_ref()?
-                .module;
-            stages.push(stage(vk::ShaderStageFlags::FRAGMENT, pixel));
-        }
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let assembly =
-            vk::PipelineInputAssemblyStateCreateInfo::default().topology(match key.class {
-                1 => vk::PrimitiveTopology::LINE_LIST,
-                _ => vk::PrimitiveTopology::TRIANGLE_LIST,
-            });
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(key.depth_clamp)
-            .line_width(1.0);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-        let count = key
-            .colors
-            .iter()
-            .rposition(Option::is_some)
-            .map_or(0, |last| last + 1);
-        let blends: Vec<_> = (0..count)
-            .map(|index| blend_state(key.blend[index], key.mask >> (4 * index) & 0xF))
-            .collect();
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
-        let dynamic_states = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::DEPTH_BIAS_ENABLE,
-            vk::DynamicState::DEPTH_BIAS,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::BLEND_CONSTANTS,
-        ];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-        let formats: Vec<_> = key.colors[..count]
-            .iter()
-            .map(|format| format.unwrap_or(vk::Format::UNDEFINED))
-            .collect();
-        let depth_format = if key.depth {
-            vk::Format::D32_SFLOAT_S8_UINT
-        } else {
-            vk::Format::UNDEFINED
-        };
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&formats)
-            .depth_attachment_format(depth_format)
-            .stencil_attachment_format(depth_format);
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .multisample_state(&samples)
-            .depth_stencil_state(&depth)
-            .color_blend_state(&blend)
-            .dynamic_state(&dynamic)
-            .layout(layout)
-            .push_next(&mut rendering);
-        // SAFETY: every referenced state object outlives the call; modules match the layout.
-        let pipeline = unsafe {
-            self.gpu
-                .device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-        };
-        let pipeline = match pipeline {
-            Ok(pipelines) => Some(pipelines[0]),
-            Err((_, error)) => {
+        let device = &self.gpu.device;
+        let made = xenia_core::stall::watch("pipeline", key.vertex.0, || {
+            if self.gpu.asks_for_cached_pipelines {
+                create_pipeline(device, &key, vertex, pixel, layout, true)
+            } else {
+                Err(vk::Result::PIPELINE_COMPILE_REQUIRED)
+            }
+        });
+        let pipeline = match made {
+            Ok(pipeline) => Some(pipeline),
+            Err(vk::Result::PIPELINE_COMPILE_REQUIRED) => {
+                let (device, sender) = (device.clone(), self.new_pipelines.sender());
+                self.workers.run(move || {
+                    let made = create_pipeline(&device, &key, vertex, pixel, layout, false);
+                    if let Err(error) = made {
+                        eprintln!("renderer: pipeline creation failed: {error}");
+                    }
+                    let _ = sender.send((key, made.ok()));
+                });
+                None
+            }
+            Err(error) => {
                 eprintln!("renderer: pipeline creation failed: {error}");
                 None
             }
@@ -1460,7 +1442,10 @@ impl Renderer {
             None => Some(fingerprint(&texture::memory_ranges(&key), read)),
         };
         if let Some(fingerprint) = stale {
-            let Some(loaded) = self.load_texture(&key, read, fingerprint)? else {
+            let loaded = xenia_core::stall::watch("texture", key.base.into(), || {
+                self.load_texture(&key, read, fingerprint)
+            })?;
+            let Some(loaded) = loaded else {
                 return Ok(None);
             };
             self.texture_bytes += loaded.bytes;
@@ -2879,10 +2864,21 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        self.workers.finish();
         let device = &self.gpu.device;
         // SAFETY: the device is idle before anything is destroyed, each object once.
         unsafe {
             let _ = device.device_wait_idle();
+            for (_, module) in std::iter::from_fn(|| self.new_shaders.take()) {
+                if let Ok(module) = module {
+                    device.destroy_shader_module(module, None);
+                }
+            }
+            for (_, pipeline) in std::iter::from_fn(|| self.new_pipelines.take()) {
+                if let Some(pipeline) = pipeline {
+                    device.destroy_pipeline(pipeline, None);
+                }
+            }
             for pipeline in self.pipelines.values().flatten() {
                 device.destroy_pipeline(*pipeline, None);
             }
@@ -2894,7 +2890,9 @@ impl Drop for Renderer {
             }
             device.destroy_descriptor_set_layout(self.system_layout, None);
             for shader in self.shaders.values().flatten() {
-                device.destroy_shader_module(shader.module, None);
+                if let Some(module) = shader.module {
+                    device.destroy_shader_module(module, None);
+                }
             }
             for sampler in self.samplers.values() {
                 device.destroy_sampler(*sampler, None);
@@ -3202,6 +3200,107 @@ fn half_to_f32(value: u16) -> f32 {
         sign * mantissa * 2_f32.powi(-24)
     } else {
         sign * (1.0 + mantissa / 1024.0) * 2_f32.powi(exponent - 15)
+    }
+}
+
+/// With `cached`, only if the driver has it from before: `PIPELINE_COMPILE_REQUIRED` if not.
+fn create_pipeline(
+    device: &ash::Device,
+    key: &PipelineKey,
+    vertex: vk::ShaderModule,
+    pixel: Option<vk::ShaderModule>,
+    layout: vk::PipelineLayout,
+    cached: bool,
+) -> Result<vk::Pipeline, vk::Result> {
+    let stage = |stage, module| {
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(stage)
+            .module(module)
+            .name(c"main")
+    };
+    let mut stages = vec![stage(vk::ShaderStageFlags::VERTEX, vertex)];
+    if let Some(pixel) = pixel {
+        stages.push(stage(vk::ShaderStageFlags::FRAGMENT, pixel));
+    }
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(match key.class {
+        1 => vk::PrimitiveTopology::LINE_LIST,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    });
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(key.depth_clamp)
+        .line_width(1.0);
+    let samples = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+    let count = key
+        .colors
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |last| last + 1);
+    let blends: Vec<_> = (0..count)
+        .map(|index| blend_state(key.blend[index], key.mask >> (4 * index) & 0xF))
+        .collect();
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
+    let dynamic_states = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::DEPTH_BIAS_ENABLE,
+        vk::DynamicState::DEPTH_BIAS,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::STENCIL_OP,
+        vk::DynamicState::STENCIL_COMPARE_MASK,
+        vk::DynamicState::STENCIL_WRITE_MASK,
+        vk::DynamicState::STENCIL_REFERENCE,
+        vk::DynamicState::BLEND_CONSTANTS,
+    ];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let formats: Vec<_> = key.colors[..count]
+        .iter()
+        .map(|format| format.unwrap_or(vk::Format::UNDEFINED))
+        .collect();
+    let depth_format = if key.depth {
+        vk::Format::D32_SFLOAT_S8_UINT
+    } else {
+        vk::Format::UNDEFINED
+    };
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&formats)
+        .depth_attachment_format(depth_format)
+        .stencil_attachment_format(depth_format);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .flags(if cached {
+            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        } else {
+            vk::PipelineCreateFlags::empty()
+        })
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&samples)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut rendering);
+    // SAFETY: every referenced state object outlives the call; modules match the layout. Modules
+    // and layouts are destroyed only after the workers have ended.
+    let result =
+        unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
+    match result {
+        // Success codes besides the plain one, "compile required" among them, come as errors.
+        Ok(pipelines) => Ok(pipelines[0]),
+        Err((_, error)) => Err(error),
     }
 }
 

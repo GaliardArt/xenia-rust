@@ -3805,7 +3805,9 @@ impl KernelExportTable {
             .get(&syscall_id)
             .cloned();
         let result = match call {
-            Some(call) => call(context, arguments),
+            Some(call) => crate::stall::watch("system call", syscall_id.into(), || {
+                call(context, arguments)
+            }),
             None => self.dispatch_syscall(syscall_id, arguments),
         };
         // `XENIA_PROBE_TRACE_XAM=1`: every XAM call but the per-frame ones.
@@ -6533,6 +6535,7 @@ impl KernelRuntime {
             .map_err(|_| KernelError::InvalidParameter)?;
         for client in due.into_iter().take(1) {
             self.scheduler.note_signal();
+            crate::stall::mark(0);
             pending.push_back(PendingGraphicsInterrupt {
                 process_id: client.process_id,
                 callback: client.callback,
@@ -8185,6 +8188,8 @@ impl KernelRuntime {
             if samples == 0 {
                 return Ok(crate::apu::X_E_INVALIDARG);
             }
+            crate::stall::since(2, "background: audio frame after frame");
+            crate::stall::mark(2);
             let bytes = audio_processes
                 .read_guest_bytes(
                     context.process_id,
@@ -9524,6 +9529,8 @@ impl KernelRuntime {
         let io_scheduler = self.scheduler.clone();
         let io_bindings = self.guest_objects.clone();
         let io_slots = self.io_apc_slots.clone();
+        let waits = self.cooperative.clone();
+        let reads = crate::file_reads::FileReads::default();
         let read_file: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 8 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -9539,7 +9546,37 @@ impl KernelRuntime {
             let event = arguments[1] as u32;
             let offset =
                 read_file_byte_offset(&processes, context.process_id, arguments[7] as u32)?;
-            match vfs.read_at(context.process_id, handle, offset, length) {
+            let result = if waits.active() {
+                use crate::file_reads::Progress;
+                use crate::vfs::{STATUS_UNEXPECTED_IO_ERROR, Transfer};
+                // The guest thread repeats the call until its bytes are there; the others go on.
+                let key = (context.thread_id, handle, buffer, length);
+                match reads.progress(&key) {
+                    Progress::Done(bytes) => bytes.ok_or(STATUS_UNEXPECTED_IO_ERROR),
+                    Progress::Reading => {
+                        waits.request_retry(context.thread_id);
+                        return Ok(0);
+                    }
+                    Progress::Unknown => {
+                        match vfs.start_read(context.process_id, handle, offset, length) {
+                            Ok(Transfer::Done(bytes)) => Ok(bytes),
+                            Ok(Transfer::Host(range)) => match range.read_cached() {
+                                Some(bytes) => Ok(bytes),
+                                None => {
+                                    let scheduler = io_scheduler.clone();
+                                    reads.start(key, range, move || scheduler.note_signal());
+                                    waits.request_retry(context.thread_id);
+                                    return Ok(0);
+                                }
+                            },
+                            Err(status) => Err(status),
+                        }
+                    }
+                }
+            } else {
+                vfs.read_at(context.process_id, handle, offset, length)
+            };
+            match result {
                 Ok(bytes) => {
                     processes
                         .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
@@ -14982,6 +15019,10 @@ impl KernelRuntime {
                     .process_type
                     .lock()
                     .map_err(|_| KernelError::InvalidParameter)?;
+                if interrupt.audio {
+                    crate::stall::since(0, "background: audio request until delivery");
+                    crate::stall::mark(1);
+                }
                 let saved_context = interpreter.state.clone();
                 self.callback_frames
                     .lock()
@@ -15404,6 +15445,9 @@ impl KernelRuntime {
         let Some(frame) = frame else {
             return Ok(false);
         };
+        if thread_id == self.audio_thread.load(Ordering::Relaxed) {
+            crate::stall::since(1, "background: audio callback");
+        }
         if matches!(&frame.kind, GuestCallbackKind::ApcRundown) {
             if let Some(termination) = self
                 .pending_terminations

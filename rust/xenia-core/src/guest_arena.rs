@@ -365,6 +365,40 @@ impl FlatMemory {
         allowed
     }
 
+    /// [`Self::read`] by the rules of recompiled code: pages that regions cover only partly count
+    /// too. The kernel's own structures (KPCR, KTHREAD) share such pages.
+    pub fn read_loose<const N: usize>(&self, address: u32) -> Option<[u8; N]> {
+        // SAFETY: as in `read`.
+        self.allowed(address, N, PAGE_LOOSE_READ, 0)
+            .then(|| unsafe {
+                self.arena
+                    .memory
+                    .base
+                    .as_ptr()
+                    .add(address as usize)
+                    .cast::<[u8; N]>()
+                    .read_unaligned()
+            })
+    }
+
+    /// [`Self::write`] by the rules of recompiled code.
+    pub fn write_loose<const N: usize>(&self, address: u32, data: [u8; N]) -> bool {
+        let allowed = self.allowed(address, N, PAGE_LOOSE_WRITE, PAGE_COMPILED);
+        if allowed {
+            // SAFETY: as in `write`.
+            unsafe {
+                self.arena
+                    .memory
+                    .base
+                    .as_ptr()
+                    .add(address as usize)
+                    .cast::<[u8; N]>()
+                    .write_unaligned(data);
+            }
+        }
+        allowed
+    }
+
     /// Replaces the aligned big-endian word of 4 or 8 bytes at `address` by `new` if it still
     /// holds `expected`. `None` if the page does not allow plain writes.
     pub fn compare_exchange(

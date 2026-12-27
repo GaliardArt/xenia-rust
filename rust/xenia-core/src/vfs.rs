@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 
+use crate::file_reads::Range;
 use crate::kernel::{NtStatus, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER};
 
 const STATUS_OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
@@ -16,7 +17,7 @@ const STATUS_OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
 const STATUS_SHARING_VIOLATION: NtStatus = 0xC000_0043u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
-const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as i32;
+pub(crate) const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as i32;
 const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
 pub(crate) const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
 const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
@@ -81,6 +82,21 @@ enum FileData {
     },
 }
 
+/// What a read gives: bytes, or where in a host file they are.
+pub(crate) enum Transfer {
+    Done(Vec<u8>),
+    Host(Range),
+}
+
+impl Transfer {
+    fn len(&self) -> usize {
+        match self {
+            Self::Done(bytes) => bytes.len(),
+            Self::Host(range) => range.length,
+        }
+    }
+}
+
 impl FileData {
     fn len(&self) -> u64 {
         match self {
@@ -91,15 +107,26 @@ impl FileData {
 
     /// The bytes from `start` on, `count` at most.
     fn read(&self, start: u64, count: usize) -> Result<Vec<u8>, NtStatus> {
+        match self.start_read(start, count) {
+            Transfer::Done(bytes) => Ok(bytes),
+            Transfer::Host(range) => range.read().ok_or(STATUS_UNEXPECTED_IO_ERROR),
+        }
+    }
+
+    fn start_read(&self, start: u64, count: usize) -> Transfer {
         let count = self.len().saturating_sub(start).min(count as u64) as usize;
         match self {
             Self::Memory(bytes) => {
                 let start = usize::try_from(start)
                     .unwrap_or(usize::MAX)
                     .min(bytes.len());
-                Ok(bytes[start..start + count].to_vec())
+                Transfer::Done(bytes[start..start + count].to_vec())
             }
-            Self::Host { file, offset, .. } => read_host(file, offset + start, count),
+            Self::Host { file, offset, .. } => Transfer::Host(Range {
+                file: Arc::clone(file),
+                offset: offset + start,
+                length: count,
+            }),
         }
     }
 
@@ -110,14 +137,6 @@ impl FileData {
             Self::Host { .. } => Err(STATUS_ACCESS_DENIED),
         }
     }
-}
-
-fn read_host(file: &File, offset: u64, count: usize) -> Result<Vec<u8>, NtStatus> {
-    use std::os::unix::fs::FileExt;
-    let mut bytes = vec![0; count];
-    file.read_exact_at(&mut bytes, offset)
-        .map_err(|_| STATUS_UNEXPECTED_IO_ERROR)?;
-    Ok(bytes)
 }
 
 #[derive(Default)]
@@ -562,6 +581,20 @@ impl GuestVfs {
         offset: Option<u64>,
         count: usize,
     ) -> Result<Vec<u8>, NtStatus> {
+        match self.start_read(process_id, handle, offset, count)? {
+            Transfer::Done(bytes) => Ok(bytes),
+            Transfer::Host(range) => range.read().ok_or(STATUS_UNEXPECTED_IO_ERROR),
+        }
+    }
+
+    /// [`Self::read_at`] up to the point where a host file has to be read.
+    pub(crate) fn start_read(
+        &self,
+        process_id: u32,
+        handle: u32,
+        offset: Option<u64>,
+        count: usize,
+    ) -> Result<Transfer, NtStatus> {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
         if open.process_id != process_id {
@@ -582,13 +615,13 @@ impl GuestVfs {
         if offset as u64 >= data.len() {
             return Err(STATUS_END_OF_FILE);
         }
-        let bytes = data.read(offset as u64, count)?;
+        let transfer = data.start_read(offset as u64, count);
         state
             .handles
             .get_mut(&handle)
             .ok_or(STATUS_INVALID_HANDLE)?
-            .offset = offset + bytes.len();
-        Ok(bytes)
+            .offset = offset + transfer.len();
+        Ok(transfer)
     }
 
     #[cfg(test)]

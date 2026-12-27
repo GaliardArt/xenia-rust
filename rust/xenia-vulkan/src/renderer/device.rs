@@ -21,6 +21,8 @@ pub struct Gpu {
     pub timestamp_period: f32,
     /// Where uniform data may start.
     pub uniform_alignment: u64,
+    /// Whether the driver can say that it would have to compile a pipeline.
+    pub asks_for_cached_pipelines: bool,
 }
 
 pub struct Image {
@@ -101,9 +103,14 @@ impl Gpu {
                 .depth_bias_clamp(supported.depth_bias_clamp != 0)
                 .sampler_anisotropy(supported.sampler_anisotropy != 0)
                 .texture_compression_bc(supported.texture_compression_bc != 0);
+            let mut known13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut known = vk::PhysicalDeviceFeatures2::default().push_next(&mut known13);
+            instance.get_physical_device_features2(physical, &mut known);
+            let asks_for_cached_pipelines = known13.pipeline_creation_cache_control != 0;
             let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
-                .synchronization2(true);
+                .synchronization2(true)
+                .pipeline_creation_cache_control(asks_for_cached_pipelines);
             let mut features12 =
                 vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(true);
             let priorities = [1.0];
@@ -133,6 +140,7 @@ impl Gpu {
                     .limits
                     .min_uniform_buffer_offset_alignment
                     .max(16),
+                asks_for_cached_pipelines,
                 _entry: entry,
                 instance,
                 device,
