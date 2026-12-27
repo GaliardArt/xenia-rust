@@ -71,6 +71,104 @@ impl Translator<'_> {
         }
     }
 
+    fn four(&mut self, lanes: [u32; 4]) -> Value {
+        let bytes: Vec<u8> = lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+        let constant = self.b.func.dfg.constants.insert(bytes.into());
+        self.b.ins().vconst(types::I32X4, constant)
+    }
+
+    /// vupkd3d128: a vertex format to floats. Returns whether the format is known here.
+    pub(super) fn unpack_d3d(&mut self, vd: usize, vb: usize, format: u32) -> bool {
+        const ONE: u32 = 0x3F80_0000;
+        /// 3.0: integers are added to its lowest bits.
+        const THREE: u32 = 0x4040_0000;
+        /// A byte of the zero vector.
+        const NONE: u8 = 16;
+        let raw = self.vector(vb);
+        let zero = self.every(BYTES, 0);
+        // The big-endian halfwords at the end, one per lane: as the upper or the lower half.
+        let halves = |count: usize, upper: bool| -> [u8; 16] {
+            std::array::from_fn(|index| {
+                let (lane, byte) = (index / 4, index % 4);
+                match byte.checked_sub(if upper { 2 } else { 0 }) {
+                    Some(byte) if lane < count && byte < 2 => {
+                        (16 - 2 * count + 2 * lane + 1 - byte) as u8
+                    }
+                    _ => NONE,
+                }
+            })
+        };
+        let value = match format {
+            0 => {
+                let order = [13, 14, 15, 12];
+                let lanes = std::array::from_fn(|index| match index % 4 {
+                    0 => order[index / 4],
+                    _ => NONE,
+                });
+                let channels = self.shuffle(raw, zero, lanes);
+                let channels = self.cast(types::I32X4, channels);
+                let one = self.every(types::I32X4, ONE);
+                self.b.ins().bor(channels, one)
+            }
+            1 | 4 => {
+                let (count, base) = if format == 1 {
+                    (2, [THREE, THREE, 0, ONE])
+                } else {
+                    (4, [THREE; 4])
+                };
+                let lanes = self.shuffle(raw, zero, halves(count, true));
+                let lanes = self.cast(types::I32X4, lanes);
+                let lanes = self.b.ins().sshr_imm(lanes, 16);
+                let base = self.four(base);
+                self.b.ins().iadd(lanes, base)
+            }
+            2 => {
+                let words = self.words(vb);
+                let word = self.b.ins().extractlane(words, 3);
+                let word = self.b.ins().splat(types::I32X4, word);
+                // Each field to the top of its lane, and down again with its sign.
+                let up = self.four([1 << 22, 1 << 12, 1 << 2, 0]);
+                let fields = self.b.ins().imul(word, up);
+                let fields = self.b.ins().sshr_imm(fields, 22);
+                let last = self.b.ins().ushr_imm(word, 30);
+                let only_last = self.four([0, 0, 0, 3]);
+                let last = self.b.ins().band(last, only_last);
+                let fields = self.b.ins().bor(fields, last);
+                let base = self.four([THREE, THREE, THREE, ONE]);
+                self.b.ins().iadd(fields, base)
+            }
+            3 | 5 => {
+                let count = if format == 3 { 2 } else { 4 };
+                let lanes = self.shuffle(raw, zero, halves(count, false));
+                let lanes = self.cast(types::I32X4, lanes);
+                let mask = self.every(types::I32X4, 0x7FFF);
+                let magnitude = self.b.ins().band(lanes, mask);
+                let sign = self.b.ins().bxor(lanes, magnitude);
+                let sign = self.b.ins().ishl_imm(sign, 16);
+                let bits = self.b.ins().ishl_imm(magnitude, 13);
+                let bias = self.every(types::I32X4, 112 << 23);
+                let bits = self.b.ins().iadd(bits, bias);
+                // Denormals become zero.
+                let largest = self.every(types::I32X4, 0x3FF);
+                let normal = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::SignedGreaterThan, magnitude, largest);
+                let bits = self.b.ins().band(bits, normal);
+                let bits = self.b.ins().bor(bits, sign);
+                if format == 3 {
+                    let last = self.four([0, 0, 0, ONE]);
+                    self.b.ins().bor(bits, last)
+                } else {
+                    bits
+                }
+            }
+            _ => return false,
+        };
+        self.set_words(vd, value);
+        true
+    }
+
     /// A constant choice of the 32 bytes of two registers, in guest order.
     pub(super) fn rearrange(&mut self, vd: usize, va: usize, vb: usize, lanes: [u8; 16]) {
         let native = |this: &Self, register: usize| {
@@ -611,6 +709,9 @@ mod tests {
         ] {
             cases.push(5 << 26 | 1 << 21 | 2 << 16 | 3 << 11 | operation);
         }
+        // vupkd3d128
+        cases
+            .extend((0..6).map(|format| 6 << 26 | 1 << 21 | (format << 2) << 16 | 3 << 11 | 0x7F0));
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut random = move || {
             seed ^= seed << 13;

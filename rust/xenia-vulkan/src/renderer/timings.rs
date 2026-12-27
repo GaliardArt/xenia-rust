@@ -87,7 +87,7 @@ impl Timings {
         let per_swap = 1e-6 / f64::from(swaps);
         let sum: f64 = totals.iter().map(|(_, (time, _))| time * per_swap).sum();
         eprintln!("renderer: GPU {sum:.2} ms per frame");
-        for (label, (time, count)) in totals.iter().take(16) {
+        for (label, (time, count)) in totals.iter().take(30) {
             eprintln!(
                 "renderer:   {:6.2} ms {:6.1}x {label}",
                 time * per_swap,

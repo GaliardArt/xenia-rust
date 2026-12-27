@@ -187,6 +187,16 @@ pub const PPC_SRR1_FP_ENABLED_EXCEPTION: u64 = 1 << 20;
 /// SRR1 bit 47: SRR0 identifies a subsequent instruction, not the faulting one.
 pub const PPC_SRR1_IMPRECISE: u64 = 1 << 16;
 
+/// What the last load-and-reserve read. A conditional store succeeds if the word still holds that
+/// value, compared and exchanged in one step where the memory allows it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reservation {
+    pub address: u32,
+    /// In bytes; 0: there is no reservation.
+    pub width: u32,
+    pub observed: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PpcState {
     /// General-purpose registers. The Xenon PPC context uses 64-bit GPR storage.
@@ -214,6 +224,7 @@ pub struct PpcState {
     pub cr: [u8; 8],
     pub fpscr: u32,
     pub vscr: u32,
+    pub reservation: Reservation,
 }
 
 impl Default for PpcState {
@@ -236,6 +247,7 @@ impl Default for PpcState {
             cr: [0; 8],
             fpscr: 0,
             vscr: 0,
+            reservation: Reservation::default(),
         }
     }
 }
@@ -401,21 +413,10 @@ pub enum PpcException {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LoadReservation {
-    address: u32,
-    width: u8,
-    observed: u64,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
-    // Held across instruction quanta for the same hardware interpreter.
-    // A conditional store succeeds if the word still holds the value read, compared and
-    // exchanged in one step where the memory allows it.
-    load_reservation: Option<LoadReservation>,
     // Monotonic virtual time-base clock per Xenon hardware interpreter.
     // This deterministic instruction-tick baseline must be replaced by
     // shared emulated-clock ticks for full timing fidelity.
@@ -1898,7 +1899,7 @@ impl PpcInterpreter {
     /// Forgets a load reservation: the next conditional store fails, as after a store of
     /// another processor.
     pub fn cancel_reservation(&mut self) {
-        self.load_reservation = None;
+        self.state.reservation.width = 0;
     }
 
     /// Whether recompiled code may run in this state: nothing is pending that the interpreter
@@ -2418,27 +2419,26 @@ impl PpcInterpreter {
                                 memory.read_u64_be(address).map_err(Into::into)?
                             };
                             self.state.gpr[rt_rs] = observed;
-                            self.load_reservation = Some(LoadReservation {
+                            self.state.reservation = Reservation {
                                 address: effective_address,
-                                width: width as u8,
+                                width,
                                 observed,
-                            });
+                            };
                         } else {
-                            let reservation = self.load_reservation.take();
-                            let matches_reservation = reservation.is_some_and(|saved| {
-                                saved.address == effective_address && saved.width == width as u8
-                            });
-                            let exchanged =
-                                reservation
-                                    .filter(|_| matches_reservation)
-                                    .and_then(|saved| {
-                                        memory.compare_exchange(
-                                            address,
-                                            width as usize,
-                                            saved.observed,
-                                            self.state.gpr[rt_rs],
-                                        )
-                                    });
+                            let reservation = self.state.reservation;
+                            self.state.reservation.width = 0;
+                            let matches_reservation = reservation.width == width
+                                && reservation.address == effective_address;
+                            let exchanged = matches_reservation
+                                .then(|| {
+                                    memory.compare_exchange(
+                                        address,
+                                        width as usize,
+                                        reservation.observed,
+                                        self.state.gpr[rt_rs],
+                                    )
+                                })
+                                .flatten();
                             let success = if let Some(exchanged) = exchanged {
                                 exchanged
                             } else if matches_reservation {
@@ -2447,7 +2447,7 @@ impl PpcInterpreter {
                                 } else {
                                     memory.read_u64_be(address).map_err(Into::into)?
                                 };
-                                current == reservation.expect("checked reservation").observed
+                                current == reservation.observed
                             } else {
                                 false
                             };

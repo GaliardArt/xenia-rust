@@ -30,7 +30,8 @@ use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 
-use crate::cpu::{PpcError, PpcInterpreter, PpcState};
+use crate::cpu::{PPC_MSR_PR, PpcError, PpcInterpreter, PpcState, Reservation};
+use crate::fast_hash::FastSet;
 use crate::guest_arena::{
     FlatMemory, GuestArena, PAGE_COMPILED, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE,
 };
@@ -48,6 +49,9 @@ const XER_CA: i64 = 1 << 29;
 /// interpreting it some hundred times.
 const CALLS_BEFORE_COMPILING: u32 = 8;
 const BRANCHES_BEFORE_COMPILING: u32 = 64;
+/// Code inside a region, but not among its entries, is soon left for one that is. It must be
+/// reached this many times as often to get a region of its own.
+const VISITS_INSIDE: u32 = 64;
 
 /// Executes the instruction at `pc` with the interpreter. Returns nonzero to leave the
 /// recompiled code (the thread must stop, or execution does not continue at `pc + 4`).
@@ -85,6 +89,20 @@ impl HostRange {
         })
     }
 
+    /// As the entry table: the host code for `pc`.
+    fn entry(&self, pc: u32) -> *const u8 {
+        debug_assert_eq!(self.size, TABLE_SIZE);
+        // SAFETY: pc / 4 < 2^30, so the entry is inside the table; its entries are atomic.
+        unsafe {
+            &*self
+                .base
+                .as_ptr()
+                .cast::<AtomicPtr<u8>>()
+                .add((pc >> 2) as usize)
+        }
+        .load(Ordering::Acquire)
+    }
+
     fn discard(&self) {
         // SAFETY: the whole range is this object's private anonymous mapping.
         unsafe { libc::madvise(self.base.as_ptr().cast(), self.size, libc::MADV_DONTNEED) };
@@ -98,8 +116,10 @@ impl Drop for HostRange {
     }
 }
 
-// SAFETY: plain memory, only touched through the owning `Jit`.
+// SAFETY: plain memory; the code is only touched through the owning `Jit`, the table atomically.
 unsafe impl Send for HostRange {}
+// SAFETY: as above.
+unsafe impl Sync for HostRange {}
 
 type Enter = unsafe extern "C" fn(
     state: *mut PpcState,
@@ -149,7 +169,7 @@ struct Code {
     background: Option<Background>,
     code: HostRange,
     used: usize,
-    table: HostRange,
+    table: Arc<HostRange>,
     /// See [`Enter`]; null if it could not be made.
     enter: *mut u8,
     /// Addresses whose region could not be compiled.
@@ -158,6 +178,8 @@ struct Code {
     flushes: u64,
     compile_time: Duration,
     pub instructions: u64,
+    /// Addresses of all instructions compiled.
+    inside: FastSet<u32>,
 }
 
 /// Turns guest code into host code; the result does not depend on where it is put.
@@ -224,6 +246,8 @@ struct Finished {
     generation: u64,
     entry: u32,
     compiled: Option<Compiled>,
+    /// Another region with this entry was ready first.
+    covered: bool,
     time: Duration,
 }
 
@@ -238,14 +262,14 @@ struct Background {
 }
 
 impl Background {
-    fn start(compiler: &Compiler) -> Self {
+    fn start(compiler: &Compiler, table: &Arc<HostRange>) -> Self {
         let (jobs, queue) = mpsc::channel::<(u64, u32)>();
         let (results, finished) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
         let threads = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
         for index in 0..threads.clamp(1, 6) {
-            let (compiler, queue, results) =
-                (compiler.clone(), Arc::clone(&queue), results.clone());
+            let (compiler, table) = (compiler.clone(), Arc::clone(table));
+            let (queue, results) = (Arc::clone(&queue), results.clone());
             let work = move || {
                 let mut workspace = Workspace::new();
                 loop {
@@ -253,11 +277,15 @@ impl Background {
                     // The recompiler is gone.
                     let Ok((generation, entry)) = job else { return };
                     let started = Instant::now();
-                    let compiled = compiler.compile(entry, &mut workspace);
+                    let covered = !table.entry(entry).is_null();
+                    let compiled = (!covered)
+                        .then(|| compiler.compile(entry, &mut workspace))
+                        .flatten();
                     let finished = Finished {
                         generation,
                         entry,
                         compiled,
+                        covered,
                         time: started.elapsed(),
                     };
                     if results.send(finished).is_err() {
@@ -339,7 +367,7 @@ impl Jit {
             return None;
         }
         let read_write = libc::PROT_READ | libc::PROT_WRITE;
-        let table = HostRange::new(TABLE_SIZE, read_write)?;
+        let table = Arc::new(HostRange::new(TABLE_SIZE, read_write)?);
         let mut code = Code {
             compiler: Compiler {
                 memory: FlatMemory::new(arena),
@@ -358,6 +386,7 @@ impl Jit {
             flushes: 0,
             compile_time: Duration::ZERO,
             instructions: 0,
+            inside: FastSet::default(),
         };
         code.build_enter()?;
         Some(Self {
@@ -376,7 +405,7 @@ impl Jit {
     pub fn in_background(self) -> Self {
         {
             let mut code = self.code();
-            code.background = Some(Background::start(&code.compiler));
+            code.background = Some(Background::start(&code.compiler, &code.table));
         }
         self
     }
@@ -420,8 +449,10 @@ impl Jit {
         if pc & 3 != 0 || code.rejected.contains(&pc) {
             return None;
         }
+        let inside = code.inside.contains(&pc);
         if let Some(background) = &mut code.background {
-            background.visit(pc, threshold);
+            let factor = if inside { VISITS_INSIDE } else { 1 };
+            background.visit(pc, threshold * factor);
             return None;
         }
         let code = &mut *code;
@@ -536,6 +567,7 @@ impl Code {
             background.pending.clear();
         }
         self.rejected.clear();
+        self.inside.clear();
         self.used = 0;
         self.enter = std::ptr::null_mut();
         self.build_enter();
@@ -545,9 +577,10 @@ impl Code {
     fn report(&self, event: &str) {
         if stats_wanted() {
             eprintln!(
-                "jit: {event}: {} regions, {} instructions, {} bytes, {:.1} s compiling, {} flushes, {} interpreted, {} cold",
+                "jit: {event}: {} regions, {} instructions ({} distinct), {} bytes, {:.1} s compiling, {} flushes, {} interpreted, {} cold",
                 self.regions,
                 self.instructions,
+                self.inside.len(),
                 self.used,
                 self.compile_time.as_secs_f32(),
                 self.flushes,
@@ -579,18 +612,6 @@ impl Code {
         }
     }
 
-    fn entry(&self, pc: u32) -> *const u8 {
-        // SAFETY: pc / 4 < 2^30, so the entry is inside the table.
-        unsafe {
-            self.table
-                .base
-                .as_ptr()
-                .cast::<*const u8>()
-                .add((pc >> 2) as usize)
-                .read()
-        }
-    }
-
     fn is_full(&self) -> bool {
         self.used + (4 << 20) > CODE_SIZE
     }
@@ -613,6 +634,9 @@ impl Code {
             }
             background.pending.remove(&finished.entry);
             background.visits.remove(&finished.entry);
+            if finished.covered {
+                continue;
+            }
             let Some(compiled) = finished.compiled else {
                 self.rejected.insert(finished.entry);
                 continue;
@@ -644,7 +668,7 @@ impl Code {
             self.compiler.memory.arena().mark_compiled(page);
         }
         for pc in &region.entries {
-            if *pc != entry && !self.entry(*pc).is_null() {
+            if *pc != entry && !self.table.entry(*pc).is_null() {
                 continue;
             }
             // SAFETY: inside the table, as in `entry`.
@@ -659,6 +683,7 @@ impl Code {
         }
         self.regions += 1;
         self.instructions += region.code.len() as u64;
+        self.inside.extend(region.code.keys());
         if self.regions % 1000 == 0 {
             self.report("progress");
         }
@@ -743,7 +768,8 @@ struct Region {
     leaders: BTreeSet<u32>,
     /// Targets of backward branches.
     loops: BTreeSet<u32>,
-    /// Addresses the region may be entered at: its start and every return address.
+    /// Addresses the region may be entered at: its start, every return address, and where
+    /// branches meet.
     entries: Vec<u32>,
     /// Leaders that only one place in the region leads to.
     single_way: BTreeSet<u32>,
@@ -828,6 +854,14 @@ impl Region {
             .iter()
             .copied()
             .filter(|pc| ways.get(pc) == Some(&1))
+            .collect();
+        // Where several ways meet, blocks assume nothing about registers. Entering there costs
+        // nothing, and spares a region of its own when a thread is resumed inside a loop, or
+        // comes from the interpreter.
+        region.entries = region
+            .leaders
+            .difference(&region.single_way)
+            .copied()
             .collect();
         Some(region)
     }
@@ -1537,6 +1571,128 @@ impl<'a> Translator<'a> {
         self.address(sum, 0)
     }
 
+    /// Goes on if `usual` holds. Otherwise the interpreter executes the instruction, and the
+    /// region is left.
+    fn require(&mut self, usual: Value) {
+        let fast_block = self.b.create_block();
+        let slow_block = self.b.create_block();
+        self.b.set_cold_block(slow_block);
+        self.b.ins().brif(usual, fast_block, &[], slow_block, &[]);
+
+        self.b.switch_to_block(slow_block);
+        // The write-back below belongs to this path only.
+        let cache = self.cache.clone();
+        self.flush();
+        let (_, left) = self.step();
+        self.b.ins().return_(&[left]);
+        self.cache = cache;
+
+        self.b.switch_to_block(fast_block);
+    }
+
+    /// lwarx, ldarx, stwcx. and stdcx.
+    fn reserved_access(&mut self, instruction: u32) -> bool {
+        let rt = ((instruction >> 21) & 0x1F) as usize;
+        let ra = ((instruction >> 16) & 0x1F) as usize;
+        let rb = ((instruction >> 11) & 0x1F) as usize;
+        let extended = (instruction >> 1) & 0x3FF;
+        let load = matches!(extended, 20 | 84);
+        if load == (instruction & 1 != 0) {
+            return self.interpret();
+        }
+        let (ty, width) = if matches!(extended, 20 | 150) {
+            (types::I32, 4)
+        } else {
+            (types::I64, 8)
+        };
+        let at = |field: usize| offset_of!(PpcState, reservation) + field;
+        let (address_at, width_at, observed_at) = (
+            at(offset_of!(Reservation, address)),
+            at(offset_of!(Reservation, width)),
+            at(offset_of!(Reservation, observed)),
+        );
+        let address = self.indexed(ra, rb);
+        let offset = self.b.ins().band_imm(address, width - 1);
+        let aligned = self.b.ins().icmp_imm(IntCC::Equal, offset, 0);
+        self.require(aligned);
+        let low_address = self.b.ins().ireduce(types::I32, address);
+        if load {
+            let value = self.access(address, false, |this, host| {
+                let value = this.b.ins().atomic_load(ty, this.guest, host);
+                this.b.ins().bswap(value)
+            });
+            let value = if width == 4 {
+                self.b.ins().uextend(types::I64, value)
+            } else {
+                value
+            };
+            let width = self.b.ins().iconst(types::I32, width);
+            self.store_state(low_address, address_at);
+            self.store_state(width, width_at);
+            self.store_state(value, observed_at);
+            self.set_gpr(rt, value);
+            return false;
+        }
+        let new = self.gpr(rt);
+        let stored = self.access(address, true, |this, host| {
+            let reserved = this.load_state(types::I32, address_at);
+            let reserved_width = this.load_state(types::I32, width_at);
+            let expected = this.load_state(ty, observed_at);
+            let same_address = this.b.ins().icmp(IntCC::Equal, reserved, low_address);
+            let same_width = this.b.ins().icmp_imm(IntCC::Equal, reserved_width, width);
+            let matches = this.b.ins().band(same_address, same_width);
+            let none = this.b.ins().iconst(types::I32, 0);
+            this.store_state(none, width_at);
+            let exchange = this.b.create_block();
+            let done = this.b.create_block();
+            this.b.append_block_param(done, types::I8);
+            let failed = this.b.ins().iconst(types::I8, 0);
+            this.b
+                .ins()
+                .brif(matches, exchange, &[], done, &[failed.into()]);
+            this.b.switch_to_block(exchange);
+            let new = if width == 4 {
+                this.b.ins().ireduce(ty, new)
+            } else {
+                new
+            };
+            let expected = this.b.ins().bswap(expected);
+            let new = this.b.ins().bswap(new);
+            let found = this.b.ins().atomic_cas(this.guest, host, expected, new);
+            let stored = this.b.ins().icmp(IntCC::Equal, found, expected);
+            this.b.ins().jump(done, &[stored.into()]);
+            this.b.switch_to_block(done);
+            this.b.block_params(done)[0]
+        });
+        let xer = self.xer();
+        let overflow = self.b.ins().ushr_imm(xer, 31);
+        let overflow = self.b.ins().ireduce(types::I8, overflow);
+        let overflow = self.b.ins().band_imm(overflow, 1);
+        let equal = self.b.ins().ishl_imm(stored, 1);
+        let field = self.b.ins().bor(equal, overflow);
+        self.set_condition(0, Condition::Byte(field));
+        false
+    }
+
+    /// mfmsr, and the form of mtmsrd that only changes EE and RI. Neither bit matters to
+    /// recompiled code: it never runs with an interrupt pending.
+    fn machine_state(&mut self, rt: usize, write: bool) {
+        const CHANGED: i64 = 1 << 15 | 1 << 1;
+        let state = self.load_state(types::I64, offset_of!(PpcState, msr));
+        let user = self.b.ins().band_imm(state, PPC_MSR_PR as i64);
+        let privileged = self.b.ins().icmp_imm(IntCC::Equal, user, 0);
+        self.require(privileged);
+        if write {
+            let value = self.gpr(rt);
+            let new = self.b.ins().band_imm(value, CHANGED);
+            let kept = self.b.ins().band_imm(state, !CHANGED);
+            let state = self.b.ins().bor(kept, new);
+            self.store_state(state, offset_of!(PpcState, msr));
+        } else {
+            self.set_gpr(rt, state);
+        }
+    }
+
     /// Emits the page check; `fast` runs on ordinary memory and gives the loaded value (if any).
     /// Otherwise the interpreter executes the instruction and the region is left: what follows
     /// may rely on the check.
@@ -1561,20 +1717,7 @@ impl<'a> Translator<'a> {
                 .b
                 .ins()
                 .icmp_imm(IntCC::Equal, masked, i64::from(wanted));
-            let fast_block = self.b.create_block();
-            let slow_block = self.b.create_block();
-            self.b.set_cold_block(slow_block);
-            self.b.ins().brif(direct, fast_block, &[], slow_block, &[]);
-
-            self.b.switch_to_block(slow_block);
-            // The write-back below belongs to this path only.
-            let cache = self.cache.clone();
-            self.flush();
-            let (_, left) = self.step();
-            self.b.ins().return_(&[left]);
-            self.cache = cache;
-
-            self.b.switch_to_block(fast_block);
+            self.require(direct);
             if let Some((base, displacement)) = origin {
                 self.cache.checked.push((base, displacement, write));
             }
@@ -2059,6 +2202,18 @@ impl<'a> Translator<'a> {
         let zero = |this: &mut Self| this.b.ins().iconst(types::I64, 0);
         if !record && matches!(extended, 4 | 19 | 144) {
             return self.trap_or_condition_move(instruction);
+        }
+        match extended {
+            20 | 84 | 150 | 214 => return self.reserved_access(instruction),
+            83 if instruction & 0x001F_F801 == 0 => {
+                self.machine_state(rt, false);
+                return false;
+            }
+            178 if instruction & 0x001F_F801 == 1 << 16 => {
+                self.machine_state(rt, true);
+                return false;
+            }
+            _ => {}
         }
         // Results written to RT.
         let to_rt = match extended {
@@ -3173,6 +3328,13 @@ impl<'a> Translator<'a> {
                 self.splat_immediate(vd, immediate);
                 return false;
             }
+            0x7F0 => {
+                return if self.unpack_d3d(vd, vb, immediate >> 2) {
+                    false
+                } else {
+                    self.interpret()
+                };
+            }
             _ => {}
         }
         if instruction & 0x630 == 0x210 {
@@ -3589,9 +3751,33 @@ mod tests {
         for xo in [647, 903, 679, 935] {
             cases.push(x(2, 4, 5, xo)); // stvlx, stvlxl, stvrx, stvrxl
         }
+        let mut cases: Vec<Vec<u32>> = cases.into_iter().map(|case| vec![case]).collect();
+        let (load, load_wide) = (x(6, 0, 4, 20), x(6, 0, 4, 84)); // lwarx, ldarx
+        let change = 14 << 26 | 6 << 21 | 6 << 16 | 1; // addi r6,r6,1
+        let other = x(7, 0, 4, 151); // stwx r7,0,r4
+        for rb in [4, 5] {
+            // stwcx., stdcx.: also at another address, and at misaligned ones
+            let ra = if rb == 4 { 0 } else { 4 };
+            let [store, store_wide] = [150, 214].map(|xo| x(6, ra, rb, xo) | 1);
+            cases.extend([
+                vec![load, change, store],
+                vec![load_wide, change, store_wide],
+                vec![load, change, store_wide],
+                vec![load, other, store],
+                vec![load, store, store],
+                vec![store],
+                vec![x(6, ra, rb, 20)],
+                vec![x(6, ra, rb, 84)],
+            ]);
+        }
+        cases.extend([
+            vec![x(6, 0, 0, 83)],                  // mfmsr r6
+            vec![x(7, 1, 0, 178), x(6, 0, 0, 83)], // mtmsrd r7,1
+        ]);
         let mut trapped = 0;
         for case in cases {
-            let (mut memory, jit, start) = machine(&[case, 0x4400_0002]);
+            let code: Vec<u32> = case.iter().copied().chain([0x4400_0002]).collect();
+            let (mut memory, jit, start) = machine(&code);
             for variant in 0..16_u32 {
                 let mut cpu = start.clone();
                 jit.interpreted.0.store(0, Ordering::Relaxed);
@@ -3620,7 +3806,7 @@ mod tests {
                         Err(failure) => break failure,
                     }
                 };
-                let place = format!("{case:08X}, variant {variant}");
+                let place = format!("{case:08X?}, variant {variant}");
                 trapped += usize::from(steps == 0);
                 // Only the failing instruction (the trap or the sc) was left to the interpreter.
                 assert_eq!(jit.interpreted.1.load(Ordering::Relaxed), 0, "{place}");

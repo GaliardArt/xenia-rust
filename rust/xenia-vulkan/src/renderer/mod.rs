@@ -1083,7 +1083,10 @@ impl Renderer {
                     continue;
                 }
                 self.end_pass();
-                self.mark(|| "move".to_owned());
+                self.mark(|| {
+                    let (from, tiles) = (step.from, step.to_tiles);
+                    format!("move {from:?} to {key:?}: {} tiles", tiles.1 - tiles.0)
+                });
                 if !self.frames[self.current].has_room(4096) {
                     self.submit()?;
                     self.begin()?;
@@ -1878,6 +1881,11 @@ impl Renderer {
         } else {
             None
         };
+        if vertex_info.clears && self.capturing() {
+            let corners = decode_indices(command, indices, registers, &self.index_bytes)
+                .map(|(_, list)| clear_corners(registers, &list, read));
+            self.capture_line(&format!("clears {cleared:?} from {corners:?}"));
+        }
         if let Some(clear) = &cleared {
             rows = clear.rows;
         }
@@ -3462,6 +3470,25 @@ struct ClearDraw {
     depth: Option<u32>,
 }
 
+/// The positions the clear shader fetches for the vertices of `list`.
+fn clear_corners(registers: &[u32], list: &[u32], read: ReadMemory<'_>) -> Option<Vec<[f32; 3]>> {
+    let mut corners = vec![[0_f32; 3]; list.len()];
+    let fetch = &registers[reg::FETCH_CONSTANTS..reg::FETCH_CONSTANTS + 2];
+    let offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24) as u32;
+    for (corner, index) in corners.iter_mut().zip(list) {
+        let vertex = index.wrapping_add(offset) & 0xFF_FFFF;
+        let mut bytes = [0; 12];
+        let address = (fetch[0] & 0x1FFF_FFFC).checked_add(vertex.checked_mul(28)?)?;
+        if fetch[1] & 3 != 2 || read.read(address, &mut bytes) != bytes.len() {
+            return None;
+        }
+        for (value, word) in corner.iter_mut().zip(bytes.chunks_exact(4)) {
+            *value = f32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+    }
+    Some(corners)
+}
+
 /// Works out what a rectangle of the clear shader covers from its vertices; `None` for anything
 /// out of the ordinary.
 fn clear_draw(
@@ -3476,20 +3503,7 @@ fn clear_draw(
     if list.len() != 3 || registers[reg::PA_CL_VTE_CNTL] & 0x3F != 0 {
         return None;
     }
-    let mut corners = [[0_f32; 3]; 3];
-    let fetch = &registers[reg::FETCH_CONSTANTS..reg::FETCH_CONSTANTS + 2];
-    let offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24) as u32;
-    for (corner, index) in corners.iter_mut().zip(list) {
-        let vertex = index.wrapping_add(offset) & 0xFF_FFFF;
-        let mut bytes = [0; 12];
-        let address = (fetch[0] & 0x1FFF_FFFC).checked_add(vertex.checked_mul(28)?)?;
-        if fetch[1] & 3 != 2 || read.read(address, &mut bytes) != bytes.len() {
-            return None;
-        }
-        for (value, word) in corner.iter_mut().zip(bytes.chunks_exact(4)) {
-            *value = f32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-    }
+    let corners: [[f32; 3]; 3] = clear_corners(registers, list, read)?.try_into().ok()?;
     let (mut add_x, mut add_y) = window_offset(registers);
     if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
         // Direct3D 9 pixel centers sit at integer coordinates.

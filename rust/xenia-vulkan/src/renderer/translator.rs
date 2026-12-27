@@ -1021,9 +1021,24 @@ pub fn translate(
         color_exports: translator.color_exports,
         constants,
         discards: translator.body.contains("discard"),
-        clears: translator.body.trim() == include_str!("clear_vertex.wgsl").trim(),
+        clears: essence(&translator.body) == essence(include_str!("clear_vertex.wgsl")),
         writes_depth: translator.writes_depth,
     })
+}
+
+/// The lines of a shader that have an effect. Versions of the Direct3D library differ in the
+/// operands their built-in shaders name without using them.
+fn essence(body: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for block in body.split("\n}") {
+        let sets = |line: &str| !["{", "let ", "var "].iter().any(|it| line.starts_with(it));
+        if block.lines().any(|line| !line.is_empty() && sets(line)) {
+            let used = block.matches("s2").count() > 1;
+            let line = |line: &&str| !line.is_empty() && (used || !line.starts_with("let s2 "));
+            lines.extend(block.lines().filter(line));
+        }
+    }
+    lines
 }
 
 /// Declares where the data of a vertex fetch starts and its endianness.
@@ -1306,6 +1321,18 @@ mod tests {
         for offset in ["0", "3"] {
             assert!(known.contains(&vertex_base(0, offset)), "{offset}");
         }
+        // Another version names other registers where the result is not used.
+        let (last, start) = (
+            "let s0 = vertex_constants[0];",
+            "let s2 = vertex_constants[0];",
+        );
+        let other = known
+            .replace(last, "let s0 = r[0];")
+            .replace(start, "let s2 = r[0];");
+        assert_ne!(other, known);
+        assert_eq!(essence(&other), essence(known));
+        let moved = known.replace("position.x = v.x;", "position.x = v.y;");
+        assert_ne!(essence(&moved), essence(known));
     }
 
     /// One ALU instruction in an `exece` clause.
