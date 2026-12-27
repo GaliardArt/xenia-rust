@@ -20,6 +20,7 @@ const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
 pub(crate) const STATUS_UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as i32;
 const STATUS_END_OF_FILE: NtStatus = 0xC000_0011u32 as i32;
 pub(crate) const STATUS_NO_MORE_FILES: NtStatus = 0x8000_0006u32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101u32 as i32;
 const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
 const STATUS_FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
 const ROOTS: [&str; 4] = ["game:", "cache:", "hdd:", "mass:"];
@@ -31,6 +32,9 @@ pub(crate) const FILE_OVERWRITE: u32 = 4;
 pub(crate) const FILE_OVERWRITE_IF: u32 = 5;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
+/// Create options: the name stands for a directory; the file goes away with its handle.
+const DIRECTORY_FILE: u32 = 0x01;
+const DELETE_ON_CLOSE: u32 = 0x1000;
 /// Largest file a title may write; what the host mounts is already in memory.
 const MAX_WRITTEN_FILE_SIZE: usize = 256 * 1024 * 1024;
 
@@ -52,6 +56,8 @@ struct OpenHandle {
     cursor: usize,
     /// Reads and writes say that they go on, even when they are done.
     overlapped: bool,
+    /// Whether closing the handle deletes the file.
+    deletes: bool,
     /// How often the title still has to close the handle.
     references: u32,
 }
@@ -148,7 +154,7 @@ struct VfsState {
     files: HashMap<String, FileData>,
     handles: HashMap<u32, OpenHandle>,
     next_handle: u32,
-    /// Content packages that exist (directories are otherwise implied by files).
+    /// Content packages and the directories titles made (others are implied by files).
     packages: std::collections::HashSet<String>,
     /// Changes made below the content root so far.
     content_revision: u64,
@@ -160,6 +166,15 @@ impl VfsState {
         if path.starts_with(CONTENT_ROOT) {
             self.content_revision += 1;
         }
+    }
+
+    fn remove_below(&mut self, inside: &str) {
+        self.files.retain(|path, _| !path.starts_with(inside));
+        self.packages.retain(|path| !path.starts_with(inside));
+    }
+
+    fn is_directory(&self, path: &str) -> bool {
+        self.packages.contains(path) || is_directory(&self.files, path)
     }
 }
 
@@ -282,7 +297,7 @@ impl GuestVfs {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         if truncate {
             let inside = format!("{prefix}\\");
-            state.files.retain(|key, _| !key.starts_with(&inside));
+            state.remove_below(&inside);
         }
         state.changed(&prefix);
         state.packages.insert(prefix);
@@ -357,7 +372,7 @@ impl GuestVfs {
             return Ok(false);
         }
         let inside = format!("{prefix}\\");
-        state.files.retain(|key, _| !key.starts_with(&inside));
+        state.remove_below(&inside);
         state.changed(&prefix);
         Ok(true)
     }
@@ -374,6 +389,12 @@ impl GuestVfs {
         Ok(true)
     }
 
+    /// The package a content root stands for.
+    pub(crate) fn root_mount(&self, root: &str) -> Option<String> {
+        let mounts = self.mounts.lock().ok()?;
+        mounts.get(&root.to_ascii_lowercase()).cloned()
+    }
+
     pub(crate) fn is_root_mounted(&self, root: &str) -> bool {
         self.mounts
             .lock()
@@ -387,6 +408,7 @@ impl GuestVfs {
             .is_ok_and(|mut mounts| mounts.remove(&root.to_ascii_lowercase()).is_some())
     }
 
+    #[cfg(test)]
     pub(crate) fn open(
         &self,
         process_id: u32,
@@ -394,17 +416,44 @@ impl GuestVfs {
         access: u32,
         disposition: u32,
     ) -> Result<OpenedFile, NtStatus> {
+        self.open_with(process_id, name, access, disposition, 0)
+    }
+
+    pub(crate) fn open_with(
+        &self,
+        process_id: u32,
+        name: &str,
+        access: u32,
+        disposition: u32,
+        options: u32,
+    ) -> Result<OpenedFile, NtStatus> {
         let path = self.canonical(name)?;
         if !(FILE_OPEN..=FILE_OVERWRITE_IF).contains(&disposition) {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         let directory_path = path.trim_end_matches('\\').to_owned();
-        if is_directory(&state.files, &directory_path) || state.packages.contains(&directory_path) {
-            if disposition != FILE_OPEN {
-                return Err(STATUS_FILE_IS_A_DIRECTORY);
+        if state.is_directory(&directory_path) {
+            match disposition {
+                FILE_OPEN | FILE_OPEN_IF => {}
+                FILE_CREATE => return Err(STATUS_OBJECT_NAME_COLLISION),
+                _ => return Err(STATUS_FILE_IS_A_DIRECTORY),
             }
             return Self::new_handle(&mut state, directory_path, process_id, access, true);
+        }
+        if options & DIRECTORY_FILE != 0 {
+            if state.files.contains_key(&directory_path) {
+                return Err(STATUS_NOT_A_DIRECTORY);
+            }
+            if !matches!(disposition, FILE_CREATE | FILE_OPEN_IF) {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
+            state.packages.insert(directory_path.clone());
+            state.changed(&directory_path);
+            let mut opened =
+                Self::new_handle(&mut state, directory_path, process_id, access, true)?;
+            opened.information = 2;
+            return Ok(opened);
         }
         if path.ends_with('\\') {
             // A trailing separator names a directory, which does not exist.
@@ -455,7 +504,7 @@ impl GuestVfs {
         };
         let state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
         let directory_path = path.trim_end_matches('\\').to_owned();
-        if is_directory(&state.files, &directory_path) || state.packages.contains(&directory_path) {
+        if state.is_directory(&directory_path) {
             return Ok((true, 0));
         }
         if path.ends_with('\\') {
@@ -466,11 +515,7 @@ impl GuestVfs {
         }
         // A device root (`game:`) always exists; a missing intermediate folder does not.
         let parent = path.rsplit_once('\\').map_or("", |(parent, _)| parent);
-        if !parent.is_empty()
-            && !parent.ends_with(':')
-            && !is_directory(&state.files, parent)
-            && !state.packages.contains(parent)
-        {
+        if !parent.is_empty() && !parent.ends_with(':') && !state.is_directory(parent) {
             return Err(STATUS_OBJECT_PATH_NOT_FOUND);
         }
         Err(STATUS_OBJECT_NAME_NOT_FOUND)
@@ -500,6 +545,7 @@ impl GuestVfs {
                 directory,
                 cursor: 0,
                 overlapped: false,
+                deletes: false,
                 references: 1,
             },
         );
@@ -528,7 +574,7 @@ impl GuestVfs {
             return Err(STATUS_NOT_A_DIRECTORY);
         }
         let cursor = if restart { 0 } else { open.cursor };
-        let entries = list_directory(&state.files, &open.path);
+        let entries = list_directory(&state, &open.path);
         let pattern = pattern.map(str::to_ascii_lowercase);
         let found = entries
             .into_iter()
@@ -559,8 +605,16 @@ impl GuestVfs {
             .filter(|open| open.process_id == process_id)
             .ok_or(STATUS_INVALID_HANDLE)?;
         open.references -= 1;
-        if open.references == 0 {
-            state.handles.remove(&handle);
+        if open.references == 0
+            && let Some(closed) = state.handles.remove(&handle)
+            && closed.deletes
+        {
+            if closed.directory {
+                state.packages.remove(&closed.path);
+            } else {
+                state.files.remove(&closed.path);
+            }
+            state.changed(&closed.path);
         }
         Ok(())
     }
@@ -581,6 +635,7 @@ impl GuestVfs {
         if let Ok(mut state) = self.inner.lock()
             && let Some(open) = state.handles.get_mut(&handle)
         {
+            open.deletes = options & DELETE_ON_CLOSE != 0;
             open.overlapped =
                 options & SYNCHRONOUS == 0 && options & NO_INTERMEDIATE_BUFFERING != 0;
         }
@@ -735,6 +790,64 @@ impl GuestVfs {
         Ok((size, open.offset as u64))
     }
 
+    /// Whether the file goes away when the handle is closed (FileDispositionInformation).
+    pub(crate) fn set_deletes(&self, handle: u32, deletes: bool) -> Result<(), NtStatus> {
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
+        if deletes && open.directory && !list_directory(&state, &open.path).is_empty() {
+            return Err(STATUS_DIRECTORY_NOT_EMPTY);
+        }
+        if let Some(open) = state.handles.get_mut(&handle) {
+            open.deletes = deletes;
+        }
+        Ok(())
+    }
+
+    /// Gives an open file or directory another name (FileRenameInformation).
+    pub(crate) fn rename(&self, handle: u32, name: &str, replace: bool) -> Result<(), NtStatus> {
+        let to = self.canonical(name)?.trim_end_matches('\\').to_owned();
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get(&handle).ok_or(STATUS_INVALID_HANDLE)?;
+        let from = open.path.clone();
+        if from == to {
+            return Ok(());
+        }
+        let below = format!("{from}\\");
+        if to.starts_with(&below) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if state.is_directory(&to) || (!replace && state.files.contains_key(&to)) {
+            return Err(STATUS_OBJECT_NAME_COLLISION);
+        }
+        let moved = |path: &str| {
+            (path == from || path.starts_with(&below))
+                .then(|| format!("{to}{}", &path[from.len()..]))
+        };
+        let files = std::mem::take(&mut state.files);
+        // The moved ones last, so that they replace what had the name.
+        let (gone, kept): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|(path, _)| moved(path).is_some());
+        state.files.extend(kept);
+        for (path, data) in gone {
+            let path = moved(&path).unwrap_or(path);
+            state.files.insert(path, data);
+        }
+        let packages = std::mem::take(&mut state.packages);
+        state.packages = packages
+            .into_iter()
+            .map(|path| moved(&path).unwrap_or(path))
+            .collect();
+        for open in state.handles.values_mut() {
+            if let Some(path) = moved(&open.path) {
+                open.path = path;
+            }
+        }
+        state.changed(&from);
+        state.changed(&to);
+        Ok(())
+    }
+
     pub(crate) fn set_position(
         &self,
         process_id: u32,
@@ -834,14 +947,27 @@ fn is_directory(files: &HashMap<String, FileData>, path: &str) -> bool {
     files.keys().any(|key| key.starts_with(&prefix))
 }
 
-/// Immediate children of `path`, files and implied subdirectories, sorted by name.
 /// Hidden per-package file holding the XCONTENT_DATA display name.
 const PACKAGE_META: &str = "$xcontent";
 
-fn list_directory(files: &HashMap<String, FileData>, path: &str) -> Vec<DirectoryEntry> {
+/// Immediate children of `path`, files and subdirectories, sorted by name.
+fn list_directory(state: &VfsState, path: &str) -> Vec<DirectoryEntry> {
     let prefix = format!("{path}\\");
     let mut entries: std::collections::BTreeMap<String, DirectoryEntry> = Default::default();
-    for (key, data) in files {
+    for directory in &state.packages {
+        if let Some(rest) = directory.strip_prefix(&prefix) {
+            let name = rest.split('\\').next().unwrap_or(rest).to_owned();
+            entries.insert(
+                name.clone(),
+                DirectoryEntry {
+                    name,
+                    is_directory: true,
+                    size: 0,
+                },
+            );
+        }
+    }
+    for (key, data) in &state.files {
         let Some(rest) = key.strip_prefix(&prefix) else {
             continue;
         };
@@ -1094,6 +1220,39 @@ mod tests {
             vfs.open(1, "e:\\RoboGame\\Config.ini", GENERIC_READ, FILE_OPEN),
             Err(STATUS_OBJECT_NAME_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn titles_make_directories_and_rename_and_delete_files() {
+        let vfs = GuestVfs::default();
+        let write = GENERIC_READ | GENERIC_WRITE;
+        let make = |name, disposition| vfs.open_with(1, name, write, disposition, DIRECTORY_FILE);
+        let made = make("cache:\\cars", FILE_CREATE).unwrap();
+        assert_eq!(made.information, 2);
+        assert_eq!(make("cache:\\cars\\", FILE_OPEN_IF).unwrap().information, 1);
+        assert_eq!(
+            make("cache:\\cars", FILE_CREATE),
+            Err(STATUS_OBJECT_NAME_COLLISION)
+        );
+        let file = vfs.open(1, "cache:\\cars\\new.tmp", write, FILE_CREATE);
+        let file = file.unwrap().handle;
+        assert_eq!(
+            vfs.set_deletes(made.handle, true),
+            Err(STATUS_DIRECTORY_NOT_EMPTY)
+        );
+        vfs.open(1, "cache:\\cars\\a", write, FILE_CREATE).unwrap();
+        assert_eq!(
+            vfs.rename(file, "cache:\\cars\\a", false),
+            Err(STATUS_OBJECT_NAME_COLLISION)
+        );
+        vfs.rename(file, "cache:\\cars\\a", true).unwrap();
+        assert!(vfs.query_attributes("cache:\\cars\\new.tmp").is_err());
+        vfs.rename(made.handle, "cache:\\boats", false).unwrap();
+        assert!(vfs.query_attributes("cache:\\boats\\a").is_ok());
+        vfs.set_deletes(file, true).unwrap();
+        vfs.close(1, file).unwrap();
+        assert!(vfs.query_attributes("cache:\\boats\\a").is_err());
+        assert_eq!(vfs.query_attributes("cache:\\boats"), Ok((true, 0)));
     }
 
     #[test]

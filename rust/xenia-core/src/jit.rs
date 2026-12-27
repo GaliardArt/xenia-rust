@@ -36,6 +36,8 @@ use crate::guest_arena::{
 };
 use crate::memory::GuestMemoryAccess;
 
+mod lanes;
+
 const CODE_SIZE: usize = 512 << 20;
 /// Host entry per guest word: 2^30 entries of 8 bytes, committed on demand.
 const TABLE_SIZE: usize = 8 << 30;
@@ -2699,17 +2701,13 @@ impl<'a> Translator<'a> {
     }
 
     fn shift_double(&mut self, vd: usize, va: usize, vb: usize, shift: u32) {
-        let (a, b) = (self.vector(va), self.vector(vb));
         let lanes = std::array::from_fn(|index| index as u8 + shift as u8);
-        let value = self.shuffle(a, b, lanes);
-        self.set_vector(vd, value);
+        self.rearrange(vd, va, vb, lanes);
     }
 
     fn splat_word(&mut self, vd: usize, vb: usize, lane: u32) {
-        let b = self.vector(vb);
         let lanes = std::array::from_fn(|index| ((lane & 3) * 4) as u8 + (index as u8 & 3));
-        let value = self.shuffle(b, b, lanes);
-        self.set_vector(vd, value);
+        self.rearrange(vd, vb, vb, lanes);
     }
 
     fn splat_immediate(&mut self, vd: usize, immediate: u32) {
@@ -2720,7 +2718,6 @@ impl<'a> Translator<'a> {
     }
 
     fn merge(&mut self, vd: usize, va: usize, vb: usize, width: u8, high: bool) {
-        let (a, b) = (self.vector(va), self.vector(vb));
         let lanes = std::array::from_fn(|index| {
             let index = index as u8;
             let element = index / width;
@@ -2729,8 +2726,7 @@ impl<'a> Translator<'a> {
                 + if high { 0 } else { 8 }
                 + if element % 2 == 1 { 16 } else { 0 }
         });
-        let value = self.shuffle(a, b, lanes);
-        self.set_vector(vd, value);
+        self.rearrange(vd, va, vb, lanes);
     }
 
     fn bitwise(
@@ -2913,7 +2909,7 @@ impl<'a> Translator<'a> {
         self.set_words(vd, value);
     }
 
-    /// Per-word shifts: 0 = left, 1 = logical right, 2 = arithmetic right.
+    /// Per-word shifts: 0 = left, 1 = logical right, 2 = arithmetic right, 3 = rotate left.
     fn shift_words(&mut self, vd: usize, va: usize, vb: usize, kind: u32) {
         let (a, b) = (self.words(va), self.words(vb));
         let mut value = a;
@@ -2924,6 +2920,7 @@ impl<'a> Translator<'a> {
             let shifted = match kind {
                 0 => self.b.ins().ishl(source, amount),
                 1 => self.b.ins().ushr(source, amount),
+                3 => self.b.ins().rotl(source, amount),
                 _ => self.b.ins().sshr(source, amount),
             };
             value = self.b.ins().insertlane(value, shifted, lane);
@@ -3001,6 +2998,9 @@ impl<'a> Translator<'a> {
             }
             _ => {}
         }
+        if self.small_lanes(instruction) {
+            return false;
+        }
         let extended = instruction & 0x7FF;
         let record = instruction & (1 << 10) != 0;
         match extended & 0x3FF {
@@ -3042,12 +3042,10 @@ impl<'a> Translator<'a> {
                     self.merge(vd, va, vb, width, extended < 256);
                 }
                 524 | 588 => {
-                    let b = self.vector(vb);
                     let width = if extended == 524 { 1 } else { 2 };
                     let element = (va as u8 & (16 / width - 1)) * width;
                     let lanes = std::array::from_fn(|index| element + index as u8 % width);
-                    let value = self.shuffle(b, b, lanes);
-                    self.set_vector(vd, value);
+                    self.rearrange(vd, vb, vb, lanes);
                 }
                 652 => self.splat_word(vd, vb, va as u32),
                 908 => self.splat_immediate(vd, va as u32),
@@ -3116,6 +3114,7 @@ impl<'a> Translator<'a> {
                 let value = self.b.ins().bitselect(mask, b, a);
                 self.set_vector(vd, value);
             }
+            _ if self.small_lanes_128(instruction) => {}
             _ => return self.interpret(),
         }
         false
@@ -3179,13 +3178,11 @@ impl<'a> Translator<'a> {
         if instruction & 0x630 == 0x210 {
             // vpermwi128
             let order = immediate | ((instruction >> 6) & 7) << 5;
-            let b = self.vector(vb);
             let lanes = std::array::from_fn(|index| {
                 let word = (order >> (6 - 2 * (index as u32 / 4))) & 3;
                 (word * 4) as u8 + (index as u8 & 3)
             });
-            let value = self.shuffle(b, b, lanes);
-            self.set_vector(vd, value);
+            self.rearrange(vd, vb, vb, lanes);
             return false;
         }
         if instruction & 0x730 == 0x710 {
@@ -3423,10 +3420,10 @@ mod tests {
     use crate::GuestAddress;
     use crate::address_space::{GuestAddressSpace, MemoryPermissions};
 
-    const CODE: u32 = 0x8200_0000;
+    pub(super) const CODE: u32 = 0x8200_0000;
     const DATA: u32 = 0x1000_0000;
 
-    fn machine(code: &[u32]) -> (GuestAddressSpace, Jit, PpcInterpreter) {
+    pub(super) fn machine(code: &[u32]) -> (GuestAddressSpace, Jit, PpcInterpreter) {
         let mut memory = GuestAddressSpace::new();
         for base in [CODE, DATA] {
             memory

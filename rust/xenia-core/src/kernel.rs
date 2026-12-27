@@ -6,11 +6,13 @@
 
 use crate::fast_hash::{FastMap, FastSet};
 use crate::xma::XmaDecoder;
+mod ciphers;
 mod fast_calls;
 mod hashes;
 mod modules;
 mod parallel;
 pub use parallel::{ParallelCpus, Turn};
+mod sockets;
 mod title_exports;
 mod xam_apps;
 mod xma_exports;
@@ -33,8 +35,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Handle = u32;
@@ -295,8 +297,8 @@ struct KernelInner {
 #[derive(Clone, Default)]
 pub struct ObjectTable {
     inner: Arc<(Mutex<KernelInner>, Condvar)>,
-    /// Timers that exist; `poll_timers` has nothing to do while it is zero.
-    timers: Arc<AtomicUsize>,
+    /// The timers among the objects, which `poll_timers` looks after.
+    timers: Arc<Mutex<Vec<Weak<Mutex<DispatcherObject>>>>>,
 }
 
 impl ObjectTable {
@@ -425,7 +427,8 @@ impl ObjectTable {
             },
             name,
         )?;
-        self.timers.fetch_add(1, Ordering::AcqRel);
+        let timer = Arc::downgrade(&self.object(handle)?);
+        self.timers.lock().expect("timer list poisoned").push(timer);
         Ok(handle)
     }
 
@@ -510,23 +513,6 @@ impl ObjectTable {
         if entry.generation != generation {
             inner.slots[index] = Some(entry);
             return Err(KernelError::InvalidHandle);
-        }
-        if matches!(
-            &*entry.object.lock().expect("dispatcher object poisoned"),
-            DispatcherObject::Timer { .. }
-        ) {
-            let mut count = self.timers.load(Ordering::Acquire);
-            while count > 0 {
-                match self.timers.compare_exchange(
-                    count,
-                    count - 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => count = current,
-                }
-            }
         }
         inner.names.retain(|_, value| *value != handle);
         inner.generations[index] = generation.wrapping_add(1).max(1);
@@ -813,24 +799,26 @@ impl ObjectTable {
     }
 
     pub fn poll_timers(&self) {
-        if self.timers.load(Ordering::Acquire) == 0 {
+        let mut expired = Vec::new();
+        {
+            let mut timers = self.timers.lock().expect("timer list poisoned");
+            if timers.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            timers.retain(|timer| {
+                let Some(timer) = timer.upgrade() else {
+                    return false;
+                };
+                let mut state = timer.lock().expect("dispatcher object poisoned");
+                expired.extend(refresh_timer_state(&mut state, now));
+                true
+            });
+        }
+        if expired.is_empty() {
             return;
         }
         let mut inner = self.inner.0.lock().expect("kernel object table poisoned");
-        let objects = inner
-            .slots
-            .iter()
-            .flatten()
-            .map(|entry| Arc::clone(&entry.object))
-            .collect::<Vec<_>>();
-        let now = Instant::now();
-        let mut expired = Vec::new();
-        for object in objects {
-            let mut state = object.lock().expect("dispatcher object poisoned");
-            if let Some(dpc) = refresh_timer_state(&mut state, now) {
-                expired.push(dpc);
-            }
-        }
         inner.expired_timer_dpcs.extend(expired);
     }
 
@@ -1498,6 +1486,7 @@ pub struct ProcessTable {
     gpu_mmio: GuestGpuState,
     xma: Arc<Mutex<crate::xma::XmaDecoder>>,
     clock: Option<Arc<KernelClock>>,
+    title_process: Arc<Mutex<Option<GuestAddress>>>,
 }
 
 impl ProcessTable {
@@ -1511,6 +1500,7 @@ impl ProcessTable {
             gpu_mmio: GuestGpuState::default(),
             xma: Arc::default(),
             clock: None,
+            title_process: Arc::default(),
         }
     }
 
@@ -1666,6 +1656,37 @@ impl ProcessTable {
     }
 
     /// Allocates a kernel region visible through every process address space.
+    /// The title's KPROCESS, which its threads point to. Layout as Canary's `X_KPROCESS`.
+    fn title_process(&self) -> Result<GuestAddress, KernelError> {
+        const SIZE: usize = 0x60;
+        let mut title_process = self
+            .title_process
+            .lock()
+            .map_err(|_| KernelError::InvalidParameter)?;
+        if let Some(address) = *title_process {
+            return Ok(address);
+        }
+        let address =
+            self.allocate_shared_kernel_memory(SIZE, 16, MemoryPermissions::READ_WRITE)?;
+        let mut bytes = [0; SIZE];
+        let mut put = |offset: usize, value: u32| {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        };
+        // Empty lists: of the threads, and one of unknown use.
+        for list in [0x04, 0x54] {
+            put(list, address.0 + list as u32);
+            put(list + 4, address.0 + list as u32);
+        }
+        // Quantum, priority class and limits, stack size, size of the TLS slots, title process.
+        put(0x0C, 60);
+        put(0x18, u32::from_be_bytes([10, 13, 17, 6]));
+        put(0x1C, 0x4000);
+        put(0x2C, 0x0080_0001);
+        self.write_shared_kernel_bytes(address, &bytes)?;
+        *title_process = Some(address);
+        Ok(address)
+    }
+
     pub fn allocate_shared_kernel_memory(
         &self,
         size: usize,
@@ -5658,14 +5679,13 @@ struct DynamicThunks {
 #[derive(Default)]
 struct NetState {
     last_error: u32,
+    sockets: HashMap<u32, sockets::Socket>,
     startup_params: Vec<u8>,
     random: u64,
 }
 
-const WSAENOTSOCK: u32 = 10038;
 const WSAEINVAL: u32 = 10022;
 const WSAEMSGSIZE: u32 = 10040;
-const WSAENETDOWN: u32 = 10050;
 const XNET_STARTUP_PARAMS_SIZE: usize = 0xC;
 
 /// What the host's syscall resolver needs for a dynamic thunk.
@@ -5904,6 +5924,7 @@ struct SpecialCalls {
     terminate_thread: Option<u32>,
     terminate_title: Option<u32>,
     load_image: Option<u32>,
+    set_stack: Option<u32>,
     nine: Vec<u32>,
     ten: Vec<u32>,
     variadic: Vec<u32>,
@@ -5934,13 +5955,20 @@ impl SpecialCalls {
                 .first()
                 .copied(),
             load_image: ids(&[("xboxkrnl.exe", "XexLoadImage")]).first().copied(),
+            set_stack: ids(&[("xboxkrnl.exe", "KeSetCurrentStackPointers")])
+                .first()
+                .copied(),
             nine: ids(&[
+                ("xboxkrnl.exe", "XeKeysHmacShaUsingKey"),
+                ("xam.xex", "NetDll_WSASendTo"),
+                ("xam.xex", "NetDll_WSARecvFrom"),
                 ("xboxkrnl.exe", "NtCreateFile"),
                 ("xam.xex", "XamContentCreateEx"),
                 ("xam.xex", "XamShowMessageBoxUI"),
                 ("xam.xex", "XamUserReadProfileSettings"),
             ]),
             ten: ids(&[
+                ("xboxkrnl.exe", "XeCryptHmacSha"),
                 ("xboxkrnl.exe", "VdSwap"),
                 ("xam.xex", "XamShowMessageBoxUIEx"),
             ]),
@@ -6942,6 +6970,8 @@ impl KernelRuntime {
             guest_thread.set_max_dynamic_priority(17);
             guest_thread.set_thread_id(thread_id);
             guest_thread.set_start_address(start_address);
+            guest_thread
+                .set_title_process(processes.title_process().map_err(kernel_error_status)?.0);
             if processes
                 .write_guest_bytes(context.process_id, kthread_address, &guest_thread.encode())
                 .is_err()
@@ -8805,13 +8835,20 @@ impl KernelRuntime {
                     "hdd:\\content\\{scope:016x}\\{title_id:08x}\\{content_type:08x}\\{file_name}"
                 );
                 let existed = vfs.package_exists(&prefix);
+                if existed
+                    && vfs
+                        .root_mount(&root)
+                        .is_some_and(|mounted| mounted == prefix)
+                {
+                    return (0, 0, 2);
+                }
                 // 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING, 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING.
                 // The bits above are options (profile transfer, device id use) with no effect here.
                 let (create, truncate) = match flags & 0xF {
                     1 if existed => return (ERROR_FUNCTION_FAILED, 0x8007_00B7, 0),
                     1 => (true, false),
                     2 => (true, true),
-                    3 | 5 if !existed => return (ERROR_FUNCTION_FAILED, 0x8007_0002, 0),
+                    3 | 5 if !existed => return (ERROR_FUNCTION_FAILED, 0x8007_0003, 0),
                     3 => (false, false),
                     4 => (!existed, false),
                     5 => (false, true),
@@ -8856,7 +8893,8 @@ impl KernelRuntime {
                 }
             }
             if overlapped == 0 {
-                return Ok(u64::from(result));
+                // Without an overlapped to look into, the call itself says what is wrong.
+                return Ok(u64::from(extended & 0xFFFF));
             }
             // The console reports ERROR_IO_PENDING and finishes a few frames later; this
             // finishes the overlapped before returning, so a poll sees it complete at once.
@@ -8914,7 +8952,7 @@ impl KernelRuntime {
                     (ERROR_FUNCTION_FAILED, 0x8007_0002)
                 };
                 if overlapped == 0 {
-                    return Ok(u64::from(result));
+                    return Ok(u64::from(extended & 0xFFFF));
                 }
                 complete_xam_overlapped(
                     &content_processes,
@@ -9037,78 +9075,110 @@ impl KernelRuntime {
             }
         };
 
-        let vfs = self.vfs.clone();
-        let objects = self.objects.clone();
-        let profile = self.user_profile.clone();
-        let enumerators = self.content_enumerators.clone();
-        let title_id_of = content_title_id.clone();
-        let enum_processes = self.processes.clone();
-        let create_content_enumerator: ContextualKernelCall =
-            Arc::new(move |context, arguments| {
-                // (user, device, content_type, flags, items, buffer_bytes*, handle*)
-                let (user, device, content_type) = (
-                    arguments.first().copied().unwrap_or(0) as u32,
-                    arguments.get(1).copied().unwrap_or(0) as u32,
-                    arguments.get(2).copied().unwrap_or(0) as u32,
-                );
-                let items = arguments.get(4).copied().unwrap_or(0) as u32;
-                let bytes_pointer = arguments.get(5).copied().unwrap_or(0) as u32;
-                let handle_pointer = arguments.get(6).copied().unwrap_or(0) as u32;
-                if items == 0 || bytes_pointer == 0 || handle_pointer == 0 {
-                    return Ok(X_E_INVALIDARG);
-                }
-                let scope = match (
-                    profile
+        for (name, aggregate) in [
+            ("XamContentCreateEnumerator", false),
+            ("XamContentAggregateCreateEnumerator", true),
+        ] {
+            let vfs = self.vfs.clone();
+            let objects = self.objects.clone();
+            let profile = self.user_profile.clone();
+            let enumerators = self.content_enumerators.clone();
+            let title_id_of = content_title_id.clone();
+            let enum_processes = self.processes.clone();
+            let create_content_enumerator: ContextualKernelCall =
+                Arc::new(move |context, arguments| {
+                    let argument = |index: usize| arguments.get(index).copied().unwrap_or(0);
+                    let (device, content_type) = (argument(1) as u32, argument(2) as u32);
+                    let (scope, title, items, bytes_pointer, handle_pointer) = if aggregate {
+                        // (xuid, device, content_type, title, handle*); xuid -1 is everybody's.
+                        let scope = if argument(0) == u64::MAX {
+                            0
+                        } else {
+                            argument(0)
+                        };
+                        let title = match argument(3) as u32 {
+                            0 => title_id_of(),
+                            title => title,
+                        };
+                        (scope, title, 1, 0, argument(4) as u32)
+                    } else {
+                        // (user, device, content_type, flags, items, buffer_bytes*, handle*)
+                        let signed_in = profile
+                            .lock()
+                            .map_err(|_| STATUS_INVALID_PARAMETER)?
+                            .clone();
+                        let scope = match (signed_in, argument(0) as u32) {
+                            (Some(profile), 0) => profile.xuid,
+                            (None, 0) => return Ok(0x525),
+                            _ => 0,
+                        };
+                        let bytes_pointer = argument(5) as u32;
+                        if argument(4) as u32 == 0 || bytes_pointer == 0 {
+                            return Ok(X_E_INVALIDARG);
+                        }
+                        let handle_pointer = argument(6) as u32;
+                        (
+                            scope,
+                            title_id_of(),
+                            argument(4) as u32,
+                            bytes_pointer,
+                            handle_pointer,
+                        )
+                    };
+                    if handle_pointer == 0 {
+                        return Ok(X_E_INVALIDARG);
+                    }
+                    // An aggregate item also names the owner and the title.
+                    let record_size = if aggregate { 0x148 } else { CONTENT_ITEM_SIZE };
+                    if device != HDD_DEVICE_ID && device != 0 {
+                        return Ok(ERROR_DEVICE_NOT_CONNECTED);
+                    }
+                    let directory = format!(
+                        "hdd:\\content\\{scope:016x}\\{:08x}\\{content_type:08x}",
+                        title
+                    );
+                    let packages: std::collections::VecDeque<Vec<u8>> = vfs
+                        .packages_under(&directory)
+                        .into_iter()
+                        .map(|package| {
+                            let name = package.rsplit('\\').next().unwrap_or("");
+                            let mut record = vec![0_u8; record_size];
+                            record[0..4].copy_from_slice(&HDD_DEVICE_ID.to_be_bytes());
+                            record[4..8].copy_from_slice(&content_type.to_be_bytes());
+                            // Meta = 256-byte display name + the 42-byte file name as the title spelled it.
+                            if let Some(meta) = vfs.package_meta(&package) {
+                                let count = meta.len().min(298);
+                                record[8..8 + count].copy_from_slice(&meta[..count]);
+                            } else {
+                                let name = name.as_bytes();
+                                let count = name.len().min(42);
+                                record[264..264 + count].copy_from_slice(&name[..count]);
+                            }
+                            if aggregate {
+                                record[0x138..0x140].copy_from_slice(&scope.to_be_bytes());
+                                record[0x140..0x144].copy_from_slice(&title.to_be_bytes());
+                            }
+                            record
+                        })
+                        .collect();
+                    let handle = objects
+                        .create_event(true, false, None)
+                        .map_err(kernel_error_status)?;
+                    enumerators
                         .lock()
                         .map_err(|_| STATUS_INVALID_PARAMETER)?
-                        .clone(),
-                    user,
-                ) {
-                    (Some(profile), 0) => profile.xuid,
-                    (None, 0) => return Ok(0x525),
-                    _ => 0,
-                };
-                if device != HDD_DEVICE_ID && device != 0 {
-                    return Ok(ERROR_DEVICE_NOT_CONNECTED);
-                }
-                let directory = format!(
-                    "hdd:\\content\\{scope:016x}\\{:08x}\\{content_type:08x}",
-                    title_id_of()
-                );
-                let packages: std::collections::VecDeque<Vec<u8>> = vfs
-                    .packages_under(&directory)
-                    .into_iter()
-                    .map(|package| {
-                        let name = package.rsplit('\\').next().unwrap_or("");
-                        let mut record = vec![0_u8; CONTENT_ITEM_SIZE];
-                        record[0..4].copy_from_slice(&HDD_DEVICE_ID.to_be_bytes());
-                        record[4..8].copy_from_slice(&content_type.to_be_bytes());
-                        // Meta = 256-byte display name + the 42-byte file name as the title spelled it.
-                        if let Some(meta) = vfs.package_meta(&package) {
-                            let count = meta.len().min(298);
-                            record[8..8 + count].copy_from_slice(&meta[..count]);
-                        } else {
-                            let name = name.as_bytes();
-                            let count = name.len().min(42);
-                            record[264..264 + count].copy_from_slice(&name[..count]);
-                        }
-                        record
-                    })
-                    .collect();
-                let handle = objects
-                    .create_event(true, false, None)
-                    .map_err(kernel_error_status)?;
-                enumerators
-                    .lock()
-                    .map_err(|_| STATUS_INVALID_PARAMETER)?
-                    .insert(handle, title_exports::Enumerator::new(packages));
-                enum_processes
-                    .write_memory(
-                        context.process_id,
-                        GuestAddress(bytes_pointer),
-                        items * CONTENT_ITEM_SIZE as u32,
-                    )
-                    .and_then(|()| {
+                        .insert(handle, title_exports::Enumerator::new(packages));
+                    let size = if bytes_pointer == 0 {
+                        Ok(())
+                    } else {
+                        let size = items * record_size as u32;
+                        enum_processes.write_memory(
+                            context.process_id,
+                            GuestAddress(bytes_pointer),
+                            size,
+                        )
+                    };
+                    size.and_then(|()| {
                         enum_processes.write_memory(
                             context.process_id,
                             GuestAddress(handle_pointer),
@@ -9116,14 +9186,15 @@ impl KernelRuntime {
                         )
                     })
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                Ok(0)
-            });
-        self.exports.bind_contextual_export(
-            &self.modules,
-            "xam.xex",
-            &KernelImportSymbol::Name("XamContentCreateEnumerator".to_owned()),
-            create_content_enumerator,
-        )?;
+                    Ok(0)
+                });
+            self.exports.bind_contextual_export(
+                &self.modules,
+                "xam.xex",
+                &KernelImportSymbol::Name(name.to_owned()),
+                create_content_enumerator,
+            )?;
+        }
 
         // XAM notification listeners: a listener is a manual-reset event that is signalled
         // while notifications are queued (Canary `XNotifyListener`). The first listener that
@@ -9382,7 +9453,7 @@ impl KernelRuntime {
                 }
             })();
             if overlapped == 0 {
-                return Ok(u64::from(outcome.0));
+                return Ok(u64::from(outcome.1 & 0xFFFF));
             }
             complete_xam_overlapped(
                 &delete_processes,
@@ -9511,11 +9582,12 @@ impl KernelRuntime {
             let trace_files = std::env::var_os("XENIA_PROBE_TRACE_FILES").is_some();
             let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
                 .and_then(|name| {
-                    let opened = vfs.open(
+                    let opened = vfs.open_with(
                         context.process_id,
                         &name,
                         arguments[1] as u32,
                         arguments[7] as u32,
+                        options,
                     );
                     if trace_files || opened.is_err() {
                         eprintln!(
@@ -9588,7 +9660,9 @@ impl KernelRuntime {
             }
             let options = arguments.get(5).copied().unwrap_or(0) as u32;
             let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
-                .and_then(|name| vfs.open(context.process_id, &name, arguments[1] as u32, 1));
+                .and_then(|name| {
+                    vfs.open_with(context.process_id, &name, arguments[1] as u32, 1, options)
+                });
             match result {
                 Ok(opened) => {
                     vfs.set_open_options(opened.handle, options);
@@ -9976,8 +10050,29 @@ impl KernelRuntime {
                 // FILE_BASIC_INFORMATION: times and attributes, which the VFS does not keep.
                 // Copying a file ends with this, and fails as a whole if this does.
                 const FILE_BASIC_INFORMATION: u32 = 4;
-                if class == FILE_BASIC_INFORMATION && length >= 36 {
+                // FILE_ALLOCATION_INFORMATION reserves room on the disk, of which there is enough.
+                const FILE_ALLOCATION_INFORMATION: u32 = 19;
+                if class == FILE_BASIC_INFORMATION && length >= 36
+                    || class == FILE_ALLOCATION_INFORMATION && length >= 8
+                {
                     return vfs.file_info(context.process_id, handle).map(|_| ());
+                }
+                // FILE_RENAME_INFORMATION: whether to replace, a directory, the name.
+                const FILE_RENAME_INFORMATION: u32 = 10;
+                if class == FILE_RENAME_INFORMATION && length >= 16 {
+                    let name = read_guest_ansi_string(&processes, context.process_id, buffer + 8)?
+                        .ok_or(STATUS_INVALID_PARAMETER)?;
+                    let replace = processes
+                        .read_guest_bytes(context.process_id, GuestAddress(buffer), 4)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    return vfs.rename(handle, &name, replace.iter().any(|byte| *byte != 0));
+                }
+                const FILE_DISPOSITION_INFORMATION: u32 = 13;
+                if class == FILE_DISPOSITION_INFORMATION && length >= 1 {
+                    let delete = processes
+                        .read_guest_bytes(context.process_id, GuestAddress(buffer), 1)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    return vfs.set_deletes(handle, delete[0] != 0);
                 }
                 if !matches!(
                     class,
@@ -10902,9 +10997,7 @@ impl KernelRuntime {
                 Ok(0)
             }),
         )?;
-        // Offline network: WSAStartup/XNetStartup succeed as in Canary, but no socket can be
-        // created (there are no host sockets), so every socket call reports the failure a title
-        // sees without a network.
+        // Offline network: WSAStartup/XNetStartup succeed as in Canary; see `sockets`.
         let processes = self.processes.clone();
         xam_bind(
             "NetDll_WSAStartup",
@@ -11011,43 +11104,6 @@ impl KernelRuntime {
                     .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
                 Ok(0)
-            }),
-        )?;
-        let net = self.net_state.clone();
-        xam_bind(
-            "NetDll_socket",
-            Arc::new(move |_, _| {
-                net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error = WSAENETDOWN;
-                Ok(0xFFFF_FFFF)
-            }),
-        )?;
-        for name in [
-            "NetDll_closesocket",
-            "NetDll_ioctlsocket",
-            "NetDll_setsockopt",
-            "NetDll_getsockopt",
-            "NetDll_bind",
-            "NetDll_select",
-            "NetDll_recvfrom",
-            "NetDll_send",
-            "NetDll_WSASendTo",
-        ] {
-            let net = self.net_state.clone();
-            xam_bind(
-                name,
-                Arc::new(move |_, _| {
-                    net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error = WSAENOTSOCK;
-                    Ok(0xFFFF_FFFF)
-                }),
-            )?;
-        }
-        let net = self.net_state.clone();
-        xam_bind(
-            "NetDll_WSAGetLastError",
-            Arc::new(move |_, _| {
-                Ok(u64::from(
-                    net.lock().map_err(|_| STATUS_INVALID_PARAMETER)?.last_error,
-                ))
             }),
         )?;
         // A module handle is the address of its loader entry, which titles read. The image base
@@ -14126,6 +14182,7 @@ impl KernelRuntime {
         guest_thread.set_max_dynamic_priority(17);
         guest_thread.set_thread_id(thread.id);
         guest_thread.set_start_address(thread.start_address);
+        guest_thread.set_title_process(self.processes.title_process()?.0);
         let handle = self.objects.create_thread_object(false, None)?;
         if let Err(error) =
             self.processes
@@ -14849,6 +14906,8 @@ impl KernelRuntime {
                     .and_then(|value| value.parse::<u32>().ok())
                     .is_none_or(|only| only <= 1 || u64::from(only) == u64::from(thread_id));
             let before = trace.then_some(context.gpr);
+            let stack = (calls.set_stack == Some(syscall_id))
+                .then(|| (context.gpr[3], context.gpr[6], context.gpr[7]));
             // XENIA_PROBE_TRACE_HANDLES=1000C,1000D prints NtSetEvent/NtWaitForSingleObjectEx
             // calls on those handles, collapsing consecutive identical results per thread.
             let watched = trace_watched_handles();
@@ -14857,6 +14916,16 @@ impl KernelRuntime {
                 && watched.contains(&(context.gpr[3] as u32)))
             .then_some((context.gpr[3], context.gpr[5], context.gpr[6]));
             self.dispatch_unsaved(context, thread_id, syscall_id);
+            if let Some((pointer, base, limit)) = stack {
+                context.gpr[1] = pointer;
+                if let Some(process) = self.processes.thread_owner(thread_id) {
+                    // Where the processor control region keeps the same.
+                    for (offset, value) in [(0x70, base), (0x74, limit)] {
+                        let address = GuestAddress((context.gpr[13] as u32).wrapping_add(offset));
+                        let _ = self.processes.write_memory(process, address, value as u32);
+                    }
+                }
+            }
             if let Some((handle, a5, a6)) = watch_args {
                 static LAST: std::sync::Mutex<Vec<(u32, String)>> =
                     std::sync::Mutex::new(Vec::new());
@@ -18777,9 +18846,10 @@ mod tests {
         runtime.vfs.close(process_id, file.handle).unwrap();
         assert_eq!(call("XamContentFlush", &[0x2200, overlapped]), Ok(0x3E5));
         assert_eq!(word(0x2300), 0);
-        // The root is taken until closed; closing twice fails with the not-found HRESULT.
+        // Mounting the same package again does nothing; closing twice fails with the not-found
+        // HRESULT.
         assert_eq!(create(0xFE, 3), Ok(0x3E5));
-        assert_eq!(word(0x2300), 0x65B);
+        assert_eq!(word(0x2300), 0);
         assert_eq!(call("XamContentClose", &[0x2200, overlapped]), Ok(0x3E5));
         assert_eq!(word(0x2300), 0);
         assert_eq!(call("XamContentClose", &[0x2200, overlapped]), Ok(0x3E5));
@@ -18806,7 +18876,7 @@ mod tests {
             xuid: 0xE000_0000_0000_0001,
         }));
         assert_eq!(create(0, 3), Ok(0x3E5));
-        assert_eq!((word(0x2300), word(0x2318)), (0x65B, 0x8007_0002));
+        assert_eq!((word(0x2300), word(0x2318)), (0x65B, 0x8007_0003));
         assert_eq!(create(0, 4), Ok(0x3E5));
         assert_eq!((word(0x2300), word(0x2400)), (0, 1));
         assert_eq!(call("XamContentClose", &[0x2200, 0]), Ok(0));
@@ -19067,10 +19137,10 @@ mod tests {
             ),
             Ok(0)
         );
-        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0x65B));
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0x20));
         assert_eq!(call("XamContentClose", &[0x2300, 0]), Ok(0));
         assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0));
-        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(0x65B));
+        assert_eq!(call("XamContentDelete", &[0xFE, 0x2400, 0]), Ok(2));
         // Through an overlapped it is pending on return and complete by the time it is read.
         assert_eq!(call("XamContentDelete", &[0xFE, 0x2600, 0x2800]), Ok(0x3E5));
         assert_eq!(word(0x2800), 0);
@@ -27708,7 +27778,7 @@ mod guest_apc_dpc_export_tests {
     }
 
     #[test]
-    fn offline_network_stack_starts_up_but_cannot_open_sockets() {
+    fn offline_network_stack_has_sockets_that_receive_nothing() {
         let (kernel, process_id, thread_id) = runtime_with_thread();
         let context = KernelCallContext {
             process_id,
@@ -27730,9 +27800,40 @@ mod guest_apc_dpc_export_tests {
             .unwrap();
         assert_eq!(version, [0x02, 0x02, 0x02, 0x02]);
         assert_eq!(call("NetDll_XNetStartup", &[1, 0]), Ok(0));
-        assert_eq!(call("NetDll_socket", &[1, 2, 2, 17]), Ok(0xFFFF_FFFF));
-        assert_eq!(call("NetDll_WSAGetLastError", &[]), Ok(10050));
-        assert_eq!(call("NetDll_bind", &[1, 0x8400, 16]), Ok(0xFFFF_FFFF));
+        // A socket takes what is sent, but nothing arrives.
+        let socket = call("NetDll_socket", &[1, 2, 2, 17]).unwrap();
+        assert_eq!(call("NetDll_sendto", &[1, socket, 0x8400, 12]), Ok(12));
+        let words = |address: u32, words: &[u32]| {
+            for (word, address) in words.iter().zip((address..).step_by(4)) {
+                let memory = &kernel.processes;
+                memory
+                    .write_memory(process_id, GuestAddress(address), *word)
+                    .unwrap();
+            }
+        };
+        words(0x8600, &[0x0002_0000, 0, 0, 0]);
+        assert_eq!(call("NetDll_bind", &[1, socket, 0x8600, 16]), Ok(0));
+        words(0x8600, &[1]);
+        let non_blocking = [1, socket, 0x8004_667E, 0x8600];
+        assert_eq!(call("NetDll_ioctlsocket", &non_blocking), Ok(0));
+        assert_eq!(
+            call("NetDll_recvfrom", &[1, socket, 0x8400, 12, 0, 0, 0]),
+            Ok(0xFFFF_FFFF)
+        );
+        assert_eq!(call("NetDll_WSAGetLastError", &[]), Ok(10035));
+        // Two sets with this socket: only sending is possible.
+        words(0x8600, &[1, socket as u32, 1, socket as u32, 0, 0]);
+        assert_eq!(
+            call("NetDll_select", &[1, 0, 0x8600, 0x8608, 0, 0x8610]),
+            Ok(1)
+        );
+        assert_eq!(call("NetDll___WSAFDIsSet", &[socket, 0x8600]), Ok(0));
+        assert_eq!(call("NetDll___WSAFDIsSet", &[socket, 0x8608]), Ok(1));
+        assert_eq!(call("NetDll_closesocket", &[1, socket]), Ok(0));
+        assert_eq!(
+            call("NetDll_bind", &[1, socket, 0x8400, 16]),
+            Ok(0xFFFF_FFFF)
+        );
         assert_eq!(call("NetDll_WSAGetLastError", &[]), Ok(10038));
         // XNetRandom fills the buffer and repeats from run to run.
         assert_eq!(call("NetDll_XNetRandom", &[1, 0x8500, 8]), Ok(0));

@@ -202,7 +202,10 @@ impl KernelRuntime {
         self.register_string_helpers()?;
         self.register_signal_and_wait()?;
         self.register_xam_apps()?;
+        self.register_sockets()?;
         self.register_hashes()?;
+        self.register_ciphers()?;
+        self.register_kernel_stacks()?;
         self.register_time_conversions()
     }
 
@@ -585,16 +588,17 @@ impl KernelRuntime {
 
     fn register_xam_services(&self) -> Result<(), KernelError> {
         const XAM: &str = "xam.xex";
+        // The parts of a Kinect, which is not connected.
+        for name in [
+            "PsCamDeviceRequest",
+            "McaDeviceRequest",
+            "DetroitDeviceRequest",
+        ] {
+            self.bind_title_export("xboxkrnl.exe", name, |_, _| Ok(0xC000_009D))?;
+        }
         for (name, value) in [
-            // No socket was ever created and there is no link.
-            ("NetDll_connect", u64::from(u32::MAX)),
-            ("NetDll_recv", u64::from(u32::MAX)),
+            // There is no link.
             ("NetDll_inet_addr", u64::from(u32::MAX)),
-            ("NetDll_shutdown", u64::from(u32::MAX)),
-            ("NetDll_getsockname", u64::from(u32::MAX)),
-            ("NetDll_listen", u64::from(u32::MAX)),
-            ("NetDll_accept", u64::from(u32::MAX)),
-            ("NetDll_sendto", u64::from(u32::MAX)),
             // WSAHOST_NOT_FOUND.
             ("NetDll_XNetServerToInAddr", 0x2AF9),
             ("NetDll_XNetUnregisterInAddr", 0),
@@ -619,15 +623,48 @@ impl KernelRuntime {
             ("XNotifyPositionUI", 0),
             // English.
             ("XGetLanguage", 1),
+            ("XamContentOpenFile", 2),
+            // E_FAIL.
+            ("XamXStudioRequest", 0x8000_4005),
+            ("XamNuiCameraTiltSetCallback", 0),
+            // Without voice chat.
+            ("XamVoiceIsActiveProcess", 0),
+            ("XamVoiceSetMicArrayIdleUsers", 0),
         ] {
             self.bind_title_export(XAM, name, move |_, _| Ok(value))?;
         }
-        let objects = self.objects.clone();
-        self.bind_title_export(XAM, "NetDll_WSACreateEvent", move |_, _| {
-            objects
-                .create_event(true, false, None)
-                .map(u64::from)
-                .map_err(kernel_error_status)
+        let guest = Guest(self.processes.clone());
+        // (status*): no Kinect is connected.
+        self.bind_title_export(XAM, "XamNuiGetDeviceStatus", move |context, args| {
+            guest.write(context.process_id, word_argument(args, 0), &[0; 16])?;
+            Ok(0xC005_0006)
+        })?;
+        let guest = Guest(self.processes.clone());
+        self.bind_title_export(XAM, "XamGetActiveDashAppInfo", move |context, args| {
+            let address = word_argument(args, 0);
+            if address != 0 {
+                guest.write(context.process_id, address, &[0; 12])?;
+            }
+            Ok(0)
+        })?;
+        let (guest, gamepad) = (Guest(self.processes.clone()), self.gamepad.clone());
+        // (1, user, flags, capabilities*): those of `XamInputGetCapabilities`, and the USB ids.
+        self.bind_title_export(XAM, "XamInputGetCapabilitiesEx", move |context, args| {
+            if word_argument(args, 0) > 1 {
+                return Ok(0x32);
+            }
+            let connected = gamepad
+                .lock()
+                .map_err(|_| STATUS_INVALID_PARAMETER)?
+                .is_connected();
+            let user = word_argument(args, 1);
+            if !connected || !(user == 0 || user & 0xFF == 0xFF) {
+                return Ok(u64::from(crate::input::ERROR_DEVICE_NOT_CONNECTED));
+            }
+            let mut capabilities = crate::input::encode_capabilities().to_vec();
+            capabilities.extend([0; 12]);
+            guest.write(context.process_id, word_argument(args, 3), &capabilities)?;
+            Ok(0)
         })?;
         let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
         // (user, title, big_tile, small_tile, enumerate, overlapped*)
@@ -1068,6 +1105,42 @@ impl KernelRuntime {
                 }
             }
             guest.put(context.process_id, word_argument(args, 1), handle)?;
+            Ok(0)
+        })
+    }
+
+    /// Stacks titles make for themselves and switch to.
+    fn register_kernel_stacks(&self) -> Result<(), KernelError> {
+        const KERNEL: &str = "xboxkrnl.exe";
+        let processes = self.processes.clone();
+        // (size, debug): the end of the stack, where it starts to be used.
+        self.bind_title_export(KERNEL, "MmCreateKernelStack", move |context, args| {
+            let size = word_argument(args, 0).next_multiple_of(0x1000);
+            let access = MemoryPermissions::READ_WRITE;
+            let base = processes
+                .allocate_memory(context.process_id, None, size as usize, 0x1_0000, access)
+                .map_err(|_| STATUS_NO_MEMORY)?;
+            Ok(u64::from(base.0 + size))
+        })?;
+        let processes = self.processes.clone();
+        // (end, start)
+        self.bind_title_export(KERNEL, "MmDeleteKernelStack", move |context, args| {
+            let base = GuestAddress(word_argument(args, 1));
+            processes
+                .release_reserved_memory(context.process_id, base)
+                .map(|_| 0)
+                .map_err(|_| STATUS_INVALID_PARAMETER)
+        })?;
+        // (stack pointer, thread*, allocation, base, limit). The caller then goes on with the new
+        // stack pointer: see `complete_trap_unsaved`.
+        let guest = Guest(self.processes.clone());
+        self.bind_title_export(KERNEL, "KeSetCurrentStackPointers", move |context, args| {
+            let process = context.process_id;
+            let thread = word_argument(args, 1);
+            let [allocation, base, limit] = std::array::from_fn(|at| word_argument(args, at + 2));
+            for (offset, value) in [(0x5C, base), (0x60, limit), (0xD0, allocation)] {
+                guest.put(process, thread + offset, value)?;
+            }
             Ok(0)
         })
     }

@@ -94,6 +94,10 @@ impl Aes128 {
         Self { round_keys }
     }
 
+    pub(crate) fn round_keys(&self) -> &[[u8; 16]] {
+        &self.round_keys
+    }
+
     pub fn decrypt_block(&self, block: &mut [u8; 16]) {
         add_round_key(block, &self.round_keys[10]);
         for round_key in self.round_keys[1..10].iter().rev() {

@@ -1741,7 +1741,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             if let Some(content) = &mut content {
-                content.save(&runtime)?;
+                if let Err(error) = content.save(&runtime) {
+                    eprintln!("probe-title: the saved games could not be written: {error}");
+                }
             }
             // XSDK logs to <title>.log inside a virtual Xbox volume.
             // Inspect only the in-memory VFS; never resolve a guest path

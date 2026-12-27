@@ -89,7 +89,7 @@ const ROUND: [u64; 80] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Sha1,
     Sha256,
     Sha384,
@@ -97,7 +97,7 @@ enum Kind {
 }
 
 #[derive(Clone)]
-struct Hash {
+pub(super) struct Hash {
     kind: Kind,
     count: u64,
     /// 32-bit words for SHA-1 and SHA-256.
@@ -107,7 +107,7 @@ struct Hash {
 }
 
 impl Hash {
-    fn new(kind: Kind) -> Self {
+    pub(super) fn new(kind: Kind) -> Self {
         let state = match kind {
             Kind::Sha1 => vec![0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
             Kind::Sha256 => vec![
@@ -152,7 +152,7 @@ impl Hash {
         }
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    pub(super) fn update(&mut self, mut input: &[u8]) {
         let block = self.kind.block();
         let filled = (self.count % block as u64) as usize;
         self.count += input.len() as u64;
@@ -175,7 +175,7 @@ impl Hash {
         self.pending[..rest.len()].copy_from_slice(rest);
     }
 
-    fn digest(mut self) -> Vec<u8> {
+    pub(super) fn digest(mut self) -> Vec<u8> {
         let block = self.kind.block();
         let bits = self.count * 8;
         let filled = (self.count % block as u64) as usize;

@@ -1166,6 +1166,14 @@ impl GuestKThread {
         self.write_u32(GUEST_KTHREAD_TLS_ADDRESS_OFFSET, value);
     }
 
+    /// The process the thread belongs to: a title's, at `address`.
+    pub fn set_title_process(&mut self, address: u32) {
+        const TITLE: u8 = 1;
+        self.bytes[0x72] = TITLE;
+        self.bytes[0x73] = TITLE;
+        self.write_u32(0x84, address);
+    }
+
     pub fn thread_state(&self) -> Option<GuestKThreadState> {
         GuestKThreadState::from_raw(self.bytes[GUEST_KTHREAD_STATE_OFFSET])
     }

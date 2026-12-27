@@ -72,7 +72,11 @@ impl ContentStore {
         if revision != self.latest.0 {
             self.latest = (revision, now);
         } else if revision != self.saved_revision && now - self.latest.1 >= Self::QUIET {
-            self.save(runtime)?;
+            if let Err(error) = self.save(runtime) {
+                // The game goes on, and the next look tries again.
+                eprintln!("probe-title: the saved games could not be written: {error}");
+                self.latest.1 = now;
+            }
         }
         Ok(())
     }
@@ -235,7 +239,8 @@ fn read_content_directory(root: &Path) -> Result<ContentSnapshot, Box<dyn std::e
             let kind = entry.file_type()?;
             let guest = format!("{guest_prefix}{name}");
             if kind.is_dir() {
-                if depth == 3 {
+                // A package, or a directory a title made in one.
+                if depth >= 3 {
                     snapshot.packages.push(guest.clone());
                 }
                 walk(&entry.path(), &format!("{guest}\\"), depth + 1, snapshot)?;
@@ -279,7 +284,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let package = "hdd:\\content\\0000000000000000\\5853444b\\00000001\\slot1";
         let snapshot = ContentSnapshot {
-            packages: vec![package.to_owned(), format!("{package}2")],
+            packages: vec![
+                package.to_owned(),
+                format!("{package}\\sub"),
+                format!("{package}2"),
+            ],
             files: vec![(format!("{package}\\sub\\a.dat"), b"payload".to_vec())],
         };
         write_content_directory(&root, &snapshot).unwrap();

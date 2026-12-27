@@ -4397,7 +4397,7 @@ impl PpcInterpreter {
                                 } else {
                                     (av as i32, bv as i32)
                                 };
-                                av * bv
+                                av.wrapping_mul(bv)
                             };
                             let output_offset = lane * output_width;
                             if output_width == 2 {
