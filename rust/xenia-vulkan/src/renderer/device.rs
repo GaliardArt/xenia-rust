@@ -1,6 +1,10 @@
 //! Vulkan 1.3 device, images and per-frame resources of the general renderer.
 
+use std::sync::Mutex;
+
 use ash::{Device, Entry, Instance, vk};
+
+use super::blocks::{BLOCK_BYTES, Space};
 
 pub type GpuResult<T> = Result<T, vk::Result>;
 
@@ -17,15 +21,32 @@ pub struct Gpu {
     pub family: u32,
     pub name: String,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// What images are placed in.
+    blocks: Mutex<Vec<Block>>,
     /// Nanoseconds per timestamp tick.
     pub timestamp_period: f32,
     /// Where uniform data may start.
     pub uniform_alignment: u64,
 }
 
+struct Block {
+    memory: vk::DeviceMemory,
+    kind: u32,
+    space: Space,
+}
+
+/// The memory of an image.
+#[derive(Clone, Copy)]
+struct Place {
+    memory: vk::DeviceMemory,
+    offset: u64,
+    /// The bytes taken from a block; `None` if the memory is the image's own.
+    shared: Option<u64>,
+}
+
 pub struct Image {
     pub image: vk::Image,
-    memory: vk::DeviceMemory,
+    place: Place,
     pub format: vk::Format,
     pub width: u32,
     pub height: u32,
@@ -125,6 +146,7 @@ impl Gpu {
             Ok(Self {
                 queue: device.get_device_queue(family, 0),
                 memory: instance.get_physical_device_memory_properties(physical),
+                blocks: Mutex::default(),
                 name: properties.device_name_as_c_str().map_or_else(
                     |_| "?".to_owned(),
                     |name| name.to_string_lossy().into_owned(),
@@ -142,23 +164,90 @@ impl Gpu {
         }
     }
 
+    fn memory_type(
+        &self,
+        requirements: vk::MemoryRequirements,
+        flags: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        (0..self.memory.memory_type_count).find(|&index| {
+            requirements.memory_type_bits & (1 << index) != 0
+                && self.memory.memory_types[index as usize]
+                    .property_flags
+                    .contains(flags)
+        })
+    }
+
+    /// Room for an image: in a block, or memory of its own if it is large or no block can be had.
+    fn place(&self, requirements: vk::MemoryRequirements) -> GpuResult<Place> {
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let (size, alignment) = (requirements.size, requirements.alignment);
+        if size <= BLOCK_BYTES / 8
+            && let Some(kind) = self.memory_type(requirements, local)
+        {
+            let mut blocks = self.blocks.lock().expect("image blocks poisoned");
+            let shared = |memory, offset| Place {
+                memory,
+                offset,
+                shared: Some(size),
+            };
+            for block in blocks.iter_mut().filter(|block| block.kind == kind) {
+                if let Some(offset) = block.space.take(size, alignment) {
+                    return Ok(shared(block.memory, offset));
+                }
+            }
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(BLOCK_BYTES)
+                .memory_type_index(kind);
+            // SAFETY: the type index was reported by this device.
+            if let Ok(memory) = unsafe { self.device.allocate_memory(&info, None) } {
+                let mut space = Space::new(BLOCK_BYTES);
+                let offset = space.take(size, alignment).expect("the block is empty");
+                blocks.push(Block {
+                    memory,
+                    kind,
+                    space,
+                });
+                return Ok(shared(memory, offset));
+            }
+        }
+        let memory = self.allocate(requirements, local, vk::MemoryPropertyFlags::empty())?;
+        Ok(Place {
+            memory,
+            offset: 0,
+            shared: None,
+        })
+    }
+
+    /// Gives back what [`Self::place`] took. One empty block is kept for what comes next.
+    fn vacate(&self, place: Place) {
+        let mut memory = place.memory;
+        if let Some(size) = place.shared {
+            let mut blocks = self.blocks.lock().expect("image blocks poisoned");
+            let block = blocks.iter_mut().find(|block| block.memory == memory);
+            let block = block.expect("a shared place is in a block");
+            block.space.give_back(place.offset, size);
+            let unused = |block: &Block| block.space.is_unused(BLOCK_BYTES);
+            if blocks.iter().filter(|block| unused(block)).count() < 2 {
+                return;
+            }
+            let at = blocks.iter().position(unused).expect("counted above");
+            memory = blocks.swap_remove(at).memory;
+        }
+        // SAFETY: nothing is placed in this memory any more.
+        unsafe { self.device.free_memory(memory, None) };
+    }
+
     fn allocate(
         &self,
         requirements: vk::MemoryRequirements,
         wanted: vk::MemoryPropertyFlags,
         required: vk::MemoryPropertyFlags,
     ) -> GpuResult<vk::DeviceMemory> {
-        let find = |flags: vk::MemoryPropertyFlags| {
-            (0..self.memory.memory_type_count).find(|&index| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && self.memory.memory_types[index as usize]
-                        .property_flags
-                        .contains(flags)
-            })
-        };
         let mut result = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         for flags in [wanted, required] {
-            let Some(index) = find(flags) else { continue };
+            let Some(index) = self.memory_type(requirements, flags) else {
+                continue;
+            };
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(requirements.size)
                 .memory_type_index(index);
@@ -199,19 +288,18 @@ impl Gpu {
         unsafe {
             let image = self.device.create_image(&info, None)?;
             let requirements = self.device.get_image_memory_requirements(image);
-            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-            let memory = match self.allocate(requirements, local, vk::MemoryPropertyFlags::empty())
-            {
-                Ok(memory) => memory,
+            let place = match self.place(requirements) {
+                Ok(place) => place,
                 Err(error) => {
                     self.device.destroy_image(image, None);
                     return Err(error);
                 }
             };
-            self.device.bind_image_memory(image, memory, 0)?;
+            self.device
+                .bind_image_memory(image, place.memory, place.offset)?;
             Ok(Image {
                 image,
-                memory,
+                place,
                 format: request.format,
                 width: request.width,
                 height: request.height,
@@ -255,8 +343,8 @@ impl Gpu {
                 self.device.destroy_image_view(view, None);
             }
             self.device.destroy_image(image.image, None);
-            self.device.free_memory(image.memory, None);
         }
+        self.vacate(image.place);
     }
 
     pub fn buffer(&self, size: u64, usage: vk::BufferUsageFlags, read: bool) -> GpuResult<Buffer> {
@@ -390,6 +478,9 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         // SAFETY: the renderer destroyed everything created from the device first.
         unsafe {
+            for block in self.blocks.lock().expect("image blocks poisoned").drain(..) {
+                self.device.free_memory(block.memory, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

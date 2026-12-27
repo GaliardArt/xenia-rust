@@ -10,6 +10,7 @@
 //! * memory export and tessellation are ignored.
 
 pub mod backend;
+mod blocks;
 mod compiler;
 mod device;
 mod edram;
@@ -1755,13 +1756,19 @@ impl Renderer {
         }
     }
 
-    /// Drops the textures unused for longest when the cache outgrows its budget.
+    /// Drops the textures nothing has used for a while: titles load others over them, at the same
+    /// addresses or elsewhere, and do not say so.
     fn trim_textures(&mut self) {
         const BUDGET: u64 = 1 << 30;
-        if self.texture_bytes < BUDGET {
+        const UNUSED_FRAMES: u64 = 1800;
+        let kept = if self.texture_bytes >= BUDGET {
+            30
+        } else if self.frame_number % 64 == 0 {
+            UNUSED_FRAMES
+        } else {
             return;
-        }
-        let limit = self.frame_number.saturating_sub(30);
+        };
+        let limit = self.frame_number.saturating_sub(kept);
         let old: Vec<_> = self
             .textures
             .iter()

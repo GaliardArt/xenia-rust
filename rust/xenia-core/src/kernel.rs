@@ -10763,10 +10763,11 @@ impl KernelRuntime {
                 let current_owner = u32::from_be_bytes(bytes[0x18..0x1C].try_into().unwrap());
                 let mut next = bytes;
                 if kind == 2 {
-                    if current_owner != owner || recursion == 0 || count < 0 {
-                        // The title does not look at the result; the section stays held.
+                    // Whoever leaves gives the section back, as on the console. Titles have the
+                    // first of several workers enter for all of them and the last one leave.
+                    if recursion == 0 || count < 0 {
                         eprintln!(
-                            "kernel: thread {} ({owner:08X}) leaves critical section {:08X}, held by {current_owner:08X} ({count}, {recursion})",
+                            "kernel: thread {} ({owner:08X}) leaves critical section {:08X}, which is free ({count}, {recursion})",
                             context.thread_id, address.0
                         );
                         return Err(STATUS_MUTANT_NOT_OWNED);
@@ -15727,6 +15728,28 @@ impl KernelRuntime {
             .is_some_and(|frames| !frames.is_empty())
     }
 
+    /// Puts back the registers a callback interrupted. The thread may have moved to another
+    /// hardware thread meanwhile, and r13 names the block of the one it runs on: with the old one
+    /// it would take locks in the name of whatever thread runs there now.
+    fn resume_interrupted(
+        &self,
+        interpreter: &mut PpcInterpreter,
+        thread_id: ThreadId,
+        context: PpcState,
+    ) {
+        interpreter.state = context;
+        interpreter.cancel_reservation();
+        let kpcr = self
+            .kpcr_by_thread
+            .lock()
+            .expect("guest KPCR table poisoned")
+            .get(&thread_id)
+            .copied();
+        if let Some(kpcr) = kpcr {
+            interpreter.state.gpr[13] = u64::from(kpcr.0);
+        }
+    }
+
     fn restore_callback_if_returned(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -15781,7 +15804,7 @@ impl KernelRuntime {
                 .map(|bytes| locals.copy_from_slice(&bytes))
                 .is_err()
             {
-                interpreter.state = frame.saved_context;
+                self.resume_interrupted(interpreter, thread_id, frame.saved_context);
                 update_guest_irql(
                     &self.processes,
                     &self.irql_by_thread,
@@ -15815,7 +15838,7 @@ impl KernelRuntime {
                         previous_irql: frame.previous_irql,
                         kind: GuestCallbackKind::Restore,
                     });
-                interpreter.state = frame.saved_context;
+                self.resume_interrupted(interpreter, thread_id, frame.saved_context);
                 interpreter.state.pc = normal_routine;
                 interpreter.state.lr = APC_RETURN_TRAMPOLINE as u64;
                 interpreter.state.gpr[3] = normal_context as u64;
@@ -15836,8 +15859,7 @@ impl KernelRuntime {
                 return Ok(true);
             }
         }
-        interpreter.state = frame.saved_context;
-        interpreter.cancel_reservation();
+        self.resume_interrupted(interpreter, thread_id, frame.saved_context);
         update_guest_irql(
             &self.processes,
             &self.irql_by_thread,
@@ -22409,6 +22431,14 @@ mod tests {
             state.gpr[3]
         };
         assert_eq!(invoke("RtlInitializeCriticalSection", 0xA000), 0);
+        // Another thread may give the section back.
+        assert_eq!(invoke("RtlEnterCriticalSection", 0xA000), 0);
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA018), &0x7777_u32.to_be_bytes())
+            .unwrap();
+        assert_eq!(invoke("RtlTryEnterCriticalSection", 0xA000), 0);
+        assert_eq!(invoke("RtlLeaveCriticalSection", 0xA000), 0);
         assert_eq!(invoke("RtlTryEnterCriticalSection", 0xA000), 1);
         assert_eq!(invoke("RtlEnterCriticalSection", 0xA000), 0);
         let bytes = kernel
@@ -27328,6 +27358,63 @@ mod guest_apc_dpc_export_tests {
         assert_eq!(guest_apc.enqueued, 0);
         assert_eq!(guest_apc.list_entry.forward, 0x9008);
         assert_eq!(guest_apc.list_entry.backward, 0x9008);
+    }
+
+    #[test]
+    fn a_callback_that_ends_on_another_hardware_thread_leaves_its_processor_block() {
+        let (kernel, process_id, thread_id) = runtime_with_thread();
+        kernel.scheduler.set_affinity(thread_id, 0b11).unwrap();
+        kernel.scheduler.make_ready(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(0).unwrap(), Some(thread_id));
+        let call = |name, arguments: &[u64]| {
+            call_export(&kernel, process_id, thread_id, name, arguments);
+        };
+        call(
+            "KeInitializeApc",
+            &[0x9000, 0x8000, 0, 0, 0x8600, 1, 0x8700],
+        );
+        call("KeInsertQueueApc", &[0x9000, 0x1122, 0x3344, 0]);
+        let mut interpreter = PpcInterpreter::default();
+        kernel
+            .restore_thread_context(&mut interpreter, thread_id)
+            .unwrap();
+        let block = |hardware_thread| {
+            let blocks = kernel.kpcr_by_processor.lock().unwrap();
+            u64::from(blocks[&hardware_thread].0)
+        };
+        assert_eq!(interpreter.state.gpr[13], block(0));
+        interpreter.state.pc = 0x1000;
+        interpreter.state.lr = 0x2000;
+        let mut memory = crate::memory::GuestMemory::new(GuestAddress(0x8600), 4);
+        memory
+            .write_u32_be(GuestAddress(0x8600), 0x4E80_0020)
+            .unwrap();
+        let mut step = |interpreter: &mut PpcInterpreter| {
+            kernel
+                .step_guest_thread(interpreter, &mut memory, thread_id, |_, _| {
+                    Err(STATUS_NOT_SUPPORTED)
+                })
+                .unwrap();
+        };
+        step(&mut interpreter);
+        assert!(kernel.has_active_callback(thread_id));
+        // Interrupted in the callback, the thread goes on elsewhere.
+        kernel.scheduler.yield_thread(thread_id).unwrap();
+        assert_eq!(kernel.schedule_next(1).unwrap(), Some(thread_id));
+        kernel
+            .restore_thread_context(&mut interpreter, thread_id)
+            .unwrap();
+        assert_ne!(block(0), block(1));
+        for _ in 0..8 {
+            if !kernel.has_active_callback(thread_id) {
+                break;
+            }
+            interpreter.state.pc = interpreter.state.lr as u32;
+            step(&mut interpreter);
+        }
+        assert!(!kernel.has_active_callback(thread_id));
+        assert_eq!(interpreter.state.lr, 0x2000);
+        assert_eq!(interpreter.state.gpr[13], block(1));
     }
 
     #[test]

@@ -109,7 +109,7 @@ impl FastCalls {
         let kpcr = state.gpr[13] as u32;
         match call {
             Call::EnterSection => self.enter(argument, kpcr, flat),
-            Call::LeaveSection => self.leave(argument, kpcr, flat),
+            Call::LeaveSection => self.leave(argument, flat),
             Call::AcquireLock => {
                 self.acquire(argument, flat, process_id, thread_id)?;
                 self.set_irql(thread_id, kpcr, DISPATCH_LEVEL, flat)
@@ -189,14 +189,14 @@ impl FastCalls {
         put_section(flat, section, count.wrapping_add(1), recursion, thread)
     }
 
-    fn leave(&self, section: u32, kpcr: u32, flat: &FlatMemory) -> Option<u64> {
-        let thread = word(flat, kpcr.wrapping_add(0x100))?;
+    /// Whoever holds the section: see the kernel's own `RtlLeaveCriticalSection`.
+    fn leave(&self, section: u32, flat: &FlatMemory) -> Option<u64> {
         let guard = self.sections.lock().ok()?;
         let (count, recursion, owner) = section_words(flat, section)?;
-        if thread == 0 || owner != thread || recursion == 0 || count as i32 <= -1 {
+        if recursion == 0 || count as i32 <= -1 {
             return None;
         }
-        let owner = if recursion == 1 { 0 } else { thread };
+        let owner = if recursion == 1 { 0 } else { owner };
         put_section(flat, section, count.wrapping_sub(1), recursion - 1, owner)?;
         drop(guard);
         self.unlocked();
