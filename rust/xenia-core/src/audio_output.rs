@@ -7,10 +7,11 @@ use crate::apu::{FRAME_CHANNELS, FRAME_SAMPLES, SAMPLE_RATE};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
-/// Frames waiting for the device before new ones are dropped: about 170 ms.
-const QUEUE: usize = 32;
+/// Frames waiting for the device before new ones are dropped: about 45 ms. After a hiccup the title
+/// catches up and fills the queue, which then stays full: its length is a lasting delay.
+const QUEUE: usize = 8;
 /// What the device itself buffers, in microseconds.
-const LATENCY: c_uint = 80_000;
+const LATENCY: c_uint = 60_000;
 
 type Open = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
 type SetParams =

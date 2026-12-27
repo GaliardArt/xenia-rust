@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use xenia_core::{
     GuestAddress, GuestProcessState, GuestThreadState, KernelExportKind, KernelImportSymbol,
-    KernelRuntime, PpcInterpreter, STATUS_NOT_SUPPORTED, XEX_HEADER_ENTRY_POINT,
-    decode_pm4_packets, load_xex2_image, load_xex2_image_with_keys, parse_xbox_pe32,
-    parse_xex2_header, parse_xex2_security_info,
+    KernelRuntime, ParallelCpus, PpcInterpreter, STATUS_NOT_SUPPORTED, Turn,
+    XEX_HEADER_ENTRY_POINT, decode_pm4_packets, load_xex2_image, load_xex2_image_with_keys,
+    parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
 };
 
 fn ash_api_major(version: u32) -> u32 {
@@ -961,6 +961,15 @@ fn run() -> Result<(), Box<dyn Error>> {
             if renderer && jit {
                 runtime.start_gpu_command_thread(boot.process_id)?;
             }
+            // Guest hardware threads run side by side, unless XENIA_ONE_CPU is set or a diagnostic
+            // needs them to take turns.
+            let parallel_wanted = jit
+                && diagnostic_all_cpus
+                && !trace_hot_loop
+                && !trace_xsdk_reentry
+                && std::env::var_os("XENIA_ONE_CPU").is_none();
+            let gpu_state = runtime.guest_gpu_state();
+            let mut parallel: Option<ParallelCpus> = None;
             while quanta_completed < instruction_limit {
                 if window_closed.load(Ordering::Relaxed) {
                     println!("probe-title: window closed at instructions={quanta_completed}");
@@ -983,18 +992,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 if let Some(script) = &input_script {
-                    let swaps = runtime.guest_gpu_state().observed_swap_requests();
+                    let swaps = gpu_state.observed_swap_requests();
                     host_input.set(host_input::Source::Script, script.at(swaps));
                 }
                 if let Some(extra) = stop_after_swap
                     && !swap_seen
-                    && runtime.guest_gpu_state().observed_swap_requests() > 0
+                    && gpu_state.observed_swap_requests() > 0
                 {
                     swap_seen = true;
                     instruction_limit = instruction_limit.min(quanta_completed + extra);
                     println!(
                         "probe-title: first swap observed at instructions={quanta_completed}; stopping at {instruction_limit}"
                     );
+                }
+                if parallel_wanted && parallel.is_none() && quanta_completed >= 100_000 {
+                    parallel = Some(ParallelCpus::start(
+                        &runtime,
+                        boot.imports
+                            .iter()
+                            .filter(|import| import.variable_address.is_none())
+                            .map(|import| (import.record_address, import.syscall_id)),
+                    )?);
                 }
                 let quantum_budget =
                     if quanta_completed < 100_000 || (trace_hot_loop && hot_trace_remaining > 0) {
@@ -1554,7 +1572,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 // a title that spins a high-priority worker does not starve its other threads.
                 let cpu_count: u8 = if diagnostic_all_cpus { 6 } else { 1 };
                 let mut outcome = Ok(None);
-                for step in 0..cpu_count {
+                if let Some(cpus) = &mut parallel {
+                    outcome =
+                        match cpus.turn(&runtime, &mut interpreter, quantum_budget, &mut resolve) {
+                            Ok(Turn::Ran(thread_id, executed)) => {
+                                quanta_completed += executed;
+                                let _ = thread_id;
+                                continue;
+                            }
+                            Ok(Turn::Waiting) => continue,
+                            Ok(Turn::Idle) => Ok(None),
+                            Err(error) => Err(error),
+                        };
+                }
+                for step in 0..if parallel.is_some() { 0 } else { cpu_count } {
                     let cpu = ((cpu_cursor + step as usize) % cpu_count as usize) as u8;
                     outcome = runtime.run_guest_quantum(
                         cpu,
@@ -1663,6 +1694,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         break;
                     }
                 }
+            }
+            if let Some(mut cpus) = parallel.take() {
+                cpus.settle(&runtime);
             }
             if trace_hot_loop {
                 let mut pages = hot_pc_pages.into_iter().collect::<Vec<_>>();
@@ -2535,6 +2569,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "probe-title: gpu last presented scanout frame base=0x{:08X} pitch_pixels={} extent={}x{}",
                     request.physical_base, request.pitch_pixels, request.width, request.height,
                 );
+            }
+            for (lock, holder) in runtime.held_spin_locks() {
+                println!("probe-title: spin lock 0x{lock:08X} held by thread {holder}");
             }
             for thread_id in boot.main_thread_id..boot.main_thread_id + 64 {
                 if let Some(thread) = runtime.scheduler.thread(thread_id) {

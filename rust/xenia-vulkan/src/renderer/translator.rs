@@ -77,6 +77,15 @@ pub enum TranslateError {
 
 /// Declarations shared by both stages. `System` mirrors `super::System`.
 const PRELUDE: &str = r"
+struct Slot {
+    // Two vertex fetch constants, the last ones in the first slot, as titles use those most:
+    // buffer dword offset, endianness.
+    fetch: vec4<u32>,
+    // One texture constant: width, height, depth, exponent scale...
+    tex_size: vec4<f32>,
+    // ...component signs (2 bits each), LOD bias bits.
+    tex_info: vec4<u32>,
+}
 struct System {
     ndc_scale: vec4<f32>,
     ndc_offset: vec4<f32>,
@@ -90,12 +99,8 @@ struct System {
     pixel: vec4<u32>,
     bools: array<vec4<u32>, 2>,
     loops: array<vec4<u32>, 8>,
-    // Two vertex fetch constants per entry: buffer dword offset, endianness.
-    fetch: array<vec4<u32>, 48>,
-    // Per texture constant: width, height, depth, exponent scale.
-    tex_size: array<vec4<f32>, 32>,
-    // Per texture constant: component signs (2 bits each), LOD bias bits.
-    tex_info: array<vec4<u32>, 32>,
+    // Only as many as the draw uses are uploaded.
+    slots: array<Slot, 48>,
 }
 @group(0) @binding(0) var<uniform> sys: System;
 @group(0) @binding(1) var<uniform> vertex_constants: array<vec4<f32>, 256>;
@@ -177,11 +182,11 @@ fn component_sign(v: f32, s: u32) -> f32 {
     return v;
 }
 fn fetched(v: vec4<f32>, i: u32) -> vec4<f32> {
-    let s = sys.tex_info[i].x;
+    let s = sys.slots[i].tex_info.x;
     return vec4<f32>(
         component_sign(v.x, s & 3u), component_sign(v.y, (s >> 2u) & 3u),
         component_sign(v.z, (s >> 4u) & 3u), component_sign(v.w, (s >> 6u) & 3u),
-    ) * sys.tex_size[i].w;
+    ) * sys.slots[i].tex_size.w;
 }
 ";
 
@@ -573,14 +578,7 @@ impl Translator<'_> {
                 extent,
             }),
         }
-        let half = (constant & 1) * 2;
-        let _ = writeln!(
-            self.body,
-            "let base = sys.fetch[{}][{half}] + u32(fetch_address + ({offset})); let e = sys.fetch[{}][{}];",
-            constant / 2,
-            constant / 2,
-            half + 1
-        );
+        let _ = writeln!(self.body, "{}", vertex_base(constant, &offset.to_string()));
         for word in 0..count {
             let _ = writeln!(self.body, "let d{word} = swap(guest[base + {word}u], e);");
         }
@@ -694,21 +692,21 @@ impl Translator<'_> {
         };
         if words[0] >> 25 & 1 != 0 {
             // Unnormalized coordinates.
-            let _ = writeln!(self.body, "c = c / sys.tex_size[{constant}].xyz;");
+            let _ = writeln!(self.body, "c = c / sys.slots[{constant}].tex_size.xyz;");
         }
         let offset = |shift: u32| f64::from(((words[2] << (27 - shift)) as i32) >> 27) * 0.5;
         let offsets = [offset(16), offset(21), offset(26)];
         if offsets != [0.0; 3] && dimension != FetchDimension::Cube {
             let _ = writeln!(
                 self.body,
-                "c = c + vec3<f32>({:?}, {:?}, {:?}) / sys.tex_size[{constant}].xyz;",
+                "c = c + vec3<f32>({:?}, {:?}, {:?}) / sys.slots[{constant}].tex_size.xyz;",
                 offsets[0], offsets[1], offsets[2]
             );
         }
         if opcode == 19 {
             let _ = writeln!(
                 self.body,
-                "let f = vec4<f32>(fract(c * sys.tex_size[{constant}].xyz - 0.5), 0.0);"
+                "let f = vec4<f32>(fract(c * sys.slots[{constant}].tex_size.xyz - 0.5), 0.0);"
             );
             self.fetch_result(words, "f");
             return;
@@ -735,7 +733,7 @@ impl Translator<'_> {
         let bias = f64::from(((words[2] << 23) as i32) >> 25) / 16.0;
         let register_lod = words[1] >> 29 & 1 != 0;
         let computed_lod = words[1] >> 28 & 1 != 0 && pixel;
-        let bias = format!("bitcast<f32>(sys.tex_info[{constant}].y) + ({bias:?})");
+        let bias = format!("bitcast<f32>(sys.slots[{constant}].tex_info.y) + ({bias:?})");
         let register = if register_lod { " + fetch_lod" } else { "" };
         let sample = if computed_lod {
             format!("textureSampleBias(t{slot}, s{slot}, {coordinates}, {bias}{register})")
@@ -994,6 +992,15 @@ pub fn translate(
         clears: translator.body.trim() == include_str!("clear_vertex.wgsl").trim(),
         writes_depth: translator.writes_depth,
     })
+}
+
+/// Declares where the data of a vertex fetch starts and its endianness.
+fn vertex_base(constant: u32, offset: &str) -> String {
+    let (slot, half) = (47 - constant / 2, constant % 2 * 2);
+    format!(
+        "let base = sys.slots[{slot}].fetch[{half}] + u32(fetch_address + ({offset})); let e = sys.slots[{slot}].fetch[{}];",
+        half + 1
+    )
 }
 
 fn vertex_entry(wgsl: &mut String, body: &str, mode: VertexMode) {
@@ -1260,6 +1267,14 @@ fn forbid_contraction(spirv: &mut Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clear_shader_is_known_as_the_translator_writes_it() {
+        let known = include_str!("clear_vertex.wgsl");
+        for offset in ["0", "3"] {
+            assert!(known.contains(&vertex_base(0, offset)), "{offset}");
+        }
+    }
 
     /// One ALU instruction in an `exece` clause.
     fn program(alu: [u32; 3]) -> Vec<u32> {

@@ -1,6 +1,6 @@
 {
 fetch_address = i32(floor(r[0].x)) * 7;
-let base = sys.fetch[0][0] + u32(fetch_address + (0)); let e = sys.fetch[0][1];
+let base = sys.slots[47].fetch[0] + u32(fetch_address + (0)); let e = sys.slots[47].fetch[1];
 let d0 = swap(guest[base + 0u], e);
 let d1 = swap(guest[base + 1u], e);
 let d2 = swap(guest[base + 2u], e);
@@ -11,7 +11,7 @@ r[1].z = f.z;
 r[1].w = 1.0;
 }
 {
-let base = sys.fetch[0][0] + u32(fetch_address + (3)); let e = sys.fetch[0][1];
+let base = sys.slots[47].fetch[0] + u32(fetch_address + (3)); let e = sys.slots[47].fetch[1];
 let d0 = swap(guest[base + 0u], e);
 let d1 = swap(guest[base + 1u], e);
 let d2 = swap(guest[base + 2u], e);

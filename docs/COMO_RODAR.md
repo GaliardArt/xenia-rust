@@ -28,10 +28,15 @@ Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a j
 ## O que funciona hoje (medido)
 
 - **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
-- **Grand Theft Auto IV** (disco, ISO): logotipos, abertura e a primeira missão jogável (andar, câmera, entrar no carro). Na mesma máquina, cerca de 27 quadros por segundo na abertura e 12 em jogo. Só o começo do jogo foi testado.
+- **Grand Theft Auto IV** (disco, ISO): logotipos, abertura e a primeira missão jogável (andar, câmera, entrar no carro). Na mesma máquina, cerca de 38 quadros por segundo no quarto do Roman e 30 a 35 na maior parte da abertura; vistas amplas da cidade caem para 10 a 20. Só o começo do jogo foi testado.
 - `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
 
 Outros jogos ainda não foram verificados com o renderizador novo.
+
+## Se algo der errado
+
+- `XENIA_ONE_CPU=1` faz as seis threads de hardware do jogo se revezarem numa só do computador, como antes. É mais lento; serve para saber se um defeito vem da execução em paralelo.
+- `XENIA_RENDER_STATS=1` e `XENIA_RENDER_GPU_TIMES=1` mostram, a cada 60 quadros, quanto foi desenhado e onde a placa de vídeo gastou o tempo.
 
 ## Limitações conhecidas
 

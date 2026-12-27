@@ -980,18 +980,14 @@ impl KernelRuntime {
             guest.put(context.process_id, word_argument(args, 1), previous.into())?;
             Ok(0)
         })?;
-        let guest = Guest(self.processes.clone());
-        // One guest thread runs at a time, so the check and the write are atomic.
+        let locks = self.spin_locks.clone();
         self.bind_title_export(
             KERNEL,
             "KeTryToAcquireSpinLockAtRaisedIrql",
             move |context, args| {
-                let lock = word_argument(args, 0);
-                if guest.word(context.process_id, lock)? != 0 {
-                    return Ok(0);
-                }
-                guest.put(context.process_id, lock, 1)?;
-                Ok(1)
+                locks
+                    .try_acquire(&context, word_argument(args, 0))
+                    .map(u64::from)
             },
         )?;
         let guest = Guest(self.processes.clone());

@@ -6,6 +6,9 @@
 
 use crate::fast_hash::{FastMap, FastSet};
 use crate::xma::XmaDecoder;
+mod fast_calls;
+mod parallel;
+pub use parallel::{ParallelCpus, Turn};
 mod title_exports;
 mod xma_exports;
 
@@ -1090,6 +1093,15 @@ pub struct GuestThread {
     pub context: PpcState,
     pending_exception: Option<PpcException>,
     tls_values: HashMap<u32, u32>,
+}
+
+struct ThreadSummary {
+    state: GuestThreadState,
+    priority: i8,
+    base_priority: i8,
+    active_cpu: u8,
+    suspend_count: u8,
+    exit_status: Option<NtStatus>,
 }
 
 impl GuestThread {
@@ -2439,8 +2451,30 @@ fn trace_calls_enabled() -> bool {
 
 /// Instructions a quiet thread may run back to back between full per-step checks.
 const PLAIN_BATCH_INSTRUCTIONS: usize = 128;
+/// How long a guest thread keeps its hardware thread before others get a chance.
+const QUANTUM_DURATION: Duration = Duration::from_millis(10);
 /// The same for recompiled code; between batches the quantum's time limit is checked.
 const RECOMPILED_BATCH_INSTRUCTIONS: usize = 50_000;
+
+/// The turn of one guest thread on a hardware thread.
+struct GuestQuantum {
+    hardware_thread: u8,
+    thread_id: ThreadId,
+    budget: usize,
+    executed: usize,
+    error: Option<KernelExecutionError>,
+    started: Instant,
+    duration: Duration,
+    next_clock_check: usize,
+    time_checked: bool,
+}
+
+impl GuestQuantum {
+    fn batch_done(&mut self, done: usize, error: Option<KernelExecutionError>) {
+        self.executed += done;
+        self.error = error;
+    }
+}
 
 struct FaultTrackingMemory<'a, M> {
     inner: &'a mut M,
@@ -2522,6 +2556,16 @@ where
 
     fn fetch_u32_be(&self, address: GuestAddress) -> Result<u32, Self::Error> {
         self.inner.fetch_u32_be(address).map_err(Into::into)
+    }
+
+    fn compare_exchange(
+        &mut self,
+        address: GuestAddress,
+        width: usize,
+        expected: u64,
+        new: u64,
+    ) -> Option<bool> {
+        self.inner.compare_exchange(address, width, expected, new)
     }
 }
 
@@ -2703,6 +2747,9 @@ struct SchedulerInner {
     polling: FastSet<ThreadId>,
     /// Real-time mode: when a polling thread is worth running again.
     parked: FastMap<ThreadId, ParkedThread>,
+    /// Threads whose code runs on another host thread right now. Whatever happens to them
+    /// meanwhile, no hardware thread may pick them up before their registers are back.
+    in_flight: FastSet<ThreadId>,
     /// Quanta each hardware thread has completed without its guest thread blocking.
     busy_quanta: [u32; XENON_HARDWARE_THREADS as usize],
     /// The next pick of the hardware thread goes to a polling thread, if it has one.
@@ -2733,9 +2780,11 @@ impl ParkedThread {
 
 impl SchedulerInner {
     fn due(&self, id: ThreadId, signals: u64) -> bool {
-        self.parked
-            .get(&id)
-            .is_none_or(|parked| parked.due(crate::cpu::host_clock_ticks(), signals))
+        !self.in_flight.contains(&id)
+            && self
+                .parked
+                .get(&id)
+                .is_none_or(|parked| parked.due(crate::cpu::host_clock_ticks(), signals))
     }
 }
 
@@ -2954,6 +3003,15 @@ impl GuestScheduler {
             .expect("guest scheduler poisoned")
             .parked
             .insert(id, parked);
+    }
+
+    fn set_in_flight(&self, id: ThreadId, in_flight: bool) {
+        let mut inner = self.inner.lock().expect("guest scheduler poisoned");
+        if in_flight {
+            inner.in_flight.insert(id);
+        } else {
+            inner.in_flight.remove(&id);
+        }
     }
 
     fn note_signal(&self) {
@@ -3400,6 +3458,20 @@ impl GuestScheduler {
         self.inner.lock().ok()?.threads.get(&id).cloned()
     }
 
+    /// What the guest's thread object shows, without cloning the saved context.
+    fn summary(&self, id: ThreadId) -> Option<ThreadSummary> {
+        let inner = self.inner.lock().ok()?;
+        let thread = inner.threads.get(&id)?;
+        Some(ThreadSummary {
+            state: thread.state,
+            priority: thread.priority,
+            base_priority: thread.base_priority,
+            active_cpu: thread.active_cpu,
+            suspend_count: thread.suspend_count,
+            exit_status: thread.exit_status,
+        })
+    }
+
     /// A thread's state and the CPU it is running on, without cloning its
     /// saved context (the per-instruction hot path only needs these two).
     pub fn state_and_cpu(&self, id: ThreadId) -> Option<(GuestThreadState, u8)> {
@@ -3762,6 +3834,66 @@ struct GuestObjectBinding {
     thread_id: Option<ThreadId>,
 }
 
+/// Guest objects by the handle that stands for them, with the ways they are looked up for every
+/// thread switch and wait.
+#[derive(Default)]
+struct GuestObjects {
+    bindings: HashMap<Handle, GuestObjectBinding>,
+    threads: FastMap<ThreadId, Handle>,
+    addresses: FastMap<(u32, u32), Vec<Handle>>,
+}
+
+impl std::ops::Deref for GuestObjects {
+    type Target = HashMap<Handle, GuestObjectBinding>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bindings
+    }
+}
+
+impl GuestObjects {
+    fn insert(&mut self, handle: Handle, binding: GuestObjectBinding) {
+        self.remove(&handle);
+        if let Some(thread_id) = binding.thread_id {
+            self.threads.insert(thread_id, handle);
+        }
+        self.addresses
+            .entry((binding.process_id, binding.address.0))
+            .or_default()
+            .push(handle);
+        self.bindings.insert(handle, binding);
+    }
+
+    fn remove(&mut self, handle: &Handle) -> Option<GuestObjectBinding> {
+        let binding = self.bindings.remove(handle)?;
+        if let Some(thread_id) = binding.thread_id
+            && self.threads.get(&thread_id) == Some(handle)
+        {
+            self.threads.remove(&thread_id);
+        }
+        let key = (binding.process_id, binding.address.0);
+        if let Some(handles) = self.addresses.get_mut(&key) {
+            handles.retain(|other| other != handle);
+            if handles.is_empty() {
+                self.addresses.remove(&key);
+            }
+        }
+        Some(binding)
+    }
+
+    /// The object of a guest thread.
+    fn of_thread(&self, thread_id: ThreadId) -> Option<&GuestObjectBinding> {
+        self.bindings.get(self.threads.get(&thread_id)?)
+    }
+
+    /// The handles of the objects at an address.
+    fn at(&self, process_id: u32, address: GuestAddress) -> &[Handle] {
+        self.addresses
+            .get(&(process_id, address.0))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 fn initialized_dispatcher_header(
     address: GuestAddress,
     object_type: u8,
@@ -3793,7 +3925,7 @@ fn kernel_error_status(error: KernelError) -> NtStatus {
 fn update_guest_event_at(
     objects: &ObjectTable,
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     address: GuestAddress,
     set: bool,
@@ -3891,7 +4023,7 @@ impl IoApcSlots {
 fn queue_io_completion_apc(
     processes: &ProcessTable,
     scheduler: &GuestScheduler,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     slots: &Mutex<IoApcSlots>,
     objects: &ObjectTable,
     context: KernelCallContext,
@@ -3906,10 +4038,8 @@ fn queue_io_completion_apc(
     let thread_address = bindings
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
-        .values()
-        .find(|binding| {
-            binding.process_id == context.process_id && binding.thread_id == Some(context.thread_id)
-        })
+        .of_thread(context.thread_id)
+        .filter(|binding| binding.process_id == context.process_id)
         .map(|binding| binding.address.0)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let address = slots
@@ -3980,7 +4110,7 @@ fn queue_io_completion_apc(
 fn adopt_guest_dispatcher_object(
     objects: &ObjectTable,
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     address: GuestAddress,
 ) {
@@ -4036,31 +4166,27 @@ fn adopt_guest_dispatcher_object(
 }
 
 fn guest_object_binding_at(
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     address: GuestAddress,
 ) -> Result<(Handle, GuestObjectBinding), NtStatus> {
     let bindings = bindings.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
-    let mut matches = bindings
-        .iter()
-        .filter(|(_, binding)| binding.process_id == process_id && binding.address == address);
-    let (handle, binding) = matches.next().ok_or(STATUS_INVALID_HANDLE)?;
-    if matches.next().is_some() {
-        return Err(STATUS_INVALID_PARAMETER);
+    match bindings.at(process_id, address) {
+        [] => Err(STATUS_INVALID_HANDLE),
+        [handle] => Ok((*handle, bindings[handle])),
+        _ => Err(STATUS_INVALID_PARAMETER),
     }
-    Ok((*handle, *binding))
 }
 
 fn preflight_guest_thread_state_for(
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     thread_id: ThreadId,
 ) -> Result<(), KernelError> {
     let binding = bindings
         .lock()
         .expect("guest object bindings poisoned")
-        .values()
-        .find(|binding| binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
         .copied();
     if let Some(binding) = binding {
         let bytes =
@@ -4073,17 +4199,16 @@ fn preflight_guest_thread_state_for(
 fn sync_guest_thread_state_for(
     processes: &ProcessTable,
     scheduler: &GuestScheduler,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     thread_id: ThreadId,
 ) -> Result<(), KernelError> {
     let thread = scheduler
-        .thread(thread_id)
+        .summary(thread_id)
         .ok_or(KernelError::InvalidParameter)?;
     let binding = bindings
         .lock()
         .expect("guest object bindings poisoned")
-        .values()
-        .find(|binding| binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
         .copied();
     let Some(binding) = binding else {
         return Ok(());
@@ -4144,6 +4269,11 @@ fn write_guest_changes(
 ) -> Result<(), KernelError> {
     let mut at = 0;
     while at < new.len() {
+        // Most of an object never changes.
+        if at % 64 == 0 && at + 64 <= new.len() && old[at..at + 64] == new[at..at + 64] {
+            at += 64;
+            continue;
+        }
         if old[at] == new[at] {
             at += 1;
             continue;
@@ -4164,7 +4294,7 @@ fn write_guest_changes(
 fn abandon_guest_mutants_for_thread(
     objects: &ObjectTable,
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     thread_id: ThreadId,
 ) -> Result<usize, KernelError> {
@@ -4211,7 +4341,7 @@ fn terminate_guest_thread_for_runtime(
     objects: &ObjectTable,
     processes: &ProcessTable,
     scheduler: &GuestScheduler,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     thread_id: ThreadId,
     status: NtStatus,
 ) -> Result<(), KernelError> {
@@ -4334,7 +4464,7 @@ struct GuestWaitContext<'a> {
     objects: &'a ObjectTable,
     processes: &'a ProcessTable,
     scheduler: &'a GuestScheduler,
-    bindings: &'a Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &'a Arc<Mutex<GuestObjects>>,
     process_id: u32,
     thread_id: ThreadId,
     cooperative: Option<&'a CooperativeWaits>,
@@ -4351,6 +4481,10 @@ struct CooperativeWaits {
     retry: Arc<Mutex<FastSet<ThreadId>>>,
     /// Threads whose pending retry is a sleep: no signal can end it.
     sleeping: Arc<Mutex<FastSet<ThreadId>>>,
+    /// The retry just requested is for a spin lock.
+    spinning: Arc<AtomicBool>,
+    /// Some thread found a lock held since a lock was last released.
+    lock_wanted: Arc<AtomicBool>,
     ticks: Arc<AtomicU64>,
 }
 
@@ -4428,17 +4562,95 @@ impl CooperativeWaits {
     }
 }
 
+/// The guest's spin locks. A thread that finds one held gives up its hardware thread and tries
+/// again, because the holder may be waiting for that very hardware thread.
+#[derive(Clone)]
+struct SpinLocks {
+    processes: ProcessTable,
+    waits: CooperativeWaits,
+    /// By process and address.
+    holders: Arc<Mutex<FastMap<(u32, u32), ThreadId>>>,
+}
+
+impl SpinLocks {
+    /// Takes the lock if it is free, without waiting.
+    fn try_acquire(&self, context: &KernelCallContext, lock: u32) -> Result<bool, NtStatus> {
+        let mut holders = self.holders.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+        let word = self
+            .processes
+            .read_memory(context.process_id, GuestAddress(lock))
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if word != 0 {
+            return Ok(false);
+        }
+        self.processes
+            .write_memory(context.process_id, GuestAddress(lock), 1)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        holders.insert((context.process_id, lock), context.thread_id);
+        Ok(true)
+    }
+
+    /// Whether the lock was taken; if not, the call is to be repeated.
+    fn acquire(&self, context: &KernelCallContext, lock: u32) -> Result<bool, NtStatus> {
+        if lock == 0 {
+            return Ok(true);
+        }
+        let mut holders = self.holders.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+        let key = (context.process_id, lock);
+        let word = self
+            .processes
+            .read_memory(context.process_id, GuestAddress(lock))
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        // A cleared word is free whoever held it: titles initialize locks by storing 0.
+        let held = word != 0
+            && holders.get(&key).is_some_and(|holder| {
+                *holder != context.thread_id && self.processes.thread_owner(*holder).is_some()
+            });
+        if held && self.waits.active() {
+            self.waits.spinning.store(true, Ordering::Release);
+            self.waits.lock_wanted.store(true, Ordering::Release);
+            self.waits.request_retry(context.thread_id);
+            return Ok(false);
+        }
+        self.processes
+            .write_memory(context.process_id, GuestAddress(lock), 1)
+            .map_err(|_| STATUS_INVALID_PARAMETER)?;
+        holders.insert(key, context.thread_id);
+        Ok(true)
+    }
+
+    /// The locks held now, with their holders.
+    fn held(&self) -> Vec<(u32, ThreadId)> {
+        let holders = self.holders.lock().expect("spin locks poisoned");
+        holders
+            .iter()
+            .map(|((_, lock), holder)| (*lock, *holder))
+            .collect()
+    }
+
+    fn release(&self, context: &KernelCallContext, lock: u32) -> Result<(), NtStatus> {
+        if lock == 0 {
+            return Ok(());
+        }
+        let mut holders = self.holders.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+        holders.remove(&(context.process_id, lock));
+        self.processes
+            .write_memory(context.process_id, GuestAddress(lock), 0)
+            .map_err(|_| STATUS_INVALID_PARAMETER)
+    }
+}
+
 fn guest_kernel_apcs_enabled(
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     thread_id: ThreadId,
 ) -> Result<bool, NtStatus> {
     let address = bindings
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
-        .values()
-        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
+        .filter(|binding| binding.process_id == process_id)
         .map(|binding| binding.address);
     let Some(address) = address else {
         return Ok(true);
@@ -4491,8 +4703,8 @@ fn apply_guest_wait_priority_boost(
     let address = bindings
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
-        .values()
-        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
+        .filter(|binding| binding.process_id == process_id)
         .map(|binding| binding.address);
     let Some(address) = address else {
         return Ok(());
@@ -4535,7 +4747,7 @@ fn apply_guest_wait_priority_boost(
 #[allow(clippy::too_many_arguments)]
 fn update_guest_wait_fields(
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     thread_id: ThreadId,
     wait_result: NtStatus,
@@ -4549,8 +4761,8 @@ fn update_guest_wait_fields(
     let binding = bindings
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
-        .values()
-        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
+        .filter(|binding| binding.process_id == process_id)
         .copied();
     let Some(binding) = binding else {
         return Ok(());
@@ -4651,10 +4863,8 @@ fn wait_guest_objects_at(
             bindings
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .values()
-                .find(|binding| {
-                    binding.process_id == process_id && binding.thread_id == Some(thread_id)
-                })
+                .of_thread(thread_id)
+                .filter(|binding| binding.process_id == process_id)
                 .map(|binding| binding.address)
                 .ok_or(STATUS_INVALID_HANDLE)?,
         )
@@ -4805,7 +5015,7 @@ fn wait_guest_objects_at(
 
 fn prepare_guest_wait_blocks(
     processes: &ProcessTable,
-    bindings: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    bindings: &Arc<Mutex<GuestObjects>>,
     process_id: u32,
     thread_id: ThreadId,
     addresses: &[GuestAddress],
@@ -4822,8 +5032,8 @@ fn prepare_guest_wait_blocks(
     let thread_address = bindings
         .lock()
         .map_err(|_| STATUS_NOT_SUPPORTED)?
-        .values()
-        .find(|binding| binding.process_id == process_id && binding.thread_id == Some(thread_id))
+        .of_thread(thread_id)
+        .filter(|binding| binding.process_id == process_id)
         .map(|binding| binding.address)
         .ok_or(STATUS_INVALID_HANDLE)?;
     let byte_len = addresses
@@ -5139,7 +5349,7 @@ fn run_kernel_clock_ticks(
     processes: &ProcessTable,
     clock: &KernelClock,
     scheduler: &GuestScheduler,
-    guest_objects: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    guest_objects: &Arc<Mutex<GuestObjects>>,
     ticks_until_decay: &mut u8,
     elapsed_ticks: u64,
 ) {
@@ -5162,7 +5372,7 @@ fn run_kernel_clock_tick(
     processes: &ProcessTable,
     clock: &KernelClock,
     scheduler: &GuestScheduler,
-    guest_objects: &Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    guest_objects: &Arc<Mutex<GuestObjects>>,
     ticks_until_decay: &mut u8,
 ) {
     run_kernel_clock_ticks(
@@ -5185,7 +5395,7 @@ impl KernelClockWorker {
         processes: ProcessTable,
         clock: Arc<KernelClock>,
         scheduler: GuestScheduler,
-        guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+        guest_objects: Arc<Mutex<GuestObjects>>,
     ) -> Result<Arc<Self>, KernelError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -5344,7 +5554,7 @@ pub struct KernelRuntime {
     /// What KTHREAD+0x58 counts: `guest_ticks` without the time the host GPU was held up.
     spin_clock: Arc<Mutex<SpinClock>>,
     /// The recompiler, once enabled; created for the address space of the running title.
-    jit: Arc<Mutex<Option<crate::jit::Jit>>>,
+    jit: Arc<Mutex<Option<Arc<crate::jit::Jit>>>>,
     jit_enabled: Arc<AtomicBool>,
     deterministic_interrupts: Arc<AtomicBool>,
     /// Last half-frame (1/120 s) of the kernel clock for which a display
@@ -5364,13 +5574,16 @@ pub struct KernelRuntime {
     special_calls: Arc<OnceLock<SpecialCalls>>,
     /// Keep a runnable thread on its hardware thread across quanta instead of yielding it.
     sticky_cpu: Arc<AtomicBool>,
+    spin_locks: SpinLocks,
+    /// Held while the words of a critical section change.
+    section_lock: Arc<Mutex<()>>,
     cooperative: CooperativeWaits,
     pub objects: ObjectTable,
     pub processes: ProcessTable,
     pub scheduler: GuestScheduler,
     pub modules: KernelModuleRegistry,
     pub exports: KernelExportTable,
-    guest_objects: Arc<Mutex<HashMap<Handle, GuestObjectBinding>>>,
+    guest_objects: Arc<Mutex<GuestObjects>>,
     process_type: Arc<Mutex<u32>>,
     tls_allocator: Arc<Mutex<KernelTlsAllocator>>,
     irql_by_thread: Arc<Mutex<FastMap<ThreadId, u8>>>,
@@ -5519,6 +5732,10 @@ struct SpecialCalls {
     nine: Vec<u32>,
     ten: Vec<u32>,
     variadic: Vec<u32>,
+    /// Calls that cannot end the wait of another thread...
+    quiet: FastSet<u32>,
+    /// ...and those that can only if one waits for a lock.
+    unlocking: FastSet<u32>,
 }
 
 impl SpecialCalls {
@@ -5551,6 +5768,33 @@ impl SpecialCalls {
                 ("xam.xex", "XamShowMessageBoxUIEx"),
             ]),
             variadic: ids(&[("xboxkrnl.exe", "_snprintf"), ("xboxkrnl.exe", "sprintf")]),
+            quiet: ids(&[
+                ("xboxkrnl.exe", "RtlEnterCriticalSection"),
+                ("xboxkrnl.exe", "RtlTryEnterCriticalSection"),
+                ("xboxkrnl.exe", "KfAcquireSpinLock"),
+                ("xboxkrnl.exe", "KeAcquireSpinLockAtRaisedIrql"),
+                ("xboxkrnl.exe", "KeTryToAcquireSpinLockAtRaisedIrql"),
+                ("xboxkrnl.exe", "KeTlsGetValue"),
+                ("xboxkrnl.exe", "KeTlsSetValue"),
+                ("xboxkrnl.exe", "KeQueryPerformanceFrequency"),
+                ("xboxkrnl.exe", "KeQuerySystemTime"),
+                ("xboxkrnl.exe", "RtlInitializeCriticalSection"),
+                ("xboxkrnl.exe", "RtlInitializeCriticalSectionAndSpinCount"),
+                ("xboxkrnl.exe", "MmGetPhysicalAddress"),
+                ("xboxkrnl.exe", "RtlNtStatusToDosError"),
+                ("xboxkrnl.exe", "VdGetSystemCommandBuffer"),
+                ("xam.xex", "XamInputGetState"),
+                ("xam.xex", "XamUserGetSigninState"),
+            ])
+            .into_iter()
+            .collect(),
+            unlocking: ids(&[
+                ("xboxkrnl.exe", "RtlLeaveCriticalSection"),
+                ("xboxkrnl.exe", "KfReleaseSpinLock"),
+                ("xboxkrnl.exe", "KeReleaseSpinLockFromRaisedIrql"),
+            ])
+            .into_iter()
+            .collect(),
         }
     }
 }
@@ -5716,7 +5960,7 @@ impl KernelRuntime {
         )?;
         write_ke_timestamp_bundle(&processes, &clock)?;
         let scheduler = GuestScheduler::new();
-        let guest_objects = Arc::new(Mutex::new(HashMap::new()));
+        let guest_objects = Arc::new(Mutex::new(GuestObjects::default()));
         let clock_worker = KernelClockWorker::spawn(
             processes.clone(),
             clock.clone(),
@@ -5725,6 +5969,10 @@ impl KernelRuntime {
         )?;
         let modules = KernelModuleRegistry::new();
         modules.register_reference_catalog()?;
+        let cooperative = CooperativeWaits {
+            ticks: virtual_ticks_for_waits,
+            ..CooperativeWaits::default()
+        };
         let runtime = Self {
             clock,
             _clock_worker: clock_worker,
@@ -5759,10 +6007,13 @@ impl KernelRuntime {
             profile_settings: Arc::new(Mutex::new(HashMap::new())),
             special_calls: Arc::new(OnceLock::new()),
             sticky_cpu: Arc::new(AtomicBool::new(false)),
-            cooperative: CooperativeWaits {
-                ticks: virtual_ticks_for_waits,
-                ..CooperativeWaits::default()
+            section_lock: Arc::default(),
+            spin_locks: SpinLocks {
+                processes: processes.clone(),
+                waits: cooperative.clone(),
+                holders: Arc::default(),
             },
+            cooperative,
             objects: ObjectTable::new(),
             processes,
             scheduler,
@@ -10132,7 +10383,7 @@ impl KernelRuntime {
     /// across host threads without storing host pointers in guest memory.
     fn register_default_critical_section_shims(&self) -> Result<(), KernelError> {
         let processes = self.processes.clone();
-        let lock = Arc::new(Mutex::new(()));
+        let lock = self.section_lock.clone();
         let initialize: ContextualKernelCall = {
             let processes = processes.clone();
             let lock = lock.clone();
@@ -10195,11 +10446,8 @@ impl KernelRuntime {
                 let owner = bindings
                     .lock()
                     .map_err(|_| STATUS_NOT_SUPPORTED)?
-                    .values()
-                    .find(|binding| {
-                        binding.process_id == context.process_id
-                            && binding.thread_id == Some(context.thread_id)
-                    })
+                    .of_thread(context.thread_id)
+                    .filter(|binding| binding.process_id == context.process_id)
                     .map(|binding| binding.address.0)
                     .ok_or(STATUS_NOT_SUPPORTED)?;
                 let bytes = processes
@@ -10247,6 +10495,7 @@ impl KernelRuntime {
                     // quantum instead of entering without the lock. RtlEnterCriticalSection
                     // returns nothing the title checks, so reporting an error here would let
                     // two threads run inside the section (heap corruption in the title).
+                    coop.lock_wanted.store(true, Ordering::Release);
                     coop.request_retry(context.thread_id);
                     return Ok(0);
                 } else {
@@ -11234,19 +11483,19 @@ impl KernelRuntime {
             }),
         )?;
 
-        // Spin locks: one guest thread runs at a time here, so a lock is its word plus the
-        // IRQL change. KfAcquireSpinLock returns the IRQL to restore.
+        // Spin locks: the word, who holds it and the IRQL change. KfAcquireSpinLock returns the
+        // IRQL to restore.
+        let spin_locks = self.spin_locks.clone();
         let processes = self.processes.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let kpcr_by_thread = self.kpcr_by_thread.clone();
+        let locks = spin_locks.clone();
         bind(
             "KfAcquireSpinLock",
             Arc::new(move |context, arguments| {
                 let lock = arguments.first().copied().unwrap_or(0) as u32;
-                if lock != 0 {
-                    processes
-                        .write_memory(context.process_id, GuestAddress(lock), 1)
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if !locks.acquire(&context, lock)? {
+                    return Ok(0);
                 }
                 let previous = update_guest_irql(
                     &processes,
@@ -11262,6 +11511,7 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let irql_by_thread = self.irql_by_thread.clone();
         let kpcr_by_thread = self.kpcr_by_thread.clone();
+        let locks = spin_locks.clone();
         bind(
             "KfReleaseSpinLock",
             Arc::new(move |context, arguments| {
@@ -11270,11 +11520,7 @@ impl KernelRuntime {
                 if old_irql > 31 {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
-                if lock != 0 {
-                    processes
-                        .write_memory(context.process_id, GuestAddress(lock), 0)
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                }
+                locks.release(&context, lock)?;
                 update_guest_irql(
                     &processes,
                     &irql_by_thread,
@@ -11286,24 +11532,21 @@ impl KernelRuntime {
                 Ok(0)
             }),
         )?;
-        for (name, value) in [
-            ("KeAcquireSpinLockAtRaisedIrql", 1_u32),
-            ("KeReleaseSpinLockFromRaisedIrql", 0),
-        ] {
-            let processes = self.processes.clone();
-            bind(
-                name,
-                Arc::new(move |context, arguments| {
-                    let lock = arguments.first().copied().unwrap_or(0) as u32;
-                    if lock != 0 {
-                        processes
-                            .write_memory(context.process_id, GuestAddress(lock), value)
-                            .map_err(|_| STATUS_INVALID_PARAMETER)?;
-                    }
-                    Ok(0)
-                }),
-            )?;
-        }
+        let locks = spin_locks.clone();
+        bind(
+            "KeAcquireSpinLockAtRaisedIrql",
+            Arc::new(move |context, arguments| {
+                locks.acquire(&context, arguments.first().copied().unwrap_or(0) as u32)?;
+                Ok(0)
+            }),
+        )?;
+        bind(
+            "KeReleaseSpinLockFromRaisedIrql",
+            Arc::new(move |context, arguments| {
+                spin_locks.release(&context, arguments.first().copied().unwrap_or(0) as u32)?;
+                Ok(0)
+            }),
+        )?;
         Ok(())
     }
 
@@ -11463,11 +11706,8 @@ impl KernelRuntime {
             let initial_owner = (arguments[1] != 0).then_some(context.thread_id);
             let owner_address = if initial_owner.is_some() {
                 bindings
-                    .values()
-                    .find(|binding| {
-                        binding.process_id == context.process_id
-                            && binding.thread_id == Some(context.thread_id)
-                    })
+                    .of_thread(context.thread_id)
+                    .filter(|binding| binding.process_id == context.process_id)
                     .map(|binding| binding.address.0)
                     .ok_or(STATUS_INVALID_HANDLE)?
             } else {
@@ -12418,11 +12658,8 @@ impl KernelRuntime {
             let address = bindings
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .values()
-                .find(|binding| {
-                    binding.process_id == context.process_id
-                        && binding.thread_id == Some(context.thread_id)
-                })
+                .of_thread(context.thread_id)
+                .filter(|binding| binding.process_id == context.process_id)
                 .map(|binding| binding.address)
                 .ok_or(STATUS_INVALID_HANDLE)?;
             let bytes = processes
@@ -12449,11 +12686,8 @@ impl KernelRuntime {
             let address = bindings
                 .lock()
                 .map_err(|_| STATUS_NOT_SUPPORTED)?
-                .values()
-                .find(|binding| {
-                    binding.process_id == context.process_id
-                        && binding.thread_id == Some(context.thread_id)
-                })
+                .of_thread(context.thread_id)
+                .filter(|binding| binding.process_id == context.process_id)
                 .map(|binding| binding.address)
                 .ok_or(STATUS_INVALID_HANDLE)?;
             let bytes = processes
@@ -13688,8 +13922,7 @@ impl KernelRuntime {
             .guest_objects
             .lock()
             .expect("guest object bindings poisoned")
-            .values()
-            .find(|binding| binding.thread_id == Some(thread_id))
+            .of_thread(thread_id)
             .copied();
         if let Some(binding) = binding {
             let bytes = self.processes.read_guest_bytes(
@@ -13753,10 +13986,8 @@ impl KernelRuntime {
             .guest_objects
             .lock()
             .expect("guest object bindings poisoned")
-            .values()
-            .find(|binding| {
-                binding.process_id == process_id && binding.thread_id == Some(thread_id)
-            })
+            .of_thread(thread_id)
+            .filter(|binding| binding.process_id == process_id)
             .map(|binding| binding.address);
         let Some(thread_address) = thread_address else {
             return Ok(());
@@ -13779,6 +14010,15 @@ impl KernelRuntime {
             self.clear_thread_from_kpcr(process_id, thread_address, previous_kpcr)?;
         }
         if let Some(kpcr_address) = processor_kpcr {
+            // Most often the thread that ran here last goes on: everything is in place.
+            let current = GuestAddress(
+                kpcr_address.0 + crate::kernel_abi::GUEST_KPCR_CURRENT_THREAD_OFFSET as u32,
+            );
+            if previous_kpcr == Some(kpcr_address)
+                && self.processes.read_memory(process_id, current)? == thread_address.0
+            {
+                return Ok(());
+            }
             self.attach_thread_kpcr(process_id, thread_id, thread_address, kpcr_address)?;
         } else {
             self.allocate_and_attach_thread_kpcr(process_id, thread_id, thread_address)?;
@@ -13965,8 +14205,7 @@ impl KernelRuntime {
             .guest_objects
             .lock()
             .map_err(|_| KernelError::InvalidParameter)?
-            .values()
-            .find(|binding| binding.thread_id == Some(thread_id))
+            .of_thread(thread_id)
             .map(|binding| binding.address);
         if let (Some(process_id), Some(thread_address), Some(kpcr_address)) =
             (process_id, thread_address, kpcr_address)
@@ -14047,10 +14286,8 @@ impl KernelRuntime {
                 .guest_objects
                 .lock()
                 .map_err(|_| KernelError::InvalidParameter)?
-                .values()
-                .find(|binding| {
-                    binding.process_id == process_id && binding.thread_id == Some(*thread_id)
-                })
+                .of_thread(*thread_id)
+                .filter(|binding| binding.process_id == process_id)
                 .map(|binding| binding.address.0);
             for apc in self.scheduler.queued_apcs(*thread_id)? {
                 let bytes = self.processes.read_guest_bytes(
@@ -14964,8 +15201,7 @@ impl KernelRuntime {
                 .guest_objects
                 .lock()
                 .map_err(|_| KernelError::InvalidParameter)?
-                .values()
-                .find(|binding| binding.thread_id == Some(thread_id))
+                .of_thread(thread_id)
                 .map(|binding| (binding.process_id, binding.address));
             if let Some((process_id, address)) = thread_address {
                 let bytes =
@@ -15302,10 +15538,8 @@ impl KernelRuntime {
             .guest_objects
             .lock()
             .map_err(|_| STATUS_NOT_SUPPORTED)?
-            .values()
-            .find(|binding| {
-                binding.process_id == process_id && binding.thread_id == Some(thread_id)
-            })
+            .of_thread(thread_id)
+            .filter(|binding| binding.process_id == process_id)
             .map(|binding| binding.address.0);
         let queued = self
             .scheduler
@@ -15396,10 +15630,8 @@ impl KernelRuntime {
                 .guest_objects
                 .lock()
                 .map_err(|_| KernelExecutionError::Kernel(KernelError::InvalidParameter))?
-                .values()
-                .find(|binding| {
-                    binding.process_id == process_id && binding.thread_id == Some(thread_id)
-                })
+                .of_thread(thread_id)
+                .filter(|binding| binding.process_id == process_id)
                 .map(|binding| binding.address.0);
             let bytes = self
                 .processes
@@ -15557,7 +15789,7 @@ impl KernelRuntime {
             if fixed {
                 Duration::from_secs(3600)
             } else {
-                Duration::from_millis(10)
+                QUANTUM_DURATION
             },
             memory_for_thread,
             resolve_syscall,
@@ -15585,6 +15817,43 @@ impl KernelRuntime {
         if instruction_budget == 0 || hardware_thread >= XENON_HARDWARE_THREADS {
             return Err(KernelExecutionError::Kernel(KernelError::InvalidParameter));
         }
+        let Some((mut quantum, mut memory)) = self.begin_quantum(
+            hardware_thread,
+            interpreter,
+            instruction_budget,
+            quantum_duration,
+            &mut memory_for_thread,
+        )?
+        else {
+            return Ok(None);
+        };
+        while let Some(limit) =
+            self.advance_quantum(&mut quantum, interpreter, &mut memory, &mut resolve_syscall)
+        {
+            let (done, error) = self.run_plain_batch(
+                interpreter,
+                &mut memory,
+                quantum.thread_id,
+                limit,
+                &mut resolve_syscall,
+            );
+            quantum.batch_done(done, error);
+        }
+        self.end_quantum(quantum, interpreter)
+    }
+
+    /// Picks the thread to run on a hardware thread and loads its context.
+    fn begin_quantum<M, P>(
+        &self,
+        hardware_thread: u8,
+        interpreter: &mut PpcInterpreter,
+        instruction_budget: usize,
+        quantum_duration: Duration,
+        memory_for_thread: &mut P,
+    ) -> Result<Option<(GuestQuantum, M)>, KernelExecutionError>
+    where
+        P: FnMut(ThreadId) -> Result<M, KernelExecutionError>,
+    {
         self.refresh_ke_timestamp_bundle()
             .map_err(KernelExecutionError::Kernel)?;
         if self
@@ -15640,7 +15909,7 @@ impl KernelRuntime {
             .map_err(KernelExecutionError::Kernel)?;
             return Err(KernelExecutionError::Kernel(error));
         }
-        let mut memory = match memory_for_thread(thread_id) {
+        let memory = match memory_for_thread(thread_id) {
             Ok(memory) => memory,
             Err(error) => {
                 self.scheduler
@@ -15656,24 +15925,69 @@ impl KernelRuntime {
                 return Err(error);
             }
         };
-        let mut executed = 0;
-        let mut step_error = None;
-        let quantum_started = Instant::now();
-        let mut next_clock_check = 1_usize;
-        while executed < instruction_budget {
-            let Some((state, active_cpu)) = self.scheduler.state_and_cpu(thread_id) else {
-                break;
-            };
-            if state != GuestThreadState::Running || active_cpu != hardware_thread {
-                break;
+        Ok(Some((
+            GuestQuantum {
+                hardware_thread,
+                thread_id,
+                budget: instruction_budget,
+                executed: 0,
+                error: None,
+                started: Instant::now(),
+                duration: quantum_duration,
+                next_clock_check: 1,
+                time_checked: true,
+            },
+            memory,
+        )))
+    }
+
+    /// Runs what needs the kernel until ordinary instructions come: returns how many of them may
+    /// run back to back, or `None` at the end of the quantum.
+    fn advance_quantum<M, F>(
+        &self,
+        quantum: &mut GuestQuantum,
+        interpreter: &mut PpcInterpreter,
+        memory: &mut M,
+        resolve_syscall: &mut F,
+    ) -> Option<usize>
+    where
+        M: GuestMemoryAccess,
+        M::Error: Into<PpcError>,
+        F: FnMut(u32, u8) -> Result<u32, NtStatus>,
+    {
+        let (thread_id, hardware_thread) = (quantum.thread_id, quantum.hardware_thread);
+        loop {
+            // A host-time cutoff would make the quantum boundaries (and so the
+            // interrupt points) depend on the machine; skip it in deterministic mode.
+            // The clock is read every 64 instructions: reading it per instruction cost more
+            // than many of the instructions themselves.
+            if !std::mem::replace(&mut quantum.time_checked, true)
+                && quantum.executed >= quantum.next_clock_check
+            {
+                if !self.deterministic_interrupts.load(Ordering::Acquire)
+                    && quantum.started.elapsed() >= quantum.duration
+                {
+                    return None;
+                }
+                quantum.next_clock_check = quantum.executed + 64;
+            }
+            if quantum.error.is_some() || quantum.executed >= quantum.budget {
+                return None;
+            }
+            if !self
+                .scheduler
+                .thread_is_running_on(thread_id, hardware_thread)
+            {
+                return None;
             }
             if let Err(error) =
-                self.step_guest_thread(interpreter, &mut memory, thread_id, &mut resolve_syscall)
+                self.step_guest_thread(interpreter, memory, thread_id, &mut *resolve_syscall)
             {
-                step_error = Some(error);
-                break;
+                quantum.error = Some(error);
+                return None;
             }
-            executed += 1;
+            quantum.executed += 1;
+            quantum.time_checked = false;
             // After a full step, run ordinary instructions in a lean batch when nothing is
             // pending. Deterministic mode keeps the exact per-instruction interrupt points.
             if !self.deterministic_interrupts.load(Ordering::Acquire)
@@ -15685,47 +15999,33 @@ impl KernelRuntime {
                 // batch would then run the code after the never-returning ExTerminateThread.
                 && self
                     .scheduler
-                    .state_and_cpu(thread_id)
-                    .is_some_and(|(state, cpu)| {
-                        state == GuestThreadState::Running && cpu == hardware_thread
-                    })
-                && executed < instruction_budget
-                && quantum_started.elapsed() < quantum_duration
+                    .thread_is_running_on(thread_id, hardware_thread)
+                && quantum.executed < quantum.budget
+                && quantum.started.elapsed() < quantum.duration
             {
-                let limit = (instruction_budget - executed).min(
+                return Some((quantum.budget - quantum.executed).min(
                     if self.jit_enabled.load(Ordering::Relaxed) {
                         RECOMPILED_BATCH_INSTRUCTIONS
                     } else {
                         PLAIN_BATCH_INSTRUCTIONS
                     },
-                );
-                let (done, error) = self.run_plain_batch(
-                    interpreter,
-                    &mut memory,
-                    thread_id,
-                    limit,
-                    &mut resolve_syscall,
-                );
-                executed += done;
-                if let Some(error) = error {
-                    step_error = Some(error);
-                    break;
-                }
-            }
-            // A host-time cutoff would make the quantum boundaries (and so the
-            // interrupt points) depend on the machine; skip it in deterministic mode.
-            // The clock is read every 64 instructions: reading it per instruction cost more
-            // than many of the instructions themselves.
-            if executed >= next_clock_check
-                && !self.deterministic_interrupts.load(Ordering::Acquire)
-                && quantum_started.elapsed() >= quantum_duration
-            {
-                break;
-            }
-            if executed >= next_clock_check {
-                next_clock_check = executed + 64;
+                ));
             }
         }
+    }
+
+    /// Accounts for a quantum and lets another thread have the hardware thread if one is due.
+    fn end_quantum(
+        &self,
+        quantum: GuestQuantum,
+        interpreter: &PpcInterpreter,
+    ) -> Result<Option<(ThreadId, usize)>, KernelExecutionError> {
+        let GuestQuantum {
+            thread_id,
+            executed,
+            error: step_error,
+            ..
+        } = quantum;
         // The console runs six hardware threads in parallel; here they take turns, so the
         // instructions of all threads together advance the machine clock only a fraction as fast.
         // `XENIA_CLOCK_DIVISOR=N` (default 1) experiments with that fraction.
@@ -15748,7 +16048,10 @@ impl KernelRuntime {
             self.advance_thread_run_counter(interpreter, thread_id);
         }
         if self.sticky_cpu.load(Ordering::Acquire) {
-            if self.scheduler.preempt_at_quantum_end(thread_id) {
+            // At dispatch level a thread keeps its hardware thread: titles take the processor for
+            // the owner of what they lock there.
+            if self.current_irql(thread_id) < 2 && self.scheduler.preempt_at_quantum_end(thread_id)
+            {
                 sync_guest_thread_state_for(
                     &self.processes,
                     &self.scheduler,
@@ -15779,6 +16082,42 @@ impl KernelRuntime {
         Ok(Some((thread_id, executed)))
     }
 
+    /// The memory a guest thread sees.
+    fn thread_memory(
+        &self,
+        thread_id: ThreadId,
+    ) -> Result<ProcessGuestMemory<'_>, KernelExecutionError> {
+        let process_id = self
+            .processes
+            .thread_owner(thread_id)
+            .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?;
+        Ok(ProcessGuestMemory {
+            flat: self
+                .processes
+                .flat_memory(process_id)
+                .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?,
+            processes: &self.processes,
+            process_id,
+            instruction_pc: 0,
+            trace_physical_cpu_writes: self
+                .processes
+                .gpu_mmio
+                .guest_physical_cpu_write_trace_enabled(),
+        })
+    }
+
+    /// The spin locks held now: address and holding thread, for diagnostics.
+    pub fn held_spin_locks(&self) -> Vec<(u32, ThreadId)> {
+        self.spin_locks.held()
+    }
+
+    /// Notes that a guest thread other than the audio thread, which always has work, ran code.
+    fn note_progress(&self, thread_id: ThreadId) {
+        if thread_id != self.audio_thread.load(Ordering::Relaxed) {
+            self.idle_retry_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Runs a bounded quantum using the owning process's guest address space.
     /// Callers provide only the hardware syscall/import resolver, not a memory view.
     pub fn run_guest_quantum<R>(
@@ -15795,25 +16134,7 @@ impl KernelRuntime {
             hardware_thread,
             interpreter,
             instruction_budget,
-            |thread_id| {
-                let process_id = self
-                    .processes
-                    .thread_owner(thread_id)
-                    .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?;
-                Ok(ProcessGuestMemory {
-                    flat: self
-                        .processes
-                        .flat_memory(process_id)
-                        .ok_or_else(|| KernelExecutionError::Kernel(invalid_handle(15014)))?,
-                    processes: &self.processes,
-                    process_id,
-                    instruction_pc: 0,
-                    trace_physical_cpu_writes: self
-                        .processes
-                        .gpu_mmio
-                        .guest_physical_cpu_write_trace_enabled(),
-                })
-            },
+            |thread_id| self.thread_memory(thread_id),
             resolve_syscall,
         )
     }
@@ -15996,6 +16317,29 @@ impl KernelRuntime {
             && thread_id == self.audio_thread.load(Ordering::Relaxed)
     }
 
+    /// Where the thread, or the callback it is in, returns to.
+    fn batch_stop(&self, thread_id: ThreadId) -> u32 {
+        self.callback_frames
+            .lock()
+            .expect("guest callback frame table poisoned")
+            .get(&thread_id)
+            .and_then(|frames| frames.last())
+            .map_or(THREAD_EXIT_TRAMPOLINE, |frame| frame.return_address)
+    }
+
+    /// The recompiler for the address space behind `flat`, if the host has one.
+    fn recompiler(&self, flat: &crate::guest_arena::FlatMemory) -> Option<Arc<crate::jit::Jit>> {
+        let mut slot = self.jit.lock().ok()?;
+        if !slot
+            .as_ref()
+            .is_some_and(|jit| Arc::ptr_eq(jit.arena(), flat.arena()))
+        {
+            *slot = crate::jit::Jit::new(Arc::clone(flat.arena()))
+                .map(|jit| Arc::new(jit.in_background()));
+        }
+        slot.clone()
+    }
+
     fn run_plain_batch<M, F>(
         &self,
         interpreter: &mut PpcInterpreter,
@@ -16010,34 +16354,19 @@ impl KernelRuntime {
         F: FnMut(u32, u8) -> Result<u32, NtStatus>,
     {
         let mut done = 0;
-        // Where the thread, or the callback it is in, returns to.
-        let stop = self
-            .callback_frames
-            .lock()
-            .expect("guest callback frame table poisoned")
-            .get(&thread_id)
-            .and_then(|frames| frames.last())
-            .map_or(THREAD_EXIT_TRAMPOLINE, |frame| frame.return_address);
+        let stop = self.batch_stop(thread_id);
         if self.jit_enabled.load(Ordering::Relaxed)
             && interpreter.plain_execution()
             && let Some(flat) = memory.flat_memory()
-            && let Ok(mut slot) = self.jit.lock()
+            && let Some(jit) = self.recompiler(flat)
         {
-            if !slot
-                .as_ref()
-                .is_some_and(|jit| Arc::ptr_eq(jit.arena(), flat.arena()))
             {
-                *slot = crate::jit::Jit::new(Arc::clone(flat.arena()))
-                    .map(crate::jit::Jit::in_background);
-            }
-            if let Some(jit) = slot.as_mut() {
                 let (completed, error, memory_fault) = {
                     let mut tracked_memory = FaultTrackingMemory::new(memory);
                     let (completed, error) =
                         jit.execute(interpreter, &mut tracked_memory, limit, stop);
                     (completed, error, tracked_memory.fault())
                 };
-                drop(slot);
                 done = completed;
                 if let Some(error) = error {
                     if done > 0 && thread_id != self.audio_thread.load(Ordering::Relaxed) {
@@ -16125,6 +16454,18 @@ impl KernelRuntime {
         }
     }
 
+    /// Whether a completed call may let another thread go on. Every "yes" makes all blocked
+    /// threads look again, so the most frequent calls are told apart.
+    fn may_wake_others(&self, syscall_id: u32) -> bool {
+        let calls = self
+            .special_calls
+            .get_or_init(|| SpecialCalls::find(&self.modules));
+        if calls.unlocking.contains(&syscall_id) {
+            return self.cooperative.lock_wanted.swap(false, Ordering::AcqRel);
+        }
+        !calls.quiet.contains(&syscall_id)
+    }
+
     /// Completes one interpreter step: saves the context and routes traps, faults and pending
     /// exceptions.
     fn finish_step<F>(
@@ -16210,6 +16551,13 @@ impl KernelRuntime {
                     self.scheduler
                         .save_interpreter_state(thread_id, interpreter)
                         .map_err(KernelExecutionError::Kernel)?;
+                    if self.cooperative.spinning.swap(false, Ordering::AcqRel)
+                        && self.sticky_cpu.load(Ordering::Acquire)
+                        && self.current_irql(thread_id) >= 2
+                    {
+                        // Spins where it is, for the same reason as at the end of a quantum.
+                        return Ok(());
+                    }
                     self.scheduler.mark_polling(thread_id);
                     if self.jit_enabled.load(Ordering::Relaxed) {
                         let deadline = self.cooperative.deadline_of(thread_id);
@@ -16230,7 +16578,9 @@ impl KernelRuntime {
                     }
                     return Ok(());
                 }
-                self.scheduler.note_signal();
+                if self.may_wake_others(syscall_id) {
+                    self.scheduler.note_signal();
+                }
                 let credit = self.time_base_credit.swap(0, Ordering::AcqRel);
                 interpreter.advance_time_base(credit);
                 self.guest_ticks.fetch_add(credit, Ordering::AcqRel);
@@ -22022,7 +22372,7 @@ mod tests {
             .unwrap();
         let clock = KernelClock::new(1_000_000_000, 1, 1).unwrap();
         let scheduler = GuestScheduler::new();
-        let guest_objects = Arc::new(Mutex::new(HashMap::new()));
+        let guest_objects = Arc::new(Mutex::new(GuestObjects::default()));
         for thread_id in [0xA11, 0xA12] {
             let mut thread = GuestThread::new(
                 thread_id,
@@ -22069,7 +22419,7 @@ mod tests {
             .unwrap();
         let clock = KernelClock::new(1_000_000_000, 1, 1).unwrap();
         let scheduler = GuestScheduler::new();
-        let bindings = Arc::new(Mutex::new(HashMap::new()));
+        let bindings = Arc::new(Mutex::new(GuestObjects::default()));
         let mut thread = GuestThread::new(0xA13, 0x30000, 0x4000, 0x1000, 0, 8, 1).unwrap();
         thread.make_ready().unwrap();
         scheduler.register_thread(thread).unwrap();

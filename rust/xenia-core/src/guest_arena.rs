@@ -365,6 +365,45 @@ impl FlatMemory {
         allowed
     }
 
+    /// Replaces the aligned big-endian word of 4 or 8 bytes at `address` by `new` if it still
+    /// holds `expected`. `None` if the page does not allow plain writes.
+    pub fn compare_exchange(
+        &self,
+        address: u32,
+        width: usize,
+        expected: u64,
+        new: u64,
+    ) -> Option<bool> {
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        assert!(address as usize % width == 0, "misaligned guest word");
+        if !self.allowed(address, width, PAGE_READ | PAGE_WRITE, PAGE_COMPILED) {
+            return None;
+        }
+        // SAFETY: aligned, inside the arena's mapping, and the page is readable and writable.
+        unsafe {
+            let word = self.arena.memory.base.as_ptr().add(address as usize);
+            Some(match width {
+                4 => AtomicU32::from_ptr(word.cast())
+                    .compare_exchange(
+                        (expected as u32).to_be(),
+                        (new as u32).to_be(),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok(),
+                8 => AtomicU64::from_ptr(word.cast())
+                    .compare_exchange(
+                        expected.to_be(),
+                        new.to_be(),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok(),
+                _ => return None,
+            })
+        }
+    }
+
     #[inline(always)]
     pub fn fetch(&self, address: u32) -> Option<u32> {
         if address & 3 != 0 || !self.allowed(address, 4, PAGE_EXECUTE, 0) {

@@ -416,8 +416,8 @@ pub struct PpcInterpreter {
     pub state: PpcState,
     pending_exception: Option<PpcException>,
     // Held across instruction quanta for the same hardware interpreter.
-    // GuestMemoryAccess is currently not a multi-core atomic reservation
-    // backend, so observable-value validation is still conservative.
+    // A conditional store succeeds if the word still holds the value read, compared and
+    // exchanged in one step where the memory allows it.
     load_reservation: Option<LoadReservation>,
     // Monotonic virtual time-base clock per Xenon hardware interpreter.
     // This deterministic instruction-tick baseline must be replaced by
@@ -2431,7 +2431,20 @@ impl PpcInterpreter {
                             let matches_reservation = reservation.is_some_and(|saved| {
                                 saved.address == effective_address && saved.width == width as u8
                             });
-                            let success = if matches_reservation {
+                            let exchanged =
+                                reservation
+                                    .filter(|_| matches_reservation)
+                                    .and_then(|saved| {
+                                        memory.compare_exchange(
+                                            address,
+                                            width as usize,
+                                            saved.observed,
+                                            self.state.gpr[rt_rs],
+                                        )
+                                    });
+                            let success = if let Some(exchanged) = exchanged {
+                                exchanged
+                            } else if matches_reservation {
                                 let current = if width == 4 {
                                     memory.read_u32_be(address).map_err(Into::into)? as u64
                                 } else {
@@ -2441,7 +2454,7 @@ impl PpcInterpreter {
                             } else {
                                 false
                             };
-                            if success {
+                            if success && exchanged.is_none() {
                                 if width == 4 {
                                     memory
                                         .write_u32_be(address, self.state.gpr[rt_rs] as u32)

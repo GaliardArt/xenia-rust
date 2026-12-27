@@ -19,6 +19,8 @@ pub struct Gpu {
     memory: vk::PhysicalDeviceMemoryProperties,
     /// Nanoseconds per timestamp tick.
     pub timestamp_period: f32,
+    /// Where uniform data may start.
+    pub uniform_alignment: u64,
 }
 
 pub struct Image {
@@ -127,6 +129,10 @@ impl Gpu {
                     |name| name.to_string_lossy().into_owned(),
                 ),
                 timestamp_period: properties.limits.timestamp_period,
+                uniform_alignment: properties
+                    .limits
+                    .min_uniform_buffer_offset_alignment
+                    .max(16),
                 _entry: entry,
                 instance,
                 device,

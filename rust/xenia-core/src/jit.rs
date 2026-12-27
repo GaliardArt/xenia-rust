@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::offset_of;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use cranelift_codegen::control::ControlPlane;
@@ -110,27 +111,50 @@ type Enter = unsafe extern "C" fn(
 
 impl std::fmt::Debug for Jit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Jit({} regions)", self.regions)
+        write!(f, "Jit({} regions)", self.code().regions)
     }
 }
 
+/// Recompiled code and what makes it. Several host threads may execute it at once; code is added
+/// while they run, and dropped only when none does.
 pub struct Jit {
+    memory: FlatMemory,
+    /// The entry table, which lives as long as `code`.
+    table: *const AtomicPtr<u8>,
+    enter: AtomicPtr<u8>,
+    /// No room for more code: it is dropped before the next run.
+    full: AtomicBool,
+    /// Held for reading by whoever executes recompiled code.
+    executing: RwLock<()>,
+    code: Mutex<Code>,
+    /// Instructions interpreted from inside recompiled code, and instead of it.
+    #[cfg(test)]
+    interpreted: (AtomicU64, AtomicU64),
+}
+
+// SAFETY: `table` points into the mapping `code` owns; its entries are atomic.
+unsafe impl Send for Jit {}
+// SAFETY: as above; everything else is behind locks or atomic.
+unsafe impl Sync for Jit {}
+
+// SAFETY: `enter` points into the mapping the same value owns.
+unsafe impl Send for Code {}
+
+/// The part of the recompiler that changes.
+struct Code {
     compiler: Compiler,
     workspace: Workspace,
     background: Option<Background>,
     code: HostRange,
     used: usize,
     table: HostRange,
-    enter: Option<Enter>,
+    /// See [`Enter`]; null if it could not be made.
+    enter: *mut u8,
     /// Addresses whose region could not be compiled.
     rejected: HashSet<u32>,
     pub regions: u64,
     flushes: u64,
     compile_time: Duration,
-    /// Interpreted instructions by primary opcode and low 11 bits (statistics only).
-    interpreted: Vec<u64>,
-    /// Instructions interpreted because their region was not compiled yet.
-    cold: u64,
     pub instructions: u64,
 }
 
@@ -314,7 +338,7 @@ impl Jit {
         }
         let read_write = libc::PROT_READ | libc::PROT_WRITE;
         let table = HostRange::new(TABLE_SIZE, read_write)?;
-        let mut jit = Self {
+        let mut code = Code {
             compiler: Compiler {
                 memory: FlatMemory::new(arena),
                 isa,
@@ -326,29 +350,138 @@ impl Jit {
             code: HostRange::new(CODE_SIZE, read_write | libc::PROT_EXEC)?,
             used: 0,
             table,
-            enter: None,
+            enter: std::ptr::null_mut(),
             rejected: HashSet::new(),
             regions: 0,
             flushes: 0,
             compile_time: Duration::ZERO,
-            interpreted: vec![0; 64 << 11],
-            cold: 0,
             instructions: 0,
         };
-        jit.build_enter()?;
-        Some(jit)
+        code.build_enter()?;
+        Some(Self {
+            memory: code.compiler.memory.clone(),
+            table: code.table.base.as_ptr().cast(),
+            enter: AtomicPtr::new(code.enter),
+            full: AtomicBool::new(false),
+            executing: RwLock::new(()),
+            code: Mutex::new(code),
+            #[cfg(test)]
+            interpreted: Default::default(),
+        })
     }
 
     /// Compiles on other threads, and only code that runs repeatedly.
-    pub fn in_background(mut self) -> Self {
-        self.background = Some(Background::start(&self.compiler));
+    pub fn in_background(self) -> Self {
+        {
+            let mut code = self.code();
+            code.background = Some(Background::start(&code.compiler));
+        }
         self
     }
 
-    pub fn arena(&self) -> &Arc<GuestArena> {
-        self.compiler.memory.arena()
+    fn code(&self) -> std::sync::MutexGuard<'_, Code> {
+        self.code.lock().expect("the recompiler panicked")
     }
 
+    pub fn arena(&self) -> &Arc<GuestArena> {
+        self.memory.arena()
+    }
+
+    fn entry(&self, pc: u32) -> *const u8 {
+        // SAFETY: pc / 4 < 2^30, so the entry is inside the table.
+        unsafe { &*self.table.add((pc >> 2) as usize) }.load(Ordering::Acquire)
+    }
+
+    /// Drops all recompiled code, once no thread runs it any more.
+    fn flush(&self) {
+        let _alone = self.executing.write().expect("recompiled code panicked");
+        let mut code = self.code();
+        // Another thread may have been here first.
+        if self.arena().take_code_dirty() | self.full.swap(false, Ordering::AcqRel) {
+            code.flush();
+            self.enter.store(code.enter, Ordering::Release);
+        }
+    }
+
+    /// Finds or makes the code for `pc`. `None` if there is none (yet).
+    fn prepare(&self, pc: u32, threshold: u32) -> Option<*const u8> {
+        let mut code = self.code();
+        code.collect();
+        let entry = self.entry(pc);
+        if !entry.is_null() {
+            return Some(entry);
+        }
+        if code.is_full() {
+            self.full.store(true, Ordering::Release);
+            return None;
+        }
+        if pc & 3 != 0 || code.rejected.contains(&pc) {
+            return None;
+        }
+        if let Some(background) = &mut code.background {
+            background.visit(pc, threshold);
+            return None;
+        }
+        let code = &mut *code;
+        let started = Instant::now();
+        let compiled = code.compiler.compile(pc, &mut code.workspace);
+        code.compile_time += started.elapsed();
+        if compiled
+            .and_then(|compiled| code.install(pc, &compiled))
+            .is_none()
+        {
+            code.rejected.insert(pc);
+            return None;
+        }
+        Some(self.entry(pc))
+    }
+
+    /// Runs recompiled code from `state.pc` until the budget is used up, code is missing or
+    /// `run.step` asks to stop. Returns the remaining budget, or `None` if nothing can run here.
+    ///
+    /// `threshold`: how often code must be reached before background compilation takes it.
+    ///
+    /// # Safety
+    /// `state` and everything `run.context` refers to must stay valid and unaliased for the call,
+    /// and `run.step` must accept this `run`.
+    pub unsafe fn run(
+        &self,
+        state: *mut PpcState,
+        run: *mut JitRun,
+        budget: i64,
+        threshold: u32,
+    ) -> Option<i64> {
+        if self.arena().code_dirty() || self.full.load(Ordering::Acquire) {
+            self.flush();
+        }
+        let _running = self.executing.read().expect("recompiled code panicked");
+        let enter = self.enter.load(Ordering::Acquire);
+        if enter.is_null() {
+            return None;
+        }
+        // SAFETY: valid per the contract of this function.
+        let pc = unsafe { (*state).pc };
+        let mut entry = self.entry(pc);
+        if entry.is_null() {
+            entry = self.prepare(pc, threshold)?;
+        }
+        // SAFETY: `enter` was generated with this signature, `entry` for this arena, and both stay
+        // while `_running` is held; the pointers are valid per the contract.
+        Some(unsafe {
+            std::mem::transmute::<*mut u8, Enter>(enter)(
+                state,
+                run,
+                self.memory.arena().memory_base(),
+                self.memory.arena().page_table(),
+                budget,
+                pc,
+                entry,
+            )
+        })
+    }
+}
+
+impl Code {
     /// The host-convention function that calls a region.
     fn build_enter(&mut self) -> Option<()> {
         let mut signature = Signature::new(CallConv::SystemV);
@@ -370,8 +503,7 @@ impl Jit {
         b.finalize();
         let host_code = self.compiler.generate(&mut self.workspace)?;
         let address = self.emit(&host_code)?;
-        // SAFETY: the code at `address` was generated with exactly this signature.
-        self.enter = Some(unsafe { std::mem::transmute::<*const u8, Enter>(address) });
+        self.enter = address.cast_mut();
         Some(())
     }
 
@@ -396,14 +528,14 @@ impl Jit {
         self.flushes += 1;
         self.report("flush");
         self.table.discard();
-        self.arena().clear_compiled();
+        self.compiler.memory.arena().clear_compiled();
         if let Some(background) = &mut self.background {
             background.generation += 1;
             background.pending.clear();
         }
         self.rejected.clear();
         self.used = 0;
-        self.enter = None;
+        self.enter = std::ptr::null_mut();
         self.build_enter();
     }
 
@@ -417,12 +549,19 @@ impl Jit {
                 self.used,
                 self.compile_time.as_secs_f32(),
                 self.flushes,
-                self.interpreted.iter().sum::<u64>(),
-                self.cold,
+                INTERPRETED
+                    .iter()
+                    .map(|count| count.load(Ordering::Relaxed))
+                    .sum::<u64>(),
+                COLD.load(Ordering::Relaxed),
             );
-            let mut top: Vec<_> = self.interpreted.iter().enumerate().collect();
-            top.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-            for (key, count) in top.into_iter().take(12).filter(|(_, count)| **count > 0) {
+            let mut top: Vec<_> = INTERPRETED
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .enumerate()
+                .collect();
+            top.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            for (key, count) in top.into_iter().take(12).filter(|(_, count)| *count > 0) {
                 eprintln!(
                     "jit:   opcode {} extended {} x{count}",
                     key >> 11,
@@ -450,67 +589,8 @@ impl Jit {
         }
     }
 
-    /// Runs recompiled code from `state.pc` until the budget is used up, code is missing or
-    /// `run.step` asks to stop. Returns the remaining budget, or `None` if nothing can run here.
-    ///
-    /// `threshold`: how often code must be reached before background compilation takes it.
-    ///
-    /// # Safety
-    /// `state` and everything `run.context` refers to must stay valid and unaliased for the call,
-    /// and `run.step` must accept this `run`.
-    pub unsafe fn run(
-        &mut self,
-        state: *mut PpcState,
-        run: *mut JitRun,
-        budget: i64,
-        threshold: u32,
-    ) -> Option<i64> {
-        if self.arena().take_code_dirty() {
-            self.flush();
-        }
-        self.collect();
-        // SAFETY: valid per the contract of this function.
-        let pc = unsafe { (*state).pc };
-        let mut entry = self.entry(pc);
-        if entry.is_null() {
-            if pc & 3 != 0 || self.rejected.contains(&pc) {
-                return None;
-            }
-            if let Some(background) = &mut self.background {
-                background.visit(pc, threshold);
-                return None;
-            }
-            self.make_room();
-            let started = Instant::now();
-            let compiled = self.compiler.compile(pc, &mut self.workspace);
-            self.compile_time += started.elapsed();
-            if compiled
-                .and_then(|compiled| self.install(pc, &compiled))
-                .is_none()
-            {
-                self.rejected.insert(pc);
-                return None;
-            }
-            entry = self.entry(pc);
-        }
-        // SAFETY: `entry` was generated for this arena; the pointers are valid per the contract.
-        Some(unsafe {
-            (self.enter?)(
-                state,
-                run,
-                self.compiler.memory.arena().memory_base(),
-                self.compiler.memory.arena().page_table(),
-                budget,
-                pc,
-                entry,
-            )
-        })
-    }
-
-    fn make_room(&mut self) {
-        if self.used + (4 << 20) > CODE_SIZE {
-            self.flush();
-        }
+    fn is_full(&self) -> bool {
+        self.used + (4 << 20) > CODE_SIZE
     }
 
     /// Takes over what the compiler threads have finished.
@@ -535,14 +615,16 @@ impl Jit {
                 self.rejected.insert(finished.entry);
                 continue;
             };
+            if self.is_full() {
+                return;
+            }
             // The guest may have changed the code meanwhile.
             let memory = &self.compiler.memory;
             let mut code = compiled.region.code.iter();
-            if code.all(|(pc, instruction)| memory.fetch(*pc) == Some(*instruction)) {
-                self.make_room();
-                if self.install(finished.entry, &compiled).is_none() {
-                    self.rejected.insert(finished.entry);
-                }
+            if code.all(|(pc, instruction)| memory.fetch(*pc) == Some(*instruction))
+                && self.install(finished.entry, &compiled).is_none()
+            {
+                self.rejected.insert(finished.entry);
             }
         }
     }
@@ -557,7 +639,7 @@ impl Jit {
             .map(|pc| pc & !0xFFF)
             .collect::<BTreeSet<_>>()
         {
-            self.arena().mark_compiled(page);
+            self.compiler.memory.arena().mark_compiled(page);
         }
         for pc in &region.entries {
             if *pc != entry && !self.entry(*pc).is_null() {
@@ -2193,6 +2275,10 @@ impl<'a> Translator<'a> {
                 );
             }
             // Cache hints and barriers.
+            // sync (not lwsync, which the host's memory order already gives).
+            598 if (instruction >> 21) & 3 == 0 => {
+                self.b.ins().fence();
+            }
             54 | 86 | 246 | 278 | 598 | 854 => {}
             19 if instruction & (1 << 20) == 0 => {
                 let mut value = zero(self);
@@ -3149,13 +3235,19 @@ struct Stepper<'a, M> {
     time_base: u64,
     budget: i64,
     error: Option<PpcError>,
-    interpreted: *mut u64,
+    #[cfg(test)]
+    interpreted: &'a AtomicU64,
 }
 
 fn stats_wanted() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| std::env::var_os("XENIA_JIT_STATS").is_some())
 }
+
+/// Interpreted instructions by primary opcode and low 11 bits (statistics only).
+static INTERPRETED: [AtomicU64; 64 << 11] = [const { AtomicU64::new(0) }; 64 << 11];
+/// Instructions interpreted because their region was not compiled yet.
+static COLD: AtomicU64 = AtomicU64::new(0);
 
 /// Interpreted instructions by address, with the instruction, for the statistics.
 static INTERPRETED_AT: std::sync::Mutex<BTreeMap<u32, (u64, u32)>> =
@@ -3173,6 +3265,8 @@ where
         let interpreter = &mut *stepper.interpreter;
         (stepper, interpreter)
     };
+    #[cfg(test)]
+    stepper.interpreted.fetch_add(1, Ordering::Relaxed);
     interpreter.state.pc = pc;
     interpreter.set_time_base(
         stepper
@@ -3185,11 +3279,10 @@ where
         Some(flat) => flat.fetch(pc),
         None => stepper.memory.read_u32_be(crate::GuestAddress(pc)).ok(),
     };
-    if let Some(instruction) = instruction {
-        let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
-        // SAFETY: the table has 64 * 2048 entries and belongs to the running `Jit`.
-        unsafe { *stepper.interpreted.add(index) += 1 };
-        if stats_wanted() {
+    if stats_wanted() {
+        if let Some(instruction) = instruction {
+            let index = (instruction >> 26 << 11 | instruction & 0x7FF) as usize;
+            INTERPRETED[index].fetch_add(1, Ordering::Relaxed);
             let mut places = INTERPRETED_AT.lock().expect("statistics poisoned");
             let entry = places.entry(pc).or_default();
             *entry = (entry.0 + 1, instruction);
@@ -3211,7 +3304,7 @@ impl Jit {
     /// fails, `stop_pc` is reached or the state needs the per-instruction checks of the
     /// interpreter. Returns the completed instructions and the error of the failed one.
     pub fn execute<M>(
-        &mut self,
+        &self,
         interpreter: &mut PpcInterpreter,
         memory: &mut M,
         limit: usize,
@@ -3227,6 +3320,7 @@ impl Jit {
         let limit = limit as i64;
         let mut remaining = limit;
         let mut error = None;
+        let mut cold = 0;
         while remaining > 0
             && error.is_none()
             && interpreter.state.pc != stop_pc
@@ -3242,7 +3336,8 @@ impl Jit {
                 time_base,
                 budget: remaining,
                 error: None,
-                interpreted: self.interpreted.as_mut_ptr(),
+                #[cfg(test)]
+                interpreted: &self.interpreted.0,
             };
             let mut run = JitRun {
                 step: step::<M>,
@@ -3270,7 +3365,7 @@ impl Jit {
                     let interpreter = unsafe { &mut *interpreter };
                     loop {
                         let pc = interpreter.state.pc;
-                        let instruction = self.compiler.memory.fetch(pc).unwrap_or(0);
+                        let instruction = self.memory.fetch(pc).unwrap_or(0);
                         let flow = flow(pc, instruction);
                         memory.set_instruction_pc(pc);
                         error = interpreter.step(memory).err();
@@ -3278,7 +3373,7 @@ impl Jit {
                             break;
                         }
                         remaining -= 1;
-                        self.cold += 1;
+                        cold += 1;
                         if flow != Flow::Next
                             || remaining <= 0
                             || interpreter.state.pc == stop_pc
@@ -3302,6 +3397,11 @@ impl Jit {
                     }
                 }
             }
+        }
+        if cold > 0 {
+            COLD.fetch_add(cold, Ordering::Relaxed);
+            #[cfg(test)]
+            self.interpreted.1.fetch_add(cold, Ordering::Relaxed);
         }
         let done = limit - remaining;
         interpreter.set_time_base(start.wrapping_add(done as u64));
@@ -3363,7 +3463,7 @@ mod tests {
             0x3863_0003, // add: addi r3,r3,3
             0x4E80_0020, // blr
         ];
-        let (mut memory, mut jit, mut cpu) = machine(&code);
+        let (mut memory, jit, mut cpu) = machine(&code);
         cpu.state.gpr[5] = u64::from(DATA);
         let mut reference = cpu.clone();
         let (done, error) = jit.execute(&mut cpu, &mut memory, 100_000, 0);
@@ -3391,7 +3491,7 @@ mod tests {
         };
         let mut branches_taken = 0;
         for _ in 0..12 {
-            let (mut memory, mut jit, start) = machine(&[]);
+            let (mut memory, jit, start) = machine(&[]);
             for program in 0..0x1000 / PROGRAM {
                 let base = CODE + program * PROGRAM;
                 let count = 40;
@@ -3453,7 +3553,7 @@ mod tests {
                     matches!(error, Some(PpcError::SystemCall { .. })),
                     "{place}"
                 );
-                assert_eq!(jit.cold, 0);
+                assert_eq!(jit.interpreted.1.load(Ordering::Relaxed), 0);
                 assert_eq!(done, steps, "{place}");
                 assert_eq!(cpu.state, reference.state, "{place}");
                 let bytes = |memory: &GuestAddressSpace| {
@@ -3494,10 +3594,10 @@ mod tests {
         }
         let mut trapped = 0;
         for case in cases {
-            let (mut memory, mut jit, start) = machine(&[case, 0x4400_0002]);
+            let (mut memory, jit, start) = machine(&[case, 0x4400_0002]);
             for variant in 0..16_u32 {
                 let mut cpu = start.clone();
-                jit.interpreted.fill(0);
+                jit.interpreted.0.store(0, Ordering::Relaxed);
                 for word in 0..12 {
                     memory
                         .write_u32_be(GuestAddress(DATA + word * 4), 0xC0C1_C2C3 + word)
@@ -3526,8 +3626,8 @@ mod tests {
                 let place = format!("{case:08X}, variant {variant}");
                 trapped += usize::from(steps == 0);
                 // Only the failing instruction (the trap or the sc) was left to the interpreter.
-                assert_eq!(jit.cold, 0, "{place}");
-                assert_eq!(jit.interpreted.iter().sum::<u64>(), 1, "{place}");
+                assert_eq!(jit.interpreted.1.load(Ordering::Relaxed), 0, "{place}");
+                assert_eq!(jit.interpreted.0.load(Ordering::Relaxed), 1, "{place}");
                 assert_eq!(done, steps, "{place}");
                 assert_eq!(
                     format!("{error:?}"),
@@ -3550,7 +3650,7 @@ mod tests {
 
     #[test]
     fn a_spent_budget_stops_an_endless_loop() {
-        let (mut memory, mut jit, mut cpu) = machine(&[0x3863_0001, 0x4BFF_FFFC]);
+        let (mut memory, jit, mut cpu) = machine(&[0x3863_0001, 0x4BFF_FFFC]);
         let (done, error) = jit.execute(&mut cpu, &mut memory, 1000, 0);
         assert!(error.is_none());
         assert_eq!(done, 1000);
@@ -3561,7 +3661,7 @@ mod tests {
     #[test]
     fn rewritten_code_is_compiled_again() {
         // li r3,1; sc
-        let (mut memory, mut jit, mut cpu) = machine(&[0x3860_0001, 0x4400_0002]);
+        let (mut memory, jit, mut cpu) = machine(&[0x3860_0001, 0x4400_0002]);
         jit.execute(&mut cpu, &mut memory, 10, 0);
         assert_eq!(cpu.state.gpr[3], 1);
         memory
@@ -3575,7 +3675,7 @@ mod tests {
     #[test]
     fn an_unmapped_access_is_reported_at_its_instruction() {
         // nop; lwz r3,0(r4)
-        let (mut memory, mut jit, mut cpu) = machine(&[0x6000_0000, 0x8064_0000]);
+        let (mut memory, jit, mut cpu) = machine(&[0x6000_0000, 0x8064_0000]);
         cpu.state.gpr[4] = 0x7000_0000;
         let (done, error) = jit.execute(&mut cpu, &mut memory, 10, 0);
         assert_eq!(done, 1);

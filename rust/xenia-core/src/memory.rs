@@ -176,6 +176,19 @@ pub trait GuestMemoryAccess {
         None
     }
 
+    /// Replaces an aligned word of 4 or 8 bytes by `new` if it still holds `expected`, in one
+    /// step for all threads. Returns whether it did, or `None` where this cannot be done.
+    fn compare_exchange(
+        &mut self,
+        address: GuestAddress,
+        width: usize,
+        expected: u64,
+        new: u64,
+    ) -> Option<bool> {
+        self.flat_memory()?
+            .compare_exchange(address.0, width, expected, new)
+    }
+
     fn read_u8(&self, address: GuestAddress) -> Result<u8, Self::Error>;
 
     fn write_u8(&mut self, address: GuestAddress, value: u8) -> Result<(), Self::Error>;

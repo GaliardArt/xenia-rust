@@ -25,11 +25,15 @@ use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
 use translator::{FetchDimension, TextureSlot, TranslatedShader, VertexMode};
 use xenia_core::GuestSwapFrame;
-use xenia_core::fast_hash::{FastHasher, FastMap};
+use xenia_core::fast_hash::{FastHasher, FastMap, FastSet};
 use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
 
 const FRAMES: usize = 2;
 const EDRAM_TILES: u32 = 2048;
+/// The shaders' `System` block: what comes before its slots, and with all of them.
+const SYSTEM_FIXED: usize = 64;
+const SLOT_WORDS: usize = 12;
+const SYSTEM_WORDS: usize = SYSTEM_FIXED + 48 * SLOT_WORDS;
 const MAX_TARGET_HEIGHT: u32 = 2048;
 /// The host viewport, in pixels, of every draw whatever its targets are. Titles draw a surface
 /// first to depth alone and then to color, and compare depths for equality: were the viewport as
@@ -166,6 +170,10 @@ struct Stats {
     resolves: u64,
     skipped: FastMap<&'static str, u64>,
     uploads: u64,
+    system_bytes: u64,
+    constant_bytes: u64,
+    vertex_bytes: u64,
+    index_bytes: u64,
 }
 
 pub struct Renderer {
@@ -182,6 +190,8 @@ pub struct Renderer {
     textures: FastMap<TextureKey, CachedTexture>,
     texture_bytes: u64,
     resolved: FastMap<u32, Resolved>,
+    /// Where the title reads resolved depth as its plain words; only those resolves make them.
+    raw_depths: FastSet<u32>,
     generation: u64,
     /// 1x1 black: 2D, 3D, cube.
     fallback: Vec<Image>,
@@ -192,6 +202,8 @@ pub struct Renderer {
     layouts: FastMap<(usize, usize), Layout>,
     /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
     vertex_uploads: FastMap<(u32, u32), (u64, u64)>,
+    /// Hash and size of the index lists this frame has, and where.
+    index_uploads: FastMap<(u64, usize), u64>,
     /// Per bank: the constants last uploaded in this frame, and where.
     constants: [(Vec<u32>, Option<u64>); 2],
     stats: Stats,
@@ -289,6 +301,30 @@ fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>) -> u64 {
         }
     }
     hash
+}
+
+/// Opaque RGBA pixels whose colors are the components of `texels` that `swizzle` names (4 = zero,
+/// 5 = one).
+fn select_components(texels: &[u8], swizzle: [u8; 4]) -> Vec<u8> {
+    let mut fixed = 0xFF00_0000_u32;
+    let (mut shifts, mut masks) = ([0; 3], [0; 3]);
+    for (component, select) in swizzle[..3].iter().enumerate() {
+        match select {
+            0..=3 => (shifts[component], masks[component]) = (u32::from(*select) * 8, 0xFF),
+            5 => fixed |= 0xFF << (8 * component),
+            _ => {}
+        }
+    }
+    let mut pixels = vec![0; texels.len()];
+    for (target, source) in pixels.chunks_exact_mut(4).zip(texels.chunks_exact(4)) {
+        let source = u32::from_le_bytes([source[0], source[1], source[2], source[3]]);
+        let value = fixed
+            | (source >> shifts[0] & masks[0])
+            | (source >> shifts[1] & masks[1]) << 8
+            | (source >> shifts[2] & masks[2]) << 16;
+        target.copy_from_slice(&value.to_le_bytes());
+    }
+    pixels
 }
 
 /// A quick hash of all of `bytes`, eight at a time in four lanes.
@@ -499,6 +535,7 @@ impl Renderer {
             textures: FastMap::default(),
             texture_bytes: 0,
             resolved: FastMap::default(),
+            raw_depths: FastSet::default(),
             generation: 0,
             fallback,
             samplers: FastMap::default(),
@@ -507,6 +544,7 @@ impl Renderer {
             system_layout,
             layouts: FastMap::default(),
             vertex_uploads: FastMap::default(),
+            index_uploads: FastMap::default(),
             constants: Default::default(),
             stats: Stats::default(),
             timings,
@@ -584,7 +622,11 @@ impl Renderer {
                     .offset(0)
                     .range(range)]
             };
-            let (system, constants, guest) = (info(2048), info(4096), info(vk::WHOLE_SIZE));
+            let (system, constants, guest) = (
+                info(SYSTEM_WORDS as u64 * 4),
+                info(4096),
+                info(vk::WHOLE_SIZE),
+            );
             let write = |binding, kind, info| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(frame.system_set)
@@ -604,6 +646,7 @@ impl Renderer {
             );
         }
         self.vertex_uploads.clear();
+        self.index_uploads.clear();
         self.mark(|| "other".to_owned());
         for (_, offset) in &mut self.constants {
             *offset = None;
@@ -1440,6 +1483,9 @@ impl Renderer {
         compose: impl Fn([u8; 4]) -> [u8; 4],
     ) -> GpuResult<Option<(vk::ImageView, u32, bool, f32)>> {
         let size = (key.width, key.height);
+        if key.format == 6 && matches!(self.resolved[&key.base].format, 22 | 23) {
+            self.raw_depths.insert(key.base);
+        }
         if key.format == 6
             && let Some(raw) = self
                 .resolved
@@ -1696,15 +1742,19 @@ impl Renderer {
             return self.skip("too-large");
         }
 
-        let mut system = [0_u32; 512];
+        let mut system = [0_u32; SYSTEM_WORDS];
+        let mut slots = 0;
         for (constant, address, start, length, endian) in ranges {
             let offset = self.upload_vertices(address + start, length, read);
-            let entry = 64 + usize::from(constant / 2) * 4 + usize::from(constant % 2) * 2;
+            let slot = 47 - usize::from(constant / 2);
+            slots = slots.max(slot + 1);
+            let entry = SYSTEM_FIXED + slot * SLOT_WORDS + usize::from(constant % 2) * 2;
             // Shader addresses count from the start of the whole buffer.
             system[entry] = ((offset / 4) as u32).wrapping_sub(start / 4);
             system[entry + 1] = endian;
         }
-        let index_base = self.frames[self.current].upload_words(&list, 16);
+        let short = mode == VertexMode::Indexed && high < 0xFFFF;
+        let index_base = self.upload_indices(&list, short);
 
         // Textures come before the pass begins: loading one may have to end it.
         let pixel_info =
@@ -1713,6 +1763,7 @@ impl Renderer {
         let stages = [Some(&*vertex_info), pixel_info.as_deref()];
         for (stage, info) in stages.into_iter().enumerate() {
             for slot in info.map_or(&[][..], |info| &info.textures) {
+                slots = slots.max(usize::from(slot.fetch_constant) + 1);
                 bound[stage].push(self.bind_texture(registers, slot, &mut system, read)?);
             }
         }
@@ -1723,7 +1774,11 @@ impl Renderer {
             index_base,
             index_offset,
         );
-        let system_offset = self.frames[self.current].upload_words(&system, 256);
+        let system_offset = self.frames[self.current].upload_words(
+            &system[..SYSTEM_FIXED + slots * SLOT_WORDS],
+            self.gpu.uniform_alignment,
+        );
+        self.stats.system_bytes += (SYSTEM_FIXED + slots * SLOT_WORDS) as u64 * 4;
         let constants = [
             self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS, vertex_info.constants),
             self.upload_constants(
@@ -1845,7 +1900,11 @@ impl Renderer {
                         commands,
                         frame.local.buffer,
                         index_base,
-                        vk::IndexType::UINT32,
+                        if short {
+                            vk::IndexType::UINT16
+                        } else {
+                            vk::IndexType::UINT32
+                        },
                     );
                     device.cmd_draw_indexed(commands, list.len() as u32, 1, 0, 0, 0);
                 }
@@ -1881,6 +1940,7 @@ impl Renderer {
                 return offset;
             }
         }
+        self.stats.vertex_bytes += u64::from(length);
         let (offset, target) = self.frames[self.current].reserve(length as usize, 16);
         if small {
             target.copy_from_slice(&self.scratch);
@@ -1891,6 +1951,28 @@ impl Renderer {
         }
         self.vertex_uploads
             .insert((address, length), (offset, hash));
+        offset
+    }
+
+    /// Uploads a list of indices, unless this frame has it already: titles draw the same meshes for
+    /// depth, shadows and color.
+    fn upload_indices(&mut self, list: &[u32], short: bool) -> u64 {
+        self.scratch.clear();
+        if short {
+            let bytes = list.iter().flat_map(|index| (*index as u16).to_le_bytes());
+            self.scratch.extend(bytes);
+        } else {
+            let bytes = list.iter().flat_map(|index| index.to_le_bytes());
+            self.scratch.extend(bytes);
+        }
+        let key = (content_hash(&self.scratch), self.scratch.len());
+        if let Some(offset) = self.index_uploads.get(&key) {
+            return *offset;
+        }
+        let (offset, target) = self.frames[self.current].reserve(self.scratch.len(), 16);
+        target.copy_from_slice(&self.scratch);
+        self.stats.index_bytes += self.scratch.len() as u64;
+        self.index_uploads.insert(key, offset);
         offset
     }
 
@@ -1910,7 +1992,9 @@ impl Renderer {
             return *offset;
         }
         // The binding always spans the whole bank; the rest of it is never read.
-        let (uploaded, target) = self.frames[self.current].reserve(4096, 256);
+        let (uploaded, target) =
+            self.frames[self.current].reserve(words.len() * 4, self.gpu.uniform_alignment);
+        self.stats.constant_bytes += words.len() as u64 * 4;
         for (target, word) in target.chunks_exact_mut(4).zip(words) {
             target.copy_from_slice(&word.to_le_bytes());
         }
@@ -1924,7 +2008,7 @@ impl Renderer {
         &mut self,
         registers: &[u32],
         slot: &TextureSlot,
-        system: &mut [u32; 512],
+        system: &mut [u32; SYSTEM_WORDS],
         read: ReadMemory<'_>,
     ) -> GpuResult<(vk::ImageView, vk::Sampler)> {
         let constant = usize::from(slot.fetch_constant);
@@ -1958,13 +2042,13 @@ impl Renderer {
             }
         }
         let exponent = sign_extend(words[3] >> 13, 6) as f32;
-        let size = 256 + constant * 4;
+        let size = SYSTEM_FIXED + constant * SLOT_WORDS + 4;
         system[size] = (width as f32).to_bits();
         system[size + 1] = (height as f32).to_bits();
         system[size + 2] = (depth as f32).to_bits();
         system[size + 3] = (scale * exponent.exp2()).to_bits();
-        system[size + 128] = signs;
-        system[size + 129] = (sign_extend(words[4] >> 12, 10) as f32 / 32.0).to_bits();
+        system[size + 4] = signs;
+        system[size + 5] = (sign_extend(words[4] >> 12, 10) as f32 / 32.0).to_bits();
         Ok((view, self.sampler(&words, slot, levels)?))
     }
 
@@ -2022,7 +2106,7 @@ impl Renderer {
     fn fill_system(
         &self,
         registers: &[u32],
-        system: &mut [u32; 512],
+        system: &mut [u32; SYSTEM_WORDS],
         (width, height): (u32, u32),
         index_base: u64,
         index_offset: i32,
@@ -2416,11 +2500,6 @@ impl Renderer {
         });
         if !reusable {
             let image = self.resolve_image(host, size)?;
-            let raw = if depth {
-                Some(self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?)
-            } else {
-                None
-            };
             let new = Resolved {
                 image,
                 format,
@@ -2429,12 +2508,18 @@ impl Renderer {
                 fingerprint: 0,
                 checked_frame: 0,
                 generation: 0,
-                raw,
+                raw: None,
                 sized: FastMap::default(),
             };
             if let Some(old) = self.resolved.insert(address, new) {
                 self.discard_resolved(old);
             }
+        }
+        if depth && self.raw_depths.contains(&address) && self.resolved[&address].raw.is_none() {
+            let image = &self.resolved[&address].image;
+            let size = (image.width, image.height);
+            let raw = self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?;
+            self.resolved.get_mut(&address).expect("checked").raw = Some(raw);
         }
         self.generation += 1;
         let generation = self.generation;
@@ -2679,16 +2764,7 @@ impl Renderer {
         let length = readback.width as usize * readback.height as usize * 4;
         // SAFETY: the GPU has finished writing the mapped, coherent buffer.
         let texels = unsafe { std::slice::from_raw_parts(readback.buffer.mapped, length) };
-        let mut pixels = vec![255_u8; length];
-        for (target, source) in pixels.chunks_exact_mut(4).zip(texels.chunks_exact(4)) {
-            for (component, select) in readback.swizzle[..3].iter().enumerate() {
-                target[component] = match select {
-                    0..=3 => source[usize::from(*select)],
-                    5 => 255,
-                    _ => 0,
-                };
-            }
-        }
+        let pixels = select_components(texels, readback.swizzle);
         self.finished = Some(GuestSwapFrame {
             physical_base: 0,
             width: readback.width,
@@ -2717,6 +2793,13 @@ impl Renderer {
                 self.targets.len(),
                 self.pipelines.len(),
                 self.stats.skipped,
+            );
+            eprintln!(
+                "renderer: KiB per frame: {} system, {} constants, {} vertices, {} indices",
+                self.stats.system_bytes / 60 / 1024,
+                self.stats.constant_bytes / 60 / 1024,
+                self.stats.vertex_bytes / 60 / 1024,
+                self.stats.index_bytes / 60 / 1024,
             );
             self.stats = Stats::default();
         }
@@ -3163,6 +3246,19 @@ fn blend_state(control: u32, mask: u32) -> vk::PipelineColorBlendAttachmentState
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn components_are_selected_as_the_swizzle_says() {
+        let texels = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(
+            select_components(&texels, [2, 1, 0, 3]),
+            [3, 2, 1, 255, 7, 6, 5, 255]
+        );
+        assert_eq!(
+            select_components(&texels, [3, 4, 5, 0]),
+            [4, 0, 255, 255, 8, 0, 255, 255]
+        );
+    }
 
     #[test]
     fn strips_fans_and_quads_become_lists() {
