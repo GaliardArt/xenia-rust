@@ -10505,6 +10505,11 @@ impl KernelRuntime {
                 let mut next = bytes;
                 if kind == 2 {
                     if current_owner != owner || recursion == 0 || count < 0 {
+                        // The title does not look at the result; the section stays held.
+                        eprintln!(
+                            "kernel: thread {} ({owner:08X}) leaves critical section {:08X}, held by {current_owner:08X} ({count}, {recursion})",
+                            context.thread_id, address.0
+                        );
                         return Err(STATUS_MUTANT_NOT_OWNED);
                     }
                     let count = count.checked_sub(1).ok_or(STATUS_NOT_SUPPORTED)?;

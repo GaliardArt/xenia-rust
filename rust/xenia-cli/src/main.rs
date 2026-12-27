@@ -1,4 +1,5 @@
 mod content_store;
+mod freeze;
 mod host_input;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -971,6 +972,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             let gpu_state = runtime.guest_gpu_state();
             let mut audio_until: Option<std::time::Instant> = None;
             let mut parallel: Option<ParallelCpus> = None;
+            let mut freeze_watch = freeze::FreezeWatch::new();
+            let mut live_input = host_input::LiveInput::from_environment();
             while quanta_completed < instruction_limit {
                 if window_closed.load(Ordering::Relaxed) {
                     println!("probe-title: window closed at instructions={quanta_completed}");
@@ -1003,7 +1006,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                if let Some(script) = &input_script {
+                if jit && freeze_watch.is_due(gpu_state.observed_swap_requests()) {
+                    freeze_watch.report(&runtime, boot.process_id, boot.main_thread_id);
+                }
+                if let Some(live) = &mut live_input {
+                    if let Some(input) = live.poll() {
+                        host_input.set(host_input::Source::Script, input);
+                    }
+                } else if let Some(script) = &input_script {
                     let swaps = gpu_state.observed_swap_requests();
                     host_input.set(host_input::Source::Script, script.at(swaps));
                 }

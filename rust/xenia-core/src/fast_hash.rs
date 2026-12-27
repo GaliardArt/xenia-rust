@@ -58,9 +58,65 @@ impl Hasher for FastHasher {
     }
 }
 
+/// A quick hash of all of `bytes`, to notice changes.
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
+    content_hash_with(bytes.len(), word, |at| bytes[at])
+}
+
+/// [`content_hash`] of `length` bytes that `word` reads eight at a time, from the position it is
+/// given, and `byte` singly. They may be changing meanwhile: that gives some other hash.
+#[inline]
+pub fn content_hash_with(
+    length: usize,
+    word: impl Fn(usize) -> u64,
+    byte: impl Fn(usize) -> u8,
+) -> u64 {
+    const FACTORS: [u64; 4] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xC2B2_AE3D_27D4_EB4F,
+        0x1656_67B1_9E37_79F9,
+        0xD6E8_FEB8_6659_FD93,
+    ];
+    let mix =
+        |hash: u64, word: u64, factor: u64| (hash ^ word).wrapping_mul(factor).rotate_left(29);
+    let mut lanes = FACTORS;
+    let blocks = length / 32;
+    for block in 0..blocks {
+        for (index, (lane, factor)) in lanes.iter_mut().zip(FACTORS).enumerate() {
+            *lane = mix(*lane, word(block * 32 + index * 8), factor);
+        }
+    }
+    let mut at = blocks * 32;
+    let mut hash = length as u64 ^ 0xCBF2_9CE4_8422_2325;
+    while at + 8 <= length {
+        hash = mix(hash, word(at), FACTORS[0]);
+        at += 8;
+    }
+    while at < length {
+        hash = (hash ^ u64::from(byte(at))).wrapping_mul(0x0000_0100_0000_01B3);
+        at += 1;
+    }
+    lanes.into_iter().fold(hash, |hash, lane| {
+        (hash ^ lane).wrapping_mul(FACTORS[0]).rotate_left(31)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_byte_counts_in_a_content_hash() {
+        let bytes: Vec<u8> = (0..77).collect();
+        let whole = content_hash(&bytes);
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x10;
+            assert_ne!(content_hash(&changed), whole, "byte {at}");
+            assert_ne!(content_hash(&bytes[..at]), whole);
+        }
+    }
 
     #[test]
     fn aligned_keys_spread_over_both_ends_of_the_hash() {

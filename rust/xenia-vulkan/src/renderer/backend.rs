@@ -1,6 +1,6 @@
 //! Connects [`Renderer`] to the guest command processor.
 
-use super::Renderer;
+use super::{GuestBytes, Renderer};
 use ash::vk;
 use std::sync::Mutex;
 use xenia_core::gpu::{
@@ -70,11 +70,44 @@ impl RendererBackend {
         if state.failed {
             return Err(GpuDrawBackendError::DeviceLost);
         }
-        let read = |address: u32, out: &mut [u8]| memory.read_bytes(address, out);
-        let result = state
-            .renderer
-            .draw(draw, shaders.0, shaders.1, indices, registers, &read);
+        let result = state.renderer.draw(
+            draw,
+            shaders.0,
+            shaders.1,
+            indices,
+            registers,
+            &Physical(memory),
+        );
         state.check(result)
+    }
+}
+
+struct Physical<'a, 'b>(&'a GuestPhysicalMemory<'b>);
+
+impl GuestBytes for Physical<'_, '_> {
+    fn read(&self, address: u32, out: &mut [u8]) -> usize {
+        self.0.read_bytes(address, out)
+    }
+
+    fn hash(&self, address: u32, length: u32) -> u64 {
+        self.0.content_hash(address, length)
+    }
+}
+
+/// Memory read a word at a time.
+struct Words<'a>(std::cell::RefCell<&'a mut dyn FnMut(u32) -> Option<u32>>);
+
+impl GuestBytes for Words<'_> {
+    fn read(&self, address: u32, out: &mut [u8]) -> usize {
+        let mut done = 0;
+        for word in out.chunks_exact_mut(4) {
+            let Some(value) = (self.0.borrow_mut())(address + done as u32) else {
+                break;
+            };
+            word.copy_from_slice(&value.to_be_bytes());
+            done += 4;
+        }
+        done
     }
 }
 
@@ -118,6 +151,10 @@ impl GpuDrawBackend for RendererBackend {
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
         // Guest memory is read when a draw is recorded, so the CPU side is always coherent.
         Ok(())
+    }
+
+    fn reads_indices(&self) -> bool {
+        true
     }
 
     fn execute_draw(
@@ -210,18 +247,7 @@ impl GpuDrawBackend for RendererBackend {
         if state.failed {
             return Err(GpuDrawBackendError::DeviceLost);
         }
-        let reader = std::cell::RefCell::new(read_physical);
-        let read = |address: u32, out: &mut [u8]| {
-            let mut done = 0;
-            for word in out.chunks_exact_mut(4) {
-                let Some(value) = (reader.borrow_mut())(address + done as u32) else {
-                    break;
-                };
-                word.copy_from_slice(&value.to_be_bytes());
-                done += 4;
-            }
-            done
-        };
+        let read = Words(std::cell::RefCell::new(read_physical));
         let result = state.renderer.swap(request, &read);
         let frame = state.check(result)?;
         state.swaps += 1;

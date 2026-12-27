@@ -118,8 +118,54 @@ fn merge(a: PadInput, b: PadInput) -> PadInput {
     }
 }
 
-/// `XENIA_INPUT_SCRIPT=swap:length:buttons[:lx:ly:rx:ry],...`: input at given frames, for
-/// unattended runs. Buttons are hexadecimal, sticks -100..100.
+/// `buttons[:lx:ly:rx:ry[:lt:rt]]`: buttons hexadecimal, sticks -100..100, triggers 0..100.
+fn pad(fields: &[&str]) -> Option<PadInput> {
+    let percent = |index: usize, least: i16| -> Option<i16> {
+        fields.get(index).map_or(Some(0), |field| {
+            Some(field.parse::<i16>().ok()?.clamp(least, 100))
+        })
+    };
+    let stick = |index| Some(percent(index, -100)? * 327);
+    let trigger = |index| Some((percent(index, 0)? * 255 / 100) as u8);
+    Some(PadInput {
+        buttons: u16::from_str_radix(fields.first()?, 16).ok()?,
+        thumb_lx: stick(1)?,
+        thumb_ly: stick(2)?,
+        thumb_rx: stick(3)?,
+        thumb_ry: stick(4)?,
+        left_trigger: trigger(5)?,
+        right_trigger: trigger(6)?,
+    })
+}
+
+/// `XENIA_INPUT_FILE=path`: a file that holds the input of the moment in the form of [`pad`],
+/// read again all the time, to play from another program.
+pub struct LiveInput {
+    path: std::path::PathBuf,
+    read: std::time::Instant,
+}
+
+impl LiveInput {
+    pub fn from_environment() -> Option<Self> {
+        Some(Self {
+            path: std::env::var_os("XENIA_INPUT_FILE")?.into(),
+            read: std::time::Instant::now(),
+        })
+    }
+
+    /// The input, if it is time to look. A file caught half written counts for nothing.
+    pub fn poll(&mut self) -> Option<PadInput> {
+        if self.read.elapsed() < Duration::from_millis(10) {
+            return None;
+        }
+        self.read = std::time::Instant::now();
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        pad(&text.trim().split(':').collect::<Vec<_>>())
+    }
+}
+
+/// `XENIA_INPUT_SCRIPT=swap:length:buttons[:lx:ly:rx:ry[:lt:rt]],...`: input at given frames, for
+/// unattended runs, in the form of [`pad`].
 pub struct InputScript(Vec<(u64, u64, PadInput)>);
 
 impl InputScript {
@@ -130,26 +176,9 @@ impl InputScript {
     fn parse(text: &str) -> Option<Self> {
         let entry = |text: &str| {
             let fields: Vec<_> = text.trim().split(':').collect();
-            let stick = |index: usize| -> Option<i16> {
-                fields.get(index).map_or(Some(0), |field| {
-                    let percent = field.parse::<i16>().ok()?.clamp(-100, 100);
-                    Some(percent * 327)
-                })
-            };
             let start = fields.first()?.parse().ok()?;
             let length: u64 = fields.get(1)?.parse().ok()?;
-            Some((
-                start,
-                start + length,
-                PadInput {
-                    buttons: u16::from_str_radix(fields.get(2)?, 16).ok()?,
-                    thumb_lx: stick(3)?,
-                    thumb_ly: stick(4)?,
-                    thumb_rx: stick(5)?,
-                    thumb_ry: stick(6)?,
-                    ..PadInput::default()
-                },
-            ))
+            Some((start, start + length, pad(fields.get(2..)?)?))
         };
         text.split(',').map(entry).collect::<Option<_>>().map(Self)
     }
@@ -197,5 +226,8 @@ mod tests {
         );
         assert_eq!(script.at(15).buttons, 0);
         assert!(InputScript::parse("nonsense").is_none());
+        assert!(InputScript::parse("10:5").is_none());
+        let driving = pad(&["0", "-50", "0", "0", "0", "0", "100"]).unwrap();
+        assert_eq!((driving.thumb_lx, driving.right_trigger), (-16350, 255));
     }
 }

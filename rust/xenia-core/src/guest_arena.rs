@@ -326,6 +326,27 @@ impl FlatMemory {
         done
     }
 
+    /// Hash of the `length` bytes from `address` on, or of as many as [`Self::copy_out`] would copy.
+    pub fn content_hash(&self, address: u32, length: u32) -> u64 {
+        let end = u64::from(address) + u64::from(length);
+        let mut at = u64::from(address);
+        while at < end
+            && u32::try_from(at).is_ok_and(|at| self.arena.page_flags(at) & PAGE_LOOSE_READ != 0)
+        {
+            at = (at / u64::from(PAGE_SIZE) + 1) * u64::from(PAGE_SIZE);
+        }
+        let length = at.min(end) - u64::from(address);
+        // SAFETY: an address inside the arena's mapping.
+        let start = unsafe { self.arena.memory.base.as_ptr().add(address as usize) };
+        crate::fast_hash::content_hash_with(
+            length as usize,
+            // SAFETY: inside `length`, whose pages are mapped; guest races read torn data at worst.
+            |at| u64::from_le(unsafe { start.add(at).cast::<u64>().read_unaligned() }),
+            // SAFETY: as above.
+            |at| unsafe { start.add(at).read() },
+        )
+    }
+
     /// Whether an aligned word lies in memory that may be written.
     pub fn word_writable(&self, address: u32) -> bool {
         address & 3 == 0 && self.arena.page_flags(address) & PAGE_LOOSE_WRITE != 0

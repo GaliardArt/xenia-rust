@@ -94,6 +94,18 @@ impl<'a> GuestPhysicalMemory<'a> {
         }
     }
 
+    /// Hash of the bytes [`Self::read_bytes`] would copy, without copying them.
+    pub fn content_hash(&self, physical: u32, length: u32) -> u64 {
+        let Ok(address) = gpu_physical_to_guest_address(physical) else {
+            return 0;
+        };
+        let length = length.min(GPU_PHYSICAL_APERTURE_SIZE - physical);
+        match &self.view {
+            View::Exclusive(space) => space.flat_memory().content_hash(address.0, length),
+            View::Flat(flat) => flat.content_hash(address.0, length),
+        }
+    }
+
     /// The mapped region containing `physical`, or an error if it is unmapped.
     pub fn region(&self, physical: u32) -> Result<PhysicalRegionInfo, PhysicalGuestMemoryError> {
         let address = gpu_physical_to_guest_address(physical)?;

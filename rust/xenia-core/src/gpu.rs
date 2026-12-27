@@ -486,6 +486,8 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 /// guest state but remain pending; they are not retired or rendered here.
 struct PreparedIndirectSegment {
     registers: Vec<(usize, u32)>,
+    /// The packets themselves, for their room.
+    words: Vec<u32>,
     physical: Vec<(u32, u32)>,
     shaders: Vec<(GpuShaderStage, SharedWords)>,
     pending_draw: Option<GpuPendingDrawDiagnostic>,
@@ -547,6 +549,7 @@ where
         &active_vertex_shader.to_vec().into(),
         &active_pixel_shader.to_vec().into(),
         [None; 4],
+        Default::default(),
     )?;
     if let Some(draw) = &mut prepared.pending_draw {
         draw.registers = with_writes(register_snapshot, &prepared.registers).into();
@@ -573,7 +576,8 @@ fn with_writes(before: &[u32], writes: &[(usize, u32)]) -> Vec<u32> {
 }
 
 /// `bin_words` are the guest's last bin mask/select words (lo/hi each); `None` means every bin
-/// selected. A predicated packet runs only when `(mask & select) != 0` over 64 bits.
+/// selected. A predicated packet runs only when `(mask & select) != 0` over 64 bits. The last
+/// argument is room to work in, from an earlier segment.
 #[allow(clippy::too_many_arguments)]
 fn prepare_indirect_list_with_bins<R>(
     base: u32,
@@ -584,6 +588,7 @@ fn prepare_indirect_list_with_bins<R>(
     active_vertex_shader: &SharedWords,
     active_pixel_shader: &SharedWords,
     mut bin_words: [Option<u32>; 4],
+    (mut words, mut registers): (Vec<u32>, Vec<(usize, u32)>),
 ) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
 where
     R: FnMut(u32) -> Option<u32>,
@@ -619,10 +624,12 @@ where
     let segment_base = base + cursor * 4;
     // Read and decode one packet at a time. In particular, never touch bytes
     // after an internal draw until that draw has completed and execution resumes.
-    let mut words = Vec::with_capacity(remaining.min(64) as usize);
+    words.clear();
+    registers.clear();
     let mut packet_cursor = 0_u32;
     let mut prepared = PreparedIndirectSegment {
-        registers: Vec::new(),
+        registers,
+        words: Vec::new(),
         physical: Vec::new(),
         shaders: Vec::new(),
         pending_draw: None,
@@ -874,6 +881,7 @@ where
                 // Diagnostic capture stops at the first draw. No packet in
                 // this list has been committed, so later operations cannot
                 // be observed as completed before the draw is actually run.
+                prepared.words = words;
                 return Ok(prepared);
             }
             GpuPm4PacketKind::Command {
@@ -1226,6 +1234,7 @@ where
         }
         packet_cursor = packet_end as u32;
     }
+    prepared.words = words;
     Ok(prepared)
 }
 
@@ -1294,6 +1303,24 @@ where
     }
 }
 
+/// The indices in `bytes`, `width` bytes each; the endianness has to be one that width allows.
+pub fn decode_gpu_indices(bytes: &[u8], width: u32, endian_mode: u8) -> Vec<u32> {
+    if width == 2 {
+        let words = bytes.chunks_exact(2).map(|word| [word[0], word[1]]);
+        if endian_mode == 1 {
+            words.map(|word| u16::from_be_bytes(word).into()).collect()
+        } else {
+            words.map(|word| u16::from_le_bytes(word).into()).collect()
+        }
+    } else {
+        bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .map(|word| xenos_gpu_swap32(word, u32::from(endian_mode)))
+            .collect()
+    }
+}
+
 /// [`resolve_gpu_draw_indices`] over guest memory, reading the whole buffer at once.
 fn resolve_gpu_draw_indices_from(
     draw: &GpuDrawCommand,
@@ -1316,20 +1343,7 @@ fn resolve_gpu_draw_indices_from(
         if endian_valid && length <= length_bytes {
             bytes.resize(length as usize, 0);
             if memory.read_bytes(physical_address & !(width - 1), bytes) == bytes.len() {
-                return Ok(if width == 2 {
-                    let words = bytes.chunks_exact(2).map(|word| [word[0], word[1]]);
-                    if endian_mode == 1 {
-                        words.map(|word| u16::from_be_bytes(word).into()).collect()
-                    } else {
-                        words.map(|word| u16::from_le_bytes(word).into()).collect()
-                    }
-                } else {
-                    bytes
-                        .chunks_exact(4)
-                        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-                        .map(|word| xenos_gpu_swap32(word, u32::from(endian_mode)))
-                        .collect()
-                });
+                return Ok(decode_gpu_indices(bytes, width, endian_mode));
             }
         }
     }
@@ -1436,6 +1450,12 @@ pub trait GpuDrawBackend: Send + Sync {
     /// device-memory dependency; the default deliberately fails closed.
     fn make_coherent(&self) -> Result<(), GpuDrawBackendError> {
         Err(GpuDrawBackendError::UnsupportedState)
+    }
+
+    /// Whether the backend reads the indices of indirect draws from guest memory itself; it then
+    /// gets none.
+    fn reads_indices(&self) -> bool {
+        false
     }
 
     fn execute_draw(
@@ -1678,6 +1698,8 @@ struct GpuCommandEngine {
     passed_samples: u32,
     /// Scratch space for index buffers.
     index_bytes: Vec<u8>,
+    /// Scratch space for the packets and register writes of a segment.
+    segment_room: (Vec<u32>, Vec<(usize, u32)>),
 }
 
 impl GpuCommandEngine {
@@ -3295,11 +3317,16 @@ impl GuestGpuState {
                                 }
                                 IndirectDrawState::NotSubmitted
                                 | IndirectDrawState::Rejected(_) => {
-                                    let indices = match resolve_gpu_draw_indices_from(
-                                        &diagnostic.draw,
-                                        &context.borrow(),
-                                        &mut engine.index_bytes,
-                                    ) {
+                                    let indices = if renderer.reads_indices() {
+                                        Ok(Vec::new())
+                                    } else {
+                                        resolve_gpu_draw_indices_from(
+                                            &diagnostic.draw,
+                                            &context.borrow(),
+                                            &mut engine.index_bytes,
+                                        )
+                                    };
+                                    let indices = match indices {
                                         Ok(indices) => indices,
                                         Err(error) => {
                                             engine.progress.pending_draw = Some(diagnostic.draw);
@@ -3488,6 +3515,7 @@ impl GuestGpuState {
                                 address
                             })
                         };
+                        let room = std::mem::take(&mut engine.segment_room);
                         let mut prepared = match prepare_indirect_list_with_bins(
                             resume.base,
                             resume.dwords,
@@ -3497,6 +3525,7 @@ impl GuestGpuState {
                             &engine.active_vertex_shader,
                             &engine.active_pixel_shader,
                             engine.bin_words,
+                            room,
                         ) {
                             Ok(prepared) => prepared,
                             Err(IndirectDecodeFailure::Physical(address)) => {
@@ -3583,6 +3612,10 @@ impl GuestGpuState {
                             }
                         }
 
+                        engine.segment_room = (
+                            std::mem::take(&mut prepared.words),
+                            std::mem::take(&mut prepared.registers),
+                        );
                         for (stage, microcode) in prepared.shaders.drain(..) {
                             match stage {
                                 GpuShaderStage::Vertex => {
@@ -4603,6 +4636,7 @@ mod tests {
                 &SharedWords::default(),
                 &SharedWords::default(),
                 bins,
+                Default::default(),
             )
         };
         // Default: every bin selected, so the packet runs.

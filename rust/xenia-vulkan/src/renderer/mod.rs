@@ -20,23 +20,25 @@ pub mod translator;
 
 use crate::shader::ShaderStage;
 use ash::vk;
+use ash::vk::Handle;
 use compiler::{Finished, ShaderFiles, Workers};
 use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
 use edram::Edram;
-use geometry::{Check, Geometry, KEPT_BYTES, Place};
+use geometry::{Geometry, KEPT_BYTES, Place};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
 use translator::{FetchDimension, TextureSlot, TranslateError, TranslatedShader, VertexMode};
 use xenia_core::GuestSwapFrame;
-use xenia_core::fast_hash::{FastHasher, FastMap, FastSet};
-use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
+use xenia_core::fast_hash::{FastHasher, FastMap, FastSet, content_hash};
+use xenia_core::gpu::{GpuDrawCommand, GpuDrawIndexSource, GpuSwapRequest, decode_gpu_indices};
 
 const FRAMES: usize = 2;
 /// Where in `Renderer::memory` the data that stays begins: behind the uploads of the frames.
 const KEPT_BASE: u64 = FRAMES as u64 * device::UPLOAD_BYTES;
 const EDRAM_TILES: u32 = 2048;
+const STEADY_FRAMES: u32 = 8;
 /// The shaders' `System` block: what comes before its slots, and with all of them.
 const SYSTEM_FIXED: usize = 64;
 const SLOT_WORDS: usize = 12;
@@ -91,7 +93,19 @@ mod register {
 use register as reg;
 
 /// Guest physical memory as the renderer needs it: copies bytes, returns how many were mapped.
-pub type ReadMemory<'a> = &'a dyn Fn(u32, &mut [u8]) -> usize;
+pub trait GuestBytes {
+    /// Copies guest memory from a physical address on; returns how many bytes were there.
+    fn read(&self, address: u32, out: &mut [u8]) -> usize;
+
+    /// Hash of a range, or of the part of it that is there.
+    fn hash(&self, address: u32, length: u32) -> u64 {
+        let mut bytes = vec![0; length as usize];
+        let count = self.read(address, &mut bytes);
+        content_hash(&bytes[..count])
+    }
+}
+
+pub type ReadMemory<'a> = &'a dyn GuestBytes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TargetKey {
@@ -123,7 +137,11 @@ struct CachedTexture {
     image: Image,
     swizzle: [u8; 4],
     fingerprint: u64,
+    /// The brief one.
+    samples: u64,
     checked_frame: u64,
+    /// For how many frames in a row nothing has changed.
+    steady: u32,
     used_frame: u64,
     bytes: u64,
 }
@@ -186,6 +204,36 @@ struct Stats {
     index_bytes: u64,
 }
 
+/// Constants the GPU has already in this frame, and where.
+#[derive(Default)]
+struct Constants {
+    runs: Vec<(u16, u16)>,
+    words: Vec<u32>,
+    offset: Option<u64>,
+}
+
+/// What a draw needs to know about its indices once the GPU has them.
+#[derive(Clone, Copy)]
+struct IndexList {
+    class: u8,
+    count: u32,
+    low: u32,
+    high: u32,
+}
+
+/// Everything the dynamic state of a draw is made from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawState {
+    scissor: vk::Rect2D,
+    class: u8,
+    indexed: bool,
+    raster: u32,
+    depth: u32,
+    stencil: [u32; 2],
+    bias: [u32; 2],
+    blend: [u32; 4],
+}
+
 pub struct Renderer {
     gpu: Gpu,
     frames: Vec<Frame>,
@@ -221,12 +269,26 @@ pub struct Renderer {
     geometry: Geometry,
     /// Copies of the frame's uploads to where they stay.
     kept_copies: Vec<vk::BufferCopy>,
-    /// Per bank: the constants last uploaded in this frame, and where.
-    constants: [(Vec<u32>, Option<u64>); 2],
+    /// Per bank: the constants last uploaded in this frame.
+    constants: [Constants; 2],
+    /// Index lists by the content they were made from, as in [`Geometry`].
+    index_lists: FastMap<(u64, u64), IndexList>,
+    /// Room for the shaders' `System` block.
+    system: Vec<u32>,
+    /// The guest's indices of the present draw.
+    index_bytes: Vec<u8>,
+    /// Descriptor sets of this frame by the views and samplers in them.
+    texture_sets: FastMap<Vec<u64>, [vk::DescriptorSet; 2]>,
+    /// What the present command buffer was last told.
+    bound: Option<(vk::Pipeline, DrawState)>,
+    /// Per stage: the last shader looked up.
+    last_shaders: [Option<(Vec<u32>, u64)>; 2],
     stats: Stats,
     print_stats: bool,
     timings: Option<timings::Timings>,
     scratch: Vec<u8>,
+    /// The guest's picture on its way to the host.
+    picture: Option<Image>,
     /// Holds depth texels on their way to a color image.
     depth_buffer: Buffer,
     capture: Option<Capture>,
@@ -278,42 +340,23 @@ enum ShaderStage2 {
     Pixel,
 }
 
-fn fnv(bytes: &[u8], seed: u64) -> u64 {
-    let mut chunks = bytes.chunks_exact(8);
-    let mut hash = seed ^ 0xCBF2_9CE4_8422_2325;
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
-        hash = (hash ^ word)
+/// A cheap content check of guest ranges: everything if small, spread samples if large; only a
+/// few of them if `brief`.
+fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>, brief: bool) -> u64 {
+    let (size, count) = if brief { (64, 8) } else { (128, 96) };
+    let mut hash = 0_u64;
+    let mut add = |part: u64| {
+        hash = (hash ^ part)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .rotate_left(29);
-    }
-    for byte in chunks.remainder() {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    hash
-}
-
-/// A cheap content check of guest ranges: everything if small, spread samples if large.
-fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>) -> u64 {
-    const SAMPLE: u32 = 128;
-    const SAMPLES: u32 = 96;
-    let mut hash = 0;
-    let mut buffer = [0_u8; 4096];
+            .rotate_left(29)
+    };
     for &(address, length) in ranges {
-        if length <= SAMPLE * SAMPLES {
-            let mut at = 0;
-            while at < length {
-                let size = (length - at).min(4096);
-                read(address + at, &mut buffer[..size as usize]);
-                hash = fnv(&buffer[..size as usize], hash);
-                at += size;
-            }
+        if length <= size * count {
+            add(read.hash(address, length));
         } else {
-            let step = (length - SAMPLE) / (SAMPLES - 1);
-            for sample in 0..SAMPLES {
-                let at = (address + sample * step) & !15;
-                read(at, &mut buffer[..SAMPLE as usize]);
-                hash = fnv(&buffer[..SAMPLE as usize], hash);
+            let step = (length - size) / (count - 1);
+            for sample in 0..count {
+                add(read.hash((address + sample * step) & !15, size));
             }
         }
     }
@@ -324,59 +367,67 @@ fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>) -> u64 {
 /// 5 = one).
 fn select_components(texels: &[u8], swizzle: [u8; 4]) -> Vec<u8> {
     let mut fixed = 0xFF00_0000_u32;
-    let (mut shifts, mut masks) = ([0; 3], [0; 3]);
+    // Per output byte: the texel's byte, or 0x80 for none.
+    let mut order = [0x80_u8; 4];
     for (component, select) in swizzle[..3].iter().enumerate() {
         match select {
-            0..=3 => (shifts[component], masks[component]) = (u32::from(*select) * 8, 0xFF),
+            0..=3 => order[component] = *select,
             5 => fixed |= 0xFF << (8 * component),
             _ => {}
         }
     }
-    let mut pixels = vec![0; texels.len()];
-    for (target, source) in pixels.chunks_exact_mut(4).zip(texels.chunks_exact(4)) {
-        let source = u32::from_le_bytes([source[0], source[1], source[2], source[3]]);
-        let value = fixed
-            | (source >> shifts[0] & masks[0])
-            | (source >> shifts[1] & masks[1]) << 8
-            | (source >> shifts[2] & masks[2]) << 16;
-        target.copy_from_slice(&value.to_le_bytes());
+    let mut pixels = Vec::with_capacity(texels.len());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        unsafe { shuffle_pixels(texels, order, fixed, &mut pixels) };
+        done = pixels.len();
+    }
+    for texel in texels[done..].chunks_exact(4) {
+        let picked = order.map(|at| texel.get(usize::from(at)).copied().unwrap_or(0));
+        pixels.extend_from_slice(&(u32::from_le_bytes(picked) | fixed).to_le_bytes());
     }
     pixels
 }
 
-/// A quick hash of all of `bytes`, eight at a time in four lanes.
-fn content_hash(bytes: &[u8]) -> u64 {
-    const FACTORS: [u64; 4] = [
-        0x9E37_79B9_7F4A_7C15,
-        0xC2B2_AE3D_27D4_EB4F,
-        0x1656_67B1_9E37_79F9,
-        0xD6E8_FEB8_6659_FD93,
-    ];
-    let mut lanes = FACTORS;
-    let mut chunks = bytes.chunks_exact(32);
-    for chunk in &mut chunks {
-        for ((lane, factor), word) in lanes.iter_mut().zip(FACTORS).zip(chunk.chunks_exact(8)) {
-            let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
-            *lane = (*lane ^ word).wrapping_mul(factor).rotate_left(29);
+/// As much of [`select_components`] as fits whole blocks of eight pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn shuffle_pixels(texels: &[u8], order: [u8; 4], fixed: u32, pixels: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+    let blocks = texels.len() / 32;
+    pixels.reserve(blocks * 32);
+    let lane: [u8; 16] = std::array::from_fn(|at| match order[at % 4] {
+        0x80 => 0x80,
+        from => from + (at as u8 & !3),
+    });
+    // SAFETY: loads stay inside `lane` and `texels`; stores inside the room just reserved, all of
+    // which is written before the length says so.
+    unsafe {
+        let order = _mm256_broadcastsi128_si256(_mm_loadu_si128(lane.as_ptr().cast()));
+        let fixed = _mm256_set1_epi32(fixed as i32);
+        for block in 0..blocks {
+            let source = _mm256_loadu_si256(texels.as_ptr().add(block * 32).cast());
+            let picked = _mm256_or_si256(_mm256_shuffle_epi8(source, order), fixed);
+            _mm256_storeu_si256(pixels.as_mut_ptr().add(block * 32).cast(), picked);
         }
+        pixels.set_len(blocks * 32);
     }
-    let rest = fnv(chunks.remainder(), bytes.len() as u64);
-    lanes.into_iter().fold(rest, |hash, lane| {
-        (hash ^ lane).wrapping_mul(FACTORS[0]).rotate_left(31)
-    })
 }
 
 /// Hash of a few places all over a range, to notice that something else is there now.
 fn sample_hash(address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
-    const SAMPLES: u32 = 24;
-    const SIZE: usize = 32;
-    let mut bytes = [0; SAMPLES as usize * SIZE];
-    let last = length.saturating_sub(SIZE as u32);
-    for (index, sample) in (0..SAMPLES).zip(bytes.chunks_exact_mut(SIZE)) {
-        let at = u64::from(last) * u64::from(index) / u64::from(SAMPLES - 1);
-        read(address + (at as u32 & !3), sample);
-    }
-    content_hash(&bytes)
+    const SAMPLES: u64 = 24;
+    const SIZE: u32 = 32;
+    let last = u64::from(length.saturating_sub(SIZE));
+    (0..SAMPLES).fold(0, |hash, index| {
+        let at = (last * index / (SAMPLES - 1)) as u32 & !3;
+        let sample = read.hash(address + at, SIZE.min(length));
+        (hash ^ sample)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(29)
+    })
 }
 
 fn sign_extend(value: u32, bits: u32) -> i32 {
@@ -436,6 +487,47 @@ fn mapping(swizzle: [u8; 4]) -> vk::ComponentMapping {
 const IDENTITY: [u8; 4] = [0, 1, 2, 3];
 
 /// Triangle, line or point indices after decomposing strips, fans and quads.
+/// The index that ends a strip or fan, where the title uses one.
+fn restart_index(command: &GpuDrawCommand, registers: &[u32]) -> Option<u32> {
+    let index = registers[reg::VGT_MULTI_PRIM_IB_RESET_INDX];
+    (registers[reg::PA_SU_SC_MODE_CNTL] >> 21 & 1 != 0).then_some(
+        if command.index_size_bytes == 2 {
+            index & 0xFFFF
+        } else {
+            index
+        },
+    )
+}
+
+/// The primitive class and host index list of a draw, from the `indices` given with it, from the
+/// `bytes` read from guest memory, or counted up.
+fn decode_indices(
+    command: &GpuDrawCommand,
+    indices: &[u32],
+    registers: &[u32],
+    bytes: &[u8],
+) -> Option<(u8, Vec<u32>)> {
+    let made;
+    let indices = match command.index_source {
+        _ if !indices.is_empty() => indices,
+        GpuDrawIndexSource::Dma { endian_mode, .. } => {
+            made = decode_gpu_indices(bytes, u32::from(command.index_size_bytes), endian_mode);
+            &made
+        }
+        GpuDrawIndexSource::AutoIndex => {
+            made = (0..u32::from(command.index_count)).collect();
+            &made
+        }
+        GpuDrawIndexSource::Immediate => return None,
+    };
+    let (class, list) = list_indices(
+        command.primitive_type,
+        indices,
+        restart_index(command, registers),
+    )?;
+    Some((class, list.into_owned()))
+}
+
 fn list_indices(
     primitive: u8,
     indices: &[u32],
@@ -603,9 +695,16 @@ impl Renderer {
             geometry: Geometry::new(KEPT_BASE),
             kept_copies: Vec::new(),
             constants: Default::default(),
+            index_lists: FastMap::default(),
+            system: Vec::new(),
+            index_bytes: Vec::new(),
+            texture_sets: FastMap::default(),
+            bound: None,
+            last_shaders: [None, None],
             stats: Stats::default(),
             timings,
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
+            picture: None,
             scratch: Vec::new(),
             capture: Capture::from_environment(),
             finished: None,
@@ -709,9 +808,11 @@ impl Renderer {
             unsafe { self.gpu.device.device_wait_idle()? };
         }
         self.mark(|| "other".to_owned());
-        for (_, offset) in &mut self.constants {
-            *offset = None;
+        for bank in &mut self.constants {
+            bank.offset = None;
         }
+        self.texture_sets.clear();
+        self.bound = None;
         self.recording = true;
         Ok(())
     }
@@ -1125,13 +1226,23 @@ impl Renderer {
         microcode: &[u32],
         mode: VertexMode,
     ) -> Option<(u64, ShaderStage2, VertexMode)> {
-        let mut hasher = FastHasher::default();
-        microcode.hash(&mut hasher);
         let kind = match stage {
             ShaderStage::Vertex => ShaderStage2::Vertex,
             ShaderStage::Pixel => ShaderStage2::Pixel,
         };
-        let key = (hasher.finish(), kind, mode);
+        // Often the shader of the draw before.
+        let last = &mut self.last_shaders[usize::from(stage == ShaderStage::Pixel)];
+        let hash = match last {
+            Some((words, hash)) if words == microcode => *hash,
+            _ => {
+                let mut hasher = FastHasher::default();
+                microcode.hash(&mut hasher);
+                let hash = hasher.finish();
+                *last = Some((microcode.to_vec(), hash));
+                hash
+            }
+        };
+        let key = (hash, kind, mode);
         self.take_compiled();
         if !self.shaders.contains_key(&key) {
             let shader = match translator::translate(stage, microcode, mode) {
@@ -1333,15 +1444,18 @@ impl Renderer {
         &mut self,
         key: &TextureKey,
         read: ReadMemory<'_>,
-        fingerprint: u64,
     ) -> GpuResult<Option<CachedTexture>> {
+        // Before the data itself: what changes meanwhile is then loaded again.
+        let ranges = texture::memory_ranges(key);
+        let hash = |brief| fingerprint(&ranges, read, brief);
+        let (fingerprint, samples) = (hash(false), hash(true));
         let Some(host) = texture::host_format(key.format, key.signed) else {
             *self.stats.skipped.entry("texture-format").or_default() += 1;
             return Ok(None);
         };
         let mut staging = std::mem::take(&mut self.scratch);
         staging.clear();
-        let levels = texture::load(key, &host, read, &mut staging);
+        let levels = texture::load(key, &host, &|at, out| read.read(at, out), &mut staging);
         if !self.frames[self.current].has_room(staging.len() as u64) {
             self.scratch = staging;
             return Ok(None);
@@ -1411,7 +1525,9 @@ impl Renderer {
             image,
             swizzle: host.swizzle,
             fingerprint,
+            samples,
             checked_frame: self.frame_number,
+            steady: 0,
             used_frame: self.frame_number,
             bytes,
         }))
@@ -1450,7 +1566,7 @@ impl Renderer {
             {
                 resolved.checked_frame = frame;
                 let range = resolved_range(key.base, &resolved.image, resolved.format);
-                if fingerprint(&[range], read) != resolved.fingerprint {
+                if fingerprint(&[range], read, false) != resolved.fingerprint {
                     // The CPU reused the memory for something else.
                     let resolved = self.resolved.remove(&key.base).expect("just found");
                     self.discard_resolved(resolved);
@@ -1466,18 +1582,27 @@ impl Renderer {
             Some(cached) => {
                 cached.used_frame = frame;
                 if cached.checked_frame == frame {
-                    None
+                    false
                 } else {
                     cached.checked_frame = frame;
-                    let current = fingerprint(&texture::memory_ranges(&key), read);
-                    (current != cached.fingerprint).then_some(current)
+                    let ranges = texture::memory_ranges(&key);
+                    // What has not changed for long is mostly looked at in a few places.
+                    let brief = cached.steady >= STEADY_FRAMES
+                        && (frame ^ u64::from(key.base >> 12)) % STEADY_FRAMES as u64 != 0;
+                    let same = if brief {
+                        fingerprint(&ranges, read, true) == cached.samples
+                    } else {
+                        fingerprint(&ranges, read, false) == cached.fingerprint
+                    };
+                    cached.steady = if same { cached.steady + 1 } else { 0 };
+                    !same
                 }
             }
-            None => Some(fingerprint(&texture::memory_ranges(&key), read)),
+            None => true,
         };
-        if let Some(fingerprint) = stale {
+        if stale {
             let loaded = xenia_core::stall::watch("texture", key.base.into(), || {
-                self.load_texture(&key, read, fingerprint)
+                self.load_texture(&key, read)
             })?;
             let Some(loaded) = loaded else {
                 return Ok(None);
@@ -1635,20 +1760,14 @@ impl Renderer {
         if registers[reg::RB_SURFACE_INFO] & 0x3FFF == 0 {
             return self.skip("no-surface");
         }
-        let reset = (raster >> 21 & 1 != 0).then_some({
-            let index = registers[reg::VGT_MULTI_PRIM_IB_RESET_INDX];
-            if command.index_size_bytes == 2 {
-                index & 0xFFFF
-            } else {
-                index
-            }
-        });
-        let Some((class, list)) = list_indices(command.primitive_type, indices, reset) else {
-            return self.skip("primitive");
+        let (list, list_key) = match self.index_list(command, indices, registers, read) {
+            Ok(found) => found,
+            Err(reason) => return self.skip(reason),
         };
-        if list.is_empty() {
+        if list.count == 0 {
             return Ok(());
         }
+        let class = list.class;
         // Both faces culled: nothing but side effects this renderer does not model.
         if class == 2 && command.primitive_type != 8 && raster & 3 == 3 {
             return Ok(());
@@ -1693,11 +1812,11 @@ impl Renderer {
         if depth_control & 3 != 0 {
             pass.depth = Some(Self::target_key(registers, None));
         }
-        let keys: Vec<_> = pass.colors.iter().chain([&pass.depth]).copied().collect();
-        if keys.iter().all(Option::is_none) {
+        let keys = pass.colors.iter().chain([&pass.depth]);
+        let keys: Vec<_> = keys.copied().flatten().collect();
+        if keys.is_empty() {
             return Ok(());
         }
-        let keys: Vec<_> = keys.into_iter().flatten().collect();
         for key in keys.iter().copied() {
             self.target(key)?;
             let image = &self.targets[&key];
@@ -1713,7 +1832,8 @@ impl Renderer {
         let vertex_info = Arc::clone(&self.shaders[&vertex].as_ref().expect("checked").info);
         let cleared = if vertex_info.clears && mode == VertexMode::Rectangle {
             let pixel = pixel.map(|key| &*self.shaders[&key].as_ref().expect("checked").info);
-            clear_draw(registers, &pass, pixel, &list, scissor, read)
+            let list = decode_indices(command, indices, registers, &self.index_bytes);
+            list.and_then(|(_, list)| clear_draw(registers, &pass, pixel, &list, scissor, read))
         } else {
             None
         };
@@ -1724,12 +1844,10 @@ impl Renderer {
         self.claim(&keys, rows, registers, overwrites)?;
 
         // Everything this draw uploads must land in one frame.
-        let (low, high) = list.iter().fold((u32::MAX, 0), |(low, high), index| {
-            (low.min(*index), high.max(*index))
-        });
+        let IndexList { low, high, .. } = list;
         let index_offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24);
         let mut ranges = Vec::new();
-        let mut bytes = list.len() as u64 * 4 + 16384;
+        let mut bytes = u64::from(list.count) * 4 + 16384;
         for fetch in &vertex_info.vertex_fetches {
             let at = reg::FETCH_CONSTANTS + usize::from(fetch.constant) * 2;
             let (address, info) = (registers[at] & 0x1FFF_FFFC, registers[at + 1]);
@@ -1761,7 +1879,9 @@ impl Renderer {
             return self.skip("too-large");
         }
 
-        let mut system = [0_u32; SYSTEM_WORDS];
+        // What is left there from other draws is never read.
+        let mut system = std::mem::take(&mut self.system);
+        system.resize(SYSTEM_WORDS, 0);
         let mut slots = 0;
         for (constant, address, start, length, endian) in ranges {
             let offset = self.upload_vertices(address + start, length, read);
@@ -1773,7 +1893,7 @@ impl Renderer {
             system[entry + 1] = endian;
         }
         let short = mode == VertexMode::Indexed && high < 0xFFFF;
-        let index_base = self.upload_indices(&list, short);
+        let index_base = self.upload_indices(list_key, command, indices, registers, short);
 
         // Textures come before the pass begins: loading one may have to end it.
         let pixel_info =
@@ -1798,14 +1918,15 @@ impl Renderer {
             self.gpu.uniform_alignment,
         );
         let system_offset = self.frames[self.current].base + system_offset;
+        self.system = system;
         self.stats.system_bytes += (SYSTEM_FIXED + slots * SLOT_WORDS) as u64 * 4;
         let constants = [
-            self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS, vertex_info.constants),
+            self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS, &vertex_info.constants),
             self.upload_constants(
                 registers,
                 1,
                 reg::PIXEL_CONSTANTS,
-                pixel_info.as_ref().map_or(0, |info| info.constants),
+                pixel_info.as_ref().map_or(&[], |info| &info.constants),
             ),
         ];
 
@@ -1867,7 +1988,7 @@ impl Renderer {
                 "draw {} prim={} n={} vs={:016x} ps={:016x} colors={:?} depth={:?} mask={mask:04x} blend={:08x} dctl={:08x} raster={:08x} cc={:08x} vte={:08x} vport={:?} scissor={:?} surf={:08x} {textures:?}",
                 self.stats.draws,
                 command.primitive_type,
-                list.len(),
+                list.count,
                 vertex.0,
                 pixel.map_or(0, |key| key.0),
                 pass.colors.iter().flatten().collect::<Vec<_>>(),
@@ -1894,14 +2015,37 @@ impl Renderer {
         }
         let pass_depth = pass.depth;
         self.begin_pass(pass)?;
-        self.set_state(registers, scissor, (VIEWPORT, VIEWPORT), class, mode);
+        let state = DrawState {
+            scissor,
+            class,
+            indexed: mode == VertexMode::Indexed,
+            raster,
+            depth: depth_control,
+            stencil: [
+                registers[reg::RB_STENCILREFMASK],
+                registers[reg::RB_STENCILREFMASK_BF],
+            ],
+            // The front offset, or the back one when only back faces use it.
+            bias: {
+                let back = raster >> 11 & 1 == 0;
+                let at = reg::PA_SU_POLY_OFFSET_FRONT_SCALE + if back { 2 } else { 0 };
+                [registers[at], registers[at + 1]]
+            },
+            blend: std::array::from_fn(|index| registers[reg::RB_BLEND_RED + index]),
+        };
+        let bound = self.bound.replace((pipeline, state));
+        if bound.is_none_or(|(_, known)| known != state) {
+            self.set_state(&state, (VIEWPORT, VIEWPORT));
+        }
         let commands = self.draws();
         let frame = &self.frames[self.current];
         let device = &self.gpu.device;
         // SAFETY: a pass is active, and every bound object matches `layout` and stays alive
         // until the frame's fence signals.
         unsafe {
-            device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            if bound.is_none_or(|(known, _)| known != pipeline) {
+                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            }
             device.cmd_bind_descriptor_sets(
                 commands,
                 vk::PipelineBindPoint::GRAPHICS,
@@ -1926,12 +2070,12 @@ impl Renderer {
                             vk::IndexType::UINT32
                         },
                     );
-                    device.cmd_draw_indexed(commands, list.len() as u32, 1, 0, 0, 0);
+                    device.cmd_draw_indexed(commands, list.count, 1, 0, 0, 0);
                 }
                 VertexMode::Rectangle => {
-                    device.cmd_draw(commands, list.len() as u32 / 3 * 6, 1, 0, 0);
+                    device.cmd_draw(commands, list.count / 3 * 6, 1, 0, 0);
                 }
-                VertexMode::Point => device.cmd_draw(commands, list.len() as u32 * 6, 1, 0, 0),
+                VertexMode::Point => device.cmd_draw(commands, list.count * 6, 1, 0, 0),
             }
         }
         if let (Some(word), Some(key)) = (cleared.and_then(|clear| clear.depth), pass_depth) {
@@ -1947,39 +2091,17 @@ impl Renderer {
         let small = length <= 16384;
         let key = (u64::from(address), u64::from(length));
         // Frame 0 means "never" to `Geometry`.
-        let frame = self.frame_number + 1;
-        let known = match self.geometry.check(key, frame) {
-            Check::Known => !small,
-            Check::Samples if !small => {
-                let same = self
-                    .geometry
-                    .same_samples(key, sample_hash(address, length, read));
-                if same {
-                    self.geometry.note_same(key, frame);
-                }
-                same
-            }
-            _ => false,
-        };
-        let mut loaded = false;
-        if !known {
-            self.load_scratch(address, length, read);
-            loaded = true;
-            let samples = if small {
-                0
-            } else {
-                sample_hash(address, length, read)
-            };
-            self.geometry
-                .note(key, frame, content_hash(&self.scratch), samples);
-        }
-        let place = self.geometry.place(key, key.1);
+        let place = self.geometry.find(
+            key,
+            self.frame_number + 1,
+            u64::from(length),
+            || read.hash(address, length),
+            (!small).then_some(|| sample_hash(address, length, read)),
+        );
         if let Place::Present(offset) = place {
             return offset;
         }
-        if !loaded {
-            self.load_scratch(address, length, read);
-        }
+        self.load_scratch(address, length, read);
         self.stats.vertex_bytes += u64::from(length);
         self.upload_geometry(key, place)
     }
@@ -1987,7 +2109,7 @@ impl Renderer {
     /// Copies guest memory to `scratch`; unreadable memory reads as zero.
     fn load_scratch(&mut self, address: u32, length: u32, read: ReadMemory<'_>) {
         self.scratch.resize(length as usize, 0);
-        let count = read(address, &mut self.scratch);
+        let count = read.read(address, &mut self.scratch);
         self.scratch[count.min(length as usize)..].fill(0);
     }
 
@@ -2012,67 +2134,155 @@ impl Renderer {
         offset
     }
 
-    /// Uploads a list of indices, unless the GPU has it already: titles draw the same meshes for
-    /// depth, shadows and color, and in every frame.
-    fn upload_indices(&mut self, list: &[u32], short: bool) -> u64 {
-        self.scratch.clear();
-        if short {
-            self.scratch.resize(list.len() * 2, 0);
-            for (bytes, index) in self.scratch.chunks_exact_mut(2).zip(list) {
-                bytes.copy_from_slice(&(*index as u16).to_le_bytes());
+    /// The host's index list of a draw, and its name in [`Geometry`]. Made only once for the same
+    /// guest indices: titles draw the same meshes for depth, shadows and color, in every frame.
+    fn index_list(
+        &mut self,
+        command: &GpuDrawCommand,
+        indices: &[u32],
+        registers: &[u32],
+        read: ReadMemory<'_>,
+    ) -> Result<(IndexList, (u64, u64)), &'static str> {
+        let mut format = 0;
+        match command.index_source {
+            _ if !indices.is_empty() => {
+                self.index_bytes.clear();
+                let bytes = indices.iter().flat_map(|index| index.to_le_bytes());
+                self.index_bytes.extend(bytes);
             }
-        } else {
-            self.scratch.resize(list.len() * 4, 0);
-            for (bytes, index) in self.scratch.chunks_exact_mut(4).zip(list) {
-                bytes.copy_from_slice(&index.to_le_bytes());
+            GpuDrawIndexSource::Dma {
+                physical_address,
+                length_bytes,
+                endian_mode,
+            } => {
+                let width = u32::from(command.index_size_bytes);
+                let length = u32::from(command.index_count) * width;
+                let endian = if width == 2 { 1 } else { 3 };
+                if length > length_bytes || endian_mode > endian {
+                    return Err("indices");
+                }
+                // Whatever the bytes were before, they are all read again.
+                self.index_bytes.resize(length as usize, 0);
+                let address = physical_address & !(width - 1);
+                if read.read(address, &mut self.index_bytes) != length as usize {
+                    return Err("indices");
+                }
+                format = width << 8 | u32::from(endian_mode);
             }
+            GpuDrawIndexSource::AutoIndex => {
+                self.index_bytes.clear();
+                format = 1 << 16;
+            }
+            GpuDrawIndexSource::Immediate => return Err("indices"),
         }
-        // Known by content alone. The high bit tells the key from a vertex range.
-        let hash = content_hash(&self.scratch);
-        let key = (hash, self.scratch.len() as u64 | 1 << 63);
-        self.geometry.note(key, self.frame_number + 1, hash, 0);
-        let place = self.geometry.place(key, self.scratch.len() as u64);
+        let restart = restart_index(command, registers).map_or(u64::MAX, u64::from);
+        let kind = u64::from(format) << 32
+            | u64::from(command.primitive_type) << 16
+            | u64::from(command.index_count);
+        let content = [content_hash(&self.index_bytes), kind, restart];
+        let content = content.map(u64::to_le_bytes);
+        // The high bit tells the key from a vertex range.
+        let key = (
+            content_hash(content.as_flattened()),
+            self.index_bytes.len() as u64 | 1 << 63,
+        );
+        if let Some(known) = self.index_lists.get(&key) {
+            return Ok((*known, key));
+        }
+        let (class, list) =
+            decode_indices(command, indices, registers, &self.index_bytes).ok_or("primitive")?;
+        let known = IndexList {
+            class,
+            count: list.len() as u32,
+            low: list.iter().copied().min().unwrap_or(0),
+            high: list.iter().copied().max().unwrap_or(0),
+        };
+        if self.index_lists.len() > 200_000 {
+            self.index_lists.clear();
+        }
+        self.index_lists.insert(key, known);
+        Ok((known, key))
+    }
+
+    /// Where the GPU finds the index list named `key`, of the draw [`Self::index_list`] saw last.
+    fn upload_indices(
+        &mut self,
+        key: (u64, u64),
+        command: &GpuDrawCommand,
+        indices: &[u32],
+        registers: &[u32],
+        short: bool,
+    ) -> u64 {
+        let length = u64::from(self.index_lists[&key].count) * if short { 2 } else { 4 };
+        let samples = None::<fn() -> u64>;
+        let place = self
+            .geometry
+            .find(key, self.frame_number + 1, length, || key.0, samples);
         if let Place::Present(offset) = place {
             return offset;
+        }
+        let (_, list) =
+            decode_indices(command, indices, registers, &self.index_bytes).expect("decoded before");
+        self.scratch.clear();
+        if short {
+            let bytes = list.iter().flat_map(|index| (*index as u16).to_le_bytes());
+            self.scratch.extend(bytes);
+        } else {
+            let bytes = list.iter().flat_map(|index| index.to_le_bytes());
+            self.scratch.extend(bytes);
         }
         self.stats.index_bytes += self.scratch.len() as u64;
         self.upload_geometry(key, place)
     }
 
-    /// Uploads the first `count` constants of a bank, unless the last upload has them already.
+    /// Uploads the constants of a bank that a shader reads, one run behind the other, unless the
+    /// last upload has them already.
     fn upload_constants(
         &mut self,
         registers: &[u32],
         bank: usize,
         first: usize,
-        count: usize,
+        runs: &[(u16, u16)],
     ) -> u64 {
-        let words = &registers[first..first + count.min(256) * 4];
-        let (known, offset) = &mut self.constants[bank];
-        if let Some(offset) = offset
-            && known.starts_with(words)
+        let run = |(start, count): &(u16, u16)| {
+            let start = first + usize::from(*start) * 4;
+            &registers[start..start + usize::from(*count) * 4]
+        };
+        let known = &mut self.constants[bank];
+        if let Some(offset) = known.offset
+            && known.runs == runs
         {
-            return *offset;
+            let mut rest = &known.words[..];
+            let same = runs.iter().map(run).all(|words| {
+                let (head, tail) = rest.split_at(words.len());
+                rest = tail;
+                head == words
+            });
+            if same {
+                return offset;
+            }
         }
-        // The binding always spans the whole bank; the rest of it is never read.
-        let (uploaded, target) =
-            self.frames[self.current].reserve(words.len() * 4, self.gpu.uniform_alignment);
-        self.stats.constant_bytes += words.len() as u64 * 4;
-        for (target, word) in target.chunks_exact_mut(4).zip(words) {
-            target.copy_from_slice(&word.to_le_bytes());
+        known.words.clear();
+        for words in runs.iter().map(run) {
+            known.words.extend_from_slice(words);
         }
-        known.clear();
-        known.extend_from_slice(words);
-        let uploaded = self.frames[self.current].base + uploaded;
-        *offset = Some(uploaded);
-        uploaded
+        if known.runs != runs {
+            known.runs.clear();
+            known.runs.extend_from_slice(runs);
+        }
+        // The binding always spans a whole bank; the rest of it is never read.
+        let frame = &mut self.frames[self.current];
+        let offset = frame.base + frame.upload_words(&known.words, self.gpu.uniform_alignment);
+        self.stats.constant_bytes += known.words.len() as u64 * 4;
+        known.offset = Some(offset);
+        offset
     }
 
     fn bind_texture(
         &mut self,
         registers: &[u32],
         slot: &TextureSlot,
-        system: &mut [u32; SYSTEM_WORDS],
+        system: &mut [u32],
         read: ReadMemory<'_>,
     ) -> GpuResult<(vk::ImageView, vk::Sampler)> {
         let constant = usize::from(slot.fetch_constant);
@@ -2121,6 +2331,12 @@ impl Renderer {
         counts: (usize, usize),
         bound: &[Vec<(vk::ImageView, vk::Sampler)>; 2],
     ) -> GpuResult<[vk::DescriptorSet; 2]> {
+        let handles = bound.iter().flatten();
+        let handles = handles.flat_map(|(view, sampler)| [view.as_raw(), sampler.as_raw()]);
+        let key: Vec<u64> = [counts.0 as u64].into_iter().chain(handles).collect();
+        if let Some(sets) = self.texture_sets.get(&key) {
+            return Ok(*sets);
+        }
         let layouts = self.layouts[&counts].textures;
         let frame = &mut self.frames[self.current];
         frame.sets += 2;
@@ -2164,13 +2380,14 @@ impl Renderer {
             .collect();
         // SAFETY: the sets were just allocated and the infos outlive the call.
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        self.texture_sets.insert(key, [sets[0], sets[1]]);
         Ok([sets[0], sets[1]])
     }
 
     fn fill_system(
         &self,
         registers: &[u32],
-        system: &mut [u32; SYSTEM_WORDS],
+        system: &mut [u32],
         (width, height): (u32, u32),
         index_base: u64,
         index_offset: i32,
@@ -2269,20 +2486,11 @@ impl Renderer {
         system[32..64].copy_from_slice(&registers[reg::LOOP_CONSTANTS..reg::LOOP_CONSTANTS + 32]);
     }
 
-    fn set_state(
-        &self,
-        registers: &[u32],
-        scissor: vk::Rect2D,
-        (width, height): (u32, u32),
-        class: u8,
-        mode: VertexMode,
-    ) {
+    fn set_state(&self, state: &DrawState, (width, height): (u32, u32)) {
         let commands = self.draws();
         let device = &self.gpu.device;
-        let raster = registers[reg::PA_SU_SC_MODE_CNTL];
-        let depth = registers[reg::RB_DEPTHCONTROL];
-        let float = |index: usize| f32::from_bits(registers[index]);
-        let cull = if class == 2 && mode == VertexMode::Indexed {
+        let (raster, depth) = (state.raster, state.depth);
+        let cull = if state.class == 2 && state.indexed {
             vk::CullModeFlags::from_raw(raster & 3)
         } else {
             vk::CullModeFlags::NONE
@@ -2293,10 +2501,8 @@ impl Renderer {
             vk::FrontFace::COUNTER_CLOCKWISE
         };
         let z_enable = depth & 2 != 0;
-        // The front offset, or the back one when only back faces use it.
-        let front_bias = raster >> 11 & 1 != 0;
-        let biased = class == 2 && raster >> 11 & 3 != 0;
-        let bias = reg::PA_SU_POLY_OFFSET_FRONT_SCALE + if front_bias { 0 } else { 2 };
+        let biased = state.class == 2 && raster >> 11 & 3 != 0;
+        let [bias_scale, bias_offset] = state.bias.map(f32::from_bits);
         let stencil = |face, shift: u32, reference: u32| {
             let op = |at: u32| vk::StencilOp::from_raw((depth >> (at + shift) & 7) as i32);
             // SAFETY: recording command buffer; Vulkan's enumerations match the console's.
@@ -2314,10 +2520,9 @@ impl Renderer {
                 device.cmd_set_stencil_write_mask(commands, face, reference >> 16 & 0xFF);
             }
         };
-        let front = registers[reg::RB_STENCILREFMASK];
+        let [front, back] = state.stencil;
         if depth >> 7 & 1 != 0 {
             stencil(vk::StencilFaceFlags::FRONT, 0, front);
-            let back = registers[reg::RB_STENCILREFMASK_BF];
             stencil(vk::StencilFaceFlags::BACK, 12, back);
         } else {
             stencil(vk::StencilFaceFlags::FRONT_AND_BACK, 0, front);
@@ -2336,7 +2541,7 @@ impl Renderer {
                     max_depth: 1.0,
                 }],
             );
-            device.cmd_set_scissor(commands, 0, &[scissor]);
+            device.cmd_set_scissor(commands, 0, &[state.scissor]);
             device.cmd_set_cull_mode(commands, cull);
             device.cmd_set_front_face(commands, front_face);
             device.cmd_set_depth_test_enable(commands, z_enable);
@@ -2348,16 +2553,8 @@ impl Renderer {
             device.cmd_set_stencil_test_enable(commands, depth & 1 != 0);
             device.cmd_set_depth_bias_enable(commands, biased);
             // Offsets are in depth units; the constant factor counts float ULPs near one.
-            device.cmd_set_depth_bias(
-                commands,
-                float(bias + 1) * 8_388_608.0,
-                0.0,
-                float(bias) / 16.0,
-            );
-            device.cmd_set_blend_constants(
-                commands,
-                &std::array::from_fn(|index| float(reg::RB_BLEND_RED + index)),
-            );
+            device.cmd_set_depth_bias(commands, bias_offset * 8_388_608.0, 0.0, bias_scale / 16.0);
+            device.cmd_set_blend_constants(commands, &state.blend.map(f32::from_bits));
         }
     }
 
@@ -2596,7 +2793,7 @@ impl Renderer {
         };
         resolved.generation = generation;
         let range = resolved_range(address, &resolved.image, format);
-        resolved.fingerprint = fingerprint(&[range], read);
+        resolved.fingerprint = fingerprint(&[range], read, false);
         let resolved = &self.resolved[&address];
         let target = &self.targets[&key];
         let to = (position.0 + origin.0, position.1 + origin.1);
@@ -2789,7 +2986,7 @@ impl Renderer {
         } else {
             let frame = xenia_core::read_guest_swap_frame_rgba8(request, |address| {
                 let mut word = [0; 4];
-                (read(address, &mut word) == 4).then(|| u32::from_be_bytes(word))
+                (read.read(address, &mut word) == 4).then(|| u32::from_be_bytes(word))
             });
             if let Ok(frame) = frame {
                 self.finish_frame()?;
@@ -2884,7 +3081,15 @@ impl Renderer {
         swizzle: [u8; 4],
         address: u32,
     ) -> GpuResult<()> {
-        let staging = self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?;
+        let staging = match self.picture.take() {
+            Some(image) if (image.width, image.height) == size => image,
+            old => {
+                if let Some(old) = old {
+                    self.discard(old);
+                }
+                self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?
+            }
+        };
         self.blit(
             &self.resolved[&address].image,
             &staging,
@@ -2936,7 +3141,7 @@ impl Renderer {
             );
         }
         self.barrier(self.draws());
-        self.discard(staging);
+        self.picture = Some(staging);
         Ok(())
     }
 }
@@ -2980,7 +3185,7 @@ impl Drop for Renderer {
         for (_, image) in self.targets.drain() {
             self.gpu.destroy_image(image);
         }
-        for image in self.fallback.drain(..) {
+        for image in self.fallback.drain(..).chain(self.picture.take()) {
             self.gpu.destroy_image(image);
         }
         for (_, texture) in self.textures.drain() {
@@ -3069,7 +3274,7 @@ fn resolve_rectangle(registers: &[u32], read: ReadMemory<'_>) -> Option<(u32, u3
         return None;
     }
     let mut bytes = [0_u8; 24];
-    if read(address & 0x1FFF_FFFC, &mut bytes) != 24 {
+    if read.read(address & 0x1FFF_FFFC, &mut bytes) != 24 {
         return None;
     }
     let half = if registers[reg::PA_SU_VTX_CNTL] & 1 == 0 {
@@ -3183,7 +3388,7 @@ fn clear_draw(
         let vertex = index.wrapping_add(offset) & 0xFF_FFFF;
         let mut bytes = [0; 12];
         let address = (fetch[0] & 0x1FFF_FFFC).checked_add(vertex.checked_mul(28)?)?;
-        if fetch[1] & 3 != 2 || read(address, &mut bytes) != bytes.len() {
+        if fetch[1] & 3 != 2 || read.read(address, &mut bytes) != bytes.len() {
             return None;
         }
         for (value, word) in corner.iter_mut().zip(bytes.chunks_exact(4)) {

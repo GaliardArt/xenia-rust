@@ -9,6 +9,7 @@ use crate::shader::{
     AluOperands, CfInstruction, CfOpcode, ShaderDecodeError, ShaderStage, decode_alu_operands,
     decode_control_flow,
 };
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// How host vertices are produced from guest ones.
@@ -60,8 +61,9 @@ pub struct TranslatedShader {
     /// Pixel stage: bit n set when color n is exported.
     pub color_exports: u8,
     pub writes_depth: bool,
-    /// Float constants the shader can reach, counted from the first of its bank.
-    pub constants: usize,
+    /// Runs (first, count) of the bank's float constants the shader reads. They are uploaded one
+    /// behind the other, and the shader counts them that way.
+    pub constants: Vec<(u16, u16)>,
     /// Pixel stage: some pixels may be dropped.
     pub discards: bool,
     /// The Direct3D library's vertex shader for clears: positions come straight from the first
@@ -202,9 +204,13 @@ struct Translator<'a> {
     /// Stride and constant of the last full vertex fetch, reused by mini fetches.
     last_fetch: (u32, u32),
     temporaries: usize,
-    constants: usize,
+    constants: BTreeSet<u8>,
+    /// Some constant is chosen by a register: all of them have to be there.
+    any_constant: bool,
 }
 
+/// Encloses the number of a constant in the code until all of them are known.
+const CONSTANT: char = '§';
 const XYZW: [char; 4] = ['x', 'y', 'z', 'w'];
 
 impl Translator<'_> {
@@ -229,11 +235,8 @@ impl Translator<'_> {
     }
 
     fn constant(&mut self, index: u8, relative: bool, by_address: bool) -> String {
-        self.constants = self.constants.max(if relative {
-            256
-        } else {
-            usize::from(index) + 1
-        });
+        self.constants.insert(index);
+        self.any_constant |= relative;
         let bank = match self.stage {
             ShaderStage::Vertex => "vertex_constants",
             ShaderStage::Pixel => "pixel_constants",
@@ -246,8 +249,35 @@ impl Translator<'_> {
             };
             format!("{bank}[clamp({base} + {index}, 0, 255)]")
         } else {
-            format!("{bank}[{index}]")
+            format!("{bank}[{CONSTANT}{index}{CONSTANT}]")
         }
+    }
+
+    /// Gives the constants their places in the upload and puts those into the code.
+    fn place_constants(&mut self) -> Vec<(u16, u16)> {
+        let used: Vec<u16> = if self.any_constant {
+            (0..256).collect()
+        } else {
+            self.constants.iter().copied().map(u16::from).collect()
+        };
+        let body = std::mem::take(&mut self.body);
+        for (index, part) in body.split(CONSTANT).enumerate() {
+            if index % 2 == 0 {
+                self.body.push_str(part);
+            } else {
+                let constant: u16 = part.parse().expect("written by `constant`");
+                let place = used.binary_search(&constant).expect("noted by `constant`");
+                let _ = write!(self.body, "{place}");
+            }
+        }
+        let mut runs: Vec<(u16, u16)> = Vec::new();
+        for constant in used {
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == constant => *count += 1,
+                _ => runs.push((constant, 1)),
+            }
+        }
+        runs
     }
 
     /// The operand with its modifiers applied, as a `vec4<f32>` expression.
@@ -933,7 +963,8 @@ pub fn translate(
         registers: 16,
         last_fetch: (0, 0),
         temporaries: 0,
-        constants: 0,
+        constants: BTreeSet::new(),
+        any_constant: false,
     };
     let jumps = flow.instructions.iter().any(|cf| {
         matches!(
@@ -955,6 +986,7 @@ pub fn translate(
     } else {
         translator.structured(&flow.instructions);
     }
+    let constants = translator.place_constants();
     let mut wgsl = PRELUDE.to_owned();
     let group = match stage {
         ShaderStage::Vertex => 1,
@@ -987,7 +1019,7 @@ pub fn translate(
         textures: translator.textures,
         vertex_fetches: translator.vertex_fetches,
         color_exports: translator.color_exports,
-        constants: translator.constants,
+        constants,
         discards: translator.body.contains("discard"),
         clears: translator.body.trim() == include_str!("clear_vertex.wgsl").trim(),
         writes_depth: translator.writes_depth,

@@ -15,15 +15,6 @@ const STEADY: u32 = 8;
 /// Every so many frames even a steady range is compared whole.
 const WHOLE_EVERY: u64 = 8;
 
-/// How to find out whether a range still holds what it did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Check {
-    /// Compared in this frame already.
-    Known,
-    Samples,
-    Whole,
-}
-
 /// Where the data goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -79,49 +70,39 @@ impl Geometry {
         full
     }
 
-    /// What has to be compared before [`Self::place`] can be asked.
-    pub fn check(&self, key: (u64, u64), frame: u64) -> Check {
-        match self.entries.get(&key) {
-            Some(entry) if entry.checked == frame => Check::Known,
-            Some(entry) if entry.steady >= STEADY && (frame ^ key.0 >> 4) % WHOLE_EVERY != 0 => {
-                Check::Samples
-            }
-            _ => Check::Whole,
-        }
-    }
-
-    pub fn same_samples(&self, key: (u64, u64), samples: u64) -> bool {
-        self.entries
-            .get(&key)
-            .is_some_and(|entry| entry.samples == samples)
-    }
-
-    /// Notes the content of a range, compared as a whole.
-    pub fn note(&mut self, key: (u64, u64), frame: u64, hash: u64, samples: u64) {
-        let entry = self.entries.entry(key).or_default();
-        if entry.hash != hash || entry.checked == 0 {
-            *entry = Entry {
-                hash,
-                samples,
-                ..Entry::default()
-            };
-        } else if entry.checked != frame {
-            entry.steady += 1;
-        }
-        entry.checked = frame;
-    }
-
-    /// Notes that samples of a steady range are the same.
-    pub fn note_same(&mut self, key: (u64, u64), frame: u64) {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.checked = frame;
-        }
-    }
-
-    /// Where the noted content is or belongs. Data stays once it was the same in two frames.
-    pub fn place(&mut self, key: (u64, u64), length: u64) -> Place {
+    /// Where the data of a range is or belongs, `length` bytes on the GPU. `hash` is of the whole
+    /// range. Ranges with `samples`, the hash of a few places in it, are compared once a frame,
+    /// mostly by those after a while without a change; the others whenever they are used.
+    /// Data stays once it was the same in two frames.
+    pub fn find(
+        &mut self,
+        key: (u64, u64),
+        frame: u64,
+        length: u64,
+        hash: impl FnOnce() -> u64,
+        samples: Option<impl FnOnce() -> u64>,
+    ) -> Place {
         let submission = self.submission;
         let entry = self.entries.entry(key).or_default();
+        let known = samples.is_some() && entry.checked == frame;
+        if !known {
+            let samples = samples.map_or(0, |samples| samples());
+            let sampled =
+                samples != 0 && entry.steady >= STEADY && (frame ^ key.0 >> 4) % WHOLE_EVERY != 0;
+            if !(sampled && entry.samples == samples) {
+                let hash = hash();
+                if entry.hash != hash || entry.checked == 0 {
+                    *entry = Entry {
+                        hash,
+                        samples,
+                        ..Entry::default()
+                    };
+                } else if entry.checked != frame {
+                    entry.steady += 1;
+                }
+            }
+            entry.checked = frame;
+        }
         if let Some(offset) = entry.kept {
             return Place::Present(offset);
         }
@@ -153,54 +134,61 @@ mod tests {
     const KEY: (u64, u64) = (0x1000, 64);
     const BASE: u64 = 1 << 28;
 
+    fn find(geometry: &mut Geometry, frame: u64, hash: u64) -> Place {
+        geometry.find(KEY, frame, 64, || hash, None::<fn() -> u64>)
+    }
+
     #[test]
     fn unchanged_data_stays_and_changed_data_is_replaced() {
         let mut geometry = Geometry::new(BASE);
         geometry.begin();
-        assert_eq!(geometry.check(KEY, 1), Check::Whole);
-        geometry.note(KEY, 1, 7, 70);
-        assert_eq!(geometry.place(KEY, 64), Place::Passing);
+        assert_eq!(find(&mut geometry, 1, 7), Place::Passing);
         geometry.uploaded(KEY, 500);
-        assert_eq!(geometry.place(KEY, 64), Place::Present(500));
-        assert_eq!(geometry.check(KEY, 1), Check::Known);
+        assert_eq!(find(&mut geometry, 1, 7), Place::Present(500));
+        // Rewritten between two draws of a frame.
+        assert_eq!(find(&mut geometry, 1, 8), Place::Passing);
+        geometry.uploaded(KEY, 600);
         // Another submission of the same frame: the copy is gone.
         geometry.begin();
-        assert_eq!(geometry.place(KEY, 64), Place::Passing);
-        geometry.note(KEY, 2, 7, 70);
-        assert_eq!(geometry.place(KEY, 64), Place::Keep(BASE));
+        assert_eq!(find(&mut geometry, 1, 8), Place::Passing);
+        assert_eq!(find(&mut geometry, 2, 8), Place::Keep(BASE));
         geometry.begin();
-        geometry.note(KEY, 3, 7, 70);
         // Found again where it was put.
-        assert_eq!(geometry.place(KEY, 64), Place::Present(BASE));
-        geometry.note(KEY, 4, 8, 80);
-        assert_eq!(geometry.place(KEY, 64), Place::Passing);
-        assert!(geometry.same_samples(KEY, 80));
+        assert_eq!(find(&mut geometry, 3, 8), Place::Present(BASE));
+        assert_eq!(find(&mut geometry, 4, 9), Place::Passing);
     }
 
     #[test]
     fn steady_data_is_sampled_but_still_compared_whole_now_and_then() {
         let mut geometry = Geometry::new(BASE);
-        for frame in 1..=9 {
-            assert_eq!(geometry.check(KEY, frame), Check::Whole);
-            geometry.note(KEY, frame, 7, 70);
+        let mut whole = 0;
+        for frame in 1..=25 {
+            let hash = || {
+                whole += 1;
+                7
+            };
+            geometry.find(KEY, frame, 64, hash, Some(|| 70));
+            // Once a frame is enough.
+            geometry.find(KEY, frame, 64, || panic!("compared again"), Some(|| 70));
         }
-        let whole = (10..26)
-            .filter(|frame| geometry.check(KEY, *frame) == Check::Whole)
-            .count();
-        assert_eq!(whole, 2);
+        assert_eq!(whole, 9 + 2);
+        // Another sample: something else is there.
+        let place = geometry.find(KEY, 26, 64, || 8, Some(|| 80));
+        assert_eq!(place, Place::Passing);
     }
 
     #[test]
     fn a_full_store_is_emptied_at_the_next_submission() {
         let mut geometry = Geometry::new(BASE);
         assert!(!geometry.begin());
-        for frame in 1..=2 {
-            geometry.note(KEY, frame, 7, 70);
-            geometry.note((0, 1), frame, 9, 90);
-        }
-        assert_eq!(geometry.place(KEY, KEPT_BYTES), Place::Keep(BASE));
-        assert_eq!(geometry.place((0, 1), 64), Place::Passing);
+        let find = |geometry: &mut Geometry, key, frame, length| {
+            geometry.find(key, frame, length, || 7, None::<fn() -> u64>)
+        };
+        find(&mut geometry, KEY, 1, KEPT_BYTES);
+        find(&mut geometry, (0, 1), 1, 64);
+        assert_eq!(find(&mut geometry, KEY, 2, KEPT_BYTES), Place::Keep(BASE));
+        assert_eq!(find(&mut geometry, (0, 1), 2, 64), Place::Passing);
         assert!(geometry.begin());
-        assert_eq!(geometry.check(KEY, 3), Check::Whole);
+        assert_eq!(find(&mut geometry, KEY, 3, KEPT_BYTES), Place::Passing);
     }
 }
