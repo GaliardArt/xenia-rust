@@ -7,9 +7,12 @@
 use crate::fast_hash::{FastMap, FastSet};
 use crate::xma::XmaDecoder;
 mod fast_calls;
+mod hashes;
+mod modules;
 mod parallel;
 pub use parallel::{ParallelCpus, Turn};
 mod title_exports;
+mod xam_apps;
 mod xma_exports;
 
 use crate::address_space::{AddressSpaceError, GuestAddressSpace, MemoryPermissions, canonical};
@@ -274,6 +277,8 @@ fn refresh_timer_state(object: &mut DispatcherObject, now: Instant) -> Option<(u
 #[derive(Clone, Debug)]
 struct HandleEntry {
     generation: u16,
+    /// How often the title still has to close the handle. A running thread's object stays at zero.
+    references: u32,
     object: Arc<Mutex<DispatcherObject>>,
 }
 
@@ -327,6 +332,7 @@ impl ObjectTable {
         let handle = ((generation as u32) << 16) | (index as u32 + 1);
         inner.slots[index] = Some(HandleEntry {
             generation,
+            references: 1,
             object: Arc::new(Mutex::new(object)),
         });
         if let Some(name) = name {
@@ -456,6 +462,37 @@ impl ObjectTable {
             .names
             .get(&name.to_ascii_lowercase())
             .copied()
+    }
+
+    fn references<T>(
+        &self,
+        handle: Handle,
+        change: impl FnOnce(&mut u32) -> T,
+    ) -> Result<T, KernelError> {
+        let index = (handle & 0xFFFF)
+            .checked_sub(1)
+            .ok_or(KernelError::InvalidHandle)? as usize;
+        let mut inner = self.inner.0.lock().expect("kernel object table poisoned");
+        inner
+            .slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .filter(|entry| entry.generation == (handle >> 16) as u16)
+            .map(|entry| change(&mut entry.references))
+            .ok_or(KernelError::InvalidHandle)
+    }
+
+    /// Gives the title the handle once more: it has to be closed as often as it was given.
+    pub fn duplicate(&self, handle: Handle) -> Result<(), KernelError> {
+        self.references(handle, |count| *count += 1)
+    }
+
+    /// Takes back one of the times the title was given the handle; whether it was the last.
+    fn release(&self, handle: Handle) -> Result<bool, KernelError> {
+        self.references(handle, |count| {
+            *count = count.checked_sub(1).ok_or(KernelError::InvalidHandle)?;
+            Ok(*count == 0)
+        })?
     }
 
     pub fn close(&self, handle: Handle) -> Result<(), KernelError> {
@@ -1249,6 +1286,24 @@ impl KernelModuleRegistry {
             )?;
         }
         Ok(())
+    }
+
+    /// Module and name of every function without a handler.
+    fn missing_functions(&self) -> Vec<(String, String)> {
+        let modules = self
+            .modules
+            .read()
+            .expect("kernel module registry poisoned");
+        let missing = |export: &&KernelExportDescriptor| {
+            export.kind == KernelExportKind::Function && !export.implemented
+        };
+        modules
+            .iter()
+            .flat_map(|(module, exports)| {
+                let names = exports.exports_by_name.values().filter(missing);
+                names.map(move |export| (module.clone(), export.name.clone()))
+            })
+            .collect()
     }
 
     pub fn register_module(&self, name: &str) -> Result<(), KernelError> {
@@ -2760,6 +2815,8 @@ struct SchedulerInner {
     /// The next pick of the hardware thread goes to a polling thread, if it has one.
     polling_turn: [bool; XENON_HARDWARE_THREADS as usize],
     last_polled: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
+    /// When the hardware thread last let a parked thread look at what it waits for.
+    polled_at: [u64; XENON_HARDWARE_THREADS as usize],
     /// The thread just preempted: every other ready thread goes first in the next pick.
     preempted: [Option<ThreadId>; XENON_HARDWARE_THREADS as usize],
 }
@@ -2805,8 +2862,16 @@ impl Awaited {
         {
             return false;
         }
-        self.seen.store(signals, Ordering::Relaxed);
-        self.looked.store(now, Ordering::Relaxed);
+        let ready = self.objects_ready();
+        if !ready {
+            // A thread that could run may not get its turn yet; it stays due.
+            self.seen.store(signals, Ordering::Relaxed);
+            self.looked.store(now, Ordering::Relaxed);
+        }
+        ready
+    }
+
+    fn objects_ready(&self) -> bool {
         let ready = |object: &Arc<Mutex<DispatcherObject>>| match object.try_lock() {
             Ok(object) => object.is_signaled(self.thread) || object.is_due(Instant::now()),
             // In use at this moment: the call will find out.
@@ -2837,6 +2902,17 @@ impl ParkedThread {
 }
 
 impl SchedulerInner {
+    /// Whether a thread only gets a turn to find out if its wait is over. One whose objects are
+    /// signaled competes by its priority like any other, unless it tried this very moment.
+    fn only_polls(&self, id: ThreadId, now: u64) -> bool {
+        const JUST_NOW: u64 = ParkedThread::RECHECK_TICKS / 10;
+        self.polling.contains(&id)
+            && !self.parked.get(&id).is_some_and(|parked| {
+                now >= parked.since + JUST_NOW
+                    && parked.awaited.as_ref().is_some_and(Awaited::objects_ready)
+            })
+    }
+
     /// `now`: host clock ticks, read once for all threads.
     fn due(&self, id: ThreadId, signals: u64, now: u64) -> bool {
         !self.in_flight.contains(&id)
@@ -3159,7 +3235,7 @@ impl GuestScheduler {
             {
                 continue;
             }
-            if inner.polling.contains(&thread.id) {
+            if inner.only_polls(thread.id, now) {
                 polling = true;
             } else if thread.priority >= priority || quanta % LOW_PRIORITY_PERIOD == 0 {
                 ready = true;
@@ -3193,9 +3269,12 @@ impl GuestScheduler {
         }
         let last = inner.last_scheduled[core];
         let preempted = inner.preempted[core];
-        let polling_turn = std::mem::take(&mut inner.polling_turn[core]);
         let now = crate::cpu::host_clock_ticks();
-        let polling_pick = polling_turn
+        // A thread that keeps giving up the hardware thread never reaches the end of a quantum,
+        // where the parked threads get their turn.
+        let polling_turn = std::mem::take(&mut inner.polling_turn[core]);
+        let overdue = now >= inner.polled_at[core] + ParkedThread::RECHECK_TICKS;
+        let polling_pick = (polling_turn || overdue)
             .then(|| {
                 inner
                     .threads
@@ -3204,7 +3283,9 @@ impl GuestScheduler {
                         thread.state == GuestThreadState::Ready
                             && thread.affinity_mask & (1u32 << hardware_thread) != 0
                             && inner.polling.contains(&thread.id)
+                            && (polling_turn || inner.parked.contains_key(&thread.id))
                             && inner.due(thread.id, signals, now)
+                            && inner.only_polls(thread.id, now)
                     })
                     .map(|thread| thread.id)
                     .min_by_key(|id| (inner.last_polled[core].is_some_and(|last| *id <= last), *id))
@@ -3212,6 +3293,7 @@ impl GuestScheduler {
             .flatten();
         if polling_pick.is_some() {
             inner.last_polled[core] = polling_pick;
+            inner.polled_at[core] = now;
         } else {
             inner.preempted[core] = None;
         }
@@ -3226,9 +3308,8 @@ impl GuestScheduler {
                 })
                 .min_by(|left, right| {
                     inner
-                        .polling
-                        .contains(&left.id)
-                        .cmp(&inner.polling.contains(&right.id))
+                        .only_polls(left.id, now)
+                        .cmp(&inner.only_polls(right.id, now))
                         .then_with(|| {
                             (Some(left.id) == preempted).cmp(&(Some(right.id) == preempted))
                         })
@@ -3236,7 +3317,7 @@ impl GuestScheduler {
                             // Two polling threads are both effectively blocked: priority no longer
                             // orders them (a polling priority-17 worker must not starve a priority-8
                             // thread that is about to be signaled); they rotate.
-                            if inner.polling.contains(&left.id) {
+                            if inner.only_polls(left.id, now) {
                                 std::cmp::Ordering::Equal
                             } else {
                                 right.priority.cmp(&left.priority)
@@ -5552,8 +5633,7 @@ impl Drop for KernelClockWorker {
 const COMMAND_PROCESSOR_POLL_QUANTA: u64 = 32;
 
 /// System modules a title can ask `XexLoadImage` for, with the opaque handles it gets back.
-const SYSTEM_MODULE_HANDLES: [(&str, u32); 2] =
-    [("xam.xex", 0xF801_0001), ("xboxkrnl.exe", 0xF801_0002)];
+const SYSTEM_MODULES: [&str; 2] = ["xam.xex", "xboxkrnl.exe"];
 /// Guest time credited to a blocked thread each time its wait is retried (10 microseconds).
 const COOPERATIVE_RETRY_TICKS: u64 = 500;
 /// Consecutive retries (no guest instruction in between) after which the machine counts as idle,
@@ -5629,6 +5709,7 @@ pub struct KernelRuntime {
     command_processor_poll_quanta: Arc<AtomicU64>,
     /// Optional-header table of the title XEX, read by RtlImageXexHeaderField.
     title_xex_headers: Arc<Mutex<Vec<crate::xex::XexOptionalHeader>>>,
+    title_resources: Arc<Mutex<Vec<crate::loader::XexResource>>>,
     static_tls: Arc<Mutex<StaticTls>>,
     /// Guest time (Xenon time-base ticks) spent sleeping in KeDelayExecutionThread
     /// that the executing interpreter has not yet been credited with.
@@ -5685,6 +5766,7 @@ pub struct KernelRuntime {
     physical_allocations: Arc<Mutex<HashMap<(u32, u32), u32>>>,
     next_thread_id: Arc<AtomicU32>,
     vfs: GuestVfs,
+    user_modules: Arc<Mutex<modules::UserModules>>,
     gpu: GuestGpuState,
 }
 
@@ -5821,6 +5903,7 @@ fn read_file_byte_offset(
 struct SpecialCalls {
     terminate_thread: Option<u32>,
     terminate_title: Option<u32>,
+    load_image: Option<u32>,
     nine: Vec<u32>,
     ten: Vec<u32>,
     variadic: Vec<u32>,
@@ -5850,7 +5933,9 @@ impl SpecialCalls {
             terminate_title: ids(&[("xam.xex", "XamLoaderTerminateTitle")])
                 .first()
                 .copied(),
+            load_image: ids(&[("xboxkrnl.exe", "XexLoadImage")]).first().copied(),
             nine: ids(&[
+                ("xboxkrnl.exe", "NtCreateFile"),
                 ("xam.xex", "XamContentCreateEx"),
                 ("xam.xex", "XamShowMessageBoxUI"),
                 ("xam.xex", "XamUserReadProfileSettings"),
@@ -6077,6 +6162,7 @@ impl KernelRuntime {
             pending_graphics_interrupts: Arc::new(Mutex::new(VecDeque::new())),
             command_processor_poll_quanta: Arc::new(AtomicU64::new(0)),
             title_xex_headers: Arc::new(Mutex::new(Vec::new())),
+            title_resources: Arc::default(),
             static_tls: Arc::default(),
             time_base_credit: Arc::new(AtomicU64::new(0)),
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
@@ -6122,6 +6208,7 @@ impl KernelRuntime {
             physical_allocations: Arc::new(Mutex::new(HashMap::new())),
             next_thread_id: Arc::new(AtomicU32::new(0x1000)),
             vfs: GuestVfs::default(),
+            user_modules: Arc::default(),
             gpu: processes_gpu,
         };
         runtime.register_default_guest_variable_backings()?;
@@ -6515,6 +6602,30 @@ impl KernelRuntime {
     /// The last vibration (left, right motor) the guest set on controller 0.
     pub fn gamepad_vibration(&self) -> (u16, u16) {
         self.gamepad.lock().expect("gamepad poisoned").vibration()
+    }
+
+    /// Lets titles go on when they call a function nobody wrote yet: it returns 0, and its name
+    /// is printed once. To be called before the title is loaded.
+    pub fn answer_missing_exports(&self) -> Result<(), KernelError> {
+        for (module, name) in self.modules.missing_functions() {
+            let label = format!("{module} {name}");
+            let told = AtomicBool::new(false);
+            self.exports.bind_contextual_export(
+                &self.modules,
+                &module,
+                &KernelImportSymbol::Name(name),
+                Arc::new(move |context, arguments| {
+                    if !told.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "kernel: {label} does not exist yet; thread {} called it with {arguments:X?} and gets 0",
+                            context.thread_id
+                        );
+                    }
+                    Ok(0)
+                }),
+            )?;
+        }
+        Ok(())
     }
 
     /// Publishes the running title's XEX execution info at a shared kernel
@@ -8603,37 +8714,6 @@ impl KernelRuntime {
 
         self.register_xma_exports()?;
 
-        // XMsgStartIORequest(Ex)(app, message, overlapped, buffer, length): the title talks to a
-        // XAM app (0xFB is XGI: user contexts, properties, achievements, sessions). There is no
-        // Live service here, so every request succeeds; with an overlapped it completes at once
-        // and the call reports ERROR_IO_PENDING, exactly as the reference does.
-        for name in ["XMsgStartIORequest", "XMsgStartIORequestEx"] {
-            let message_processes = self.processes.clone();
-            let message_objects = self.objects.clone();
-            let start_io_request: ContextualKernelCall = Arc::new(move |context, arguments| {
-                let overlapped = arguments.get(2).copied().unwrap_or(0) as u32;
-                if overlapped == 0 {
-                    return Ok(0);
-                }
-                complete_xam_overlapped(
-                    &message_processes,
-                    &message_objects,
-                    context.process_id,
-                    overlapped,
-                    0,
-                    0,
-                    0,
-                )?;
-                Ok(0x3E5) // ERROR_IO_PENDING
-            });
-            self.exports.bind_contextual_export(
-                &self.modules,
-                "xam.xex",
-                &KernelImportSymbol::Name(name.to_owned()),
-                start_io_request,
-            )?;
-        }
-
         let execution_info = self.execution_info_address.clone();
         let execution_processes = self.processes.clone();
         let get_execution_id: ContextualKernelCall = Arc::new(move |context, arguments| {
@@ -9427,6 +9507,7 @@ impl KernelRuntime {
             if handle_pointer == 0 || io_status_pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let options = arguments.get(8).copied().unwrap_or(0) as u32;
             let trace_files = std::env::var_os("XENIA_PROBE_TRACE_FILES").is_some();
             let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
                 .and_then(|name| {
@@ -9440,7 +9521,7 @@ impl KernelRuntime {
                         eprintln!(
                             "probe-title: file open {name:?} access=0x{:X} options=0x{:X} -> {}",
                             arguments[1] as u32,
-                            arguments[7] as u32,
+                            arguments.get(8).copied().unwrap_or(0) as u32,
                             match &opened {
                                 Ok(_) => "ok".to_owned(),
                                 Err(status) => format!("status 0x{:08X}", *status as u32),
@@ -9451,6 +9532,7 @@ impl KernelRuntime {
                 });
             match result {
                 Ok(opened) => {
+                    vfs.set_open_options(opened.handle, options);
                     if processes
                         .write_memory(
                             context.process_id,
@@ -9504,10 +9586,12 @@ impl KernelRuntime {
             if handle_pointer == 0 || io_status_pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let options = arguments.get(5).copied().unwrap_or(0) as u32;
             let result = read_guest_file_name(&processes, context.process_id, arguments[2] as u32)
                 .and_then(|name| vfs.open(context.process_id, &name, arguments[1] as u32, 1));
             match result {
                 Ok(opened) => {
+                    vfs.set_open_options(opened.handle, options);
                     if processes
                         .write_memory(
                             context.process_id,
@@ -9588,7 +9672,9 @@ impl KernelRuntime {
             if vfs.owns_handle(handle) {
                 vfs.close(context.process_id, handle)?;
             } else {
-                objects.close(handle).map_err(kernel_error_status)?;
+                if !objects.release(handle).map_err(kernel_error_status)? {
+                    return Ok(0);
+                }
                 let mut bindings = guest_objects.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
                 // Closing a handle only drops that reference: a running thread's kernel object
                 // outlives its handle (the creator closes it right after creating the thread),
@@ -9603,6 +9689,7 @@ impl KernelRuntime {
                     });
                 if !live_thread {
                     bindings.remove(&handle);
+                    objects.close(handle).map_err(kernel_error_status)?;
                 }
             }
             Ok(0)
@@ -9703,7 +9790,8 @@ impl KernelRuntime {
                         arguments[3] as u32,
                         status_pointer,
                     )?;
-                    Ok(0)
+                    let pending = length != 0 && vfs.is_overlapped(handle);
+                    Ok(if pending { STATUS_PENDING as u64 } else { 0 })
                 }
                 Err(status) => {
                     {
@@ -9753,6 +9841,10 @@ impl KernelRuntime {
             let bytes = processes
                 .read_guest_bytes(context.process_id, GuestAddress(buffer), length)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
+            let (size, position) = vfs.file_info(context.process_id, handle)?;
+            let end = offset.unwrap_or(position).saturating_add(length as u64);
+            // What makes a file longer is done at once.
+            let pending = length != 0 && end <= size && vfs.is_overlapped(handle);
             let count = vfs.write_at(context.process_id, handle, offset, &bytes)?;
             write_file_io_status(
                 &processes,
@@ -9775,7 +9867,7 @@ impl KernelRuntime {
                 arguments[3] as u32,
                 status_pointer,
             )?;
-            Ok(0)
+            Ok(if pending { STATUS_PENDING as u64 } else { 0 })
         });
         self.exports.bind_contextual_export(
             &self.modules,
@@ -10150,6 +10242,10 @@ impl KernelRuntime {
             } else {
                 page_size
             };
+            // From the start of the first page to the end of the last.
+            let size = size
+                .checked_add(base.map_or(0, |base| requested_base - base.0))
+                .ok_or(STATUS_INVALID_PARAMETER)?;
             let adjusted_size = size
                 .checked_add(rounding - 1)
                 .map(|value| value & !(rounding - 1))
@@ -10157,79 +10253,55 @@ impl KernelRuntime {
             let reserved_only = allocation_type & MEM_COMMIT == 0;
             // Without a base address Canary allocates a fresh range whether or not RESERVE is
             // set (`AllocRange` with the commit flag), so COMMIT alone is not an error there.
-            let (address, prior_permissions) = if allocation_type & MEM_RESERVE != 0
-                || base.is_none()
-            {
-                let new_permissions = if reserved_only {
-                    MemoryPermissions {
-                        read: false,
-                        write: false,
-                        execute: false,
-                    }
-                } else {
-                    permissions
-                };
-                let address = if reserved_only {
-                    processes.reserve_memory(
-                        context.process_id,
-                        base,
-                        adjusted_size as usize,
-                        alignment,
-                    )
-                } else {
-                    processes.allocate_memory(
-                        context.process_id,
-                        base,
-                        adjusted_size as usize,
-                        alignment,
-                        new_permissions,
-                    )
-                }
-                .map_err(|error| match error {
-                    KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
-                        STATUS_ACCESS_DENIED
-                    }
-                    _ => STATUS_NO_MEMORY,
-                })?;
-                (address, None)
-            } else {
-                // MEM_COMMIT without MEM_RESERVE commits pages within a
-                // previously reserved region without committing other pages.
-                let address = base.ok_or(STATUS_INVALID_PARAMETER)?;
-                let region = processes
-                    .query_memory(context.process_id, address)
-                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
-                let request_end = u64::from(address.0) + u64::from(adjusted_size);
-                let region_end = u64::from(region.base.0) + region.size as u64;
-                if request_end > region_end {
-                    return Err(STATUS_NOT_SUPPORTED);
-                }
-                // A subregion commit is atomic: allocate backing before
-                // exposing the requested protections to guest code.
-                let committed = processes
-                    .with_address_space_mut(context.process_id, |space| space.is_committed(address))
-                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
-                    .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
-                if committed {
-                    if region.base != address || region.size != adjusted_size as usize {
-                        return Err(STATUS_NOT_SUPPORTED);
-                    }
-                    processes
-                        .protect_memory(context.process_id, address, permissions)
-                        .map_err(|_| STATUS_ACCESS_DENIED)?;
-                    (address, Some(region.permissions))
-                } else {
-                    processes
-                        .commit_reserved_memory(
+            let (address, prior_permissions) =
+                if allocation_type & MEM_RESERVE != 0 || base.is_none() {
+                    let new_permissions = if reserved_only {
+                        MemoryPermissions {
+                            read: false,
+                            write: false,
+                            execute: false,
+                        }
+                    } else {
+                        permissions
+                    };
+                    let address = if reserved_only {
+                        processes.reserve_memory(
                             context.process_id,
-                            address,
+                            base,
                             adjusted_size as usize,
-                            permissions,
+                            alignment,
                         )
-                        .map_err(|_| STATUS_NO_MEMORY)?;
+                    } else {
+                        processes.allocate_memory(
+                            context.process_id,
+                            base,
+                            adjusted_size as usize,
+                            alignment,
+                            new_permissions,
+                        )
+                    }
+                    .map_err(|error| match error {
+                        KernelError::AddressSpace(AddressSpaceError::PermissionDenied) => {
+                            STATUS_ACCESS_DENIED
+                        }
+                        _ => STATUS_NO_MEMORY,
+                    })?;
+                    (address, None)
+                } else {
+                    // MEM_COMMIT without MEM_RESERVE commits pages within a
+                    // previously reserved region without committing other pages.
+                    let address = base.ok_or(STATUS_INVALID_PARAMETER)?;
+                    let region = processes
+                        .query_memory(context.process_id, address)
+                        .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
+                    processes
+                        .with_address_space_mut(context.process_id, |space| {
+                            space.commit_range(address, adjusted_size as usize, permissions)
+                        })
+                        .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
+                        .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
                     (address, Some(region.permissions))
-                }
-            };
+                };
             if processes
                 .write_memory(context.process_id, base_pointer, address.0)
                 .is_err()
@@ -10240,7 +10312,9 @@ impl KernelRuntime {
                 let _ = processes.write_memory(context.process_id, base_pointer, requested_base);
                 let _ = processes.write_memory(context.process_id, size_pointer, requested_size);
                 if let Some(original) = prior_permissions {
-                    let _ = processes.protect_memory(context.process_id, address, original);
+                    let _ = processes.with_address_space_mut(context.process_id, |space| {
+                        space.protect_range(address, adjusted_size as usize, original)
+                    });
                 } else {
                     let _ = processes.unmap_memory(context.process_id, address);
                 }
@@ -10306,7 +10380,7 @@ impl KernelRuntime {
                     .map_err(|_| STATUS_INVALID_PARAMETER)?;
                 processes
                     .with_address_space_mut(context.process_id, |space| {
-                        space.decommit_reserved(GuestAddress(adjusted_base), adjusted_size as usize)
+                        space.decommit_range(GuestAddress(adjusted_base), adjusted_size as usize)
                     })
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?
                     .map_err(|_| STATUS_MEMORY_NOT_ALLOCATED)?;
@@ -10388,15 +10462,13 @@ impl KernelRuntime {
             }
             let adjusted_base = requested_base & !0xFFF;
             let adjusted_size = requested_size
-                .checked_add(0xFFF)
+                .checked_add(requested_base - adjusted_base)
+                .and_then(|size| size.checked_add(0xFFF))
                 .map(|size| size & !0xFFF)
                 .ok_or(STATUS_INVALID_PARAMETER)?;
             let region = processes
                 .query_memory(context.process_id, GuestAddress(adjusted_base))
                 .map_err(|_| STATUS_ACCESS_DENIED)?;
-            if region.base.0 != adjusted_base || region.size != adjusted_size as usize {
-                return Err(STATUS_NOT_SUPPORTED);
-            }
             let protection = arguments[2] as u32;
             let new_permissions = match protection & 0xFF {
                 PAGE_NOACCESS => MemoryPermissions {
@@ -10416,9 +10488,16 @@ impl KernelRuntime {
             } else {
                 PAGE_READWRITE
             };
-            processes
-                .protect_memory(context.process_id, region.base, new_permissions)
-                .map_err(|_| STATUS_ACCESS_DENIED)?;
+            let protect = |permissions| {
+                processes
+                    .with_address_space_mut(context.process_id, |space| {
+                        let base = GuestAddress(adjusted_base);
+                        space.protect_range(base, adjusted_size as usize, permissions)
+                    })
+                    .map_err(|_| STATUS_ACCESS_DENIED)?
+                    .map_err(|_| STATUS_ACCESS_DENIED)
+            };
+            protect(new_permissions)?;
             let writeback = processes
                 .write_memory(context.process_id, base_pointer, adjusted_base)
                 .and_then(|_| {
@@ -10436,7 +10515,7 @@ impl KernelRuntime {
                     }
                 });
             if writeback.is_err() {
-                let _ = processes.protect_memory(context.process_id, region.base, old_permissions);
+                let _ = protect(old_permissions);
                 let _ = processes.write_memory(context.process_id, base_pointer, requested_base);
                 let _ = processes.write_memory(context.process_id, size_pointer, requested_size);
                 return Err(STATUS_INVALID_PARAMETER);
@@ -10971,9 +11050,24 @@ impl KernelRuntime {
                 ))
             }),
         )?;
-        // XexLoadImage / XexGetProcedureAddress / XexUnloadImage for the two system modules
-        // (Canary resolves them to the kernel modules it already holds); any other image would
-        // have to be loaded from the VFS, which this runtime does not do, so it is refused.
+        // A module handle is the address of its loader entry, which titles read. The image base
+        // of the system modules is 0: there is no image to look their exports up in.
+        let mut system_modules = [("", 0); SYSTEM_MODULES.len()];
+        for (module, name) in system_modules.iter_mut().zip(SYSTEM_MODULES) {
+            let entry = self.processes.allocate_shared_kernel_memory(
+                0x68,
+                16,
+                MemoryPermissions::READ_WRITE,
+            )?;
+            let mut bytes = [0_u8; 0x68];
+            bytes[0x40..0x42].copy_from_slice(&1_u16.to_be_bytes());
+            self.processes.write_shared_kernel_bytes(entry, &bytes)?;
+            *module = (name, entry.0);
+        }
+        // XexLoadImage / XexGetProcedureAddress / XexUnloadImage: the two system modules
+        // (Canary resolves them to the kernel modules it already holds) and those in the title's
+        // files.
+        let load_user_module = self.user_module_loader();
         let processes = self.processes.clone();
         bind(
             "XexLoadImage",
@@ -10982,11 +11076,13 @@ impl KernelRuntime {
                 let handle_out = arguments.get(3).copied().unwrap_or(0) as u32;
                 let name = read_guest_c_string(&processes, context.process_id, name_pointer, 260)?
                     .to_ascii_lowercase();
-                let Some((_, handle)) = SYSTEM_MODULE_HANDLES
-                    .iter()
-                    .find(|(module, _)| *module == name)
-                else {
-                    return Ok(STATUS_NO_SUCH_FILE_ERROR as u32 as u64);
+                let known = system_modules.iter().find(|(module, _)| *module == name);
+                let handle = match known.map(|(_, handle)| *handle) {
+                    Some(handle) => handle,
+                    None => match load_user_module(context, &name) {
+                        Ok(handle) => handle,
+                        Err(status) => return Ok(u64::from(status as u32)),
+                    },
                 };
                 if handle_out != 0 {
                     processes
@@ -11005,6 +11101,7 @@ impl KernelRuntime {
         // in Canary's X_LDR_DATA_TABLE_ENTRY); the two system modules reuse their image handles.
         let processes = self.processes.clone();
         let title_entries: Arc<Mutex<HashMap<u32, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+        let user_modules = Arc::clone(&self.user_modules);
         bind(
             "XexGetModuleHandle",
             Arc::new(move |context, arguments| {
@@ -11038,18 +11135,23 @@ impl KernelRuntime {
                         put(0x18, process.image_base);
                         put(0x1C, process.image_base);
                         put(0x3C, process.entry_point);
-                        put(0x40, 1);
+                        put(0x40, 1 << 16);
                         processes
                             .write_shared_kernel_bytes(block, &bytes)
                             .map_err(kernel_error_status)?;
                         entries.insert(context.process_id, block.0);
                         block.0
                     }
-                } else if let Some((_, handle)) = SYSTEM_MODULE_HANDLES
-                    .iter()
-                    .find(|(module, _)| *module == name)
+                } else if let Some((_, handle)) =
+                    system_modules.iter().find(|(module, _)| *module == name)
                 {
                     *handle
+                } else if let Some(handle) = user_modules
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                    .handle_of(&name)
+                {
+                    handle
                 } else {
                     processes
                         .write_guest_bytes(context.process_id, GuestAddress(out), &[0; 4])
@@ -11062,18 +11164,48 @@ impl KernelRuntime {
                 Ok(0)
             }),
         )?;
-        // XexGetModuleSection looks a name up in the XEX resource table (header key 0x2FF),
-        // which the loader does not keep; every section is reported as not found, which is what
-        // Canary answers for a module without resources.
-        bind("XexGetModuleSection", Arc::new(|_, _| Ok(0xC000_0225)))?;
+        // XexGetModuleSection(module, name, data*, size*): a resource of the title's image.
+        let processes = self.processes.clone();
+        let resources = self.title_resources.clone();
+        let user_modules = Arc::clone(&self.user_modules);
+        bind(
+            "XexGetModuleSection",
+            Arc::new(move |context, arguments| {
+                let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
+                let system = system_modules
+                    .iter()
+                    .any(|(_, value)| *value == argument(0));
+                let name = read_guest_c_string(&processes, context.process_id, argument(1), 128)?;
+                let resources = resources.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let modules = user_modules.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                let found = match modules.by_handle(argument(0)) {
+                    Some(module) => module.resource(&name),
+                    None if system => None,
+                    None => resources.iter().find(|r| r.is_named(&name)).copied(),
+                };
+                let Some(found) = found else {
+                    return Ok(0xC000_0225);
+                };
+                for (at, value) in [(argument(2), found.address), (argument(3), found.size)] {
+                    processes
+                        .write_memory(context.process_id, GuestAddress(at), value)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                }
+                Ok(0)
+            }),
+        )?;
+        let user_modules = Arc::clone(&self.user_modules);
         bind(
             "XexUnloadImage",
-            Arc::new(|_, arguments| {
+            Arc::new(move |_, arguments| {
                 let handle = arguments.first().copied().unwrap_or(0) as u32;
-                if SYSTEM_MODULE_HANDLES
-                    .iter()
-                    .any(|(_, value)| *value == handle)
-                {
+                let system = system_modules.iter().any(|(_, value)| *value == handle);
+                let user = || {
+                    let modules = user_modules.lock();
+                    modules.is_ok_and(|modules| modules.by_handle(handle).is_some())
+                };
+                // Titles that unload a module are done with it; its memory stays.
+                if system || user() {
                     Ok(0)
                 } else {
                     Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64)
@@ -11083,19 +11215,13 @@ impl KernelRuntime {
         let processes = self.processes.clone();
         let modules = self.modules.clone();
         let thunks = self.dynamic_thunks.clone();
+        let user_modules = Arc::clone(&self.user_modules);
         bind(
             "XexGetProcedureAddress",
             Arc::new(move |context, arguments| {
                 let handle = arguments.first().copied().unwrap_or(0) as u32;
                 let selector = arguments.get(1).copied().unwrap_or(0) as u32;
                 let out = arguments.get(2).copied().unwrap_or(0) as u32;
-                let Some((library, _)) = SYSTEM_MODULE_HANDLES
-                    .iter()
-                    .find(|(_, value)| *value == handle)
-                    .map(|(module, value)| (*module, *value))
-                else {
-                    return Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64);
-                };
                 // A value below 0x10000 is an ordinal, otherwise a pointer to the export name.
                 let symbol = if selector < 0x1_0000 {
                     KernelImportSymbol::Ordinal(selector as u16)
@@ -11106,6 +11232,25 @@ impl KernelRuntime {
                         selector,
                         128,
                     )?)
+                };
+                let put = |address: u32| {
+                    let bytes = address.to_be_bytes();
+                    processes
+                        .write_guest_bytes(context.process_id, GuestAddress(out), &bytes)
+                        .map_err(|_| STATUS_INVALID_PARAMETER)
+                };
+                let system = system_modules.iter().find(|(_, value)| *value == handle);
+                let Some((library, _)) = system.copied() else {
+                    let modules = user_modules.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    let Some(module) = modules.by_handle(handle) else {
+                        return Ok(STATUS_INVALID_HANDLE_VALUE as u32 as u64);
+                    };
+                    let address = module.procedure(&symbol);
+                    if out != 0 {
+                        put(address.unwrap_or(0))?;
+                    }
+                    let missing = STATUS_DRIVER_ENTRYPOINT_NOT_FOUND as u32;
+                    return Ok(address.map_or(u64::from(missing), |_| 0));
                 };
                 let Ok(export) = modules.resolve(library, &symbol) else {
                     return Ok(STATUS_DRIVER_ENTRYPOINT_NOT_FOUND as u32 as u64);
@@ -11149,13 +11294,7 @@ impl KernelRuntime {
                     }
                 };
                 if out != 0 {
-                    processes
-                        .write_guest_bytes(
-                            context.process_id,
-                            GuestAddress(out),
-                            &address.to_be_bytes(),
-                        )
-                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    put(address)?;
                 }
                 Ok(0)
             }),
@@ -13800,6 +13939,10 @@ impl KernelRuntime {
             .title_xex_headers
             .lock()
             .expect("title xex headers poisoned") = loaded.header.optional_headers.clone();
+        *self
+            .title_resources
+            .lock()
+            .expect("title resources poisoned") = loaded.resources.clone();
         if let Some(info) = loaded.static_tls {
             let mut block = self
                 .processes
@@ -14760,6 +14903,9 @@ impl KernelRuntime {
             }
         }
         context.pc = return_pc;
+        if calls.load_image == Some(syscall_id) {
+            self.start_loaded_module(context, thread_id);
+        }
         Ok(())
     }
 
@@ -20792,6 +20938,48 @@ mod tests {
             id == 4
         });
         assert!(ran);
+    }
+
+    #[test]
+    fn a_thread_that_keeps_yielding_does_not_starve_parked_ones() {
+        let scheduler = GuestScheduler::new();
+        for id in [1, 2, 3] {
+            scheduler
+                .register_thread(scheduler_thread(id, 8, 0b000001))
+                .unwrap();
+        }
+        let objects = ObjectTable::new();
+        let event = objects.create_event(false, false, None).unwrap();
+        let park = |id, awaited| {
+            scheduler.mark_polling(id);
+            scheduler.park(id, None, false, awaited);
+        };
+        park(2, None);
+        let object = objects.object(event).unwrap();
+        park(3, Some(Awaited::new(3, vec![object], false)));
+        std::thread::sleep(Duration::from_millis(5));
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let id = scheduler.schedule_next(0).unwrap().unwrap();
+            seen.push(id);
+            scheduler.yield_thread(id).unwrap();
+            if id == 2 {
+                park(2, None);
+            }
+        }
+        assert!(seen.contains(&2) && seen.contains(&1), "{seen:?}");
+        assert!(!seen.contains(&3), "nothing has signaled its event");
+        // Signaled, it is a thread like any other, and goes by its priority.
+        objects.set_event(event).unwrap();
+        scheduler.note_signal();
+        let next: Vec<_> = (0..2)
+            .map(|_| {
+                let id = scheduler.schedule_next(0).unwrap().unwrap();
+                scheduler.yield_thread(id).unwrap();
+                id
+            })
+            .collect();
+        assert!(next.contains(&3), "{next:?}");
     }
 
     #[test]
@@ -27369,7 +27557,8 @@ mod guest_apc_dpc_export_tests {
             Ok(0)
         );
         let handle = word(0x8500);
-        assert_eq!(handle, 0xF801_0001);
+        // A loader entry the title can read, without an image.
+        assert_eq!(word(handle + 0x18), 0);
         // An image that is not a system module is refused, not faked.
         assert_eq!(
             call("xboxkrnl.exe", "XexLoadImage", &[0x8440, 8, 0, 0x8504]),
@@ -27478,7 +27667,8 @@ mod guest_apc_dpc_export_tests {
             call("xboxkrnl.exe", "XexGetModuleHandle", &[0x8600, 0x8708]),
             Ok(0)
         );
-        assert_eq!(word(0x8708), 0xF801_0001);
+        assert!(word(0x8708) >= 0x8000_0000);
+        assert_ne!(word(0x8708), title);
         put(0x870C, &[0xFF; 4]);
         assert_eq!(
             call("xboxkrnl.exe", "XexGetModuleHandle", &[0x8620, 0x870C]),

@@ -58,28 +58,33 @@ fn extra_bytes(id: u32) -> u32 {
 
 /// Reads and writes of guest memory for one call; failures become `STATUS_INVALID_PARAMETER`.
 #[derive(Clone)]
-struct Guest(ProcessTable);
+pub(super) struct Guest(pub(super) ProcessTable);
 
 impl Guest {
-    fn read(&self, process: u32, address: u32, length: usize) -> Result<Vec<u8>, NtStatus> {
+    pub(super) fn read(
+        &self,
+        process: u32,
+        address: u32,
+        length: usize,
+    ) -> Result<Vec<u8>, NtStatus> {
         self.0
             .read_guest_bytes(process, GuestAddress(address), length)
             .map_err(|_| STATUS_INVALID_PARAMETER)
     }
 
-    fn word(&self, process: u32, address: u32) -> Result<u32, NtStatus> {
+    pub(super) fn word(&self, process: u32, address: u32) -> Result<u32, NtStatus> {
         self.read(process, address, 4)
             .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four bytes")))
     }
 
-    fn write(&self, process: u32, address: u32, bytes: &[u8]) -> Result<(), NtStatus> {
+    pub(super) fn write(&self, process: u32, address: u32, bytes: &[u8]) -> Result<(), NtStatus> {
         self.0
             .write_guest_bytes(process, GuestAddress(address), bytes)
             .map_err(|_| STATUS_INVALID_PARAMETER)
     }
 
     /// Writes an optional 32-bit output.
-    fn put(&self, process: u32, address: u32, value: u32) -> Result<(), NtStatus> {
+    pub(super) fn put(&self, process: u32, address: u32, value: u32) -> Result<(), NtStatus> {
         if address == 0 {
             return Ok(());
         }
@@ -87,7 +92,7 @@ impl Guest {
     }
 }
 
-fn word_argument(arguments: &[u64], index: usize) -> u32 {
+pub(super) fn word_argument(arguments: &[u64], index: usize) -> u32 {
     arguments.get(index).copied().unwrap_or(0) as u32
 }
 
@@ -171,56 +176,8 @@ fn compare_strings(first: &[u8], second: &[u8], ignore_case: bool) -> i32 {
         .unwrap_or(first.len() as i32 - second.len() as i32)
 }
 
-fn sha1(message: &[u8]) -> [u8; 20] {
-    let mut data = message.to_vec();
-    data.push(0x80);
-    data.resize((data.len() + 8).next_multiple_of(64) - 8, 0);
-    data.extend_from_slice(&(message.len() as u64 * 8).to_be_bytes());
-    let mut state = [
-        0x6745_2301_u32,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    for block in data.chunks_exact(64) {
-        let mut words = [0_u32; 80];
-        for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().expect("four bytes"));
-        }
-        for at in 16..80 {
-            words[at] =
-                (words[at - 3] ^ words[at - 8] ^ words[at - 14] ^ words[at - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
-        for (at, word) in words.iter().enumerate() {
-            let (mix, constant) = match at / 20 {
-                0 => ((b & c) | (!b & d), 0x5A82_7999),
-                1 => (b ^ c ^ d, 0x6ED9_EBA1),
-                2 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
-            };
-            let next = a
-                .rotate_left(5)
-                .wrapping_add(mix)
-                .wrapping_add(e)
-                .wrapping_add(constant)
-                .wrapping_add(*word);
-            (a, b, c, d, e) = (next, a, b.rotate_left(30), c, d);
-        }
-        for (total, value) in state.iter_mut().zip([a, b, c, d, e]) {
-            *total = total.wrapping_add(value);
-        }
-    }
-    let mut digest = [0; 20];
-    for (bytes, word) in digest.chunks_exact_mut(4).zip(state) {
-        bytes.copy_from_slice(&word.to_be_bytes());
-    }
-    digest
-}
-
 impl KernelRuntime {
-    fn bind_title_export(
+    pub(super) fn bind_title_export(
         &self,
         library: &str,
         name: &str,
@@ -242,7 +199,10 @@ impl KernelRuntime {
         self.register_xam_services()?;
         self.register_handle_objects()?;
         self.register_tasks_and_waits()?;
-        self.register_string_and_hash_helpers()?;
+        self.register_string_helpers()?;
+        self.register_signal_and_wait()?;
+        self.register_xam_apps()?;
+        self.register_hashes()?;
         self.register_time_conversions()
     }
 
@@ -625,7 +585,6 @@ impl KernelRuntime {
 
     fn register_xam_services(&self) -> Result<(), KernelError> {
         const XAM: &str = "xam.xex";
-        const E_FAIL: u64 = 0x8000_4005;
         for (name, value) in [
             // No socket was ever created and there is no link.
             ("NetDll_connect", u64::from(u32::MAX)),
@@ -655,7 +614,6 @@ impl KernelRuntime {
             ("NetDll_XNetGetTitleXnAddr", 1),
             ("NetDll_XNetGetEthernetLinkStatus", 0),
             ("XNetLogonGetTitleID", 0),
-            ("XMsgInProcessCall", E_FAIL),
             ("XMsgCancelIORequest", 0),
             ("XamLoaderSetLaunchData", 0),
             ("XNotifyPositionUI", 0),
@@ -842,7 +800,55 @@ impl KernelRuntime {
         )
     }
 
-    fn register_string_and_hash_helpers(&self) -> Result<(), KernelError> {
+    /// (signal, wait, mode, alertable, timeout*): signals one object and waits for the other, so
+    /// that nothing comes between the two.
+    fn register_signal_and_wait(&self) -> Result<(), KernelError> {
+        let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
+        let (clock, coop) = (self.clock.clone(), self.cooperative.clone());
+        // Threads that repeat the call because of the wait: their signal is given.
+        let signaled = Mutex::new(FastSet::default());
+        self.bind_title_export(
+            "xboxkrnl.exe",
+            "NtSignalAndWaitForSingleObjectEx",
+            move |context, args| {
+                let thread = context.thread_id;
+                let (signal, wait) = (word_argument(args, 0), word_argument(args, 1));
+                let mut signaled = signaled.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                if signaled.insert(thread) {
+                    let given = objects
+                        .set_event(signal)
+                        .map(drop)
+                        .or_else(|_| objects.release_semaphore(signal, 1).map(drop))
+                        .or_else(|_| objects.release_mutant(signal, thread).map(drop));
+                    if let Err(error) = given {
+                        signaled.remove(&thread);
+                        return Err(kernel_error_status(error));
+                    }
+                }
+                let timeout = word_argument(args, 4);
+                let timeout = nt_timeout_from_guest(&guest.0, &clock, context.process_id, timeout)?;
+                if !coop.active() {
+                    signaled.remove(&thread);
+                    drop(signaled);
+                    let result = objects.wait_one(wait, thread, timeout);
+                    let result = result.map_err(kernel_error_status)?;
+                    return Ok(u64::from(wait_result_status(result) as u32));
+                }
+                let deadline = coop.deadline(thread, timeout);
+                let result = objects.wait_one(wait, thread, Some(Duration::ZERO));
+                if matches!(result, Ok(WaitResult::Timeout)) && !coop.expired(deadline) {
+                    coop.retry_when_signaled(&objects, thread, &[wait], false);
+                } else {
+                    signaled.remove(&thread);
+                    coop.finish(thread);
+                }
+                let result = result.map_err(kernel_error_status)?;
+                Ok(u64::from(wait_result_status(result) as u32))
+            },
+        )
+    }
+
+    fn register_string_helpers(&self) -> Result<(), KernelError> {
         const KERNEL: &str = "xboxkrnl.exe";
         // Objects live until their handle is closed, so references are not counted.
         self.bind_title_export(KERNEL, "ObReferenceObject", |_, _| Ok(0))?;
@@ -893,21 +899,7 @@ impl KernelRuntime {
             };
             Ok(compare_strings(&text(0)?, &text(2)?, word_argument(args, 4) != 0) as u32 as u64)
         })?;
-        let guest = Guest(self.processes.clone());
-        // (input*, size, input*, size, input*, size, digest*, digest_size)
-        self.bind_title_export(KERNEL, "XeCryptSha", move |context, args| {
-            let mut message = Vec::new();
-            for at in [0, 2, 4] {
-                let (address, size) = (word_argument(args, at), word_argument(args, at + 1));
-                if address != 0 && size != 0 {
-                    message.extend(guest.read(context.process_id, address, size as usize)?);
-                }
-            }
-            let digest = sha1(&message);
-            let size = (word_argument(args, 7) as usize).min(digest.len());
-            guest.write(context.process_id, word_argument(args, 6), &digest[..size])?;
-            Ok(0)
-        })
+        Ok(())
     }
 
     /// Timers and mutants titles create through handles rather than in their own memory.
@@ -1046,13 +1038,34 @@ impl KernelRuntime {
                 Ok(0)
             }
         })?;
-        // Handles are not reference counted, so a second one for the same object cannot be
-        // made; titles use this on thread pseudo-handles, which stay valid as they are.
+        // (handle, copy*, options). The copy is the same handle, which then has to be closed
+        // twice.
         let guest = Guest(self.processes.clone());
+        let (vfs, objects) = (self.vfs.clone(), self.objects.clone());
+        let threads = self.guest_objects.clone();
         self.bind_title_export(KERNEL, "NtDuplicateObject", move |context, args| {
-            let handle = word_argument(args, 0);
+            const CURRENT_THREAD: u32 = 0xFFFF_FFFE;
+            const CLOSE_SOURCE: u32 = 1;
+            let mut handle = word_argument(args, 0);
             if handle == 0 {
                 return Ok(STATUS_OBJECT_TYPE_MISMATCH);
+            }
+            let source = handle;
+            if source == CURRENT_THREAD {
+                let threads = threads.lock().map_err(|_| STATUS_NOT_SUPPORTED)?;
+                handle = threads
+                    .threads
+                    .get(&context.thread_id)
+                    .copied()
+                    .unwrap_or(source);
+            }
+            let moved = word_argument(args, 2) & CLOSE_SOURCE != 0 && source != CURRENT_THREAD;
+            if !moved && handle != CURRENT_THREAD {
+                if vfs.owns_handle(handle) {
+                    vfs.duplicate(handle)?;
+                } else {
+                    objects.duplicate(handle).map_err(kernel_error_status)?;
+                }
             }
             guest.put(context.process_id, word_argument(args, 1), handle)?;
             Ok(0)
@@ -1142,19 +1155,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha1_matches_the_published_vectors() {
-        let hex = |digest: [u8; 20]| digest.map(|byte| format!("{byte:02x}")).concat();
-        assert_eq!(
-            hex(sha1(b"abc")),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
-        );
-        assert_eq!(hex(sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(
-            hex(sha1(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
-        );
+    fn signal_and_wait_signals_once_however_often_the_wait_is_repeated() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        kernel.cooperative.enabled.store(true, Ordering::Release);
+        let signal = kernel.objects.create_semaphore(0, 10, None).unwrap();
+        let wait = kernel.objects.create_event(false, false, None).unwrap();
+        let name = KernelImportSymbol::Name("NtSignalAndWaitForSingleObjectEx".to_owned());
+        let id = kernel
+            .modules
+            .resolve("xboxkrnl.exe", &name)
+            .unwrap()
+            .syscall_id;
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let call = || {
+            let arguments = [u64::from(signal), u64::from(wait), 1, 0, 0];
+            kernel
+                .exports
+                .dispatch_syscall_with_context(context, id, &arguments)
+        };
+        for _ in 0..3 {
+            call().unwrap();
+            assert!(kernel.cooperative.take_retry(7));
+        }
+        kernel.objects.set_event(wait).unwrap();
+        assert_eq!(call(), Ok(0));
+        assert!(!kernel.cooperative.take_retry(7));
+        assert_eq!(kernel.objects.release_semaphore(signal, 1), Ok(1));
+    }
+
+    #[test]
+    fn a_duplicated_handle_survives_the_first_close() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let page = GuestAddress(0x4000_0000);
+        let access = MemoryPermissions::READ_WRITE;
+        kernel
+            .processes
+            .allocate_memory(process_id, Some(page), 0x1000, 0x1000, access)
+            .unwrap();
+        let call = |name: &str, arguments: &[u64]| {
+            let name = KernelImportSymbol::Name(name.to_owned());
+            let id = kernel.modules.resolve("xboxkrnl.exe", &name);
+            let id = id.unwrap().syscall_id;
+            let exports = &kernel.exports;
+            exports.dispatch_syscall_with_context(context, id, arguments)
+        };
+        let event = u64::from(kernel.objects.create_event(true, true, None).unwrap());
+        assert_eq!(call("NtDuplicateObject", &[event, page.0.into(), 0]), Ok(0));
+        let copy = kernel.processes.read_memory(process_id, page).unwrap();
+        assert_eq!(call("NtClose", &[copy.into()]), Ok(0));
+        assert_eq!(call("NtSetEvent", &[event, 0]), Ok(0));
+        assert_eq!(call("NtClose", &[event]), Ok(0));
+        assert!(call("NtClose", &[event]).is_err());
+        assert!(call("NtDuplicateObject", &[event, page.0.into(), 0]).is_err());
     }
 
     #[test]

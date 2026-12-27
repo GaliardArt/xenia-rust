@@ -85,6 +85,7 @@ fn launcher_arguments(arguments: Vec<String>) -> Vec<String> {
             "--diagnostic-gpu-present",
             "--diagnostic-display-interrupts",
             "--lenient-edram",
+            "--lenient-exports",
             "--virtual-gamepad",
             "--jit",
             "--renderer",
@@ -328,6 +329,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             // swap the command processor observed, so a bounded run lands after the frame
             // however fast the interpreter is (a fixed instruction count does not).
             let mut stop_after_swap: Option<usize> = None;
+            let mut lenient_exports = false;
             while let Some(argument) = args.next() {
                 match argument.as_str() {
                     "--diagnostic-skip-xsdk-sbrk-log" if !skip_xsdk_sbrk_log => {
@@ -344,6 +346,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     }
                     "--lenient-edram" => {
                         xenia_vulkan::gpu_draw_bridge::set_lenient_unwritten_edram_resolve(true);
+                    }
+                    "--lenient-exports" => {
+                        lenient_exports = true;
                     }
                     "--virtual-gamepad" => {
                         virtual_gamepad = true;
@@ -584,6 +589,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             );
             let runtime = KernelRuntime::new()
                 .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            runtime.set_module_keys(&xex_keys);
+            if lenient_exports {
+                runtime
+                    .answer_missing_exports()
+                    .map_err(|error| io::Error::other(format!("kernel setup: {error:?}")))?;
+            }
             if jit {
                 runtime.enable_jit();
             } else {

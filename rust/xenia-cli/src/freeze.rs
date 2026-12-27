@@ -10,6 +10,8 @@ use xenia_core::{GuestAddress, KernelRuntime};
 
 /// Titles load for a few seconds without a new picture.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// Before the first picture, the discs of slow hosts included.
+const STARTING: Duration = Duration::from_secs(30);
 /// Reports per freeze: what differs between them still moves.
 const REPORTS: u32 = 3;
 const LOG_LIMIT: u64 = 4 << 20;
@@ -41,10 +43,8 @@ impl FreezeWatch {
             };
             return false;
         }
-        // Before the first picture there is nothing to stand still.
-        let due = swaps > 0
-            && self.reports < REPORTS
-            && self.since.elapsed() >= PATIENCE * (self.reports + 1);
+        let patience = if swaps == 0 { STARTING } else { PATIENCE };
+        let due = self.reports < REPORTS && self.since.elapsed() >= patience * (self.reports + 1);
         self.reports += u32::from(due);
         due
     }
@@ -131,10 +131,11 @@ fn describe(runtime: &KernelRuntime, process: u32, first_thread: u32) -> String 
         let context = &thread.context;
         let _ = writeln!(
             text,
-            "thread {id} {:?} cpu={} priority={} suspended={} entry={:08X} pc={:08X} lr={:08X} r3-r8={:08X?}",
+            "thread {id} {:?} cpu={} priority={} irql={} suspended={} entry={:08X} pc={:08X} lr={:08X} r3-r8={:08X?}",
             thread.state,
             thread.active_cpu,
             thread.priority,
+            runtime.current_irql(id),
             thread.suspend_count,
             thread.start_address,
             context.pc,

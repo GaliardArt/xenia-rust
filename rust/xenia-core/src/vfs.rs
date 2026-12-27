@@ -50,6 +50,10 @@ struct OpenHandle {
     directory: bool,
     /// Enumeration cursor of a directory handle.
     cursor: usize,
+    /// Reads and writes say that they go on, even when they are done.
+    overlapped: bool,
+    /// How often the title still has to close the handle.
+    references: u32,
 }
 
 const CONTENT_ROOT: &str = "hdd:\\content\\";
@@ -495,6 +499,8 @@ impl GuestVfs {
                 offset: 0,
                 directory,
                 cursor: 0,
+                overlapped: false,
+                references: 1,
             },
         );
         Ok(OpenedFile {
@@ -547,15 +553,47 @@ impl GuestVfs {
 
     pub(crate) fn close(&self, process_id: u32, handle: u32) -> Result<(), NtStatus> {
         let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
-        if state
+        let open = state
             .handles
-            .get(&handle)
-            .is_none_or(|open| open.process_id != process_id)
-        {
-            return Err(STATUS_INVALID_HANDLE);
+            .get_mut(&handle)
+            .filter(|open| open.process_id == process_id)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        open.references -= 1;
+        if open.references == 0 {
+            state.handles.remove(&handle);
         }
-        state.handles.remove(&handle);
         Ok(())
+    }
+
+    /// Gives the title the handle once more: it has to be closed as often as it was given.
+    pub(crate) fn duplicate(&self, handle: u32) -> Result<(), NtStatus> {
+        let mut state = self.inner.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let open = state.handles.get_mut(&handle);
+        open.ok_or(STATUS_INVALID_HANDLE)?.references += 1;
+        Ok(())
+    }
+
+    /// Notes the options a file was opened with. Transfers of an asynchronous handle without
+    /// buffering are answered with `STATUS_PENDING`, as in Canary; titles wait for nothing else.
+    pub(crate) fn set_open_options(&self, handle: u32, options: u32) {
+        const NO_INTERMEDIATE_BUFFERING: u32 = 0x08;
+        const SYNCHRONOUS: u32 = 0x10 | 0x20;
+        if let Ok(mut state) = self.inner.lock()
+            && let Some(open) = state.handles.get_mut(&handle)
+        {
+            open.overlapped =
+                options & SYNCHRONOUS == 0 && options & NO_INTERMEDIATE_BUFFERING != 0;
+        }
+    }
+
+    pub(crate) fn is_overlapped(&self, handle: u32) -> bool {
+        let state = self.inner.lock();
+        state.is_ok_and(|state| {
+            state
+                .handles
+                .get(&handle)
+                .is_some_and(|open| open.overlapped)
+        })
     }
 
     pub(crate) fn owns_handle(&self, handle: u32) -> bool {

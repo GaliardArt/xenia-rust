@@ -43,6 +43,49 @@ pub struct XexLoadedImage {
     pub execution_info: Option<XexExecutionInfo>,
     /// The title's `__declspec(thread)` variables, if it has any.
     pub static_tls: Option<XexTlsInfo>,
+    pub resources: Vec<XexResource>,
+    /// Offset of the PE export directory in the image, if the XEX has one.
+    pub exports_by_name: Option<u32>,
+}
+
+/// An entry of `XEX_HEADER_RESOURCE_INFO`: data the title finds by name in its own image.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct XexResource {
+    /// Padded with zeros.
+    pub name: [u8; 8],
+    pub address: u32,
+    pub size: u32,
+}
+
+impl XexResource {
+    const KEY: u32 = 0x0000_02FF;
+
+    pub fn parse_all(bytes: &[u8], header: &XexHeader) -> Vec<Self> {
+        let table = || {
+            let offset = header.optional_header_value(Self::KEY)? as usize;
+            let size = bytes.get(offset..offset.checked_add(4)?)?;
+            let size = u32::from_be_bytes(size.try_into().ok()?) as usize;
+            bytes.get(offset + 4..offset.checked_add(size)?)
+        };
+        let entry = |raw: &[u8]| {
+            let word = |at: usize| u32::from_be_bytes(raw[at..at + 4].try_into().expect("a word"));
+            Self {
+                name: raw[..8].try_into().expect("eight bytes"),
+                address: word(8),
+                size: word(12),
+            }
+        };
+        table()
+            .unwrap_or_default()
+            .chunks_exact(16)
+            .map(entry)
+            .collect()
+    }
+
+    pub fn is_named(&self, name: &str) -> bool {
+        let length = self.name.iter().position(|byte| *byte == 0).unwrap_or(8);
+        self.name[..length] == *name.as_bytes()
+    }
 }
 
 /// `XEX_HEADER_TLS_INFO`: the block of thread-local variables every thread gets a copy of.
@@ -579,6 +622,12 @@ pub fn load_xex2_image_with_keys(
 
     let execution_info = XexExecutionInfo::parse(bytes, &header);
     let static_tls = XexTlsInfo::parse(bytes, &header);
+    let resources = XexResource::parse_all(bytes, &header);
+    // XEX_HEADER_EXPORTS_BY_NAME: offset and size of the directory.
+    let exports_by_name = header
+        .optional_header_value(0x00E1_0402)
+        .and_then(|at| bytes.get(at as usize..(at as usize).checked_add(4)?))
+        .map(|bytes| read_u32_be(bytes, 0));
     Ok(XexLoadedImage {
         header,
         security,
@@ -588,6 +637,8 @@ pub fn load_xex2_image_with_keys(
         imports,
         execution_info,
         static_tls,
+        resources,
+        exports_by_name,
     })
 }
 

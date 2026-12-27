@@ -563,6 +563,146 @@ impl GuestAddressSpace {
         Ok(())
     }
 
+    /// Cuts the region holding `at` in two there; its bytes stay where they are.
+    fn split_at(&mut self, at: u64) {
+        let Some(index) = u32::try_from(at)
+            .ok()
+            .and_then(|at| self.region_index(GuestAddress(at)))
+            .filter(|index| self.regions[*index].start() < at)
+        else {
+            return;
+        };
+        let region = &mut self.regions[index];
+        let size = (region.end() - at) as usize;
+        let mut rest = region.clone_layout();
+        rest.base = GuestAddress(at as u32);
+        rest.size = size;
+        region.size -= size;
+        if region.memory.is_some() {
+            region.memory = Some(Backing::existing(&self.arena, region.base.0, region.size));
+            rest.memory = Some(Backing::existing(&self.arena, rest.base.0, size));
+        }
+        self.regions.insert(index + 1, rest);
+    }
+
+    /// The regions of whole pages, cut to exactly cover them. The pages have to belong to one
+    /// allocation.
+    fn cut_out(
+        &mut self,
+        base: GuestAddress,
+        size: usize,
+    ) -> Result<std::ops::Range<usize>, AddressSpaceError> {
+        if size == 0 || base.0 & 0xFFF != 0 || size & 0xFFF != 0 {
+            return Err(AddressSpaceError::AddressRangeOverflow);
+        }
+        let end = u64::from(base.0) + size as u64;
+        let first = self
+            .region_index(base)
+            .ok_or(AddressSpaceError::RegionNotFound)?;
+        let allocation = self.regions[first].allocation_base;
+        let mut covered = self.regions[first].end();
+        for region in &self.regions[first + 1..] {
+            if covered >= end || region.start() != covered || region.allocation_base != allocation {
+                break;
+            }
+            covered = region.end();
+        }
+        if covered < end {
+            return Err(AddressSpaceError::RegionNotFound);
+        }
+        self.split_at(u64::from(base.0));
+        self.split_at(end);
+        let index = |at: u64| self.regions.partition_point(|region| region.start() < at);
+        Ok(index(u64::from(base.0))..index(end))
+    }
+
+    /// Makes one region of neighbours that differ in nothing, from `range` and around it.
+    fn join(&mut self, range: std::ops::Range<usize>) {
+        let first = range.start.saturating_sub(1);
+        for index in (first..range.end.min(self.regions.len() - 1)).rev() {
+            let (left, right) = (&self.regions[index], &self.regions[index + 1]);
+            if left.end() != right.start()
+                || left.allocation_base != right.allocation_base
+                || left.permissions != right.permissions
+                || left.memory.is_some() != right.memory.is_some()
+            {
+                continue;
+            }
+            let size = left.size + right.size;
+            self.regions.remove(index + 1);
+            let left = &mut self.regions[index];
+            left.size = size;
+            if left.memory.is_some() {
+                left.memory = Some(Backing::existing(&self.arena, left.base.0, size));
+            }
+        }
+    }
+
+    /// Commits pages of one allocation. Those committed already keep their bytes and only get the
+    /// permissions, as on the console.
+    pub fn commit_range(
+        &mut self,
+        base: GuestAddress,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), AddressSpaceError> {
+        let range = self.cut_out(base, size)?;
+        for region in &mut self.regions[range.clone()] {
+            if region.memory.is_none() {
+                region.memory = Some(Backing::zeroed(&self.arena, region.base.0, region.size));
+                region.allocation_permissions = permissions;
+            }
+            region.permissions = permissions;
+        }
+        self.join(range);
+        self.refresh_pages(u64::from(base.0), u64::from(base.0) + size as u64);
+        Ok(())
+    }
+
+    /// Gives up pages of one allocation; those that were never committed stay as they are.
+    pub fn decommit_range(
+        &mut self,
+        base: GuestAddress,
+        size: usize,
+    ) -> Result<(), AddressSpaceError> {
+        let range = self.cut_out(base, size)?;
+        for region in &mut self.regions[range.clone()] {
+            if region.memory.take().is_some() {
+                self.arena.clear(region.base.0, region.size);
+            }
+            region.permissions = MemoryPermissions {
+                read: false,
+                write: false,
+                execute: false,
+            };
+        }
+        self.join(range);
+        self.refresh_pages(u64::from(base.0), u64::from(base.0) + size as u64);
+        Ok(())
+    }
+
+    /// Changes the permissions of committed pages of one allocation.
+    pub fn protect_range(
+        &mut self,
+        base: GuestAddress,
+        size: usize,
+        permissions: MemoryPermissions,
+    ) -> Result<(), AddressSpaceError> {
+        let range = self.cut_out(base, size)?;
+        let regions = &mut self.regions[range.clone()];
+        let result = if regions.iter().all(|region| region.memory.is_some()) {
+            regions
+                .iter_mut()
+                .for_each(|region| region.permissions = permissions);
+            Ok(())
+        } else {
+            Err(AddressSpaceError::PermissionDenied)
+        };
+        self.join(range);
+        self.refresh_pages(u64::from(base.0), u64::from(base.0) + size as u64);
+        result
+    }
+
     /// Total virtual-address span of one reservation, including sparse fragments.
     pub fn reservation_size(&self, base: GuestAddress) -> Result<usize, AddressSpaceError> {
         if !self
@@ -605,6 +745,15 @@ impl GuestAddressSpace {
     }
 
     /// Maps a zero-filled region and initializes its prefix from guest image bytes.
+    pub fn regions(&self) -> impl Iterator<Item = GuestMemoryRegionInfo> + '_ {
+        self.regions.iter().map(|region| GuestMemoryRegionInfo {
+            base: region.base,
+            size: region.size,
+            allocation_permissions: region.allocation_permissions,
+            permissions: region.permissions,
+        })
+    }
+
     pub fn map_initialized(
         &mut self,
         base: GuestAddress,
@@ -1264,6 +1413,45 @@ mod tests {
             space.read_u32_be(GuestAddress(0x20000)),
             Err(AddressSpaceError::UnmappedAddress)
         );
+    }
+
+    #[test]
+    fn a_commit_may_cover_pages_committed_before() {
+        let mut space = GuestAddressSpace::new();
+        let base = GuestAddress(0x40000);
+        let read_write = MemoryPermissions::READ_WRITE;
+        space.reserve(base, 0x40000).unwrap();
+        space
+            .commit_range(GuestAddress(0x44000), 0x2000, read_write)
+            .unwrap();
+        space.write_u32_be(GuestAddress(0x45000), 7).unwrap();
+        space.commit_range(base, 0x20000, read_write).unwrap();
+        assert_eq!(space.read_u32_be(GuestAddress(0x45000)), Ok(7));
+        assert_eq!(space.read_u32_be(GuestAddress(0x43000)), Ok(0));
+        assert_eq!(space.query_region(base).unwrap().size, 0x20000, "one again");
+        space
+            .protect_range(GuestAddress(0x45000), 0x1000, MemoryPermissions::READ_ONLY)
+            .unwrap();
+        assert!(space.write_u32_be(GuestAddress(0x45000), 8).is_err());
+        assert!(space.write_u32_be(GuestAddress(0x46000), 8).is_ok());
+        assert!(
+            space
+                .protect_range(GuestAddress(0x5F000), 0x2000, read_write)
+                .is_err(),
+            "not all committed"
+        );
+        space
+            .decommit_range(GuestAddress(0x45000), 0x20000)
+            .unwrap();
+        assert!(space.read_u32_be(GuestAddress(0x46000)).is_err());
+        space
+            .commit_range(GuestAddress(0x46000), 0x1000, read_write)
+            .unwrap();
+        assert_eq!(space.read_u32_be(GuestAddress(0x46000)), Ok(0));
+        assert!(space.commit_range(base, 0x41000, read_write).is_err());
+        assert_eq!(space.reservation_size(base), Ok(0x40000));
+        space.release_reservation(base).unwrap();
+        assert!(space.query_region(base).is_err());
     }
 
     #[test]
