@@ -28,7 +28,8 @@ Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a j
 ## O que funciona hoje (medido)
 
 - **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
-- **Grand Theft Auto IV** (disco, ISO): logotipos, abertura e a primeira missão jogável (andar, câmera, entrar no carro). Na mesma máquina, cerca de 50 quadros por segundo no quarto do Roman e 30 ou mais na maior parte da abertura; vistas amplas da cidade (mais de ~3.500 desenhos por quadro) caem para 15 a 20. Na primeira vez que algo aparece, pode surgir com um instante de atraso: os shaders são compilados em segundo plano e ficam guardados em `~/.cache/xenia-rust/shaders`. Só o começo do jogo foi testado.
+- **Grand Theft Auto IV** (disco, ISO): logotipos, abertura, a primeira missão, o apartamento e a rua em volta (andar, câmera, entrar no carro). Na mesma máquina, 60 quadros por segundo no apartamento e 30 ou mais na rua (34 a 50 em média), com quedas curtas a 20 nas vistas mais cheias. Na primeira vez que algo aparece, pode surgir com um instante de atraso: os shaders são compilados em segundo plano e ficam guardados em `~/.cache/xenia-rust/shaders`. O resto do jogo não foi testado.
+- **Forza Horizon** (disco, ISO): filme de abertura e a primeira corrida, com painel, mapa e rádio, a 30 quadros por segundo na estrada; o filme e as cargas ficam entre 20 e 30. Menus e mundo aberto ainda não foram testados.
 - `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
 
 Outros jogos ainda não foram verificados com o renderizador novo.
@@ -37,7 +38,6 @@ Outros jogos ainda não foram verificados com o renderizador novo.
 
 - `XENIA_ONE_CPU=1` faz as seis threads de hardware do jogo se revezarem numa só do computador, como antes. É mais lento; serve para saber se um defeito vem da execução em paralelo.
 - `XENIA_RENDER_STATS=1` e `XENIA_RENDER_GPU_TIMES=1` mostram, a cada 60 quadros, quanto foi desenhado e onde a placa de vídeo gastou o tempo.
-
 - `XENIA_STALLS=1` mostra o que segurou o emulador por mais de 8 ms (disco, shaders, espera pela placa) e, a cada 5 segundos, os totais, incluindo as falhas de som.
 - Se o jogo parar de mostrar quadros novos por 8 segundos, o estado de todas as threads é mostrado e guardado em `~/.cache/xenia-rust/freeze.log`: é o arquivo a mandar quando um jogo congela.
 - `XENIA_INPUT_FILE=arquivo` lê o controle de um arquivo, relido o tempo todo: `botões[:lx:ly:rx:ry[:lt:rt]]`, com os botões em hexadecimal, os analógicos de −100 a 100 e os gatilhos de 0 a 100.

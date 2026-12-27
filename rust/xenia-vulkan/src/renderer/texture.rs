@@ -351,6 +351,23 @@ pub fn memory_ranges(key: &TextureKey) -> [(u32, u32); 2] {
     ]
 }
 
+/// Copies `length` bytes, or those there are. The usual lengths are single moves.
+fn copy_run(source: &[u8], target: &mut [u8], length: usize) {
+    fn fixed<const N: usize>(source: &[u8], target: &mut [u8]) -> Option<()> {
+        *target.first_chunk_mut::<N>()? = *source.first_chunk::<N>()?;
+        Some(())
+    }
+    let done = match length {
+        16 => fixed::<16>(source, target),
+        8 => fixed::<8>(source, target),
+        _ => None,
+    };
+    if done.is_none() {
+        let length = length.min(source.len());
+        target[..length].copy_from_slice(&source[..length]);
+    }
+}
+
 fn swap_block(bytes: &mut [u8], endian: u8) {
     match endian {
         1 => bytes.chunks_exact_mut(2).for_each(|pair| pair.swap(0, 1)),
@@ -501,10 +518,21 @@ pub fn load(
         out.resize(offset + slice_size * depth as usize, 0);
         let (x0, y0, z0) = packed_offset(key, level, block);
         let mut texel = [0_u8; 16];
+        let copied = host.conversion == Conversion::Copy;
+        // Neighbours that are next to each other in the guest's memory too.
+        let run = match (copied, key.tiled) {
+            (false, _) => 1,
+            (true, true) => (16 >> bytes_log2).min(8),
+            (true, false) => u32::MAX,
+        };
         for z in 0..depth {
             for y in 0..rows {
                 let row = offset + z as usize * slice_size + y as usize * block_rows * row_bytes;
-                for x in 0..columns {
+                let mut next = 0;
+                while next < columns {
+                    let x = next;
+                    let count = (run - (x + x0) % run).min(columns - x);
+                    next += count;
                     let at = if !key.tiled {
                         let row = (y + y0) * layout.pitch_blocks + x + x0;
                         (z + z0) * layout.slice_bytes + (row << bytes_log2)
@@ -521,6 +549,12 @@ pub fn load(
                         z * layout.slice_bytes
                             + tiled_2d(x + x0, y + y0, layout.pitch_blocks, bytes_log2)
                     } as usize;
+                    if copied {
+                        let source = guest.get(at..).unwrap_or_default();
+                        let target = &mut out[row + x as usize * block_bytes..];
+                        copy_run(source, target, count as usize * block_bytes);
+                        continue;
+                    }
                     let Some(source) = guest.get(at..at + block_bytes) else {
                         continue;
                     };
@@ -531,6 +565,9 @@ pub fn load(
                     convert(host.conversion, texel, &mut out[target..], row_bytes);
                 }
             }
+        }
+        if copied && block_bytes >= if key.endian == 1 { 2 } else { 4 } {
+            swap_block(&mut out[offset..], key.endian);
         }
         // The buffer rows of expanded formats are whole blocks wide.
         let (width, height) = if expanded {
@@ -624,6 +661,60 @@ mod tests {
                 u32::from_le_bytes(texel.try_into().unwrap()),
                 ((index / 32) << 8) | (index % 32)
             );
+        }
+    }
+
+    #[test]
+    fn runs_of_blocks_hold_what_the_blocks_one_by_one_do() {
+        let memory: Vec<u8> = (0..1_u32 << 18)
+            .map(|at| (at.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+            .collect();
+        let read = |address: u32, out: &mut [u8]| {
+            let at = (address - 0x10_0000) as usize;
+            out.copy_from_slice(&memory[at..at + out.len()]);
+            out.len()
+        };
+        for (format, tiled, dimension) in [2, 4, 6, 18, 20, 32, 38].into_iter().flat_map(|format| {
+            [
+                (true, Dimension::D2),
+                (false, Dimension::D2),
+                (true, Dimension::D3),
+            ]
+            .map(|(tiled, dimension)| (format, tiled, dimension))
+        }) {
+            for endian in 0..4 {
+                let mut key = key(format, 45, 37);
+                (key.tiled, key.dimension, key.endian) = (tiled, dimension, endian);
+                key.depth = if dimension == Dimension::D3 { 3 } else { 1 };
+                let host = host_format(format, false).unwrap();
+                let mut out = Vec::new();
+                let levels = load(&key, &host, &read, &mut out);
+                assert_eq!(levels.len(), 1);
+                let (block, bytes_log2) = block_layout(format);
+                let layout = level_layout(&key, 0);
+                let mut blocks = out.chunks_exact(1 << bytes_log2);
+                for z in 0..key.depth {
+                    for y in 0..key.height.div_ceil(block) {
+                        for x in 0..key.width.div_ceil(block) {
+                            let pitch = layout.pitch_blocks;
+                            let at = match (tiled, dimension) {
+                                (false, _) => (y * pitch + x) << bytes_log2,
+                                (_, Dimension::D3) => {
+                                    tiled_3d(x, y, z, pitch, layout.height_blocks, bytes_log2)
+                                }
+                                _ => tiled_2d(x, y, pitch, bytes_log2),
+                            } as usize;
+                            let mut expected = memory[at..at + (1 << bytes_log2)].to_vec();
+                            swap_block(&mut expected, endian);
+                            assert_eq!(
+                                blocks.next().unwrap(),
+                                expected,
+                                "format {format} tiled {tiled} {dimension:?} at {x},{y},{z}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -1386,4 +1386,12 @@ Medido (RX 580, 5600GT): quarto, a partir do save, ~38 quadros por segundo contr
 
 Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou mais até ~3.000 desenhos por quadro, 20 a 30 com ~3.700, 15 a 20 com 5.000 ou mais. A GPU já cabe na meta nessas vistas (~25 ms por quadro). O limite é a thread de comandos (93% ocupada): lê o PM4 e grava os comandos Vulkan. Próximo passo: separar as duas coisas em duas threads. Provas: fmt, clippy, 1028 testes, hash do triângulo, imagens do quarto e da cidade. Falta alguém ouvir o som.
 
+**M9 — Forza Horizon, congelamento do GTA IV e sessões longas (2026-12-27). EM ANDAMENTO.**
+- Forza Horizon vai do título à primeira corrida e nela fica a 30 quadros por segundo (medido por ~280 s; uma queda a 20). A GPU gastava 21 ms por quadro copiando EDRAM antes de limpezas não reconhecidas.
+- Congelamento do GTA IV na rua: `RtlLeaveCriticalSection` recusava quem não era o dono. No jogo (`828D8B30`), a primeira das tarefas de carga entra na seção `8312F198` e a última sai, em threads que podem ser diferentes; recusada a saída, a seção ficava presa. O Canary só verifica o dono num `assert`. Antes congelou duas vezes, com 2 a 3 minutos de rua; depois, ~10 minutos de rua sem congelar. Falta a confirmação do usuário.
+- Um callback que termina em outra thread de hardware mantém o r13 dela (defeito achado no caminho; não era a causa).
+- Sessões longas: as texturas nunca saíam da memória (16.000 após 20 minutos, cada uma com alocação própria) e a rua caía de 30 para 8 a 15. Agora ficam em blocos de 64 MiB (`renderer/blocks.rs`) e saem após 1800 quadros sem uso. Aos 20 minutos: 2.400 texturas, 30 ou mais.
+- Conversão de texturas por trechos em vez de texel a texel: de ~3,5 para ~0,16 ms por textura de vídeo; filme do Forza de ~21 para 25 a 30.
+- RoboBlitz conferido de novo: da abertura ao robô controlável, 30 quadros por segundo.
+
 **Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.
