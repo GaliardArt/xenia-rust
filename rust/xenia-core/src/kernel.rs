@@ -192,6 +192,11 @@ impl DispatcherObject {
         }
     }
 
+    /// A timer whose time has come, which nobody has noted yet.
+    fn is_due(&self, now: Instant) -> bool {
+        matches!(self, Self::Timer { due_at: Some(due), .. } if now >= *due)
+    }
+
     fn consume_signal(&mut self, thread: ThreadId) {
         match self {
             Self::Event {
@@ -2761,20 +2766,73 @@ struct SchedulerInner {
 
 /// A blocked thread in real-time mode. It runs again when its deadline passes, when some kernel
 /// call may have signaled what it waits for, or after a millisecond (timers and APCs).
-#[derive(Clone, Copy, Debug)]
 struct ParkedThread {
     since: u64,
     deadline: Option<u64>,
     /// `GuestScheduler::signals` at the last try; `None` for a plain sleep.
     signals: Option<u64>,
+    awaited: Option<Awaited>,
+}
+
+/// The objects a parked thread waits for. Looking at them costs next to nothing; a turn of the
+/// thread, which repeats its whole call, takes microseconds, and there are thousands of signals a
+/// second.
+struct Awaited {
+    thread: ThreadId,
+    objects: Vec<Arc<Mutex<DispatcherObject>>>,
+    all: bool,
+    /// When they were looked at last: `GuestScheduler::signals` and clock ticks.
+    seen: AtomicU64,
+    looked: AtomicU64,
+}
+
+impl Awaited {
+    fn new(thread: ThreadId, objects: Vec<Arc<Mutex<DispatcherObject>>>, all: bool) -> Self {
+        Self {
+            thread,
+            objects,
+            all,
+            // The first look happens in any case: something may have come since the call.
+            seen: AtomicU64::new(u64::MAX),
+            looked: AtomicU64::new(0),
+        }
+    }
+
+    fn ready(&self, now: u64, signals: u64) -> bool {
+        let looked = self.looked.load(Ordering::Relaxed);
+        if self.seen.load(Ordering::Relaxed) == signals
+            && now < looked + ParkedThread::RECHECK_TICKS
+        {
+            return false;
+        }
+        self.seen.store(signals, Ordering::Relaxed);
+        self.looked.store(now, Ordering::Relaxed);
+        let ready = |object: &Arc<Mutex<DispatcherObject>>| match object.try_lock() {
+            Ok(object) => object.is_signaled(self.thread) || object.is_due(Instant::now()),
+            // In use at this moment: the call will find out.
+            Err(_) => true,
+        };
+        if self.all {
+            self.objects.iter().all(ready)
+        } else {
+            self.objects.iter().any(ready)
+        }
+    }
 }
 
 impl ParkedThread {
+    const RECHECK_TICKS: u64 = XENON_TIME_BASE_HZ / 1000;
+    /// For threads whose objects are known: only what is not foreseen here is left to find.
+    const RECHECK_ALL_TICKS: u64 = 20 * Self::RECHECK_TICKS;
+
     fn due(&self, now: u64, signals: u64) -> bool {
-        const RECHECK_TICKS: u64 = XENON_TIME_BASE_HZ / 1000;
-        now >= self.since + RECHECK_TICKS
-            || self.deadline.is_some_and(|deadline| now >= deadline)
-            || self.signals.is_some_and(|seen| seen != signals)
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            return true;
+        }
+        if let Some(awaited) = &self.awaited {
+            return now >= self.since + Self::RECHECK_ALL_TICKS || awaited.ready(now, signals);
+        }
+        now >= self.since + Self::RECHECK_TICKS || self.signals.is_some_and(|seen| seen != signals)
     }
 }
 
@@ -2785,7 +2843,7 @@ impl SchedulerInner {
             && self
                 .parked
                 .get(&id)
-                .is_none_or(|parked| parked.due(now, signals))
+                .is_none_or(|parked| parked.due(now, signals) || self.apc_queues.contains_key(&id))
     }
 }
 
@@ -2993,11 +3051,12 @@ impl GuestScheduler {
     }
 
     /// Real-time mode: the thread just marked as polling rests until it is due again.
-    fn park(&self, id: ThreadId, deadline: Option<u64>, sleeping: bool) {
+    fn park(&self, id: ThreadId, deadline: Option<u64>, sleeping: bool, awaited: Option<Awaited>) {
         let parked = ParkedThread {
             since: crate::cpu::host_clock_ticks(),
             deadline,
             signals: (!sleeping).then(|| self.signals.load(Ordering::Relaxed)),
+            awaited,
         };
         self.inner
             .lock()
@@ -4486,6 +4545,8 @@ struct CooperativeWaits {
     retry: Arc<Mutex<FastSet<ThreadId>>>,
     /// Threads whose pending retry is a sleep: no signal can end it.
     sleeping: Arc<Mutex<FastSet<ThreadId>>>,
+    /// What the retry just requested waits for, if that is known.
+    awaited: Arc<Mutex<Option<Awaited>>>,
     /// The retry just requested is for a spin lock.
     spinning: Arc<AtomicBool>,
     /// Some thread found a lock held since a lock was last released.
@@ -4542,6 +4603,30 @@ impl CooperativeWaits {
             .lock()
             .expect("wait retry set poisoned")
             .insert(thread);
+    }
+
+    /// [`Self::request_retry`], once one or `all` of the objects behind the handles are signaled.
+    fn retry_when_signaled(
+        &self,
+        table: &ObjectTable,
+        thread: ThreadId,
+        handles: &[Handle],
+        all: bool,
+    ) {
+        let objects: Result<Vec<_>, _> = handles.iter().map(|h| table.object(*h)).collect();
+        *self.awaited.lock().expect("awaited objects poisoned") = objects
+            .ok()
+            .map(|objects| Awaited::new(thread, objects, all));
+        self.request_retry(thread);
+    }
+
+    fn take_awaited(&self, thread: ThreadId) -> Option<Awaited> {
+        let awaited = self
+            .awaited
+            .lock()
+            .expect("awaited objects poisoned")
+            .take();
+        awaited.filter(|awaited| awaited.thread == thread)
     }
 
     fn deadline_of(&self, thread: ThreadId) -> Option<u64> {
@@ -4934,7 +5019,7 @@ fn wait_guest_objects_at(
     let result = wait_result.map_err(kernel_error_status)?;
     if let Some(waits) = cooperative {
         if result == WaitResult::Timeout && !waits.expired(deadline) {
-            waits.request_retry(thread_id);
+            waits.retry_when_signaled(objects, thread_id, &handles, wait_all);
         } else {
             waits.finish(thread_id);
         }
@@ -11227,7 +11312,7 @@ impl KernelRuntime {
                     .map_err(kernel_error_status)?;
                 if let Some(waits) = cooperative {
                     if result == WaitResult::Timeout && !waits.expired(deadline) {
-                        waits.request_retry(context.thread_id);
+                        waits.retry_when_signaled(&objects, context.thread_id, &[handle], false);
                     } else {
                         waits.finish(context.thread_id);
                     }
@@ -16304,7 +16389,7 @@ impl KernelRuntime {
                     .save_interpreter_state(thread_id, interpreter)
                     .map_err(KernelExecutionError::Kernel)?;
                 self.scheduler.mark_polling(thread_id);
-                self.scheduler.park(thread_id, None, false);
+                self.scheduler.park(thread_id, None, false, None);
                 return self
                     .scheduler
                     .yield_thread(thread_id)
@@ -16626,7 +16711,8 @@ impl KernelRuntime {
                     if self.jit_enabled.load(Ordering::Relaxed) {
                         let deadline = self.cooperative.deadline_of(thread_id);
                         let sleeping = self.cooperative.take_sleeping(thread_id);
-                        self.scheduler.park(thread_id, deadline, sleeping);
+                        let awaited = self.cooperative.take_awaited(thread_id);
+                        self.scheduler.park(thread_id, deadline, sleeping, awaited);
                     }
                     // A wait on a guest dispatcher object has already taken the thread off its
                     // hardware thread (wait, then wake leaves it Ready); only a thread that is

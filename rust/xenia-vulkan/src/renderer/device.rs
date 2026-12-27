@@ -31,6 +31,7 @@ pub struct Image {
     pub height: u32,
     pub kind: vk::ImageViewType,
     pub levels: u32,
+    pub usage: vk::ImageUsageFlags,
     views: Vec<(vk::ComponentMapping, vk::ImageView)>,
 }
 
@@ -216,6 +217,7 @@ impl Gpu {
                 height: request.height,
                 kind: request.kind,
                 levels: request.levels,
+                usage: request.usage,
                 views: Vec::new(),
             })
         }

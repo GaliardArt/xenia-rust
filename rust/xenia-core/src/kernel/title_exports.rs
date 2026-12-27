@@ -829,7 +829,7 @@ impl KernelRuntime {
                     .map_err(kernel_error_status)?;
                 if let Some(waits) = waits {
                     if result == WaitResult::Timeout && !waits.expired(deadline) {
-                        waits.request_retry(thread);
+                        waits.retry_when_signaled(&objects, thread, &handles, kind == 0);
                     } else {
                         waits.finish(thread);
                     }

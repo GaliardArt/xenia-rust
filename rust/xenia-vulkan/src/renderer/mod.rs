@@ -35,6 +35,12 @@ use xenia_core::fast_hash::{FastHasher, FastMap, FastSet, content_hash};
 use xenia_core::gpu::{GpuDrawCommand, GpuDrawIndexSource, GpuSwapRequest, decode_gpu_indices};
 
 const FRAMES: usize = 2;
+const SPARE_IMAGES: usize = 24;
+const RESOLVE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::SAMPLED.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
+);
 /// Where in `Renderer::memory` the data that stays begins: behind the uploads of the frames.
 const KEPT_BASE: u64 = FRAMES as u64 * device::UPLOAD_BYTES;
 const EDRAM_TILES: u32 = 2048;
@@ -221,6 +227,15 @@ struct IndexList {
     high: u32,
 }
 
+/// The index list last found at a guest address.
+struct KnownIndices {
+    key: (u64, u64),
+    list: IndexList,
+    /// Frame of the last comparison, and for how many the indices have been the same.
+    checked: u64,
+    steady: u32,
+}
+
 /// Everything the dynamic state of a draw is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DrawState {
@@ -273,6 +288,10 @@ pub struct Renderer {
     constants: [Constants; 2],
     /// Index lists by the content they were made from, as in [`Geometry`].
     index_lists: FastMap<(u64, u64), IndexList>,
+    /// By address, kind and restart index.
+    index_sources: FastMap<(u32, u64, u64), KnownIndices>,
+    /// Whether `index_bytes` holds the indices of the draw at hand.
+    index_loaded: bool,
     /// Room for the shaders' `System` block.
     system: Vec<u32>,
     /// The guest's indices of the present draw.
@@ -289,6 +308,9 @@ pub struct Renderer {
     scratch: Vec<u8>,
     /// The guest's picture on its way to the host.
     picture: Option<Image>,
+    /// Images for resolved surfaces that nothing uses at the moment. Titles resolve surfaces of
+    /// different sizes to the same place in every frame.
+    spare: Vec<Image>,
     /// Holds depth texels on their way to a color image.
     depth_buffer: Buffer,
     capture: Option<Capture>,
@@ -696,6 +718,8 @@ impl Renderer {
             kept_copies: Vec::new(),
             constants: Default::default(),
             index_lists: FastMap::default(),
+            index_sources: FastMap::default(),
+            index_loaded: false,
             system: Vec::new(),
             index_bytes: Vec::new(),
             texture_sets: FastMap::default(),
@@ -705,6 +729,7 @@ impl Renderer {
             timings,
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
             picture: None,
+            spare: Vec::new(),
             scratch: Vec::new(),
             capture: Capture::from_environment(),
             finished: None,
@@ -758,6 +783,17 @@ impl Renderer {
             device.begin_command_buffer(frame.draws, &once)?;
         }
         for image in std::mem::take(&mut frame.garbage) {
+            if image.usage == RESOLVE_USAGE {
+                self.spare.push(image);
+            } else {
+                self.gpu.destroy_image(image);
+            }
+        }
+        // The oldest go first.
+        for image in self
+            .spare
+            .drain(..self.spare.len().saturating_sub(SPARE_IMAGES))
+        {
             self.gpu.destroy_image(image);
         }
         (frame.used, frame.sets, frame.images) = (0, 2, 0);
@@ -1685,7 +1721,14 @@ impl Renderer {
         Ok(Some((view, 1, false, scale)))
     }
 
-    fn resolve_image(&self, format: vk::Format, size: (u32, u32)) -> GpuResult<Image> {
+    /// A cleared image for a resolved surface.
+    fn resolve_image(&mut self, format: vk::Format, size: (u32, u32)) -> GpuResult<Image> {
+        let fits = |image: &Image| image.format == format && (image.width, image.height) == size;
+        if let Some(at) = self.spare.iter().rposition(fits) {
+            let image = self.spare.remove(at);
+            self.clear_new(image.image, format);
+            return Ok(image);
+        }
         let image = self.gpu.image(&ImageRequest {
             format,
             width: size.0,
@@ -1693,9 +1736,7 @@ impl Renderer {
             depth: 1,
             kind: vk::ImageViewType::TYPE_2D,
             levels: 1,
-            usage: vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_DST
-                | vk::ImageUsageFlags::TRANSFER_SRC,
+            usage: RESOLVE_USAGE,
         })?;
         self.clear_new(image.image, format);
         Ok(image)
@@ -1893,7 +1934,8 @@ impl Renderer {
             system[entry + 1] = endian;
         }
         let short = mode == VertexMode::Indexed && high < 0xFFFF;
-        let index_base = self.upload_indices(list_key, command, indices, registers, short);
+        let index_base =
+            self.upload_indices(list_key, list, command, indices, registers, short, read);
 
         // Textures come before the pass begins: loading one may have to end it.
         let pixel_info =
@@ -2143,7 +2185,11 @@ impl Renderer {
         registers: &[u32],
         read: ReadMemory<'_>,
     ) -> Result<(IndexList, (u64, u64)), &'static str> {
+        let restart = restart_index(command, registers).map_or(u64::MAX, u64::from);
+        let count = u64::from(command.primitive_type) << 16 | u64::from(command.index_count);
         let mut format = 0;
+        let mut source = None;
+        self.index_loaded = true;
         match command.index_source {
             _ if !indices.is_empty() => {
                 self.index_bytes.clear();
@@ -2161,13 +2207,22 @@ impl Renderer {
                 if length > length_bytes || endian_mode > endian {
                     return Err("indices");
                 }
+                format = width << 8 | u32::from(endian_mode);
+                let address = physical_address & !(width - 1);
+                let at = (address, u64::from(format) << 32 | count, restart);
+                if let Some(known) = self.index_sources.get(&at)
+                    && known.checked == self.frame_number
+                    && known.steady >= geometry::STEADY
+                {
+                    self.index_loaded = false;
+                    return Ok((known.list, known.key));
+                }
+                source = Some(at);
                 // Whatever the bytes were before, they are all read again.
                 self.index_bytes.resize(length as usize, 0);
-                let address = physical_address & !(width - 1);
                 if read.read(address, &mut self.index_bytes) != length as usize {
                     return Err("indices");
                 }
-                format = width << 8 | u32::from(endian_mode);
             }
             GpuDrawIndexSource::AutoIndex => {
                 self.index_bytes.clear();
@@ -2175,10 +2230,7 @@ impl Renderer {
             }
             GpuDrawIndexSource::Immediate => return Err("indices"),
         }
-        let restart = restart_index(command, registers).map_or(u64::MAX, u64::from);
-        let kind = u64::from(format) << 32
-            | u64::from(command.primitive_type) << 16
-            | u64::from(command.index_count);
+        let kind = u64::from(format) << 32 | count;
         let content = [content_hash(&self.index_bytes), kind, restart];
         let content = content.map(u64::to_le_bytes);
         // The high bit tells the key from a vertex range.
@@ -2186,34 +2238,57 @@ impl Renderer {
             content_hash(content.as_flattened()),
             self.index_bytes.len() as u64 | 1 << 63,
         );
-        if let Some(known) = self.index_lists.get(&key) {
-            return Ok((*known, key));
-        }
-        let (class, list) =
-            decode_indices(command, indices, registers, &self.index_bytes).ok_or("primitive")?;
-        let known = IndexList {
-            class,
-            count: list.len() as u32,
-            low: list.iter().copied().min().unwrap_or(0),
-            high: list.iter().copied().max().unwrap_or(0),
+        let list = if let Some(known) = self.index_lists.get(&key) {
+            *known
+        } else {
+            let (class, list) = decode_indices(command, indices, registers, &self.index_bytes)
+                .ok_or("primitive")?;
+            let known = IndexList {
+                class,
+                count: list.len() as u32,
+                low: list.iter().copied().min().unwrap_or(0),
+                high: list.iter().copied().max().unwrap_or(0),
+            };
+            if self.index_lists.len() > 200_000 {
+                self.index_lists.clear();
+            }
+            self.index_lists.insert(key, known);
+            known
         };
-        if self.index_lists.len() > 200_000 {
-            self.index_lists.clear();
+        if let Some(source) = source {
+            if self.index_sources.len() > 200_000 {
+                self.index_sources.clear();
+            }
+            let frame = self.frame_number;
+            let known = self.index_sources.entry(source).or_insert(KnownIndices {
+                key,
+                list,
+                checked: frame,
+                steady: 0,
+            });
+            if known.key != key {
+                (known.key, known.list, known.steady) = (key, list, 0);
+            } else if known.checked != frame {
+                known.steady += 1;
+            }
+            known.checked = frame;
         }
-        self.index_lists.insert(key, known);
-        Ok((known, key))
+        Ok((list, key))
     }
 
     /// Where the GPU finds the index list named `key`, of the draw [`Self::index_list`] saw last.
+    #[allow(clippy::too_many_arguments)]
     fn upload_indices(
         &mut self,
         key: (u64, u64),
+        known: IndexList,
         command: &GpuDrawCommand,
         indices: &[u32],
         registers: &[u32],
         short: bool,
+        read: ReadMemory<'_>,
     ) -> u64 {
-        let length = u64::from(self.index_lists[&key].count) * if short { 2 } else { 4 };
+        let length = u64::from(known.count) * if short { 2 } else { 4 };
         let samples = None::<fn() -> u64>;
         let place = self
             .geometry
@@ -2221,8 +2296,24 @@ impl Renderer {
         if let Place::Present(offset) = place {
             return offset;
         }
-        let (_, list) =
+        if !self.index_loaded
+            && let GpuDrawIndexSource::Dma {
+                physical_address, ..
+            } = command.index_source
+        {
+            let width = usize::from(command.index_size_bytes);
+            self.index_bytes.clear();
+            self.index_bytes
+                .resize(command.index_count as usize * width, 0);
+            read.read(
+                physical_address & !(width as u32 - 1),
+                &mut self.index_bytes,
+            );
+        }
+        let (_, mut list) =
             decode_indices(command, indices, registers, &self.index_bytes).expect("decoded before");
+        // The title may have changed the indices just now; the room is for so many.
+        list.resize(known.count as usize, 0);
         self.scratch.clear();
         if short {
             let bytes = list.iter().flat_map(|index| (*index as u16).to_le_bytes());
@@ -2578,6 +2669,7 @@ impl Renderer {
         let resolved = &self.resolved[&address].image;
         let size = (resolved.width, resolved.height);
         let staging = self.resolve_image(vk::Format::R8G8B8A8_UNORM, size)?;
+        let resolved = &self.resolved[&address].image;
         self.blit(resolved, &staging, (0, 0), (0, 0), size);
         let bytes = u64::from(size.0) * u64::from(size.1) * 4;
         let buffer = self
@@ -3185,7 +3277,10 @@ impl Drop for Renderer {
         for (_, image) in self.targets.drain() {
             self.gpu.destroy_image(image);
         }
-        for image in self.fallback.drain(..).chain(self.picture.take()) {
+        for image in {
+            let kept = self.fallback.drain(..).chain(self.spare.drain(..));
+            kept.chain(self.picture.take())
+        } {
             self.gpu.destroy_image(image);
         }
         for (_, texture) in self.textures.drain() {

@@ -11,7 +11,7 @@ pub const KEPT_BYTES: u64 = 256 << 20;
 /// longer drawn.
 const FULL: u64 = KEPT_BYTES / 8 * 7;
 /// After this many frames without a change, a range is mostly compared by samples.
-const STEADY: u32 = 8;
+pub const STEADY: u32 = 8;
 /// Every so many frames even a steady range is compared whole.
 const WHOLE_EVERY: u64 = 8;
 
@@ -72,7 +72,8 @@ impl Geometry {
 
     /// Where the data of a range is or belongs, `length` bytes on the GPU. `hash` is of the whole
     /// range. Ranges with `samples`, the hash of a few places in it, are compared once a frame,
-    /// mostly by those after a while without a change; the others whenever they are used.
+    /// mostly by those after a while without a change; the others whenever they are used, until they
+    /// have been the same for a while: then once a frame is enough for them too.
     /// Data stays once it was the same in two frames.
     pub fn find(
         &mut self,
@@ -84,7 +85,7 @@ impl Geometry {
     ) -> Place {
         let submission = self.submission;
         let entry = self.entries.entry(key).or_default();
-        let known = samples.is_some() && entry.checked == frame;
+        let known = entry.checked == frame && (samples.is_some() || entry.steady >= STEADY);
         if !known {
             let samples = samples.map_or(0, |samples| samples());
             let sampled =
@@ -175,6 +176,23 @@ mod tests {
         // Another sample: something else is there.
         let place = geometry.find(KEY, 26, 64, || 8, Some(|| 80));
         assert_eq!(place, Place::Passing);
+    }
+
+    #[test]
+    fn small_data_is_compared_at_every_use_until_it_is_steady() {
+        let mut geometry = Geometry::new(BASE);
+        let mut whole = 0;
+        for frame in 1..=12 {
+            for _ in 0..2 {
+                let hash = || {
+                    whole += 1;
+                    7
+                };
+                geometry.find(KEY, frame, 64, hash, None::<fn() -> u64>);
+            }
+        }
+        // Steady from the ninth frame on.
+        assert_eq!(whole, 8 * 2 + 4);
     }
 
     #[test]

@@ -39,6 +39,8 @@ Outros jogos ainda não foram verificados com o renderizador novo.
 - `XENIA_RENDER_STATS=1` e `XENIA_RENDER_GPU_TIMES=1` mostram, a cada 60 quadros, quanto foi desenhado e onde a placa de vídeo gastou o tempo.
 
 - `XENIA_STALLS=1` mostra o que segurou o emulador por mais de 8 ms (disco, shaders, espera pela placa) e, a cada 5 segundos, os totais, incluindo as falhas de som.
+- Se o jogo parar de mostrar quadros novos por 8 segundos, o estado de todas as threads é mostrado e guardado em `~/.cache/xenia-rust/freeze.log`: é o arquivo a mandar quando um jogo congela.
+- `XENIA_INPUT_FILE=arquivo` lê o controle de um arquivo, relido o tempo todo: `botões[:lx:ly:rx:ry[:lt:rt]]`, com os botões em hexadecimal, os analógicos de −100 a 100 e os gatilhos de 0 a 100.
 
 ## Limitações conhecidas
 
