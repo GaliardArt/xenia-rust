@@ -21,8 +21,6 @@ pub struct Gpu {
     pub timestamp_period: f32,
     /// Where uniform data may start.
     pub uniform_alignment: u64,
-    /// Whether the driver can say that it would have to compile a pipeline.
-    pub asks_for_cached_pipelines: bool,
 }
 
 pub struct Image {
@@ -103,14 +101,9 @@ impl Gpu {
                 .depth_bias_clamp(supported.depth_bias_clamp != 0)
                 .sampler_anisotropy(supported.sampler_anisotropy != 0)
                 .texture_compression_bc(supported.texture_compression_bc != 0);
-            let mut known13 = vk::PhysicalDeviceVulkan13Features::default();
-            let mut known = vk::PhysicalDeviceFeatures2::default().push_next(&mut known13);
-            instance.get_physical_device_features2(physical, &mut known);
-            let asks_for_cached_pipelines = known13.pipeline_creation_cache_control != 0;
             let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(true)
-                .synchronization2(true)
-                .pipeline_creation_cache_control(asks_for_cached_pipelines);
+                .synchronization2(true);
             let mut features12 =
                 vk::PhysicalDeviceVulkan12Features::default().sampler_mirror_clamp_to_edge(true);
             let priorities = [1.0];
@@ -140,7 +133,6 @@ impl Gpu {
                     .limits
                     .min_uniform_buffer_offset_alignment
                     .max(16),
-                asks_for_cached_pipelines,
                 _entry: entry,
                 instance,
                 device,
@@ -318,7 +310,8 @@ impl Gpu {
         }
     }
 
-    pub fn frame(&self) -> GpuResult<Frame> {
+    /// `base`: where in the shared buffer this frame's uploads go.
+    pub fn frame(&self, base: u64) -> GpuResult<Frame> {
         // SAFETY: plain creation of handles owned by the frame.
         unsafe {
             let pool = self.device.create_command_pool(
@@ -361,13 +354,7 @@ impl Gpu {
                         | vk::BufferUsageFlags::TRANSFER_SRC,
                     false,
                 )?,
-                local: self.local_buffer(
-                    UPLOAD_BYTES,
-                    vk::BufferUsageFlags::UNIFORM_BUFFER
-                        | vk::BufferUsageFlags::STORAGE_BUFFER
-                        | vk::BufferUsageFlags::INDEX_BUFFER
-                        | vk::BufferUsageFlags::TRANSFER_DST,
-                )?,
+                base,
                 used: 0,
                 sets: 0,
                 images: 0,
@@ -388,7 +375,6 @@ impl Gpu {
             self.device.destroy_descriptor_pool(frame.descriptors, None);
         }
         self.destroy_buffer(&frame.upload);
-        self.destroy_buffer(&frame.local);
         for image in frame.garbage {
             self.destroy_image(image);
         }
@@ -432,9 +418,8 @@ pub struct Frame {
     pub fence: vk::Fence,
     pub descriptors: vk::DescriptorPool,
     pub upload: Buffer,
-    /// What draws read: `upload` as copied to the GPU's own memory ahead of them. Shaders fetch
-    /// vertices again and again, which is slow across the bus.
-    pub local: Buffer,
+    /// Where in the renderer's `memory` draws find the content of `upload`.
+    pub base: u64,
     pub used: u64,
     pub sets: u32,
     pub images: u32,

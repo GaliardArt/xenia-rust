@@ -13,6 +13,7 @@ pub mod backend;
 mod compiler;
 mod device;
 mod edram;
+mod geometry;
 pub mod texture;
 mod timings;
 pub mod translator;
@@ -22,6 +23,7 @@ use ash::vk;
 use compiler::{Finished, ShaderFiles, Workers};
 use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
 use edram::Edram;
+use geometry::{Check, Geometry, KEPT_BYTES, Place};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
@@ -31,6 +33,8 @@ use xenia_core::fast_hash::{FastHasher, FastMap, FastSet};
 use xenia_core::gpu::{GpuDrawCommand, GpuSwapRequest};
 
 const FRAMES: usize = 2;
+/// Where in `Renderer::memory` the data that stays begins: behind the uploads of the frames.
+const KEPT_BASE: u64 = FRAMES as u64 * device::UPLOAD_BYTES;
 const EDRAM_TILES: u32 = 2048;
 /// The shaders' `System` block: what comes before its slots, and with all of them.
 const SYSTEM_FIXED: usize = 64;
@@ -209,10 +213,13 @@ pub struct Renderer {
     new_pipelines: Finished<(PipelineKey, Option<vk::Pipeline>)>,
     system_layout: vk::DescriptorSetLayout,
     layouts: FastMap<(usize, usize), Layout>,
-    /// Large vertex ranges already uploaded this frame: (address, length) to byte offset.
-    vertex_uploads: FastMap<(u32, u32), (u64, u64)>,
-    /// Hash and size of the index lists this frame has, and where.
-    index_uploads: FastMap<(u64, usize), u64>,
+    /// What draws read: the uploads of each frame, copied to the GPU's own memory ahead of them,
+    /// and the vertices and indices that stay. Shaders fetch vertices again and again, which is
+    /// slow across the bus.
+    memory: Buffer,
+    geometry: Geometry,
+    /// Copies of the frame's uploads to where they stay.
+    kept_copies: Vec<vk::BufferCopy>,
     /// Per bank: the constants last uploaded in this frame, and where.
     constants: [(Vec<u32>, Option<u64>); 2],
     stats: Stats,
@@ -358,6 +365,19 @@ fn content_hash(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Hash of a few places all over a range, to notice that something else is there now.
+fn sample_hash(address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
+    const SAMPLES: u32 = 24;
+    const SIZE: usize = 32;
+    let mut bytes = [0; SAMPLES as usize * SIZE];
+    let last = length.saturating_sub(SIZE as u32);
+    for (index, sample) in (0..SAMPLES).zip(bytes.chunks_exact_mut(SIZE)) {
+        let at = u64::from(last) * u64::from(index) / u64::from(SAMPLES - 1);
+        read(address + (at as u32 & !3), sample);
+    }
+    content_hash(&bytes)
+}
+
 fn sign_extend(value: u32, bits: u32) -> i32 {
     ((value << (32 - bits)) as i32) >> (32 - bits)
 }
@@ -476,7 +496,10 @@ impl Renderer {
         let failed = |error: vk::Result| format!("renderer setup: {error}");
         let mut frames = Vec::new();
         for _ in 0..FRAMES {
-            frames.push(gpu.frame().map_err(failed)?);
+            frames.push(
+                gpu.frame(frames.len() as u64 * device::UPLOAD_BYTES)
+                    .map_err(failed)?,
+            );
         }
         let timings = timings::Timings::from_environment(&gpu, FRAMES).map_err(failed)?;
         let kinds = [
@@ -522,6 +545,15 @@ impl Renderer {
             )
         }
         .map_err(failed)?;
+        let memory = gpu
+            .local_buffer(
+                KEPT_BASE + KEPT_BYTES,
+                vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .map_err(failed)?;
         let depth_buffer = gpu
             .buffer(
                 32 << 20,
@@ -556,8 +588,9 @@ impl Renderer {
             new_pipelines: Finished::new(),
             system_layout,
             layouts: FastMap::default(),
-            vertex_uploads: FastMap::default(),
-            index_uploads: FastMap::default(),
+            memory,
+            geometry: Geometry::new(KEPT_BASE),
+            kept_copies: Vec::new(),
             constants: Default::default(),
             stats: Stats::default(),
             timings,
@@ -633,7 +666,7 @@ impl Renderer {
             )?[0];
             let info = |range| {
                 [vk::DescriptorBufferInfo::default()
-                    .buffer(frame.local.buffer)
+                    .buffer(self.memory.buffer)
                     .offset(0)
                     .range(range)]
             };
@@ -660,8 +693,10 @@ impl Renderer {
                 &[],
             );
         }
-        self.vertex_uploads.clear();
-        self.index_uploads.clear();
+        if self.geometry.begin() {
+            // SAFETY: nothing is being recorded that uses what was kept.
+            unsafe { self.gpu.device.device_wait_idle()? };
+        }
         self.mark(|| "other".to_owned());
         for (_, offset) in &mut self.constants {
             *offset = None;
@@ -679,16 +714,21 @@ impl Renderer {
         self.mark(|| "end".to_owned());
         let frame = &self.frames[self.current];
         if frame.used != 0 {
-            let whole = [vk::BufferCopy::default().size(frame.used)];
+            self.kept_copies.push(
+                vk::BufferCopy::default()
+                    .dst_offset(frame.base)
+                    .size(frame.used),
+            );
             // SAFETY: both buffers are larger; the commands run ahead of every draw.
             unsafe {
                 self.gpu.device.cmd_copy_buffer(
                     frame.uploads,
                     frame.upload.buffer,
-                    frame.local.buffer,
-                    &whole,
+                    self.memory.buffer,
+                    &self.kept_copies,
                 );
             }
+            self.kept_copies.clear();
             self.barrier(frame.uploads);
         }
         let device = &self.gpu.device;
@@ -1186,34 +1226,17 @@ impl Renderer {
             ),
             None => None,
         };
-        let device = &self.gpu.device;
-        let made = xenia_core::stall::watch("pipeline", key.vertex.0, || {
-            if self.gpu.asks_for_cached_pipelines {
-                create_pipeline(device, &key, vertex, pixel, layout, true)
-            } else {
-                Err(vk::Result::PIPELINE_COMPILE_REQUIRED)
-            }
-        });
-        let pipeline = match made {
-            Ok(pipeline) => Some(pipeline),
-            Err(vk::Result::PIPELINE_COMPILE_REQUIRED) => {
-                let (device, sender) = (device.clone(), self.new_pipelines.sender());
-                self.workers.run(move || {
-                    let made = create_pipeline(&device, &key, vertex, pixel, layout, false);
-                    if let Err(error) = made {
-                        eprintln!("renderer: pipeline creation failed: {error}");
-                    }
-                    let _ = sender.send((key, made.ok()));
-                });
-                None
-            }
-            Err(error) => {
+        // Even asking the driver for what it has from an earlier run can take tens of milliseconds.
+        let (device, sender) = (self.gpu.device.clone(), self.new_pipelines.sender());
+        self.workers.run(move || {
+            let made = create_pipeline(&device, &key, vertex, pixel, layout);
+            if let Err(error) = made {
                 eprintln!("renderer: pipeline creation failed: {error}");
-                None
             }
-        };
-        self.pipelines.insert(key, pipeline);
-        pipeline
+            let _ = sender.send((key, made.ok()));
+        });
+        self.pipelines.insert(key, None);
+        None
     }
 
     // ----- Textures -------------------------------------------------------------------------
@@ -1763,6 +1786,7 @@ impl Renderer {
             &system[..SYSTEM_FIXED + slots * SLOT_WORDS],
             self.gpu.uniform_alignment,
         );
+        let system_offset = self.frames[self.current].base + system_offset;
         self.stats.system_bytes += (SYSTEM_FIXED + slots * SLOT_WORDS) as u64 * 4;
         let constants = [
             self.upload_constants(registers, 0, reg::VERTEX_CONSTANTS, vertex_info.constants),
@@ -1883,7 +1907,7 @@ impl Renderer {
                 VertexMode::Indexed => {
                     device.cmd_bind_index_buffer(
                         commands,
-                        frame.local.buffer,
+                        self.memory.buffer,
                         index_base,
                         if short {
                             vk::IndexType::UINT16
@@ -1907,40 +1931,78 @@ impl Renderer {
     }
 
     fn upload_vertices(&mut self, address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
-        // Small buffers are often rewritten between draws, but more often they are not: they are
-        // compared by hash. Larger ones count as unchanged for the rest of the frame.
+        // Small buffers are often rewritten between draws and compared for each. Larger ones count
+        // as unchanged for the rest of the frame.
         let small = length <= 16384;
-        let known = self.vertex_uploads.get(&(address, length)).copied();
-        if let Some((offset, _)) = known.filter(|_| !small) {
+        let key = (u64::from(address), u64::from(length));
+        // Frame 0 means "never" to `Geometry`.
+        let frame = self.frame_number + 1;
+        let known = match self.geometry.check(key, frame) {
+            Check::Known => !small,
+            Check::Samples if !small => {
+                let same = self
+                    .geometry
+                    .same_samples(key, sample_hash(address, length, read));
+                if same {
+                    self.geometry.note_same(key, frame);
+                }
+                same
+            }
+            _ => false,
+        };
+        let mut loaded = false;
+        if !known {
+            self.load_scratch(address, length, read);
+            loaded = true;
+            let samples = if small {
+                0
+            } else {
+                sample_hash(address, length, read)
+            };
+            self.geometry
+                .note(key, frame, content_hash(&self.scratch), samples);
+        }
+        let place = self.geometry.place(key, key.1);
+        if let Place::Present(offset) = place {
             return offset;
         }
-        let mut hash = 0;
-        if small {
-            self.scratch.clear();
-            self.scratch.resize(length as usize, 0);
-            // Unreadable memory reads as zero.
-            read(address, &mut self.scratch);
-            hash = content_hash(&self.scratch);
-            if let Some((offset, _)) = known.filter(|(_, known)| *known == hash) {
-                return offset;
-            }
+        if !loaded {
+            self.load_scratch(address, length, read);
         }
         self.stats.vertex_bytes += u64::from(length);
-        let (offset, target) = self.frames[self.current].reserve(length as usize, 16);
-        if small {
-            target.copy_from_slice(&self.scratch);
-        } else {
-            let read = read(address, target);
-            // The buffer still holds an older frame.
-            target[read.min(length as usize)..].fill(0);
+        self.upload_geometry(key, place)
+    }
+
+    /// Copies guest memory to `scratch`; unreadable memory reads as zero.
+    fn load_scratch(&mut self, address: u32, length: u32, read: ReadMemory<'_>) {
+        self.scratch.resize(length as usize, 0);
+        let count = read(address, &mut self.scratch);
+        self.scratch[count.min(length as usize)..].fill(0);
+    }
+
+    /// Uploads `scratch` to where [`Geometry::place`] wants it.
+    fn upload_geometry(&mut self, key: (u64, u64), place: Place) -> u64 {
+        let frame = &mut self.frames[self.current];
+        let (offset, target) = frame.reserve(self.scratch.len(), 16);
+        target.copy_from_slice(&self.scratch);
+        if let Place::Keep(kept) = place {
+            if !self.scratch.is_empty() {
+                self.kept_copies.push(
+                    vk::BufferCopy::default()
+                        .src_offset(offset)
+                        .dst_offset(kept)
+                        .size(self.scratch.len() as u64),
+                );
+            }
+            return kept;
         }
-        self.vertex_uploads
-            .insert((address, length), (offset, hash));
+        let offset = frame.base + offset;
+        self.geometry.uploaded(key, offset);
         offset
     }
 
-    /// Uploads a list of indices, unless this frame has it already: titles draw the same meshes for
-    /// depth, shadows and color.
+    /// Uploads a list of indices, unless the GPU has it already: titles draw the same meshes for
+    /// depth, shadows and color, and in every frame.
     fn upload_indices(&mut self, list: &[u32], short: bool) -> u64 {
         self.scratch.clear();
         if short {
@@ -1950,15 +2012,16 @@ impl Renderer {
             let bytes = list.iter().flat_map(|index| index.to_le_bytes());
             self.scratch.extend(bytes);
         }
-        let key = (content_hash(&self.scratch), self.scratch.len());
-        if let Some(offset) = self.index_uploads.get(&key) {
-            return *offset;
+        // Known by content alone. The high bit tells the key from a vertex range.
+        let hash = content_hash(&self.scratch);
+        let key = (hash, self.scratch.len() as u64 | 1 << 63);
+        self.geometry.note(key, self.frame_number + 1, hash, 0);
+        let place = self.geometry.place(key, self.scratch.len() as u64);
+        if let Place::Present(offset) = place {
+            return offset;
         }
-        let (offset, target) = self.frames[self.current].reserve(self.scratch.len(), 16);
-        target.copy_from_slice(&self.scratch);
         self.stats.index_bytes += self.scratch.len() as u64;
-        self.index_uploads.insert(key, offset);
-        offset
+        self.upload_geometry(key, place)
     }
 
     /// Uploads the first `count` constants of a bank, unless the last upload has them already.
@@ -1985,6 +2048,7 @@ impl Renderer {
         }
         known.clear();
         known.extend_from_slice(words);
+        let uploaded = self.frames[self.current].base + uploaded;
         *offset = Some(uploaded);
         uploaded
     }
@@ -2920,6 +2984,7 @@ impl Drop for Renderer {
             self.gpu.destroy_frame(frame);
         }
         self.gpu.destroy_buffer(&self.depth_buffer);
+        self.gpu.destroy_buffer(&self.memory);
         self.edram.destroy(&self.gpu);
         if let Some(timings) = &self.timings {
             timings.destroy(&self.gpu);
@@ -3203,14 +3268,12 @@ fn half_to_f32(value: u16) -> f32 {
     }
 }
 
-/// With `cached`, only if the driver has it from before: `PIPELINE_COMPILE_REQUIRED` if not.
 fn create_pipeline(
     device: &ash::Device,
     key: &PipelineKey,
     vertex: vk::ShaderModule,
     pixel: Option<vk::ShaderModule>,
     layout: vk::PipelineLayout,
-    cached: bool,
 ) -> Result<vk::Pipeline, vk::Result> {
     let stage = |stage, module| {
         vk::PipelineShaderStageCreateInfo::default()
@@ -3277,11 +3340,6 @@ fn create_pipeline(
         .depth_attachment_format(depth_format)
         .stencil_attachment_format(depth_format);
     let info = vk::GraphicsPipelineCreateInfo::default()
-        .flags(if cached {
-            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
-        } else {
-            vk::PipelineCreateFlags::empty()
-        })
         .stages(&stages)
         .vertex_input_state(&vertex_input)
         .input_assembly_state(&assembly)
@@ -3298,7 +3356,6 @@ fn create_pipeline(
     let result =
         unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
     match result {
-        // Success codes besides the plain one, "compile required" among them, come as errors.
         Ok(pipelines) => Ok(pipelines[0]),
         Err((_, error)) => Err(error),
     }
