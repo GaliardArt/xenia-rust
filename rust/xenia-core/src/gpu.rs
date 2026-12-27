@@ -487,7 +487,7 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 struct PreparedIndirectSegment {
     registers: Vec<(usize, u32)>,
     physical: Vec<(u32, u32)>,
-    shaders: Vec<(GpuShaderStage, Vec<u32>)>,
+    shaders: Vec<(GpuShaderStage, SharedWords)>,
     pending_draw: Option<GpuPendingDrawDiagnostic>,
     /// Number of packets actually consumed in this segment (not the tail length).
     packets: u64,
@@ -807,11 +807,15 @@ where
                         read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
                     microcode.push(value);
                 }
-                match stage {
-                    GpuShaderStage::Vertex => vertex_shader = microcode.clone().into(),
-                    GpuShaderStage::Pixel => pixel_shader = microcode.clone().into(),
+                let active = match stage {
+                    GpuShaderStage::Vertex => &mut vertex_shader,
+                    GpuShaderStage::Pixel => &mut pixel_shader,
+                };
+                // Titles load the same shader again for one draw after another.
+                if **active != microcode {
+                    *active = microcode.into();
                 }
-                prepared.shaders.push((stage, microcode));
+                prepared.shaders.push((stage, active.clone()));
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x2F,
@@ -1057,12 +1061,12 @@ where
                         words,
                     });
                 }
-                let microcode = args[2..].to_vec();
+                let microcode = SharedWords::from(args[2..].to_vec());
                 let stage = if shader_type == 0 {
-                    vertex_shader = microcode.clone().into();
+                    vertex_shader = microcode.clone();
                     GpuShaderStage::Vertex
                 } else {
-                    pixel_shader = microcode.clone().into();
+                    pixel_shader = microcode.clone();
                     GpuShaderStage::Pixel
                 };
                 prepared.shaders.push((stage, microcode));
@@ -3582,23 +3586,23 @@ impl GuestGpuState {
                         for (stage, microcode) in prepared.shaders.drain(..) {
                             match stage {
                                 GpuShaderStage::Vertex => {
-                                    engine.active_vertex_shader = microcode.clone().into();
+                                    engine.active_vertex_shader = microcode.clone();
                                     engine.progress.vertex_shader_dwords = microcode.len();
                                 }
                                 GpuShaderStage::Pixel => {
-                                    engine.active_pixel_shader = microcode.clone().into();
+                                    engine.active_pixel_shader = microcode.clone();
                                     engine.progress.pixel_shader_dwords = microcode.len();
                                 }
                             }
                             dump_shader_if_requested(stage, &microcode);
-                            let upload = GpuShaderUpload {
-                                stage,
-                                ring_physical_base: ring.physical_base,
-                                read_index: index,
-                                microcode,
-                            };
                             engine.progress.shader_uploads_total += 1;
                             if engine.progress.shader_upload_history.len() < 64 {
+                                let upload = GpuShaderUpload {
+                                    stage,
+                                    ring_physical_base: ring.physical_base,
+                                    read_index: index,
+                                    microcode: microcode.to_vec(),
+                                };
                                 engine.progress.shader_upload_history.push(upload);
                             } else {
                                 engine.progress.shader_uploads_truncated = true;
@@ -4328,7 +4332,7 @@ mod tests {
         assert_eq!(prepared.shaders.len(), 1);
         assert!(matches!(prepared.shaders[0].0, GpuShaderStage::Vertex));
         assert_eq!(
-            prepared.shaders[0].1,
+            **prepared.shaders[0].1,
             [0xDEAD_BEEF, 0xABCD_0123, 0x1020_3040]
         );
         assert!(prepared.pending_draw.is_none());
@@ -5350,7 +5354,7 @@ mod tests {
 
         assert_eq!(
             prepared.shaders,
-            vec![(GpuShaderStage::Vertex, shader.to_vec())]
+            vec![(GpuShaderStage::Vertex, shader.to_vec().into())]
         );
         assert!(prepared.registers.is_empty());
         assert!(prepared.physical.is_empty());

@@ -33,7 +33,6 @@ pub mod guest_rt_evidence;
 pub mod guest_trace_gate;
 pub mod guest_translated_draw;
 pub mod guest_vertex_fetch;
-pub mod pixel_alu;
 pub mod pixel_spirv;
 pub mod pm4_color_clear;
 pub mod pm4_raster_proof;

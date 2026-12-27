@@ -16,11 +16,8 @@ pub const POLL_CLOCK_HOST: u64 = u64::MAX - 1;
 /// 50 MHz ticks of host time since the first call.
 pub fn host_clock_ticks() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_nanos()
-        / 20) as u64
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    elapsed.as_secs() * 50_000_000 + u64::from(elapsed.subsec_nanos()) / 20
 }
 
 use crate::address_space::AddressSpaceError;

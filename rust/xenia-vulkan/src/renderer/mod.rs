@@ -24,6 +24,7 @@ use compiler::{Finished, ShaderFiles, Workers};
 use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
 use edram::Edram;
 use geometry::{Check, Geometry, KEPT_BYTES, Place};
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use texture::{Conversion, Dimension, TextureKey};
@@ -435,12 +436,24 @@ fn mapping(swizzle: [u8; 4]) -> vk::ComponentMapping {
 const IDENTITY: [u8; 4] = [0, 1, 2, 3];
 
 /// Triangle, line or point indices after decomposing strips, fans and quads.
-fn list_indices(primitive: u8, indices: &[u32], reset: Option<u32>) -> Option<(u8, Vec<u32>)> {
+fn list_indices(
+    primitive: u8,
+    indices: &[u32],
+    reset: Option<u32>,
+) -> Option<(u8, Cow<'_, [u32]>)> {
+    // Lists, most of what titles draw, are taken as they are.
+    let listed = match primitive {
+        1 => Some((0, indices.len())),
+        2 => Some((1, indices.len() & !1)),
+        4 | 8 => Some((2, indices.len() / 3 * 3)),
+        _ => None,
+    };
+    if let Some((class, count)) = listed {
+        return Some((class, Cow::Borrowed(&indices[..count])));
+    }
     let mut out = Vec::with_capacity(indices.len() * 3);
     let runs = |index: &u32| Some(*index) == reset;
     match primitive {
-        1 => out.extend_from_slice(indices),
-        2 => out.extend_from_slice(&indices[..indices.len() & !1]),
         3 | 12 => {
             for run in indices.split(runs) {
                 for pair in run.windows(2) {
@@ -451,7 +464,6 @@ fn list_indices(primitive: u8, indices: &[u32], reset: Option<u32>) -> Option<(u
                 }
             }
         }
-        4 | 8 => out.extend_from_slice(&indices[..indices.len() / 3 * 3]),
         5 => {
             for run in indices.split(runs).filter(|run| run.len() > 2) {
                 for pair in run[1..].windows(2) {
@@ -483,11 +495,10 @@ fn list_indices(primitive: u8, indices: &[u32], reset: Option<u32>) -> Option<(u
         _ => return None,
     }
     let class = match primitive {
-        1 => 0,
-        2 | 3 | 12 => 1,
+        3 | 12 => 1,
         _ => 2,
     };
-    Some((class, out))
+    Some((class, Cow::Owned(out)))
 }
 
 impl Renderer {
@@ -2006,11 +2017,15 @@ impl Renderer {
     fn upload_indices(&mut self, list: &[u32], short: bool) -> u64 {
         self.scratch.clear();
         if short {
-            let bytes = list.iter().flat_map(|index| (*index as u16).to_le_bytes());
-            self.scratch.extend(bytes);
+            self.scratch.resize(list.len() * 2, 0);
+            for (bytes, index) in self.scratch.chunks_exact_mut(2).zip(list) {
+                bytes.copy_from_slice(&(*index as u16).to_le_bytes());
+            }
         } else {
-            let bytes = list.iter().flat_map(|index| index.to_le_bytes());
-            self.scratch.extend(bytes);
+            self.scratch.resize(list.len() * 4, 0);
+            for (bytes, index) in self.scratch.chunks_exact_mut(4).zip(list) {
+                bytes.copy_from_slice(&index.to_le_bytes());
+            }
         }
         // Known by content alone. The high bit tells the key from a vertex range.
         let hash = content_hash(&self.scratch);
@@ -3419,15 +3434,15 @@ mod tests {
     #[test]
     fn strips_fans_and_quads_become_lists() {
         let strip = list_indices(6, &[0, 1, 2, 3], None).unwrap();
-        assert_eq!(strip, (2, vec![0, 1, 2, 2, 1, 3]));
+        assert_eq!((strip.0, &*strip.1), (2, &[0, 1, 2, 2, 1, 3][..]));
         let restarted = list_indices(6, &[0, 1, 2, 0xFFFF, 3, 4, 5], Some(0xFFFF)).unwrap();
-        assert_eq!(restarted.1, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(*restarted.1, [0, 1, 2, 3, 4, 5]);
         assert_eq!(
-            list_indices(5, &[7, 8, 9, 10], None).unwrap().1,
+            *list_indices(5, &[7, 8, 9, 10], None).unwrap().1,
             [7, 8, 9, 7, 9, 10]
         );
         assert_eq!(
-            list_indices(13, &[0, 1, 2, 3], None).unwrap().1,
+            *list_indices(13, &[0, 1, 2, 3], None).unwrap().1,
             [0, 1, 2, 0, 2, 3]
         );
         assert!(list_indices(0x11, &[0], None).is_none());

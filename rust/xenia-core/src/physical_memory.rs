@@ -71,14 +71,11 @@ impl<'a> GuestPhysicalMemory<'a> {
         }
         match &self.view {
             View::Exclusive(space) => space.read_u32_be(address),
-            View::Flat(flat) => {
-                let mut word = [0; 4];
-                if flat.copy_out(address.0, &mut word) == 4 {
-                    Ok(u32::from_be_bytes(word))
-                } else {
-                    Err(AddressSpaceError::UnmappedAddress)
-                }
-            }
+            // Command lists are read through here, millions of words a frame.
+            View::Flat(flat) => flat
+                .read_loose(address.0)
+                .map(u32::from_be_bytes)
+                .ok_or(AddressSpaceError::UnmappedAddress),
         }
         .map_err(PhysicalGuestMemoryError::Mapping)
     }

@@ -1377,3 +1377,13 @@ A leitura crítica do código todo, pedida pelo usuário, está em [AUDITORIA.md
 - Áudio: a fila caiu de ~170 para ~45 ms e o dispositivo de 80 para 60 ms. Falta alguém ouvir.
 
 Medido (RX 580, 5600GT): quarto, a partir do save, ~38 quadros por segundo contra ~27 com `XENIA_ONE_CPU=1`. Cidade: vista mais pesada da abertura (8.400 desenhos por quadro) ainda a ~10; com ~3.500 desenhos, ~20. Tempo de GPU em cópias de dados de desenho, nessa vista: de 21 para 14 ms por quadro. Provas: fmt, clippy, 1022 testes (um novo com três threads disputando contador atômico e spin lock), hash do triângulo, RoboBlitz do menu à abertura. Limite atual na cidade: a thread de comandos da GPU. Folhas: **ainda não conferidas numa árvore**.
+
+**M9 — GTA IV: carregamento, áudio e vértices (2026-12-27). EM ANDAMENTO.** Relato do usuário: o jogo para enquanto carrega, áudio picotado. Meta dele: 30 quadros por segundo estáveis dentro e fora do apartamento.
+- Carregamento: `NtReadFile` lia o disco na thread do kernel; com o cache do host frio, ela passava quase todo o tempo parada (silêncios de até 1,8 s). O que o host já tem em memória (`cachestat`) é lido na hora; o resto vai para threads de leitura (`file_reads.rs`) e só a thread do jogo que pediu espera. `RWF_NOWAIT` não serve: também bloqueia.
+- Áudio: as chamadas rápidas recusavam o KPCR, cuja página é só parcialmente mapeada, e cada mudança de IRQL ia à thread do kernel. Um quadro de som de 5,3 ms levava 16. Agora sai na taxa exata (187,5 por segundo). A fila de saída é maior e desfaz o próprio atraso.
+- Shaders e pipelines são feitos em segundo plano; os desenhos que dependem deles ficam de fora até lá, como no Canary.
+- Vértices e índices que não mudam ficam na placa entre quadros (`renderer/geometry.rs`): de 30 para 0,3 MiB por quadro na cidade.
+
+Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou mais até ~3.000 desenhos por quadro, 20 a 30 com ~3.700, 15 a 20 com 5.000 ou mais. A GPU já cabe na meta nessas vistas (~25 ms por quadro). O limite é a thread de comandos (93% ocupada): lê o PM4 e grava os comandos Vulkan. Próximo passo: separar as duas coisas em duas threads. Provas: fmt, clippy, 1028 testes, hash do triângulo, imagens do quarto e da cidade. Falta alguém ouvir o som.
+
+**Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.

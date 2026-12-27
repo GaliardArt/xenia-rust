@@ -2779,12 +2779,13 @@ impl ParkedThread {
 }
 
 impl SchedulerInner {
-    fn due(&self, id: ThreadId, signals: u64) -> bool {
+    /// `now`: host clock ticks, read once for all threads.
+    fn due(&self, id: ThreadId, signals: u64, now: u64) -> bool {
         !self.in_flight.contains(&id)
             && self
                 .parked
                 .get(&id)
-                .is_none_or(|parked| parked.due(crate::cpu::host_clock_ticks(), signals))
+                .is_none_or(|parked| parked.due(now, signals))
     }
 }
 
@@ -3091,10 +3092,11 @@ impl GuestScheduler {
         inner.busy_quanta[core] = inner.busy_quanta[core].wrapping_add(1);
         let quanta = inner.busy_quanta[core];
         let (mut ready, mut polling) = (false, false);
+        let now = crate::cpu::host_clock_ticks();
         for thread in inner.threads.values() {
             if thread.state != GuestThreadState::Ready
                 || thread.affinity_mask & (1 << core) == 0
-                || !inner.due(thread.id, signals)
+                || !inner.due(thread.id, signals, now)
             {
                 continue;
             }
@@ -3133,6 +3135,7 @@ impl GuestScheduler {
         let last = inner.last_scheduled[core];
         let preempted = inner.preempted[core];
         let polling_turn = std::mem::take(&mut inner.polling_turn[core]);
+        let now = crate::cpu::host_clock_ticks();
         let polling_pick = polling_turn
             .then(|| {
                 inner
@@ -3142,7 +3145,7 @@ impl GuestScheduler {
                         thread.state == GuestThreadState::Ready
                             && thread.affinity_mask & (1u32 << hardware_thread) != 0
                             && inner.polling.contains(&thread.id)
-                            && inner.due(thread.id, signals)
+                            && inner.due(thread.id, signals, now)
                     })
                     .map(|thread| thread.id)
                     .min_by_key(|id| (inner.last_polled[core].is_some_and(|last| *id <= last), *id))
@@ -3160,7 +3163,7 @@ impl GuestScheduler {
                 .filter(|thread| {
                     thread.state == GuestThreadState::Ready
                         && thread.affinity_mask & (1u32 << hardware_thread) != 0
-                        && inner.due(thread.id, signals)
+                        && inner.due(thread.id, signals, now)
                 })
                 .min_by(|left, right| {
                     inner
@@ -5550,6 +5553,8 @@ pub struct KernelRuntime {
     audio_thread: Arc<AtomicU32>,
     /// Address of the loop that thread sits in between callbacks.
     audio_idle: Arc<AtomicU32>,
+    /// When the time stamp bundle was last written, in host clock ticks.
+    timestamps_written: Arc<AtomicU64>,
     /// Guest time: instructions retired by every guest thread plus the time-base
     /// ticks credited to sleeps. Drives the interrupts when `deterministic_interrupts` is set.
     guest_ticks: Arc<AtomicU64>,
@@ -5992,6 +5997,7 @@ impl KernelRuntime {
             idle_retry_streak: Arc::new(AtomicU32::new(0)),
             audio_thread: Arc::new(AtomicU32::new(0)),
             audio_idle: Arc::default(),
+            timestamps_written: Arc::default(),
             guest_ticks: virtual_ticks,
             spin_clock: Arc::default(),
             jit: Arc::new(Mutex::new(None)),
@@ -15898,8 +15904,17 @@ impl KernelRuntime {
     where
         P: FnMut(ThreadId) -> Result<M, KernelExecutionError>,
     {
-        self.refresh_ke_timestamp_bundle()
-            .map_err(KernelExecutionError::Kernel)?;
+        // In real time the clock thread keeps the bundle up to date by the millisecond; more often
+        // than this, tens of thousands of times a second, is no use to anyone.
+        const REFRESH_TICKS: u64 = XENON_TIME_BASE_HZ / 20_000;
+        let now = crate::cpu::host_clock_ticks();
+        if !self.jit_enabled.load(Ordering::Relaxed)
+            || now >= self.timestamps_written.load(Ordering::Relaxed) + REFRESH_TICKS
+        {
+            self.timestamps_written.store(now, Ordering::Relaxed);
+            self.refresh_ke_timestamp_bundle()
+                .map_err(KernelExecutionError::Kernel)?;
+        }
         if self
             .command_processor_poll_quanta
             .fetch_add(1, Ordering::Relaxed)
