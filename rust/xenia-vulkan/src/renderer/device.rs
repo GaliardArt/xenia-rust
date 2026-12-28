@@ -66,7 +66,8 @@ pub struct Buffer {
     pub size: u64,
 }
 
-// SAFETY: the mapping is owned by the buffer and only reached through `&mut Renderer`.
+// SAFETY: the mapping is owned by the buffer, which one thread has at a time: the renderer's, or
+// the one showing pictures once the GPU is done with it.
 unsafe impl Send for Buffer {}
 
 pub struct ImageRequest {
@@ -534,7 +535,15 @@ pub struct Readback {
     pub height: u32,
     /// Source component of each output channel (4 = zero, 5 = one).
     pub swizzle: [u8; 4],
-    pub pending: bool,
+}
+
+impl Readback {
+    /// The picture. The GPU must be done with it: it is, once the renderer gives this away.
+    pub fn texels(&self) -> &[u8] {
+        let length = self.width as usize * self.height as usize * 4;
+        // SAFETY: the mapped, coherent buffer was made for that many bytes.
+        unsafe { std::slice::from_raw_parts(self.buffer.mapped, length) }
+    }
 }
 
 pub struct Frame {

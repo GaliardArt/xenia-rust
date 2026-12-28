@@ -16,6 +16,7 @@ mod depth_copy;
 mod device;
 mod edram;
 mod geometry;
+mod pictures;
 mod recorder;
 pub mod texture;
 mod timings;
@@ -31,13 +32,13 @@ use device::{
 };
 use edram::Edram;
 use geometry::{Geometry, KEPT_BYTES, Place};
+use pictures::Picture;
 use recorder::{Attachments, Recorder, Step};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use texture::{Conversion, Dimension, TextureKey};
 use translator::{FetchDimension, TextureSlot, TranslateError, TranslatedShader, VertexMode};
-use xenia_core::GuestSwapFrame;
 use xenia_core::fast_hash::{FastHasher, FastMap, FastSet, content_hash};
 use xenia_core::gpu::{GpuDrawCommand, GpuDrawIndexSource, GpuSwapRequest, decode_gpu_indices};
 
@@ -340,7 +341,9 @@ pub struct Renderer {
     depth_copy: DepthCopy,
     capture: Option<Capture>,
     /// The latest guest frame to have left the GPU, until a swap hands it over.
-    finished: Option<GuestSwapFrame>,
+    finished: Option<Readback>,
+    /// Buffers whose pictures were shown.
+    spare_readbacks: mpsc::Receiver<Readback>,
 }
 
 /// `XENIA_RENDER_CAPTURE=frame,directory`: logs every draw and resolve of one frame to
@@ -647,7 +650,8 @@ fn list_indices(
 }
 
 impl Renderer {
-    pub fn new() -> Result<Self, String> {
+    /// Buffers with pictures the renderer gave away come back through `spare_readbacks`.
+    pub fn new(spare_readbacks: mpsc::Receiver<Readback>) -> Result<Self, String> {
         let gpu = Gpu::new()?;
         let failed = |error: vk::Result| format!("renderer setup: {error}");
         let recorder = Arc::new(Recorder::new(&gpu.device));
@@ -765,6 +769,7 @@ impl Renderer {
             set_key: Vec::new(),
             capture: Capture::from_environment(),
             finished: None,
+            spare_readbacks,
         };
         renderer.begin().map_err(failed)?;
         for index in 0..3 {
@@ -2950,7 +2955,7 @@ impl Renderer {
         &mut self,
         request: &GpuSwapRequest,
         read: ReadMemory<'_>,
-    ) -> GpuResult<Option<GuestSwapFrame>> {
+    ) -> GpuResult<Option<Picture>> {
         self.begin()?;
         self.end_pass();
         let size = (request.width, request.height);
@@ -2978,7 +2983,7 @@ impl Renderer {
             });
             if let Ok(frame) = frame {
                 self.finish_frame()?;
-                return Ok(Some(frame));
+                return Ok(Some(Picture::Guest(frame)));
             }
         }
         self.finish_frame()?;
@@ -2993,34 +2998,19 @@ impl Renderer {
             }
         }
         self.collect(self.current);
-        Ok(self.finished.take().map(|frame| GuestSwapFrame {
-            physical_base: address,
-            ..frame
-        }))
+        let finished = self.finished.take();
+        Ok(finished.map(|readback| Picture::Host(readback, address)))
     }
 
     /// Takes the picture out of a frame the GPU is done with. A guest frame may need several
     /// submissions, so its picture is not always in the resources used just before.
     fn collect(&mut self, index: usize) {
-        let Some(readback) = self.frames[index]
-            .readback
-            .as_mut()
-            .filter(|readback| readback.pending)
-        else {
-            return;
-        };
-        readback.pending = false;
-        let length = readback.width as usize * readback.height as usize * 4;
-        // SAFETY: the GPU has finished writing the mapped, coherent buffer.
-        let texels = unsafe { std::slice::from_raw_parts(readback.buffer.mapped, length) };
-        let pixels = select_components(texels, readback.swizzle);
-        self.finished = Some(GuestSwapFrame {
-            physical_base: 0,
-            width: readback.width,
-            height: readback.height,
-            pitch_bytes: readback.width * 4,
-            pixels_rgba8: pixels,
-        });
+        if let Some(readback) = self.frames[index].readback.take()
+            && let Some(old) = self.finished.replace(readback)
+        {
+            // Nobody asked for that one.
+            self.gpu.destroy_buffer(&old.buffer);
+        }
     }
 
     fn finish_frame(&mut self) -> GpuResult<()> {
@@ -3092,30 +3082,26 @@ impl Renderer {
             source,
         );
         let bytes = u64::from(size.0) * u64::from(size.1) * 4;
-        let frame = &mut self.frames[self.current];
-        if frame
-            .readback
-            .as_ref()
-            .is_none_or(|readback| readback.buffer.size < bytes)
-        {
-            if let Some(old) = frame.readback.take() {
-                self.gpu.destroy_buffer(&old.buffer);
+        // One comes back per picture given away, so taking one at a time never piles them up.
+        let buffer = match self.spare_readbacks.try_recv() {
+            Ok(spare) if spare.buffer.size >= bytes => spare.buffer,
+            other => {
+                if let Ok(small) = other {
+                    self.gpu.destroy_buffer(&small.buffer);
+                }
+                self.gpu
+                    .buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?
             }
-            frame.readback = Some(Readback {
-                buffer: self
-                    .gpu
-                    .buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?,
-                width: 0,
-                height: 0,
-                swizzle: IDENTITY,
-                pending: false,
-            });
-        }
+        };
+        let frame = &mut self.frames[self.current];
         let commands = frame.draws();
-        let readback = frame.readback.as_mut().expect("created above");
-        (readback.width, readback.height) = size;
-        readback.swizzle = swizzle;
-        readback.pending = true;
+        let target = buffer.buffer;
+        frame.readback = Some(Readback {
+            buffer,
+            width: size.0,
+            height: size.1,
+            swizzle,
+        });
         let region = [vk::BufferImageCopy {
             image_subresource: first_layer(vk::ImageAspectFlags::COLOR),
             image_extent: vk::Extent3D {
@@ -3131,7 +3117,7 @@ impl Renderer {
                 commands,
                 staging.image,
                 vk::ImageLayout::GENERAL,
-                readback.buffer.buffer,
+                target,
                 &region,
             );
         }
@@ -3146,6 +3132,10 @@ impl Drop for Renderer {
         self.workers.finish();
         // Nothing may be recording any more.
         self.draws();
+        let readbacks = self.finished.take().into_iter();
+        for readback in readbacks.chain(self.spare_readbacks.try_iter()) {
+            self.gpu.destroy_buffer(&readback.buffer);
+        }
         let device = &self.gpu.device;
         // SAFETY: the device is idle before anything is destroyed, each object once.
         unsafe {

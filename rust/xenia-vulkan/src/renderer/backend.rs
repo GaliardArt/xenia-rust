@@ -1,8 +1,9 @@
 //! Connects [`Renderer`] to the guest command processor.
 
+use super::pictures::Pictures;
 use super::{GuestBytes, Renderer};
 use ash::vk;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use xenia_core::gpu::{
     GpuDrawSubmissionOutcome, GpuIndirectBufferSource, GpuSwapRequest, GuestGpuSnapshot,
 };
@@ -17,34 +18,24 @@ pub struct RendererBackend {
 }
 
 struct State {
+    /// Before the renderer, to which it returns its buffers when dropped.
+    pictures: Pictures,
     renderer: Renderer,
-    sink: Option<FrameSink>,
+    has_sink: bool,
     failed: bool,
-    dump: Option<Dump>,
     swaps: u64,
-}
-
-/// `XENIA_RENDER_DUMP=directory,N`: every Nth frame as a PPM file.
-struct Dump {
-    directory: String,
-    every: u64,
 }
 
 impl RendererBackend {
     pub fn new(sink: Option<FrameSink>) -> Result<Self, String> {
-        let dump = std::env::var("XENIA_RENDER_DUMP").ok().and_then(|value| {
-            let (directory, every) = value.rsplit_once(',')?;
-            Some(Dump {
-                directory: directory.to_owned(),
-                every: every.parse().ok().filter(|every| *every > 0)?,
-            })
-        });
+        let has_sink = sink.is_some();
+        let (spare, spare_readbacks) = mpsc::channel();
         Ok(Self {
             state: Mutex::new(State {
-                renderer: Renderer::new()?,
-                sink,
+                renderer: Renderer::new(spare_readbacks)?,
+                pictures: Pictures::start(sink, spare)?,
+                has_sink,
                 failed: false,
-                dump,
                 swaps: 0,
             }),
         })
@@ -132,21 +123,6 @@ impl State {
                 eprintln!("renderer: operation skipped: {error}");
                 Ok(T::default())
             }
-        }
-    }
-
-    fn write_dump(&self, frame: &GuestSwapFrame) {
-        let Some(dump) = &self.dump else { return };
-        if self.swaps % dump.every != 0 {
-            return;
-        }
-        let mut file = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-        for pixel in frame.pixels_rgba8.chunks_exact(4) {
-            file.extend_from_slice(&pixel[..3]);
-        }
-        let path = format!("{}/frame_{:06}.ppm", dump.directory, self.swaps);
-        if let Err(error) = std::fs::write(&path, file) {
-            eprintln!("renderer: {path}: {error}");
         }
     }
 }
@@ -258,13 +234,7 @@ impl GpuDrawBackend for RendererBackend {
         let Some(frame) = frame else {
             return Ok(false);
         };
-        state.write_dump(&frame);
-        match state.sink.as_mut() {
-            Some(sink) => {
-                sink(frame);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        state.pictures.show(frame, state.swaps);
+        Ok(state.has_sink)
     }
 }
