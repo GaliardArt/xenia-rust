@@ -3052,15 +3052,36 @@ impl<'a> Translator<'a> {
         self.set_words(vd, value);
     }
 
+    /// Adds up in double precision; a finite sum too large for a single gives a NaN, not an
+    /// infinity (see `narrow_dot_product`).
     fn dot_product(&mut self, vd: usize, va: usize, vb: usize, lanes: u8) {
         let (a, b) = (self.floats(va), self.floats(vb));
-        let products = self.b.ins().fmul(a, b);
-        let mut sum = self.b.ins().extractlane(products, 0);
-        for lane in 1..lanes {
-            let product = self.b.ins().extractlane(products, lane);
-            sum = self.b.ins().fadd(sum, product);
-        }
-        let value = self.b.ins().splat(types::F32X4, sum);
+        let products: Vec<Value> = (0..lanes)
+            .map(|lane| {
+                let a = self.b.ins().extractlane(a, lane);
+                let b = self.b.ins().extractlane(b, lane);
+                let a = self.b.ins().fpromote(types::F64, a);
+                let b = self.b.ins().fpromote(types::F64, b);
+                self.b.ins().fmul(a, b)
+            })
+            .collect();
+        let even = self.b.ins().fadd(products[0], products[2]);
+        let odd = match products.get(3) {
+            Some(last) => self.b.ins().fadd(products[1], *last),
+            None => products[1],
+        };
+        let sum = self.b.ins().fadd(even, odd);
+        let narrow = self.b.ins().fdemote(types::F32, sum);
+        let size = self.b.ins().fabs(sum);
+        let infinity = self.b.ins().f64const(f64::INFINITY);
+        let was_finite = self.b.ins().fcmp(FloatCC::LessThan, size, infinity);
+        let size = self.b.ins().fabs(narrow);
+        let infinity = self.b.ins().f32const(f32::INFINITY);
+        let is_infinite = self.b.ins().fcmp(FloatCC::Equal, size, infinity);
+        let overflow = self.b.ins().band(was_finite, is_infinite);
+        let not_a_number = self.b.ins().f32const(f32::from_bits(0x7FC0_0000));
+        let value = self.b.ins().select(overflow, not_a_number, narrow);
+        let value = self.b.ins().splat(types::F32X4, value);
         self.set_words(vd, value);
     }
 
@@ -3829,6 +3850,60 @@ mod tests {
             }
         }
         assert!(trapped > 0);
+    }
+
+    /// Sums that are infinite, not a number, too large, or a zero with a sign.
+    #[test]
+    fn dot_products_match_the_interpreter() {
+        // vmsum3fp128 and vmsum4fp128 v1, v2, v3; sc
+        let code = [0x1422_1990, 0x1482_19D0, 0x4400_0002];
+        let values = [
+            0.0,
+            -0.0,
+            1.1,
+            -2.31,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        let (mut memory, jit, start) = machine(&code);
+        let mut overflows = 0;
+        for pick in 0..values.len().pow(3) {
+            let of = |index: usize| values[index % values.len()];
+            let lanes = |lanes: [f32; 4]| {
+                let mut bytes = [0; 16];
+                for (to, lane) in bytes.chunks_exact_mut(4).zip(lanes) {
+                    to.copy_from_slice(&lane.to_bits().to_be_bytes());
+                }
+                bytes
+            };
+            let (x, y, z) = (of(pick), of(pick / 9), of(pick / 81));
+            let mut cpu = start.clone();
+            cpu.state.vr[2] = lanes([x, y, z, y]);
+            cpu.state.vr[3] = lanes([x, 1.0, y, z]);
+            let mut reference = cpu.clone();
+            jit.execute(&mut cpu, &mut memory, 100, 0);
+            while reference.step(&mut memory).is_ok() {}
+            for register in [1, 4] {
+                let value = |cpu: &PpcInterpreter| {
+                    f32::from_bits(u32::from_be_bytes(
+                        cpu.state.vr[register][..4].try_into().unwrap(),
+                    ))
+                };
+                let (found, expected) = (value(&cpu), value(&reference));
+                assert!(
+                    found.to_bits() == expected.to_bits() || found.is_nan() && expected.is_nan(),
+                    "{x} {y} {z}: {found} {expected}"
+                );
+                let inputs = [x, y, z];
+                overflows +=
+                    usize::from(found.is_nan() && inputs.iter().all(|input| input.is_finite()));
+            }
+        }
+        assert_eq!(jit.interpreted.1.load(Ordering::Relaxed), 0);
+        assert!(overflows > 100, "{overflows}");
     }
 
     #[test]

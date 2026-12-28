@@ -91,6 +91,18 @@ fn altivec_fp_minmax(a: f32, b: f32, maximum: bool) -> f32 {
     }
 }
 
+/// The result of vmsum3fp128 and vmsum4fp128, which add up in double precision. A sum of finite
+/// products too large for a single is a NaN on the Xenon, not an infinity: Forza
+/// Horizon starts its closest-point search from such a sum and needs comparisons with it to fail.
+fn narrow_dot_product(sum: f64) -> f32 {
+    let narrow = sum as f32;
+    if sum.is_finite() && !narrow.is_finite() {
+        f32::from_bits(0x7FC0_0000)
+    } else {
+        narrow
+    }
+}
+
 fn flush_vscr_nj_denormal(value: f32, vscr: u32) -> f32 {
     if vscr & (1 << 16) != 0 && value.is_subnormal() {
         f32::from_bits(value.to_bits() & 0x8000_0000)
@@ -4849,8 +4861,9 @@ impl PpcInterpreter {
                     }
                     0b011001 | 0b011101 => {
                         let lane_count = if operation == 0b011001 { 3 } else { 4 };
-                        let mut sum = 0.0_f32;
-                        for lane in 0..lane_count {
+                        // A missing product must not change the sign of a zero.
+                        let mut products = [-0.0_f64; 4];
+                        for (lane, product) in products.iter_mut().enumerate().take(lane_count) {
                             let offset = lane * 4;
                             let av = flush_vscr_nj_denormal(
                                 f32::from_bits(u32::from_be_bytes(
@@ -4864,8 +4877,11 @@ impl PpcInterpreter {
                                 )),
                                 self.state.vscr,
                             );
-                            sum = av.mul_add(bv, sum);
+                            *product = f64::from(av) * f64::from(bv);
                         }
+                        let sum = narrow_dot_product(
+                            (products[0] + products[2]) + (products[1] + products[3]),
+                        );
                         let sum = flush_vscr_nj_denormal(sum, self.state.vscr);
                         for lane in 0..4 {
                             let offset = lane * 4;
@@ -11581,6 +11597,18 @@ mod tests {
                 0x14, 0x7B
             ]
         );
+    }
+
+    #[test]
+    fn a_dot_product_too_large_for_a_single_is_not_a_number() {
+        let bits = |sum: f64| super::narrow_dot_product(sum).to_bits();
+        let largest = f64::from(f32::MAX);
+        assert_eq!(bits(3.0 * largest * largest), 0x7FC0_0000);
+        assert_eq!(bits(-2.0 * largest), 0x7FC0_0000);
+        assert_eq!(bits(largest), f32::MAX.to_bits());
+        // What was infinite before the sum stays so.
+        assert_eq!(bits(f64::INFINITY), f32::INFINITY.to_bits());
+        assert_eq!(bits(f64::NEG_INFINITY), f32::NEG_INFINITY.to_bits());
     }
 
     #[test]
