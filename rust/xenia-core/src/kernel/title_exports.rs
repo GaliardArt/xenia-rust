@@ -47,6 +47,11 @@ pub(super) fn broadcast(queues: &NotifyQueues, objects: &ObjectTable, id: u32, p
     }
 }
 
+/// Tells the title that a screen of the console came up or went away.
+pub(super) fn broadcast_system_ui(queues: &NotifyQueues, objects: &ObjectTable, shown: bool) {
+    broadcast(queues, objects, 0x0000_0009, shown.into());
+}
+
 /// Bytes of variable data a profile setting id declares (wide strings and binary only).
 fn extra_bytes(id: u32) -> u32 {
     if matches!(id >> 28, 4 | 6) {
@@ -750,6 +755,31 @@ impl KernelRuntime {
             complete_xam_overlapped(&guest.0, &objects, pid, overlapped, result, 0, extended)?;
             Ok(ERROR_IO_PENDING)
         })?;
+        self.register_thumbnails()?;
+        let (guest, vfs) = (Guest(self.processes.clone()), self.vfs.clone());
+        let next_title = self.next_title.clone();
+        // (package path*, name of the executable in it*)
+        let launch = move |context: KernelCallContext, args: &[u64]| {
+            const FILE_NOT_FOUND: u64 = 2;
+            let path = word_argument(args, 0);
+            if path == 0 {
+                return Ok(ERROR_INVALID_PARAMETER);
+            }
+            let path = read_guest_c_string(&guest.0, context.process_id, path, 260)?;
+            let path = path.replace('/', "\\").to_ascii_lowercase();
+            let Some(package) = path
+                .strip_prefix("game:\\")
+                .or_else(|| path.strip_prefix("d:\\"))
+            else {
+                return Ok(FILE_NOT_FOUND);
+            };
+            if !matches!(vfs.query_attributes(&path), Ok((false, _))) {
+                return Ok(FILE_NOT_FOUND);
+            }
+            *next_title.lock().map_err(|_| STATUS_INVALID_PARAMETER)? = Some(package.to_owned());
+            Ok(0)
+        };
+        self.bind_title_export(XAM, "XamContentLaunchImageFromFileInternal", launch)?;
         let processes = self.processes.clone();
         // (flags, size, out*); never freed, titles make a handful of these.
         self.bind_title_export(XAM, "XamAlloc", move |context, args| {
@@ -761,6 +791,93 @@ impl KernelRuntime {
             Ok(0)
         })?;
         self.bind_title_export(XAM, "XamFree", |_, _| Ok(0))
+    }
+
+    /// The pictures of saved games.
+    fn register_thumbnails(&self) -> Result<(), KernelError> {
+        /// The most a package can hold.
+        const LARGEST: u32 = 0x3D00;
+        const FILE_NOT_FOUND: u32 = 2;
+        const INSUFFICIENT_BUFFER: u32 = 122;
+        for set in [true, false] {
+            let (guest, objects) = (Guest(self.processes.clone()), self.objects.clone());
+            let (profile, vfs) = (self.user_profile.clone(), self.vfs.clone());
+            let execution_info = self.execution_info_address.clone();
+            // (user, content*, picture*, size (of a read: size*), overlapped*)
+            let call = move |context: KernelCallContext, args: &[u64]| {
+                let pid = context.process_id;
+                let (picture, size, overlapped) = (
+                    word_argument(args, 2),
+                    word_argument(args, 3),
+                    word_argument(args, 4),
+                );
+                let owner = match &*profile.lock().map_err(|_| STATUS_INVALID_PARAMETER)? {
+                    Some(profile) if word_argument(args, 0) == 0 => profile.xuid,
+                    _ => return Ok(ERROR_NO_SUCH_USER),
+                };
+                if set && size > LARGEST {
+                    return Ok(X_E_INVALIDARG);
+                }
+                if !set && size == 0 {
+                    return Ok(ERROR_INVALID_PARAMETER);
+                }
+                let title = match *execution_info
+                    .lock()
+                    .map_err(|_| STATUS_INVALID_PARAMETER)?
+                {
+                    Some(address) => guest.word(pid, address + 12)?,
+                    None => 0,
+                };
+                let content = guest.read(pid, word_argument(args, 1), 306)?;
+                let kind = u32::from_be_bytes(content[4..8].try_into().expect("four bytes"));
+                let name: String = content[264..]
+                    .iter()
+                    .take_while(|byte| **byte != 0)
+                    .map(|byte| char::from(*byte))
+                    .collect();
+                let package =
+                    format!("hdd:\\content\\{owner:016x}\\{title:08x}\\{kind:08x}\\{name}");
+                let error = if set {
+                    let bytes = guest.read(pid, picture, size as usize)?;
+                    if vfs.set_package_thumbnail(&package, bytes) {
+                        0
+                    } else {
+                        FILE_NOT_FOUND
+                    }
+                } else {
+                    let room = guest.word(pid, size)?;
+                    let bytes = vfs.package_thumbnail(&package);
+                    let length = bytes.as_ref().map_or(0, Vec::len) as u32;
+                    guest.put(pid, size, length)?;
+                    match bytes {
+                        None => FILE_NOT_FOUND,
+                        // Only the size was asked for.
+                        Some(_) if picture == 0 => 0,
+                        Some(_) if room < length => INSUFFICIENT_BUFFER,
+                        Some(bytes) => {
+                            guest.write(pid, picture, &bytes)?;
+                            0
+                        }
+                    }
+                };
+                if overlapped == 0 {
+                    return Ok(error.into());
+                }
+                let (result, extended) = match error {
+                    0 => (0, 0),
+                    error => (ERROR_FUNCTION_FAILED, 0x8007_0000 | error),
+                };
+                complete_xam_overlapped(&guest.0, &objects, pid, overlapped, result, 0, extended)?;
+                Ok(ERROR_IO_PENDING)
+            };
+            let name = if set {
+                "XamContentSetThumbnail"
+            } else {
+                "XamContentGetThumbnail"
+            };
+            self.bind_title_export("xam.xex", name, call)?;
+        }
+        Ok(())
     }
 
     /// XAM background tasks, and the wait on several handles.
@@ -1258,6 +1375,135 @@ mod tests {
         assert_eq!(call(), Ok(0));
         assert!(!kernel.cooperative.take_retry(7));
         assert_eq!(kernel.objects.release_semaphore(signal, 1), Ok(1));
+    }
+
+    #[test]
+    fn a_box_waits_for_the_answer_of_the_player() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let page = GuestAddress(0x4000_0000);
+        let access = MemoryPermissions::READ_WRITE;
+        let memory = &kernel.processes;
+        memory
+            .allocate_memory(process_id, Some(page), 0x1000, 0x1000, access)
+            .unwrap();
+        kernel.set_user_profile(Some(UserProfile {
+            gamertag: "P".to_owned(),
+            xuid: 0xE000_0000_0000_0001,
+        }));
+        let base = u64::from(page.0);
+        let call = |name: &str, arguments: &[u64]| {
+            let name = KernelImportSymbol::Name(name.to_owned());
+            let id = kernel.modules.resolve("xam.xex", &name);
+            let id = id.unwrap().syscall_id;
+            let exports = &kernel.exports;
+            exports.dispatch_syscall_with_context(context, id, arguments)
+        };
+        // Two buttons with empty labels, the first in focus.
+        for button in [0_u32, 4] {
+            memory
+                .write_memory(process_id, GuestAddress(page.0 + 0x100 + button), page.0)
+                .unwrap();
+        }
+        let (result, overlapped) = (GuestAddress(page.0 + 0x200), GuestAddress(page.0 + 0x300));
+        let word = |address| memory.read_memory(process_id, address).unwrap();
+        let (list, result_at) = (base + 0x100, result.0.into());
+        let arguments = [0, base, base, 2, list, 1, 0, result_at, overlapped.0.into()];
+        // Nobody shows it: the selected button counts.
+        assert_eq!(
+            call("XamShowMessageBoxUI", &arguments),
+            Ok(ERROR_IO_PENDING)
+        );
+        assert_eq!((word(overlapped), word(result)), (0, 1));
+        assert_eq!(kernel.message_box(), None);
+        kernel.show_message_boxes();
+        assert_eq!(
+            call("XamShowMessageBoxUI", &arguments),
+            Ok(ERROR_IO_PENDING)
+        );
+        assert_eq!(word(overlapped), ERROR_IO_PENDING as u32);
+        let shown = kernel.message_box().unwrap();
+        assert_eq!((shown.buttons.len(), shown.focus), (2, 1));
+        // One at a time.
+        assert_eq!(
+            call("XamShowMessageBoxUI", &arguments),
+            Ok(ERROR_ACCESS_DENIED)
+        );
+        kernel.answer_message_box(Some(0));
+        assert_eq!((word(overlapped), word(result)), (0, 0));
+        assert_eq!(kernel.message_box(), None);
+        assert_eq!(
+            call("XamShowMessageBoxUI", &arguments),
+            Ok(ERROR_IO_PENDING)
+        );
+        kernel.answer_message_box(None);
+        assert_eq!(word(overlapped), 0x4C7);
+    }
+
+    #[test]
+    fn a_saved_game_keeps_its_picture() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let page = GuestAddress(0x4000_0000);
+        let access = MemoryPermissions::READ_WRITE;
+        let memory = &kernel.processes;
+        memory
+            .allocate_memory(process_id, Some(page), 0x1000, 0x1000, access)
+            .unwrap();
+        kernel.set_user_profile(Some(UserProfile {
+            gamertag: "P".to_owned(),
+            xuid: 0xE000_0000_0000_0001,
+        }));
+        let base = u64::from(page.0);
+        let (picture, size, overlapped) = (base + 0x200, base + 0x300, base + 0x400);
+        let mut data = vec![0_u8; 306];
+        data[7] = 1;
+        data[264..269].copy_from_slice(b"slot1");
+        let write = |address: u64, bytes: &[u8]| {
+            let address = GuestAddress(address as u32);
+            memory
+                .write_guest_bytes(process_id, address, bytes)
+                .unwrap();
+        };
+        let word = |address: u64| {
+            let address = GuestAddress(address as u32);
+            memory.read_memory(process_id, address).unwrap()
+        };
+        write(base, &data);
+        write(picture, b"PNG!");
+        let call = |name: &str, arguments: &[u64]| {
+            let name = KernelImportSymbol::Name(name.to_owned());
+            let id = kernel.modules.resolve("xam.xex", &name);
+            let id = id.unwrap().syscall_id;
+            let exports = &kernel.exports;
+            exports.dispatch_syscall_with_context(context, id, arguments)
+        };
+        let (set, get) = ("XamContentSetThumbnail", "XamContentGetThumbnail");
+        // No such package: the call is pending all the same, and its result says why.
+        let arguments = [0, base, picture, 4, overlapped];
+        assert_eq!(call(set, &arguments), Ok(ERROR_IO_PENDING));
+        assert_eq!(word(overlapped), ERROR_FUNCTION_FAILED);
+        assert_eq!(word(overlapped + 0x18), 0x8007_0002);
+        let package = "hdd:\\content\\e000000000000001\\00000000\\00000001\\slot1";
+        kernel.vfs.create_package(package, false).unwrap();
+        assert_eq!(call(set, &arguments), Ok(ERROR_IO_PENDING));
+        assert_eq!(word(overlapped), 0);
+        write(picture, &[0; 4]);
+        write(size, &2_u32.to_be_bytes());
+        assert_eq!(call(get, &[0, base, 0, size, 0]), Ok(0));
+        assert_eq!(word(size), 4);
+        write(size, &2_u32.to_be_bytes());
+        assert_eq!(call(get, &[0, base, picture, size, 0]), Ok(122));
+        assert_eq!(call(get, &[0, base, picture, size, 0]), Ok(0));
+        assert_eq!(word(picture), u32::from_be_bytes(*b"PNG!"));
     }
 
     #[test]

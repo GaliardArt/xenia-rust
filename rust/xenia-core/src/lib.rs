@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod gpu_framebuffer;
 pub mod guest_arena;
 pub mod guest_printf;
+mod host_clock;
 pub mod imports;
 pub mod input;
 pub mod jit;

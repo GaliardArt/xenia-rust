@@ -3,7 +3,7 @@
 use super::pictures::Pictures;
 use super::{GuestBytes, Renderer};
 use ash::vk;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use xenia_core::gpu::{
     GpuDrawSubmissionOutcome, GpuIndirectBufferSource, GpuSwapRequest, GuestGpuSnapshot,
 };
@@ -12,6 +12,14 @@ use xenia_core::{GpuDrawBackend, GpuDrawBackendError, GpuDrawCommand, GuestSwapF
 
 /// Receives each frame the guest swaps to the screen.
 pub type FrameSink = Box<dyn FnMut(GuestSwapFrame) + Send>;
+
+/// What the emulator itself shows on top of the picture of the title.
+pub trait Overlay: Send + Sync {
+    /// Another number each time there is something else to show; 0 if there is nothing.
+    fn version(&self) -> u64;
+    /// Draws on tightly packed RGBA8 pixels.
+    fn draw(&self, pixels: &mut [u8], width: u32, height: u32);
+}
 
 pub struct RendererBackend {
     state: Mutex<State>,
@@ -27,13 +35,14 @@ struct State {
 }
 
 impl RendererBackend {
-    pub fn new(sink: Option<FrameSink>) -> Result<Self, String> {
+    /// `overlay` also goes on pictures written to files; a window has to draw it itself.
+    pub fn new(sink: Option<FrameSink>, overlay: Arc<dyn Overlay>) -> Result<Self, String> {
         let has_sink = sink.is_some();
         let (spare, spare_readbacks) = mpsc::channel();
         Ok(Self {
             state: Mutex::new(State {
                 renderer: Renderer::new(spare_readbacks)?,
-                pictures: Pictures::start(sink, spare)?,
+                pictures: Pictures::start(sink, overlay, spare)?,
                 has_sink,
                 failed: false,
                 swaps: 0,

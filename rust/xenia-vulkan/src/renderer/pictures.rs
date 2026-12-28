@@ -1,9 +1,10 @@
 //! Hands finished pictures to the display on a thread of its own: neither turning them into what a
 //! window wants nor writing them to files holds up the drawing.
 
-use super::backend::FrameSink;
+use super::backend::{FrameSink, Overlay};
 use super::device::Readback;
 use super::select_components;
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use xenia_core::GuestSwapFrame;
@@ -29,7 +30,11 @@ pub struct Pictures {
 
 impl Pictures {
     /// Buffers that were shown go to `spare`.
-    pub fn start(mut sink: Option<FrameSink>, spare: Sender<Readback>) -> Result<Self, String> {
+    pub fn start(
+        mut sink: Option<FrameSink>,
+        overlay: Arc<dyn Overlay>,
+        spare: Sender<Readback>,
+    ) -> Result<Self, String> {
         let dump = std::env::var("XENIA_RENDER_DUMP").ok().and_then(|value| {
             let (directory, every) = value.rsplit_once(',')?;
             Some(Dump {
@@ -52,7 +57,7 @@ impl Pictures {
                         Picture::Guest(frame) => frame,
                     };
                     if let Some(dump) = &dump {
-                        dump.write(&frame, swaps);
+                        dump.write(&frame, &*overlay, swaps);
                     }
                     if let Some(sink) = &mut sink {
                         sink(frame);
@@ -93,12 +98,16 @@ fn convert(readback: &Readback, address: u32) -> GuestSwapFrame {
 }
 
 impl Dump {
-    fn write(&self, frame: &GuestSwapFrame, swaps: u64) {
+    fn write(&self, frame: &GuestSwapFrame, overlay: &dyn Overlay, swaps: u64) {
         if swaps % self.every != 0 {
             return;
         }
+        let mut pixels = std::borrow::Cow::from(&frame.pixels_rgba8);
+        if overlay.version() != 0 {
+            overlay.draw(pixels.to_mut(), frame.width, frame.height);
+        }
         let mut file = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-        for pixel in frame.pixels_rgba8.chunks_exact(4) {
+        for pixel in pixels.chunks_exact(4) {
             file.extend_from_slice(&pixel[..3]);
         }
         let path = format!("{}/frame_{swaps:06}.ppm", self.directory);

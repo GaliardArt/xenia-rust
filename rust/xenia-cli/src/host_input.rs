@@ -1,5 +1,6 @@
 //! Host controls for guest user 0: a Linux joystick merged with the keyboard.
 
+use crate::message_box::MessageBoxScreen;
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,8 @@ use xenia_core::input::{Gamepad, PadInput};
 
 pub struct HostInput {
     gamepad: Arc<Mutex<Gamepad>>,
+    /// Gets the input before the title.
+    screen: Arc<MessageBoxScreen>,
     /// Joystick, keyboard, script.
     sources: Mutex<[PadInput; 3]>,
 }
@@ -20,9 +23,10 @@ pub enum Source {
 }
 
 impl HostInput {
-    pub fn new(gamepad: Arc<Mutex<Gamepad>>) -> Arc<Self> {
+    pub fn new(gamepad: Arc<Mutex<Gamepad>>, screen: Arc<MessageBoxScreen>) -> Arc<Self> {
         Arc::new(Self {
             gamepad,
+            screen,
             sources: Mutex::new([PadInput::default(); 3]),
         })
     }
@@ -30,11 +34,20 @@ impl HostInput {
     pub fn set(&self, source: Source, input: PadInput) {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         sources[source as usize] = input;
+        self.pass_on(&sources);
+    }
+
+    /// Lets the title see what it may see now, after a box opened.
+    pub fn refresh(&self) {
+        self.pass_on(&self.sources.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn pass_on(&self, sources: &[PadInput; 3]) {
         let merged = sources.iter().copied().reduce(merge).unwrap_or_default();
         self.gamepad
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .update(merged);
+            .update(self.screen.filter(merged));
     }
 
     /// Follows the first joystick, waiting for one to be plugged in if there is none.

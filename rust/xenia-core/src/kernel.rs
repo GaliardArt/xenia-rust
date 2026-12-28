@@ -35,7 +35,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -5802,6 +5802,13 @@ pub struct KernelRuntime {
     gamepad: Arc<Mutex<crate::input::Gamepad>>,
     audio: Arc<Mutex<crate::apu::AudioDriver>>,
     user_profile: Arc<Mutex<Option<UserProfile>>>,
+    message_boxes: Arc<MessageBoxes>,
+    /// The stack of a thread whose creator names no size: what the title's header asks for.
+    default_stack_size: Arc<AtomicU32>,
+    /// The package a title asked to be started in its place.
+    next_title: Arc<Mutex<Option<String>>>,
+    /// Minutes from the console's local time to UTC.
+    time_zone_bias: Arc<AtomicI32>,
     execution_info_address: Arc<Mutex<Option<u32>>>,
     content_enumerators: title_exports::Enumerators,
     notify_queues: title_exports::NotifyQueues,
@@ -6006,6 +6013,7 @@ impl SpecialCalls {
                 ("xam.xex", "NetDll_WSASendTo"),
                 ("xam.xex", "NetDll_WSARecvFrom"),
                 ("xboxkrnl.exe", "NtCreateFile"),
+                ("xboxkrnl.exe", "NtQueryDirectoryFile"),
                 ("xam.xex", "XamContentCreateEx"),
                 ("xam.xex", "XamShowMessageBoxUI"),
                 ("xam.xex", "XamUserReadProfileSettings"),
@@ -6015,7 +6023,12 @@ impl SpecialCalls {
                 ("xboxkrnl.exe", "VdSwap"),
                 ("xam.xex", "XamShowMessageBoxUIEx"),
             ]),
-            variadic: ids(&[("xboxkrnl.exe", "_snprintf"), ("xboxkrnl.exe", "sprintf")]),
+            variadic: ids(&[
+                ("xboxkrnl.exe", "_snprintf"),
+                ("xboxkrnl.exe", "sprintf"),
+                ("xboxkrnl.exe", "_snwprintf"),
+                ("xboxkrnl.exe", "swprintf"),
+            ]),
             quiet: ids(&[
                 ("xboxkrnl.exe", "RtlEnterCriticalSection"),
                 ("xboxkrnl.exe", "RtlTryEnterCriticalSection"),
@@ -6047,6 +6060,33 @@ impl SpecialCalls {
     }
 }
 
+/// A question of a title to the player, which the console shows in a box of its own.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MessageBox {
+    pub title: String,
+    pub text: String,
+    pub buttons: Vec<String>,
+    /// The button that is selected at first.
+    pub focus: usize,
+}
+
+/// The box on the screen, and where its answer goes.
+struct OpenMessageBox {
+    contents: MessageBox,
+    process_id: u32,
+    result_pointer: u32,
+    overlapped: u32,
+}
+
+#[derive(Default)]
+struct MessageBoxes {
+    /// Whether somebody shows them; otherwise the selected button counts as pressed.
+    shown: AtomicBool,
+    /// Whether `open` holds one, to be asked often.
+    waiting: AtomicBool,
+    open: Mutex<Option<OpenMessageBox>>,
+}
+
 /// A signed-in local profile for user 0.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UserProfile {
@@ -6060,6 +6100,7 @@ const STATUS_INSUFFICIENT_RESOURCES_FOR_AUDIO: NtStatus = 0xC000_009Au32 as i32;
 const ERROR_INVALID_PARAMETER_WIN32: u32 = 87;
 const ERROR_IO_PENDING: u64 = 0x3E5;
 const ERROR_IO_INCOMPLETE: u64 = 0x3E4;
+const ERROR_ACCESS_DENIED: u64 = 5;
 const ERROR_FUNCTION_FAILED: u32 = 0x65B;
 const XAM_OVERLAPPED_SIZE: usize = 0x1C;
 
@@ -6145,7 +6186,6 @@ fn hdd_device_data() -> [u8; CONTENT_DEVICE_DATA_SIZE] {
     out
 }
 
-const FILE_DIRECTORY_INFORMATION: u32 = 1;
 const FILE_DIRECTORY_INFORMATION_HEADER: usize = 64;
 const FILE_STANDARD_INFORMATION: u32 = 5;
 const FILE_POSITION_INFORMATION: u32 = 14;
@@ -6252,6 +6292,10 @@ impl KernelRuntime {
             gamepad: Arc::new(Mutex::new(crate::input::Gamepad::default())),
             audio: Arc::new(Mutex::new(crate::apu::AudioDriver::default())),
             user_profile: Arc::new(Mutex::new(None)),
+            message_boxes: Arc::default(),
+            default_stack_size: Arc::new(AtomicU32::new(0x1_0000)),
+            next_title: Arc::default(),
+            time_zone_bias: Arc::default(),
             execution_info_address: Arc::new(Mutex::new(None)),
             content_enumerators: Arc::new(Mutex::new(HashMap::new())),
             notify_queues: Arc::new(Mutex::new(HashMap::new())),
@@ -6736,6 +6780,65 @@ impl KernelRuntime {
         *self.user_profile.lock().expect("profile poisoned") = profile;
     }
 
+    /// From now on the caller shows the boxes that [`Self::message_box`] returns.
+    pub fn show_message_boxes(&self) {
+        self.message_boxes.shown.store(true, Ordering::Relaxed);
+    }
+
+    /// The box that waits for an answer of the player.
+    pub fn message_box(&self) -> Option<MessageBox> {
+        if !self.message_boxes.waiting.load(Ordering::Acquire) {
+            return None;
+        }
+        let open = self.message_boxes.open.lock().expect("box poisoned");
+        open.as_ref().map(|open| open.contents.clone())
+    }
+
+    /// Closes the box with the button the player chose, or without any.
+    pub fn answer_message_box(&self, button: Option<usize>) {
+        let open = self.message_boxes.open.lock().expect("box poisoned").take();
+        self.message_boxes.waiting.store(false, Ordering::Release);
+        let Some(open) = open else {
+            return;
+        };
+        const ERROR_CANCELLED: u32 = 0x4C7;
+        let (result, extended) = match button {
+            Some(button) => {
+                if open.result_pointer != 0 {
+                    let _ = self.processes.write_memory(
+                        open.process_id,
+                        GuestAddress(open.result_pointer),
+                        button as u32,
+                    );
+                }
+                (0, 0)
+            }
+            None => (ERROR_CANCELLED, 0x8007_0000 | ERROR_CANCELLED),
+        };
+        let _ = complete_xam_overlapped(
+            &self.processes,
+            &self.objects,
+            open.process_id,
+            open.overlapped,
+            result,
+            0,
+            extended,
+        );
+        title_exports::broadcast_system_ui(&self.notify_queues, &self.objects, false);
+    }
+
+    /// The package on the disc (`content\\...`) that the running title asked to be started in
+    /// its place, as the launcher on a disc of an arcade title does.
+    pub fn next_title(&self) -> Option<String> {
+        self.next_title.lock().expect("next title poisoned").clone()
+    }
+
+    /// Puts the console in the host's time zone; it is in UTC otherwise.
+    pub fn use_host_time_zone(&self) {
+        self.time_zone_bias
+            .store(crate::host_clock::minutes_to_utc(), Ordering::Relaxed);
+    }
+
     /// Drains the audio frames the guest submitted (256 samples x 6 channels,
     /// interleaved f32).
     pub fn take_audio_frames(&self) -> Vec<Vec<f32>> {
@@ -6872,6 +6975,7 @@ impl KernelRuntime {
         let guest_objects = self.guest_objects.clone();
         let objects = self.objects.clone();
         let next_thread_id = self.next_thread_id.clone();
+        let default_stack_size = self.default_stack_size.clone();
         let create_thread: ContextualKernelCall = Arc::new(move |context, arguments| {
             if arguments.len() < 7 {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -6918,7 +7022,7 @@ impl KernelRuntime {
             }
 
             let requested_stack_size = if requested_stack_size == 0 {
-                0x1_0000
+                default_stack_size.load(Ordering::Relaxed)
             } else {
                 requested_stack_size.max(0x4000)
             };
@@ -8018,18 +8122,19 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Guest XAM bootstrap services. The default virtual console runs in UTC
-    /// until a title-specific timezone configuration service is connected.
-    /// This API writes the full 172-byte Xbox TIME_ZONE_INFORMATION layout
+    /// Guest XAM bootstrap services. The virtual console runs in UTC, or in the zone of
+    /// `use_host_time_zone`. This API writes the full 172-byte Xbox TIME_ZONE_INFORMATION layout
     /// with big-endian UTF-16 names and no daylight transition rules.
     fn register_default_xam_shims(&self) -> Result<(), KernelError> {
         let processes = self.processes.clone();
+        let bias = self.time_zone_bias.clone();
         let timezone: ContextualKernelCall = Arc::new(move |context, arguments| {
             let pointer = guest_ppc_pointer(*arguments.first().ok_or(STATUS_INVALID_PARAMETER)?)?;
             if pointer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let mut info = [0_u8; 172];
+            info[..4].copy_from_slice(&bias.load(Ordering::Relaxed).to_be_bytes());
             for (offset, name) in [(4_usize, "UTC"), (88_usize, "UTC")] {
                 for (index, character) in name.encode_utf16().enumerate() {
                     let at = offset + index * 2;
@@ -8039,7 +8144,7 @@ impl KernelRuntime {
             processes
                 .write_guest_bytes(context.process_id, GuestAddress(pointer), &info)
                 .map_err(|_| STATUS_INVALID_PARAMETER)?;
-            // TIME_ZONE_ID_UNKNOWN: no daylight changes; bias is zero.
+            // TIME_ZONE_ID_UNKNOWN: no daylight changes; the bias is the one of today.
             Ok(0)
         });
         self.exports.bind_contextual_export(
@@ -8736,50 +8841,58 @@ impl KernelRuntime {
                 out
             }
         }
-        // (name, takes a size argument, arguments come from a va_list)
-        for (name, sized, from_list) in [
-            ("_vsnprintf", true, true),
-            ("vsprintf", false, true),
-            ("_snprintf", true, false),
-            ("sprintf", false, false),
+        // (name, fixed arguments, takes a size argument, arguments come from a va_list, wide)
+        for (name, fixed, sized, from_list, wide) in [
+            ("_vsnprintf", 3, true, true, false),
+            ("vsprintf", 2, false, true, false),
+            ("_snprintf", 3, true, false, false),
+            ("sprintf", 2, false, false, false),
+            ("_vsnwprintf", 3, true, true, true),
+            ("vswprintf", 2, false, true, true),
+            ("_snwprintf", 3, true, false, true),
+            ("swprintf", 2, false, false, true),
+            // Only counts the characters.
+            ("_vscwprintf", 1, false, true, true),
         ] {
             let print_processes = self.processes.clone();
             let format_call: ContextualKernelCall = Arc::new(move |context, arguments| {
-                let fixed = if sized { 3 } else { 2 };
-                let buffer = arguments.first().copied().unwrap_or(0) as u32;
-                let limit = if sized {
-                    Some(arguments.get(1).copied().unwrap_or(0) as u32 as usize)
-                } else {
-                    None
-                };
-                let format_address = arguments.get(fixed - 1).copied().unwrap_or(0) as u32;
+                use crate::guest_printf::PrintfArguments;
+                let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
+                let buffer = if fixed == 1 { 0 } else { argument(0) };
+                let format_address = argument(fixed - 1);
                 let mut values = GuestArguments {
                     processes: &print_processes,
                     process_id: context.process_id,
                     registers: arguments.iter().skip(fixed).copied().collect(),
                     next_register: 0,
-                    list: from_list.then(|| arguments.get(fixed).copied().unwrap_or(0) as u32),
+                    list: from_list.then(|| argument(fixed)),
                 };
-                let format = crate::guest_printf::PrintfArguments::narrow_string(
-                    &mut values,
-                    format_address,
-                );
-                let mut text = crate::guest_printf::format_printf(&format, &mut values);
+                let mut text = if wide {
+                    let format = values.wide_string(format_address);
+                    crate::guest_printf::format_wide_printf(&format, &mut values)
+                } else {
+                    let format = values.narrow_string(format_address);
+                    crate::guest_printf::format_printf(&format, &mut values)
+                        .into_iter()
+                        .map(u16::from)
+                        .collect()
+                };
                 let length = text.len();
                 let mut result = length as i64;
-                if let Some(limit) = limit {
-                    if length < limit {
-                        text.push(0);
-                    } else {
-                        text.truncate(limit);
-                        result = -1;
-                    }
+                if sized && length >= argument(1) as usize {
+                    text.truncate(argument(1) as usize);
+                    result = -1;
                 } else {
                     text.push(0);
                 }
                 if buffer != 0 && !text.is_empty() {
+                    let bytes: Vec<u8> = if wide {
+                        text.iter().flat_map(|unit| unit.to_be_bytes()).collect()
+                    } else {
+                        text.iter().map(|unit| *unit as u8).collect()
+                    };
                     print_processes
-                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &text)
+                        .write_guest_bytes(context.process_id, GuestAddress(buffer), &bytes)
                         .map_err(|_| STATUS_INVALID_PARAMETER)?;
                 }
                 Ok(result as u64)
@@ -9384,20 +9497,22 @@ impl KernelRuntime {
             license_mask,
         )?;
 
-        // XamShowMessageBoxUI / XamShowMessageBoxUIEx: with no UI to show, behave like Canary's
-        // headless mode: report the focused button as pressed, finish through the overlapped
-        // when one is given, and record the text so a title's complaint is visible in the log.
+        // XamShowMessageBoxUI / XamShowMessageBoxUIEx: the box waits for `answer_message_box`.
+        // With nobody to show it, or no overlapped to finish later, behave like Canary's headless
+        // mode: report the focused button as pressed, and record the text so a title's complaint
+        // is visible in the log.
         for (name, ex) in [
             ("XamShowMessageBoxUI", false),
             ("XamShowMessageBoxUIEx", true),
         ] {
             let processes = self.processes.clone();
             let objects = self.objects.clone();
+            let boxes = self.message_boxes.clone();
+            let queues = self.notify_queues.clone();
             let message_box: ContextualKernelCall = Arc::new(move |context, arguments| {
                 let argument = |index: usize| arguments.get(index).copied().unwrap_or(0) as u32;
                 let (title, text) = (argument(1), argument(2));
-                let (active_button, result_pointer) =
-                    (argument(5), if ex { argument(8) } else { argument(7) });
+                let result_pointer = if ex { argument(8) } else { argument(7) };
                 let overlapped = if ex { argument(9) } else { argument(8) };
                 let read_wide = |address: u32| -> String {
                     if address == 0 {
@@ -9420,17 +9535,51 @@ impl KernelRuntime {
                     }
                     String::from_utf16_lossy(&units)
                 };
+                let buttons: Vec<String> = (0..argument(3).min(4))
+                    .filter_map(|index| {
+                        let pointer = GuestAddress(argument(4).wrapping_add(index * 4));
+                        let label = processes.read_memory(context.process_id, pointer).ok()?;
+                        Some(read_wide(label))
+                    })
+                    .collect();
+                let contents = MessageBox {
+                    title: read_wide(title),
+                    text: read_wide(text),
+                    focus: (argument(5) as usize).min(buttons.len().saturating_sub(1)),
+                    buttons,
+                };
+                if boxes.shown.load(Ordering::Relaxed) && overlapped != 0 {
+                    let mut open = boxes.open.lock().map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    if open.is_some() {
+                        return Ok(ERROR_ACCESS_DENIED);
+                    }
+                    processes
+                        .write_memory(
+                            context.process_id,
+                            GuestAddress(overlapped),
+                            ERROR_IO_PENDING as u32,
+                        )
+                        .map_err(|_| STATUS_INVALID_PARAMETER)?;
+                    *open = Some(OpenMessageBox {
+                        contents,
+                        process_id: context.process_id,
+                        result_pointer,
+                        overlapped,
+                    });
+                    boxes.waiting.store(true, Ordering::Release);
+                    title_exports::broadcast_system_ui(&queues, &objects, true);
+                    return Ok(ERROR_IO_PENDING);
+                }
+                let button = argument(5);
                 eprintln!(
-                    "probe-title: message box (auto-answered, button {active_button}): \"{}\" / \"{}\"",
-                    read_wide(title),
-                    read_wide(text)
+                    "probe-title: message box (auto-answered, button {button}): {contents:?}"
                 );
                 if result_pointer != 0 {
                     processes
                         .write_guest_bytes(
                             context.process_id,
                             GuestAddress(result_pointer),
-                            &active_button.to_be_bytes(),
+                            &button.to_be_bytes(),
                         )
                         .map_err(|_| STATUS_INVALID_PARAMETER)?;
                 }
@@ -10182,23 +10331,20 @@ impl KernelRuntime {
         let vfs = self.vfs.clone();
         let processes = self.processes.clone();
         let query_directory: ContextualKernelCall = Arc::new(move |context, arguments| {
-            if arguments.len() < 10 {
+            // (handle, event, apc, apc context, status*, buffer*, length, name*, restart)
+            if arguments.len() < 9 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let handle = arguments[0] as u32;
             let status_pointer = arguments[4] as u32;
             let buffer = arguments[5] as u32;
-            let length = arguments[6] as usize;
-            let class = arguments[7] as u32;
-            let pattern_pointer = arguments[8] as u32;
-            let restart = arguments[9] as u8 != 0;
+            let length = arguments[6] as u32 as usize;
+            let pattern_pointer = arguments[7] as u32;
+            let restart = arguments[8] as u8 != 0;
             if status_pointer == 0 || buffer == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             let result = (|| {
-                if class != FILE_DIRECTORY_INFORMATION {
-                    return Err(STATUS_NOT_SUPPORTED);
-                }
                 let pattern = if pattern_pointer == 0 {
                     None
                 } else {
@@ -11429,9 +11575,10 @@ impl KernelRuntime {
             bind(name, Arc::new(|_, _| Ok(0)))?;
         }
         // ExGetXConfigSetting: only the user category (3). Language 1 and country 103 come
-        // from the console's own log (XSDK milestone 31); the time-zone settings read 0. The
+        // from the console's own log (XSDK milestone 31); the time-zone names and daylight rules read 0. The
         // video-flags size and value (setting 0x0A) are NOT verified against a console.
         let processes = self.processes.clone();
+        let bias = self.time_zone_bias.clone();
         bind(
             "ExGetXConfigSetting",
             Arc::new(move |context, arguments| {
@@ -11444,7 +11591,8 @@ impl KernelRuntime {
                 const INVALID_PARAMETER_2: NtStatus = 0xC000_00F0_u32 as i32;
                 const BUFFER_TOO_SMALL: NtStatus = 0xC000_0023_u32 as i32;
                 let value: Vec<u8> = match (category, setting) {
-                    (3, 1..=7) => vec![0; 4],
+                    (3, 1) => bias.load(Ordering::Relaxed).to_be_bytes().to_vec(),
+                    (3, 2..=7) => vec![0; 4],
                     (3, 9) => vec![1],
                     (3, 10) => 0x0004_0000_u32.to_be_bytes().to_vec(),
                     (3, 14) => vec![103],
@@ -14078,6 +14226,8 @@ impl KernelRuntime {
             .filter(|size| *size >= 0x1000 && *size <= 0x0100_0000)
             .ok_or(XexLoadError::InvalidPageLayout)?
             .max(0x1_0000) as usize;
+        self.default_stack_size
+            .store(main_thread_stack_size as u32, Ordering::Relaxed);
         let stack_base = match self.processes.allocate_memory(
             process_id,
             None,
@@ -18456,7 +18606,7 @@ mod tests {
         let query = |pattern: u64, restart: u64| {
             call(
                 "NtQueryDirectoryFile",
-                &[handle, 0, 0, 0, 0x2140, 0x2400, 256, 1, pattern, restart],
+                &[handle, 0, 0, 0, 0x2140, 0x2400, 256, pattern, restart],
             )
         };
         // Unfiltered: a.bin then b.txt then no more files.
@@ -18478,20 +18628,13 @@ mod tests {
             .read_guest_bytes(process_id, GuestAddress(0x2400), 64 + 5)
             .unwrap();
         assert_eq!(&entry[64..], b"b.txt");
-        // Too-small buffer and unknown class are real errors.
+        // A buffer that is too small is a real error.
         assert_eq!(
             call(
                 "NtQueryDirectoryFile",
-                &[handle, 0, 0, 0, 0x2140, 0x2400, 16, 1, 0, 1]
+                &[handle, 0, 0, 0, 0x2140, 0x2400, 16, 0, 1]
             ),
             Err(0xC000_0004u32 as i32)
-        );
-        assert_eq!(
-            call(
-                "NtQueryDirectoryFile",
-                &[handle, 0, 0, 0, 0x2140, 0x2400, 256, 3, 0, 1]
-            ),
-            Err(STATUS_NOT_SUPPORTED)
         );
         assert_eq!(call("NtClose", &[handle]), Ok(0));
     }

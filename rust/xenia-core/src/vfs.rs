@@ -32,6 +32,10 @@ pub(crate) const FILE_OVERWRITE: u32 = 4;
 pub(crate) const FILE_OVERWRITE_IF: u32 = 5;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
+/// Any of these lets a handle read: the generic rights, `MAXIMUM_ALLOWED` and `FILE_READ_DATA`.
+const READ_RIGHTS: u32 = GENERIC_READ | 0x1200_0000 | 1;
+/// The same for writing: `FILE_WRITE_DATA` and `FILE_APPEND_DATA`.
+const WRITE_RIGHTS: u32 = GENERIC_WRITE | 0x1200_0000 | 2 | 4;
 /// Create options: the name stands for a directory; the file goes away with its handle.
 const DIRECTORY_FILE: u32 = 0x01;
 const DELETE_ON_CLOSE: u32 = 0x1000;
@@ -320,6 +324,32 @@ impl GuestVfs {
         Ok(())
     }
 
+    /// Stores the picture of the package at `prefix`. False if there is no such package.
+    pub(crate) fn set_package_thumbnail(&self, prefix: &str, picture: Vec<u8>) -> bool {
+        let Ok(prefix) = Self::normalize(prefix) else {
+            return false;
+        };
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        if !state.packages.contains(&prefix) {
+            return false;
+        }
+        state.files.insert(
+            format!("{prefix}\\{PACKAGE_THUMBNAIL}"),
+            FileData::Memory(picture),
+        );
+        state.changed(&prefix);
+        true
+    }
+
+    pub(crate) fn package_thumbnail(&self, prefix: &str) -> Option<Vec<u8>> {
+        let prefix = Self::normalize(prefix).ok()?;
+        let state = self.inner.lock().ok()?;
+        let picture = state.files.get(&format!("{prefix}\\{PACKAGE_THUMBNAIL}"))?;
+        picture.read(0, usize::MAX).ok()
+    }
+
     pub(crate) fn package_meta(&self, prefix: &str) -> Option<Vec<u8>> {
         let prefix = Self::normalize(prefix).ok()?;
         self.inner
@@ -472,7 +502,7 @@ impl GuestVfs {
             _ => {}
         }
         if matches!(disposition, FILE_OVERWRITE | FILE_OVERWRITE_IF) && existed {
-            if access & GENERIC_WRITE == 0 {
+            if access & WRITE_RIGHTS == 0 {
                 return Err(STATUS_ACCESS_DENIED);
             }
             let file = state
@@ -696,7 +726,7 @@ impl GuestVfs {
         if open.directory {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
-        if open.access & GENERIC_READ == 0 {
+        if open.access & READ_RIGHTS == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         let path = open.path.clone();
@@ -742,7 +772,7 @@ impl GuestVfs {
         if open.directory {
             return Err(STATUS_FILE_IS_A_DIRECTORY);
         }
-        if open.access & GENERIC_WRITE == 0 {
+        if open.access & WRITE_RIGHTS == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         let path = open.path.clone();
@@ -878,7 +908,7 @@ impl GuestVfs {
         if open.process_id != process_id {
             return Err(STATUS_INVALID_HANDLE);
         }
-        if open.access & GENERIC_WRITE == 0 {
+        if open.access & WRITE_RIGHTS == 0 {
             return Err(STATUS_ACCESS_DENIED);
         }
         let length = usize::try_from(length).map_err(|_| STATUS_INVALID_PARAMETER)?;
@@ -949,6 +979,8 @@ fn is_directory(files: &HashMap<String, FileData>, path: &str) -> bool {
 
 /// Hidden per-package file holding the XCONTENT_DATA display name.
 const PACKAGE_META: &str = "$xcontent";
+/// Hidden per-package file holding its picture, a PNG.
+const PACKAGE_THUMBNAIL: &str = "$thumbnail";
 
 /// Immediate children of `path`, files and subdirectories, sorted by name.
 fn list_directory(state: &VfsState, path: &str) -> Vec<DirectoryEntry> {
@@ -975,7 +1007,7 @@ fn list_directory(state: &VfsState, path: &str) -> Vec<DirectoryEntry> {
             Some((first, _)) => (first, true),
             None => (rest, false),
         };
-        if name == PACKAGE_META {
+        if name == PACKAGE_META || name == PACKAGE_THUMBNAIL {
             continue;
         }
         entries.insert(
@@ -1008,6 +1040,26 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_specific_rights_read_and_write_like_the_generic_ones() {
+        let vfs = GuestVfs::default();
+        // SYNCHRONIZE and FILE_READ_ATTRIBUTES, with and without the right to the data.
+        let attributes = 0x0010_0080;
+        let open = |access| {
+            let opened = vfs.open(1, "game:\\a.bin", access, FILE_OPEN_IF);
+            opened.unwrap().handle
+        };
+        let (none, read, write) = (open(attributes), open(attributes | 1), open(attributes | 2));
+        assert_eq!(vfs.write_at(1, write, Some(0), b"data"), Ok(4));
+        assert_eq!(vfs.read_at(1, read, Some(0), 4).unwrap(), b"data");
+        assert_eq!(vfs.read_at(1, none, Some(0), 4), Err(STATUS_ACCESS_DENIED));
+        assert_eq!(vfs.read_at(1, write, Some(0), 4), Err(STATUS_ACCESS_DENIED));
+        assert_eq!(
+            vfs.write_at(1, read, Some(0), b"x"),
+            Err(STATUS_ACCESS_DENIED)
+        );
+    }
 
     #[test]
     fn a_host_range_is_read_in_place_and_never_written() {

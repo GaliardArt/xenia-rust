@@ -1433,5 +1433,14 @@ Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou 
   - Tentado e descartado: compilar o emulador para x86-64-v3 (AVX2): 40 a 42 FPS na mesma vista, pior que o normal.
   - Próximo alvo: o custo por objeto em `gpu-commands`, que ainda limita a avenida (~90 %).
   - Sessão de 5 min com trânsito, prisões, brigas e hospital: mínimo 36, mediana 42, sem falha (com `XENIA_RENDER_GPU_TIMES`). A direção durou menos de 30 s: o teste longo de carro continua faltando.
+- GTA IV salva o jogo (2026-12-28): aparecia "Save failed", embora o arquivo tivesse sido escrito. Faltava `XamContentSetThumbnail` (a miniatura do save, gravada em `$thumbnail`): o jogo esperava a conclusão da chamada e recebia 0. Conferido na cama do apartamento, com uma cópia dos saves. Falta: a lista mostra a hora em UTC.
+- Minecraft: Xbox 360 Edition, do disco ao mundo (2026-12-28). Ficava em tela preta; eram várias causas, cada uma escondendo a seguinte:
+  - Arquivo aberto com direitos específicos (`FILE_READ_DATA`) era recusado.
+  - `NtQueryDirectoryFile` recebia os argumentos deslocados: são nove.
+  - O disco só tem um iniciador, que pede o pacote do jogo (`XamContentLaunchImageFromFileInternal`). O emulador agora recomeça com esse pacote; também dá para abri-lo direto com `disco.iso::content\...\pacote`.
+  - Faltavam `vswprintf` e parentes de texto largo.
+  - Uma thread criada sem tamanho de pilha recebia 64 KiB, e não o tamanho pedido no cabeçalho do jogo (256 KiB aqui). Ao gerar o mundo, uma pilha invadia a da thread vizinha.
+  - Conferido: criar um mundo, andar, fechar e reabrir o mundo pelo salvamento automático, e salvar pelo menu (arquivo gravado, não reaberto depois); ~60 quadros por segundo. Sessões longas, tela dividida e conteúdo extra não foram testados.
+- Caixas de mensagem do console na janela (2026-12-28, `xenia-cli/src/message_box.rs`): antes o emulador respondia sozinho com o botão selecionado, o que no Minecraft cancelava o salvamento manual. Agora o jogador escolhe com o controle ou o teclado, e o jogo não recebe os botões enquanto a caixa está aberta. Sem janela nem controle, a resposta automática continua. A fonte vem da Noto Sans (`tools/make_ui_font.py`, licença OFL ao lado do arquivo).
 
 **Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.

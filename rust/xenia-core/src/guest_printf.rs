@@ -29,33 +29,36 @@ struct Spec {
     wide: bool,
 }
 
-fn pad(mut body: Vec<u8>, spec: &Spec, numeric: bool) -> Vec<u8> {
+fn units(text: &[u8]) -> Vec<u16> {
+    text.iter().map(|byte| u16::from(*byte)).collect()
+}
+
+fn pad(mut body: Vec<u16>, spec: &Spec, numeric: bool) -> Vec<u16> {
     if body.len() >= spec.width {
         return body;
     }
     let fill = spec.width - body.len();
     if spec.left {
-        body.extend(std::iter::repeat_n(b' ', fill));
+        body.extend(std::iter::repeat_n(u16::from(b' '), fill));
         return body;
     }
+    let mut at = 0;
+    let mut filler = b' ';
     if spec.zero && numeric {
-        let sign_len = body
-            .iter()
-            .take_while(|byte| matches!(**byte, b'-' | b'+' | b' '))
-            .count();
-        let prefix = if body[sign_len..].starts_with(b"0x") || body[sign_len..].starts_with(b"0X") {
-            sign_len + 2
-        } else {
-            sign_len
+        filler = b'0';
+        let is = |unit: Option<&u16>, set: &[u8]| {
+            unit.is_some_and(|unit| set.iter().any(|byte| u16::from(*byte) == *unit))
         };
-        let mut out = body[..prefix].to_vec();
-        out.extend(std::iter::repeat_n(b'0', fill));
-        out.extend_from_slice(&body[prefix..]);
-        return out;
+        at = body
+            .iter()
+            .take_while(|unit| is(Some(unit), b"-+ "))
+            .count();
+        if is(body.get(at), b"0") && is(body.get(at + 1), b"xX") {
+            at += 2;
+        }
     }
-    let mut out = vec![b' '; fill];
-    out.append(&mut body);
-    out
+    body.splice(at..at, std::iter::repeat_n(u16::from(filler), fill));
+    body
 }
 
 fn format_float(value: f64, conversion: u8, precision: Option<usize>, spec: &Spec) -> Vec<u8> {
@@ -120,13 +123,30 @@ fn format_float(value: f64, conversion: u8, precision: Option<usize>, spec: &Spe
 
 /// Formats `format` with `arguments`; the result is the raw bytes (no terminator).
 pub fn format_printf(format: &[u8], arguments: &mut dyn PrintfArguments) -> Vec<u8> {
+    format_units(&units(format), false, arguments)
+        .into_iter()
+        .map(|unit| unit as u8)
+        .collect()
+}
+
+/// The same for the wide functions (`vswprintf`, ...), whose `%s` and `%c` are wide.
+pub fn format_wide_printf(format: &[u16], arguments: &mut dyn PrintfArguments) -> Vec<u16> {
+    format_units(format, true, arguments)
+}
+
+fn format_units(text: &[u16], wide: bool, arguments: &mut dyn PrintfArguments) -> Vec<u16> {
     let mut out = Vec::new();
+    // Everything in a conversion is ASCII; other characters are only copied.
+    let format: Vec<u8> = text
+        .iter()
+        .map(|unit| u8::try_from(*unit).unwrap_or(b'?'))
+        .collect();
     let mut index = 0;
     while index < format.len() {
         let byte = format[index];
         index += 1;
         if byte != b'%' {
-            out.push(byte);
+            out.push(text[index - 1]);
             continue;
         }
         let mut spec = Spec::default();
@@ -191,21 +211,31 @@ pub fn format_printf(format: &[u8], arguments: &mut dyn PrintfArguments) -> Vec<
         };
         index += 1;
         let body = match conversion {
-            b'%' => vec![b'%'],
-            b'c' => vec![arguments.next_integer() as u8],
+            b'%' => vec![u16::from(b'%')],
+            b'c' | b'C' => {
+                let character = arguments.next_integer() as u16;
+                if wide {
+                    vec![character]
+                } else {
+                    vec![character & 0xFF]
+                }
+            }
             b's' | b'S' => {
                 let address = arguments.next_integer() as u32;
-                let wide = spec.wide || spec.long || conversion == b'S';
-                let mut text: Vec<u8> = if address == 0 {
-                    b"(null)".to_vec()
-                } else if wide {
-                    arguments
-                        .wide_string(address)
-                        .into_iter()
-                        .map(|unit| if unit < 0x80 { unit as u8 } else { b'?' })
-                        .collect()
+                let wide_argument =
+                    spec.wide || spec.long || !spec.short && wide == (conversion == b's');
+                let mut text = if address == 0 {
+                    units(b"(null)")
+                } else if wide_argument {
+                    let mut text = arguments.wide_string(address);
+                    if !wide {
+                        for unit in text.iter_mut().filter(|unit| **unit >= 0x80) {
+                            *unit = u16::from(b'?');
+                        }
+                    }
+                    text
                 } else {
-                    arguments.narrow_string(address)
+                    units(&arguments.narrow_string(address))
                 };
                 if let Some(limit) = spec.precision {
                     text.truncate(limit);
@@ -238,7 +268,7 @@ pub fn format_printf(format: &[u8], arguments: &mut dyn PrintfArguments) -> Vec<
                 };
                 let zero = spec.zero && spec.precision.is_none();
                 pad(
-                    format!("{sign}{digits}").into_bytes(),
+                    units(format!("{sign}{digits}").as_bytes()),
                     &Spec { zero, ..spec },
                     true,
                 )
@@ -273,14 +303,14 @@ pub fn format_printf(format: &[u8], arguments: &mut dyn PrintfArguments) -> Vec<
                     }
                 }
                 let zero = spec.zero && spec.precision.is_none();
-                pad(digits.into_bytes(), &Spec { zero, ..spec }, true)
+                pad(units(digits.as_bytes()), &Spec { zero, ..spec }, true)
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
                 let value = arguments.next_double();
                 let text = format_float(value, conversion, spec.precision, &spec);
-                pad(text, &spec, true)
+                pad(units(&text), &spec, true)
             }
-            other => vec![b'%', other],
+            other => units(&[b'%', other]),
         };
         out.extend_from_slice(&body);
     }
@@ -346,6 +376,27 @@ mod tests {
         assert_eq!(run("%c%%", &[65], &[]), "A%");
         assert_eq!(run("%lld", &[0xFFFF_FFFF_FFFF_FFFF], &[]), "-1");
         assert_eq!(run("%*d", &[4, 9], &[]), "   9");
+    }
+
+    #[test]
+    fn wide_formats_take_wide_strings_and_keep_every_character() {
+        let mut args = Args {
+            integers: vec![0x8200_0000, 0x100, 0x200, 0x100, 0x20AC],
+            doubles: vec![],
+            strings: vec![(0x100, "media"), (0x200, "a.xur")],
+        };
+        let format: Vec<u16> = "s://%X,%s#%s \u{e9}\u{4e2d}|%7S|%c"
+            .encode_utf16()
+            .collect();
+        let text = format_wide_printf(&format, &mut args);
+        assert_eq!(
+            String::from_utf16(&text).unwrap(),
+            "s://82000000,media#a.xur \u{e9}\u{4e2d}|  media|\u{20ac}"
+        );
+        assert_eq!(
+            run("%05d|%#06x", &[(-7_i64) as u64, 0xFF], &[]),
+            "-0007|0x00ff"
+        );
     }
 
     #[test]

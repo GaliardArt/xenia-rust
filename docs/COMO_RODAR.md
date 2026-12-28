@@ -27,11 +27,14 @@ Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a j
 | Start / Back | Enter / Tab |
 | Apertar os analógicos | Z / C |
 
+Quando o jogo faz uma pergunta numa caixa do console (salvar por cima, continuar sem conexão), ela aparece sobre a imagem: direcional ou analógico esquerdo escolhe, A confirma, B cancela.
+
 ## O que funciona hoje (medido)
 
 - **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
 - **Grand Theft Auto IV** (disco, ISO): logotipos, abertura, a primeira missão, o apartamento e a rua em volta (andar, câmera, entrar no carro). Na mesma máquina, 60 quadros por segundo no apartamento e 30 a 48 na rua (médias de 10 segundos, em 10 minutos a pé). Na primeira vez que algo aparece, pode surgir com um instante de atraso: os shaders são compilados em segundo plano e ficam guardados em `~/.cache/xenia-rust/shaders`. O resto do jogo não foi testado.
 - **Forza Horizon** (disco, ISO): filme de abertura, menus, as duas primeiras corridas e o começo do mundo aberto (festival), a 30 quadros por segundo dirigindo; o filme e as cargas ficam entre 15 e 30. O resto do mapa e os eventos seguintes ainda não foram testados.
+- **Minecraft: Xbox 360 Edition** (disco, ISO): menus, criar um mundo, andar, salvar e reabrir, a 60 quadros por segundo. Sessões longas ainda não foram testadas.
 - `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
 
 Outros jogos ainda não foram verificados com o renderizador novo.

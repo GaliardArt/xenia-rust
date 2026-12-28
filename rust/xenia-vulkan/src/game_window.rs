@@ -2,7 +2,9 @@
 //! and reports the keyboard as an Xbox 360 pad.
 
 use crate::present_xlib::{WindowEvent, XlibVulkanPresenter, scale_rgba8_to_extent};
+use crate::renderer::backend::Overlay;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 use xenia_core::GuestSwapFrame;
@@ -18,6 +20,7 @@ impl GameWindow {
     pub fn open(
         (width, height): (u32, u32),
         title: &str,
+        overlay: Arc<dyn Overlay>,
         mut on_keys: impl FnMut(PadInput) + Send + 'static,
         on_close: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
@@ -40,26 +43,41 @@ impl GameWindow {
                 let extent = presenter.extent();
                 let mut held = HashSet::new();
                 let mut reported = false;
+                let mut latest: Option<GuestSwapFrame> = None;
+                let mut overlay_shown = 0;
                 loop {
-                    match incoming.recv_timeout(Duration::from_millis(4)) {
+                    let fresh = match incoming.recv_timeout(Duration::from_millis(4)) {
                         Ok(frame) => {
-                            let shown = scale_rgba8_to_extent(
-                                &frame.pixels_rgba8,
-                                frame.width,
-                                frame.height,
-                                extent.0,
-                                extent.1,
-                            )
-                            .and_then(|pixels| presenter.present_rgba8(&pixels));
-                            if let Err(error) = shown
-                                && !reported
-                            {
-                                eprintln!("window: {error}");
-                                reported = true;
-                            }
+                            latest = Some(frame);
+                            true
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Timeout) => false,
                         Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    let version = overlay.version();
+                    if let Some(frame) = &latest
+                        && (fresh || version != overlay_shown)
+                    {
+                        overlay_shown = version;
+                        let shown = scale_rgba8_to_extent(
+                            &frame.pixels_rgba8,
+                            frame.width,
+                            frame.height,
+                            extent.0,
+                            extent.1,
+                        )
+                        .and_then(|mut pixels| {
+                            if version != 0 {
+                                overlay.draw(&mut pixels, extent.0, extent.1);
+                            }
+                            presenter.present_rgba8(&pixels)
+                        });
+                        if let Err(error) = shown
+                            && !reported
+                        {
+                            eprintln!("window: {error}");
+                            reported = true;
+                        }
                     }
                     let events = presenter.poll_events();
                     if events.is_empty() {

@@ -1,6 +1,7 @@
 mod content_store;
 mod freeze;
 mod host_input;
+mod message_box;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -132,6 +133,29 @@ fn default_content_directory() -> Option<String> {
     let directory = data.join("xenia-rust/content");
     std::fs::create_dir_all(&directory).ok()?;
     directory.into_os_string().into_string().ok()
+}
+
+/// Separates a disc image from a package on it in the path of a title.
+const INSIDE_DISC: &str = "::";
+
+/// `disc.iso::content\\...` as the disc image and the package on it that is the title.
+fn split_title_path(path: &str) -> (&str, Option<&str>) {
+    match path.rsplit_once(INSIDE_DISC) {
+        Some((disc, package)) if !std::path::Path::new(path).exists() => (disc, Some(package)),
+        _ => (path, None),
+    }
+}
+
+/// Starts this program again, with the same options, for a package on the disc at `disc`.
+fn start_title_on_disc(disc: &str, package: &str) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let program = match env::current_exe() {
+        Ok(program) => program,
+        Err(error) => return error,
+    };
+    let mut arguments: Vec<String> = env::args().skip(1).collect();
+    arguments[1] = format!("{disc}{INSIDE_DISC}{package}");
+    std::process::Command::new(program).args(arguments).exec()
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
@@ -511,10 +535,19 @@ fn run() -> Result<(), Box<dyn Error>> {
             let mut stfs_files: Vec<(String, Vec<u8>)> = Vec::new();
             let mut disc: Option<(Arc<fs::File>, Vec<xenia_core::xiso::XisoEntry>)> = None;
             let mut raw = Vec::new();
-            {
+            let (path, package_on_disc) = split_title_path(&path);
+            if let Some(package) = package_on_disc {
+                let error = |error| {
+                    let text = format!("{package} of the disc image: {error:?}");
+                    io::Error::new(ErrorKind::InvalidData, text)
+                };
+                let file = io::BufReader::new(fs::File::open(path)?);
+                let mut iso = xenia_core::xiso::Xiso::open(file).map_err(error)?;
+                raw = iso.read_file(package).map_err(error)?;
+            } else {
                 use std::io::Read;
                 let mut head = [0_u8; 4];
-                let mut file = fs::File::open(&path)?;
+                let mut file = fs::File::open(path)?;
                 let got = file.read(&mut head)?;
                 let is_package = matches!(&head[..got], b"LIVE" | b"PIRS" | b"CON ");
                 let is_xex = &head[..got] == b"XEX2";
@@ -522,10 +555,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     // A disc image (XISO / GDFX): its files are read from it as the title asks;
                     // `default.xex` is the title.
                     if let Ok(mut iso) =
-                        xenia_core::xiso::Xiso::open(io::BufReader::new(fs::File::open(&path)?))
+                        xenia_core::xiso::Xiso::open(io::BufReader::new(fs::File::open(path)?))
                     {
                         disc = Some((
-                            Arc::new(fs::File::open(&path)?),
+                            Arc::new(fs::File::open(path)?),
                             iso.files().into_iter().cloned().collect(),
                         ));
                         let xex = iso.read_file("default.xex").map_err(|e| {
@@ -539,7 +572,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             if raw.is_empty() {
-                raw = fs::read(&path)?;
+                raw = fs::read(path)?;
             }
             // A retail XBLA / Games on Demand package (STFS) is accepted in place of the XEX:
             // its `default.xex` is the title and its files are mounted at `game:\`.
@@ -694,12 +727,19 @@ fn run() -> Result<(), Box<dyn Error>> {
                     xuid: 0xE000_0000_0000_0001,
                 }));
             }
+            if !diagnostic_deterministic {
+                runtime.use_host_time_zone();
+            }
             if press_back_at.is_some() || virtual_gamepad {
                 // Controller 0 present with no buttons (until the scripted press, if any). Titles
                 // that find no pad connected stop at a "reconnect controller" screen or quit.
                 runtime.set_gamepad_buttons(Some(0));
             }
-            let host_input = host_input::HostInput::new(runtime.gamepad());
+            let screen = Arc::new(message_box::MessageBoxScreen::default());
+            let host_input = host_input::HostInput::new(runtime.gamepad(), Arc::clone(&screen));
+            if renderer && virtual_gamepad {
+                runtime.show_message_boxes();
+            }
             let input_script = host_input::InputScript::from_environment();
             let window_closed = Arc::new(AtomicBool::new(false));
             if renderer && diagnostic_gpu_present {
@@ -748,6 +788,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             let window = xenia_vulkan::game_window::GameWindow::open(
                                 (1280, 720),
                                 "Xenia Rust",
+                                screen.clone(),
                                 move |pad| keys.set(host_input::Source::Keyboard, pad),
                                 move || closed.store(true, Ordering::Relaxed),
                             )
@@ -759,8 +800,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         None
                     };
-                let backend = xenia_vulkan::renderer::backend::RendererBackend::new(sink)
-                    .map_err(io::Error::other)?;
+                let backend =
+                    xenia_vulkan::renderer::backend::RendererBackend::new(sink, screen.clone())
+                        .map_err(io::Error::other)?;
                 println!("probe-title: renderer device={:?}", backend.device_name());
                 runtime
                     .guest_gpu_state()
@@ -810,7 +852,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             // Populate the backed xboxkrnl title globals before import patching.
             runtime
-                .set_loaded_title_identity(&path)
+                .set_loaded_title_identity(path)
                 .map_err(|error| io::Error::other(format!("title identity: {error:?}")))?;
             if let Some(info) = image.execution_info {
                 runtime
@@ -1004,6 +1046,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     println!("probe-title: window closed at instructions={quanta_completed}");
                     break;
                 }
+                if runtime.next_title().is_some() {
+                    stop_reason = "next_title";
+                    break;
+                }
                 if let Some(content) = &mut content {
                     content.poll(&runtime)?;
                 }
@@ -1033,6 +1079,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 if jit && freeze_watch.is_due(gpu_state.observed_swap_requests()) {
                     freeze_watch.report(&runtime, boot.process_id, boot.main_thread_id);
+                }
+                if let Some(answer) = screen.take_answer() {
+                    runtime.answer_message_box(answer);
+                }
+                if !screen.is_open()
+                    && let Some(contents) = runtime.message_box()
+                {
+                    screen.open(contents);
+                    host_input.refresh();
                 }
                 if let Some(live) = &mut live_input {
                     if let Some(input) = live.poll() {
@@ -1759,6 +1814,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     eprintln!("probe-title: the saved games could not be written: {error}");
                 }
             }
+            if let Some(package) = runtime.next_title() {
+                eprintln!("probe-title: this title starts another: {package}");
+                return Err(start_title_on_disc(path, &package).into());
+            }
             // XSDK logs to <title>.log inside a virtual Xbox volume.
             // Inspect only the in-memory VFS; never resolve a guest path
             // against the host filesystem.
@@ -2211,7 +2270,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                             divergence.class, divergence.field, divergence.resolved_by
                         );
                     }
-                    let xex_sha256 = fs::read(&path)
+                    let xex_sha256 = fs::read(path)
                         .map(|bytes| xenia_vulkan::guest_trace_gate::sha256_hex(&bytes))
                         .unwrap_or_default();
                     match xenia_vulkan::guest_trace_gate::verify_authentic_triangle_trace(
