@@ -1,0 +1,28 @@
+[package]
+name = "xenia-content"
+version = "0.1.0"
+description = "Local game library for Xenia Rust: catalogs, imports, verifies and organizes content."
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "xenia_content"
+
+[[bin]]
+name = "xenia-content"
+path = "src/main.rs"
+
+[dependencies]
+fs4 = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

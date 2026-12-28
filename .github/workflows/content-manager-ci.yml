@@ -1,0 +1,46 @@
+name: Content Manager CI
+
+on:
+  push:
+    branches: [content-manager]
+  pull_request:
+    branches: [content-manager]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: content-manager-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The toolchain comes from rust-toolchain.toml.
+      - name: Show toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xenia-content-${{ runner.os }}
+          path: |
+            target/release/xenia-content
+            target/release/xenia-content.exe
+          if-no-files-found: error

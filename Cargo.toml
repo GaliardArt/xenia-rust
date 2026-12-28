@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["content-manager"]
+
+[workspace.package]
+edition = "2024"
+license = "BSD-3-Clause"
+rust-version = "1.89"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+# Hashing a whole disc image is unusably slow without optimization.
+[profile.dev.package.sha2]
+opt-level = 3
