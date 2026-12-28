@@ -1392,6 +1392,7 @@ Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou 
 - Um callback que termina em outra thread de hardware mantém o r13 dela (defeito achado no caminho; não era a causa).
 - Sessões longas: as texturas nunca saíam da memória (16.000 após 20 minutos, cada uma com alocação própria) e a rua caía de 30 para 8 a 15. Agora ficam em blocos de 64 MiB (`renderer/blocks.rs`) e saem após 1800 quadros sem uso. Aos 20 minutos: 2.400 texturas, 30 ou mais.
 - Conversão de texturas por trechos em vez de texel a texel: de ~3,5 para ~0,16 ms por textura de vídeo; filme do Forza de ~21 para 25 a 30.
+- Retângulos e pontos não têm verso no Xenos: usam sempre o estêncil e o deslocamento da frente. Tirou os triângulos cinzas da cabine no Forza; RoboBlitz e o apartamento do GTA IV conferidos por imagem.
 - RoboBlitz conferido de novo: da abertura ao robô controlável, 30 quadros por segundo.
 
 **Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.

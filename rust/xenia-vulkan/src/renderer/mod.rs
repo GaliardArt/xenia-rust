@@ -320,9 +320,10 @@ pub struct Renderer {
 }
 
 /// `XENIA_RENDER_CAPTURE=frame,directory`: logs every draw and resolve of one frame to
-/// `log.txt`, with the shaders, and saves what each resolve produced.
+/// `log.txt`, with the shaders, and saves what each resolve produced. Without a number it is the
+/// frame that begins once the directory holds a file named `now`.
 struct Capture {
-    frame: u64,
+    frame: Option<u64>,
     directory: std::path::PathBuf,
     log: String,
     images: Vec<(String, Buffer, (u32, u32))>,
@@ -348,7 +349,10 @@ impl Capture {
         let value = std::env::var("XENIA_RENDER_CAPTURE").ok()?;
         let (frame, directory) = value.split_once(',')?;
         Some(Self {
-            frame: frame.parse().ok()?,
+            frame: match frame {
+                "" => None,
+                frame => Some(frame.parse().ok()?),
+            },
             directory: directory.into(),
             log: String::new(),
             images: Vec::new(),
@@ -2084,7 +2088,7 @@ impl Renderer {
             ],
             // The front offset, or the back one when only back faces use it.
             bias: {
-                let back = raster >> 11 & 1 == 0;
+                let back = mode == VertexMode::Indexed && raster >> 11 & 1 == 0;
                 let at = reg::PA_SU_POLY_OFFSET_FRONT_SCALE + if back { 2 } else { 0 };
                 [registers[at], registers[at + 1]]
             },
@@ -2596,6 +2600,8 @@ impl Renderer {
         let commands = self.draws();
         let device = &self.gpu.device;
         let (raster, depth) = (state.raster, state.depth);
+        // Rectangles and points have no back: they are never culled, and what differs by face is
+        // for them as for the front. The two host triangles of a rectangle may face either way.
         let cull = if state.class == 2 && state.indexed {
             vk::CullModeFlags::from_raw(raster & 3)
         } else {
@@ -2607,7 +2613,7 @@ impl Renderer {
             vk::FrontFace::COUNTER_CLOCKWISE
         };
         let z_enable = depth & 2 != 0;
-        let biased = state.class == 2 && raster >> 11 & 3 != 0;
+        let biased = state.class == 2 && raster >> 11 & if state.indexed { 3 } else { 4 } != 0;
         let [bias_scale, bias_offset] = state.bias.map(f32::from_bits);
         let stencil = |face, shift: u32, reference: u32| {
             let op = |at: u32| vk::StencilOp::from_raw((depth >> (at + shift) & 7) as i32);
@@ -2627,7 +2633,7 @@ impl Renderer {
             }
         };
         let [front, back] = state.stencil;
-        if depth >> 7 & 1 != 0 {
+        if depth >> 7 & 1 != 0 && state.indexed {
             stencil(vk::StencilFaceFlags::FRONT, 0, front);
             stencil(vk::StencilFaceFlags::BACK, 12, back);
         } else {
@@ -2669,7 +2675,7 @@ impl Renderer {
     fn capturing(&self) -> bool {
         self.capture
             .as_ref()
-            .is_some_and(|capture| capture.frame == self.frame_number)
+            .is_some_and(|capture| capture.frame == Some(self.frame_number))
     }
 
     fn capture_line(&mut self, line: &str) {
@@ -3149,6 +3155,12 @@ impl Renderer {
             self.save_capture()?;
         }
         self.frame_number += 1;
+        if let Some(capture) = &mut self.capture
+            && capture.frame.is_none()
+            && capture.directory.join("now").exists()
+        {
+            capture.frame = Some(self.frame_number);
+        }
         if self.print_stats && self.frame_number % 60 == 0 {
             eprintln!(
                 "renderer: frame {}: {} draws, {} resolves, {} texture uploads, {} textures ({} MiB), {} targets, {} pipelines, skipped {:?}",
@@ -3570,9 +3582,7 @@ fn clear_draw(
         && corners
             .iter()
             .any(|corner| !(0.0..=1.0).contains(&corner[2]));
-    let culled = registers[reg::PA_SU_SC_MODE_CNTL] & 3 != 0;
-    let overwrites =
-        whole_rows && !drops && colors && passes && writes_depth && !clipped && !culled;
+    let overwrites = whole_rows && !drops && colors && passes && writes_depth && !clipped;
 
     let depth = corners[0][2];
     let flat = corners.iter().all(|corner| corner[2] == depth);

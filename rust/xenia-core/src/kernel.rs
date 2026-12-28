@@ -5638,13 +5638,19 @@ impl KernelClockWorker {
     }
 }
 
-impl Drop for KernelClockWorker {
-    fn drop(&mut self) {
+impl KernelClockWorker {
+    fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         let thread = self.thread.lock().ok().and_then(|mut handle| handle.take());
         if let Some(thread) = thread {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for KernelClockWorker {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -24548,6 +24554,8 @@ mod tests {
     #[test]
     fn kernel_runtime_binds_contextual_ke_set_and_reset_event_shims() {
         let kernel = KernelRuntime::new().unwrap();
+        // Its priority decay every 20 ms of host time would take the boosts this test looks at.
+        kernel._clock_worker.stop();
         let set_event = kernel
             .modules
             .resolve(
@@ -24698,9 +24706,7 @@ mod tests {
         assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 12);
 
         assert_eq!(kernel.scheduler.schedule_next(0).unwrap(), Some(906));
-        // A concurrent clock quantum may already have decayed the earlier
-        // temporary boost. Normalize to base priority so that the following
-        // PriorityDecrement check is deterministic on both CI hosts.
+        // One quantum takes the temporary boost before the PriorityDecrement check.
         kernel.scheduler.decay_priority(906).unwrap();
         kernel.sync_guest_thread_state(906).unwrap();
         assert_eq!(kernel.scheduler.thread(906).unwrap().priority, 8);
