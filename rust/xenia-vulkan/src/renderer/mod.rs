@@ -68,6 +68,9 @@ const STEADY_FRAMES: u32 = 8;
 /// The shaders' `System` block: what comes before its slots, and with all of them.
 const SYSTEM_FIXED: usize = 64;
 const SLOT_WORDS: usize = 12;
+/// Of those, what describes a texture.
+const TEXTURE_WORDS: usize = 6;
+const FOUND_TEXTURES: usize = 512;
 const SYSTEM_WORDS: usize = SYSTEM_FIXED + 48 * SLOT_WORDS;
 const MAX_TARGET_HEIGHT: u32 = 2048;
 /// The host viewport, in pixels, of every draw whatever its targets are. Titles draw a surface
@@ -136,7 +139,7 @@ pub trait GuestBytes {
 
 pub type ReadMemory<'a> = &'a dyn GuestBytes;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Default, Copy, Debug, PartialEq, Eq, Hash)]
 struct TargetKey {
     base: u32,
     pitch: u32,
@@ -181,6 +184,12 @@ struct Shader {
     info: Arc<TranslatedShader>,
 }
 
+struct LastShader {
+    microcode: Vec<u32>,
+    key: ShaderKey,
+    info: Arc<TranslatedShader>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct SamplerKey {
     clamp: [u8; 3],
@@ -218,6 +227,26 @@ struct Pass {
     depth: Option<TargetKey>,
     width: u32,
     height: u32,
+}
+
+/// What a fetch constant and a shader's way of reading it came to: valid until the next frame or
+/// resolve, before which no texture is compared with the memory again.
+struct FoundTexture {
+    epoch: u64,
+    words: [u32; 6],
+    slot: TextureSlot,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    /// What goes to the shaders with it.
+    system: [u32; TEXTURE_WORDS],
+}
+
+/// The last surfaces given their part of the EDRAM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastClaim {
+    keys: [Option<TargetKey>; 5],
+    rows: (u32, u32),
+    float_depth: bool,
 }
 
 /// Counters for diagnostics (`XENIA_RENDER_STATS=1` prints them every 60 swaps).
@@ -324,7 +353,14 @@ pub struct Renderer {
     /// What the present command buffer was last told.
     bound: Option<(vk::Pipeline, DrawState)>,
     /// Per stage: the last shader looked up.
-    last_shaders: [Option<(Vec<u32>, u64)>; 2],
+    last_shaders: [Option<LastShader>; 2],
+    last_pipeline: Option<(PipelineKey, vk::Pipeline)>,
+    /// The sets of `set_key`.
+    last_sets: Option<[vk::DescriptorSet; 2]>,
+    last_claim: Option<LastClaim>,
+    /// Direct-mapped.
+    found_textures: Vec<Option<FoundTexture>>,
+    texture_epoch: u64,
     stats: Stats,
     print_stats: bool,
     timings: Option<timings::Timings>,
@@ -346,6 +382,13 @@ pub struct Renderer {
     finished: Option<Readback>,
     /// Buffers whose pictures were shown.
     spare_readbacks: mpsc::Receiver<Readback>,
+}
+
+/// Where [`Renderer::found_textures`] keeps this one.
+fn found_place(words: &[u32; 6], slot: &TextureSlot) -> usize {
+    let [mag, min] = [slot.mag_filter, slot.min_filter].map(u32::from);
+    let mixed = words[1] ^ words[0].rotate_left(9) ^ words[3].rotate_left(17) ^ mag << 4 ^ min;
+    (mixed.wrapping_mul(0x9E37_79B1) >> 16) as usize % FOUND_TEXTURES
 }
 
 /// `XENIA_RENDER_CAPTURE=frame,directory`: logs every draw and resolve of one frame to
@@ -760,6 +803,13 @@ impl Renderer {
             texture_sets: FastMap::default(),
             bound: None,
             last_shaders: [None, None],
+            last_pipeline: None,
+            last_sets: None,
+            last_claim: None,
+            found_textures: std::iter::repeat_with(|| None)
+                .take(FOUND_TEXTURES)
+                .collect(),
+            texture_epoch: 0,
             stats: Stats::default(),
             timings,
             print_stats: std::env::var_os("XENIA_RENDER_STATS").is_some(),
@@ -893,6 +943,7 @@ impl Renderer {
             bank.offset = None;
         }
         self.texture_sets.clear();
+        self.last_sets = None;
         self.bound = None;
         self.recording = true;
         Ok(())
@@ -1083,6 +1134,16 @@ impl Renderer {
         registers: &[u32],
         overwrites: bool,
     ) -> GpuResult<()> {
+        let now = LastClaim {
+            keys: std::array::from_fn(|index| keys.get(index).copied()),
+            rows,
+            float_depth: registers[reg::RB_DEPTH_INFO] >> 16 & 1 != 0,
+        };
+        // Claiming the same once more changes nothing.
+        if self.last_claim == Some(now) {
+            return Ok(());
+        }
+        self.last_claim = None;
         let mut taken = Vec::new();
         for key in keys {
             if key.color.is_none() {
@@ -1135,6 +1196,7 @@ impl Renderer {
                     .load(&self.gpu, frame, *key, to, step.to_tiles, to_float);
             }
         }
+        self.last_claim = Some(now);
         Ok(())
     }
 
@@ -1274,25 +1336,27 @@ impl Renderer {
         stage: ShaderStage,
         microcode: &[u32],
         mode: VertexMode,
-    ) -> Option<(u64, ShaderStage2, VertexMode)> {
+    ) -> Option<(ShaderKey, Arc<TranslatedShader>)> {
         let kind = match stage {
             ShaderStage::Vertex => ShaderStage2::Vertex,
             ShaderStage::Pixel => ShaderStage2::Pixel,
         };
         // Often the shader of the draw before.
-        let last = &mut self.last_shaders[usize::from(stage == ShaderStage::Pixel)];
-        let hash = match last {
-            Some((words, hash)) if words == microcode => *hash,
+        let at = usize::from(stage == ShaderStage::Pixel);
+        let hash = match &self.last_shaders[at] {
+            Some(last) if last.microcode == microcode => {
+                if last.key.2 == mode {
+                    return Some((last.key, Arc::clone(&last.info)));
+                }
+                last.key.0
+            }
             _ => {
                 let mut hasher = FastHasher::default();
                 microcode.hash(&mut hasher);
-                let hash = hasher.finish();
-                *last = Some((microcode.to_vec(), hash));
-                hash
+                hasher.finish()
             }
         };
         let key = (hash, kind, mode);
-        self.take_compiled();
         if !self.shaders.contains_key(&key) {
             let shader = match translator::translate(stage, microcode, mode) {
                 Ok(info) => {
@@ -1318,7 +1382,13 @@ impl Renderer {
             };
             self.shaders.insert(key, shader);
         }
-        self.shaders[&key].is_some().then_some(key)
+        let info = Arc::clone(&self.shaders[&key].as_ref()?.info);
+        self.last_shaders[at] = Some(LastShader {
+            microcode: microcode.to_vec(),
+            key,
+            info: Arc::clone(&info),
+        });
+        Some((key, info))
     }
 
     /// Puts what the workers have made into the tables.
@@ -1333,6 +1403,7 @@ impl Renderer {
                 Err(error) => {
                     eprintln!("renderer: shader {:016x}: {error:?}", key.0);
                     self.shaders.insert(key, None);
+                    self.last_shaders = [None, None];
                 }
             }
         }
@@ -1383,7 +1454,13 @@ impl Renderer {
 
     /// `None` while its parts are being made, or if that failed.
     fn pipeline(&mut self, key: PipelineKey, layout: vk::PipelineLayout) -> Option<vk::Pipeline> {
+        if let Some((last, pipeline)) = &self.last_pipeline
+            && *last == key
+        {
+            return Some(*pipeline);
+        }
         if let Some(pipeline) = self.pipelines.get(&key) {
+            self.last_pipeline = pipeline.map(|pipeline| (key, pipeline));
             return *pipeline;
         }
         let vertex = self.shaders[&(key.vertex.0, ShaderStage2::Vertex, key.vertex.1)]
@@ -1816,6 +1893,7 @@ impl Renderer {
             _ => return self.skip("mode"),
         }
         self.begin()?;
+        self.take_compiled();
         let raster = registers[reg::PA_SU_SC_MODE_CNTL];
         if registers[reg::RB_SURFACE_INFO] & 0x3FFF == 0 {
             return self.skip("no-surface");
@@ -1837,23 +1915,21 @@ impl Renderer {
             8 => VertexMode::Rectangle,
             _ => VertexMode::Indexed,
         };
-        let Some(vertex) = self.shader(ShaderStage::Vertex, vertex_microcode, mode) else {
+        let Some((vertex, vertex_info)) = self.shader(ShaderStage::Vertex, vertex_microcode, mode)
+        else {
             return self.skip("vertex-shader");
         };
         let pixel = if registers[reg::RB_MODECONTROL] & 7 == 4 && !pixel_microcode.is_empty() {
             match self.shader(ShaderStage::Pixel, pixel_microcode, VertexMode::Indexed) {
-                Some(key) => Some(key),
+                Some(found) => Some(found),
                 None => return self.skip("pixel-shader"),
             }
         } else {
             None
         };
         // Attachments: only targets the shader exports to and the mask lets through.
-        let exports = pixel.map_or(0, |key| {
-            self.shaders[&key]
-                .as_ref()
-                .map_or(0, |shader| shader.info.color_exports)
-        });
+        let (pixel, pixel_info) = pixel.unzip();
+        let exports = pixel_info.as_ref().map_or(0, |info| info.color_exports);
         let mut pass = Pass {
             colors: [None; 4],
             depth: None,
@@ -1872,16 +1948,27 @@ impl Renderer {
         if depth_control & 3 != 0 {
             pass.depth = Some(Self::target_key(registers, None));
         }
-        let keys = pass.colors.iter().chain([&pass.depth]);
-        let keys: Vec<_> = keys.copied().flatten().collect();
+        let mut keys = [TargetKey::default(); 5];
+        let mut count = 0;
+        for key in pass.colors.iter().chain([&pass.depth]).flatten() {
+            keys[count] = *key;
+            count += 1;
+        }
+        let keys = &keys[..count];
         if keys.is_empty() {
             return Ok(());
         }
-        for key in keys.iter().copied() {
-            self.target(key)?;
-            let image = &self.targets[&key];
-            pass.width = pass.width.min(image.width);
-            pass.height = pass.height.min(image.height);
+        if let Some(present) = &self.pass
+            && (present.colors, present.depth) == (pass.colors, pass.depth)
+        {
+            (pass.width, pass.height) = (present.width, present.height);
+        } else {
+            for key in keys.iter().copied() {
+                self.target(key)?;
+                let image = &self.targets[&key];
+                pass.width = pass.width.min(image.width);
+                pass.height = pass.height.min(image.height);
+            }
         }
         let Some(scissor) = scissor(registers, pass.width, pass.height) else {
             return Ok(());
@@ -1889,9 +1976,8 @@ impl Renderer {
 
         let top = scissor.offset.y as u32;
         let mut rows = (top, top + scissor.extent.height);
-        let vertex_info = Arc::clone(&self.shaders[&vertex].as_ref().expect("checked").info);
         let cleared = if vertex_info.clears && mode == VertexMode::Rectangle {
-            let pixel = pixel.map(|key| &*self.shaders[&key].as_ref().expect("checked").info);
+            let pixel = pixel_info.as_deref();
             let list = decode_indices(command, indices, registers, &self.index_bytes);
             list.and_then(|(_, list)| clear_draw(registers, &pass, pixel, &list, scissor, read))
         } else {
@@ -1906,7 +1992,7 @@ impl Renderer {
             rows = clear.rows;
         }
         let overwrites = cleared.is_some_and(|clear| clear.overwrites);
-        self.claim(&keys, rows, registers, overwrites)?;
+        self.claim(keys, rows, registers, overwrites)?;
 
         // Everything this draw uploads must land in one frame.
         let IndexList { low, high, .. } = list;
@@ -1964,8 +2050,6 @@ impl Renderer {
             self.upload_indices(list_key, list, command, indices, registers, short, read);
 
         // Textures come before the pass begins: loading one may have to end it.
-        let pixel_info =
-            pixel.map(|key| Arc::clone(&self.shaders[&key].as_ref().expect("checked").info));
         let mut bound = std::mem::take(&mut self.bound_textures);
         bound.iter_mut().for_each(Vec::clear);
         let stages = [Some(&*vertex_info), pixel_info.as_deref()];
@@ -2136,6 +2220,7 @@ impl Renderer {
         }));
         if let (Some(word), Some(key)) = (cleared.and_then(|clear| clear.depth), pass_depth) {
             self.edram.fill(key, rows, word);
+            self.last_claim = None;
         }
         self.stats.draws += 1;
         Ok(())
@@ -2401,6 +2486,16 @@ impl Renderer {
         let constant = usize::from(slot.fetch_constant);
         let at = reg::FETCH_CONSTANTS + constant * 6;
         let words: [u32; 6] = registers[at..at + 6].try_into().expect("six words");
+        let size = SYSTEM_FIXED + constant * SLOT_WORDS + 4;
+        let place = found_place(&words, slot);
+        if let Some(found) = &self.found_textures[place]
+            && found.epoch == self.texture_epoch
+            && found.words == words
+            && found.slot == *slot
+        {
+            system[size..size + TEXTURE_WORDS].copy_from_slice(&found.system);
+            return Ok((found.view, found.sampler));
+        }
         let (view, levels, snorm, scale) = match self.texture_view(&words, slot.dimension, read)? {
             Some(found) => found,
             None => {
@@ -2429,14 +2524,22 @@ impl Renderer {
             }
         }
         let exponent = sign_extend(words[3] >> 13, 6) as f32;
-        let size = SYSTEM_FIXED + constant * SLOT_WORDS + 4;
         system[size] = (width as f32).to_bits();
         system[size + 1] = (height as f32).to_bits();
         system[size + 2] = (depth as f32).to_bits();
         system[size + 3] = (scale * exponent.exp2()).to_bits();
         system[size + 4] = signs;
         system[size + 5] = (sign_extend(words[4] >> 12, 10) as f32 / 32.0).to_bits();
-        Ok((view, self.sampler(&words, slot, levels)?))
+        let sampler = self.sampler(&words, slot, levels)?;
+        self.found_textures[place] = Some(FoundTexture {
+            epoch: self.texture_epoch,
+            words,
+            slot: *slot,
+            view,
+            sampler,
+            system: std::array::from_fn(|index| system[size + index]),
+        });
+        Ok((view, sampler))
     }
 
     fn texture_sets(
@@ -2446,11 +2549,17 @@ impl Renderer {
     ) -> GpuResult<[vk::DescriptorSet; 2]> {
         let handles = bound.iter().flatten();
         let handles = handles.flat_map(|(view, sampler)| [view.as_raw(), sampler.as_raw()]);
+        let key = [counts.0 as u64].into_iter().chain(handles);
+        if let Some(sets) = self.last_sets
+            && key.clone().eq(self.set_key.iter().copied())
+        {
+            return Ok(sets);
+        }
         self.set_key.clear();
-        self.set_key.push(counts.0 as u64);
-        self.set_key.extend(handles);
-        if let Some(sets) = self.texture_sets.get(&self.set_key) {
-            return Ok(*sets);
+        self.set_key.extend(key);
+        self.last_sets = self.texture_sets.get(&self.set_key).copied();
+        if let Some(sets) = self.last_sets {
+            return Ok(sets);
         }
         let layouts = self.layouts[&counts].textures;
         let frame = &mut self.frames[self.current];
@@ -2497,6 +2606,7 @@ impl Renderer {
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
         self.texture_sets
             .insert(self.set_key.clone(), [sets[0], sets[1]]);
+        self.last_sets = Some([sets[0], sets[1]]);
         Ok([sets[0], sets[1]])
     }
 
@@ -2699,6 +2809,7 @@ impl Renderer {
     /// Copies a rectangle of a render target to a texture, then clears it if asked to.
     fn resolve(&mut self, registers: &[u32], read: ReadMemory<'_>) -> GpuResult<()> {
         self.begin()?;
+        self.texture_epoch += 1;
         let Some((x0, y0, x1, y1)) = resolve_rectangle(registers, read) else {
             return self.skip("resolve-rectangle");
         };
@@ -2947,6 +3058,7 @@ impl Renderer {
                 .device
                 .cmd_clear_attachments(self.draws(), &clears, &rectangle);
         }
+        self.last_claim = None;
         let rows = (origin.1, origin.1 + extent.1);
         let whole = |key: TargetKey| origin.0 == 0 && extent.0 >= key.pitch;
         if color.is_some() && !source.is_wide() && whole(source) {
@@ -3030,6 +3142,7 @@ impl Renderer {
             self.save_capture()?;
         }
         self.frame_number += 1;
+        self.texture_epoch += 1;
         if let Some(capture) = &mut self.capture
             && capture.frame.is_none()
             && capture.directory.join("now").exists()
