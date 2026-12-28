@@ -11593,8 +11593,11 @@ impl KernelRuntime {
                 let value: Vec<u8> = match (category, setting) {
                     (3, 1) => bias.load(Ordering::Relaxed).to_be_bytes().to_vec(),
                     (3, 2..=7) => vec![0; 4],
-                    (3, 9) => vec![1],
+                    (3, 9) => 1_u32.to_be_bytes().to_vec(),
                     (3, 10) => 0x0004_0000_u32.to_be_bytes().to_vec(),
+                    // Retail flags: the console was set up, and does not change to daylight time
+                    // itself: the bias already is the one of today.
+                    (3, 12) => 0x0000_0042_u32.to_be_bytes().to_vec(),
                     (3, 14) => vec![103],
                     _ => return Err(INVALID_PARAMETER_2),
                 };

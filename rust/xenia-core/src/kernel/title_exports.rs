@@ -1444,6 +1444,48 @@ mod tests {
         assert_eq!(word(overlapped), 0x4C7);
     }
 
+    /// Titles put the zone of the clock together from these, and take UTC if one is missing.
+    #[test]
+    fn the_settings_of_the_clock_are_all_there() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process_id = kernel.create_process(1, 0x8200_0000, 0x8200_1000).unwrap();
+        let context = KernelCallContext {
+            process_id,
+            thread_id: 7,
+        };
+        let page = GuestAddress(0x4000_0000);
+        let memory = &kernel.processes;
+        memory
+            .allocate_memory(
+                process_id,
+                Some(page),
+                0x1000,
+                0x1000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        kernel.time_zone_bias.store(180, Ordering::Relaxed);
+        let base = u64::from(page.0);
+        let symbol = KernelImportSymbol::Name("ExGetXConfigSetting".to_owned());
+        let read = |setting: u64| {
+            let arguments = [3, setting, base, 4, base + 8];
+            let id = kernel.modules.resolve("xboxkrnl.exe", &symbol);
+            let id = id.unwrap().syscall_id;
+            let status = kernel
+                .exports
+                .dispatch_syscall_with_context(context, id, &arguments);
+            assert_eq!(status, Ok(0), "setting {setting}");
+            memory.read_memory(process_id, page).unwrap()
+        };
+        assert_eq!(read(1), 180);
+        for setting in 2..=7 {
+            assert_eq!(read(setting), 0);
+        }
+        // English, and no daylight time on top of the bias.
+        assert_eq!(read(9), 1);
+        assert_eq!(read(12) & 2, 2);
+    }
+
     #[test]
     fn a_saved_game_keeps_its_picture() {
         let kernel = KernelRuntime::new().unwrap();
