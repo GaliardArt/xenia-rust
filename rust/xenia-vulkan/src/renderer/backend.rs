@@ -92,6 +92,10 @@ impl GuestBytes for Physical<'_, '_> {
     fn hash(&self, address: u32, length: u32) -> u64 {
         self.0.content_hash(address, length)
     }
+
+    fn expect(&self, address: u32, length: u32) {
+        self.0.prefetch(address, length);
+    }
 }
 
 /// Memory read a word at a time.

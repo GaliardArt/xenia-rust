@@ -355,6 +355,20 @@ impl FlatMemory {
         done
     }
 
+    /// Has the processor fetch these bytes, for a reader who comes to them soon. Reading many
+    /// places far from each other takes a fraction of the time if all are asked for first.
+    pub fn prefetch(&self, address: u32, length: u32) {
+        #[cfg(target_arch = "x86_64")]
+        for line in 0..(address % 64 + length).div_ceil(64) {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let at = (address & !63).wrapping_add(line * 64) as usize;
+            // SAFETY: an address inside the arena's mapping; a prefetch never faults.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(self.arena.memory.base.as_ptr().add(at).cast()) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (address, length);
+    }
+
     /// Hash of the `length` bytes from `address` on, or of as many as [`Self::copy_out`] would copy.
     pub fn content_hash(&self, address: u32, length: u32) -> u64 {
         let end = u64::from(address) + u64::from(length);
@@ -365,6 +379,8 @@ impl FlatMemory {
             at = (at / u64::from(PAGE_SIZE) + 1) * u64::from(PAGE_SIZE);
         }
         let length = at.min(end) - u64::from(address);
+        // What lies further on the processor foresees by itself.
+        self.prefetch(address, length.min(1024) as u32);
         // SAFETY: an address inside the arena's mapping.
         let start = unsafe { self.arena.memory.base.as_ptr().add(address as usize) };
         crate::fast_hash::content_hash_with(

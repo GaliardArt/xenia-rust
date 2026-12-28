@@ -108,6 +108,15 @@ impl<'a> GuestPhysicalMemory<'a> {
         flat.copy_words(address.0, count as usize, out) as u32
     }
 
+    /// See [`crate::guest_arena::FlatMemory::prefetch`].
+    pub fn prefetch(&self, physical: u32, length: u32) {
+        if let (View::Flat(flat), Ok(address)) =
+            (&self.view, gpu_physical_to_guest_address(physical))
+        {
+            flat.prefetch(address.0, length.min(GPU_PHYSICAL_APERTURE_SIZE - physical));
+        }
+    }
+
     /// Hash of the bytes [`Self::read_bytes`] would copy, without copying them.
     pub fn content_hash(&self, physical: u32, length: u32) -> u64 {
         let Ok(address) = gpu_physical_to_guest_address(physical) else {

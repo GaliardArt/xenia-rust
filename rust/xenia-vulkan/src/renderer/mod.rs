@@ -110,6 +110,9 @@ pub trait GuestBytes {
         let count = self.read(address, &mut bytes);
         content_hash(&bytes[..count])
     }
+
+    /// These bytes will be asked for soon.
+    fn expect(&self, _address: u32, _length: u32) {}
 }
 
 pub type ReadMemory<'a> = &'a dyn GuestBytes;
@@ -307,6 +310,11 @@ pub struct Renderer {
     print_stats: bool,
     timings: Option<timings::Timings>,
     scratch: Vec<u8>,
+    /// Room that every draw uses anew: its vertex ranges (fetch constant, address, start, length,
+    /// endianness), its textures by stage, and the key of its descriptor sets.
+    ranges: Vec<(u8, u32, u32, u32, u32)>,
+    bound_textures: [Vec<(vk::ImageView, vk::Sampler)>; 2],
+    set_key: Vec<u64>,
     /// The guest's picture on its way to the host.
     picture: Option<Image>,
     /// Images for resolved surfaces that nothing uses at the moment. Titles resolve surfaces of
@@ -382,9 +390,9 @@ fn fingerprint(ranges: &[(u32, u32)], read: ReadMemory<'_>, brief: bool) -> u64 
             add(read.hash(address, length));
         } else {
             let step = (length - size) / (count - 1);
-            for sample in 0..count {
-                add(read.hash((address + sample * step) & !15, size));
-            }
+            let samples = (0..count).map(|sample| (address + sample * step) & !15);
+            samples.clone().for_each(|at| read.expect(at, size));
+            samples.for_each(|at| add(read.hash(at, size)));
         }
     }
     hash
@@ -448,9 +456,11 @@ fn sample_hash(address: u32, length: u32, read: ReadMemory<'_>) -> u64 {
     const SAMPLES: u64 = 24;
     const SIZE: u32 = 32;
     let last = u64::from(length.saturating_sub(SIZE));
-    (0..SAMPLES).fold(0, |hash, index| {
-        let at = (last * index / (SAMPLES - 1)) as u32 & !3;
-        let sample = read.hash(address + at, SIZE.min(length));
+    let samples = (0..SAMPLES).map(|index| address + ((last * index / (SAMPLES - 1)) as u32 & !3));
+    let size = SIZE.min(length);
+    samples.clone().for_each(|at| read.expect(at, size));
+    samples.fold(0, |hash, at| {
+        let sample = read.hash(at, size);
         (hash ^ sample)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .rotate_left(29)
@@ -736,6 +746,9 @@ impl Renderer {
             picture: None,
             spare: Vec::new(),
             scratch: Vec::new(),
+            ranges: Vec::new(),
+            bound_textures: Default::default(),
+            set_key: Vec::new(),
             capture: Capture::from_environment(),
             finished: None,
         };
@@ -1906,7 +1919,8 @@ impl Renderer {
         // Everything this draw uploads must land in one frame.
         let IndexList { low, high, .. } = list;
         let index_offset = sign_extend(registers[reg::VGT_INDX_OFFSET], 24);
-        let mut ranges = Vec::new();
+        let mut ranges = std::mem::take(&mut self.ranges);
+        ranges.clear();
         let mut bytes = u64::from(list.count) * 4 + 16384;
         for fetch in &vertex_info.vertex_fetches {
             let at = reg::FETCH_CONSTANTS + usize::from(fetch.constant) * 2;
@@ -1943,7 +1957,7 @@ impl Renderer {
         let mut system = std::mem::take(&mut self.system);
         system.resize(SYSTEM_WORDS, 0);
         let mut slots = 0;
-        for (constant, address, start, length, endian) in ranges {
+        for (constant, address, start, length, endian) in ranges.drain(..) {
             let offset = self.upload_vertices(address + start, length, read);
             let slot = 47 - usize::from(constant / 2);
             slots = slots.max(slot + 1);
@@ -1952,6 +1966,7 @@ impl Renderer {
             system[entry] = ((offset / 4) as u32).wrapping_sub(start / 4);
             system[entry + 1] = endian;
         }
+        self.ranges = ranges;
         let short = mode == VertexMode::Indexed && high < 0xFFFF;
         let index_base =
             self.upload_indices(list_key, list, command, indices, registers, short, read);
@@ -1959,7 +1974,8 @@ impl Renderer {
         // Textures come before the pass begins: loading one may have to end it.
         let pixel_info =
             pixel.map(|key| Arc::clone(&self.shaders[&key].as_ref().expect("checked").info));
-        let mut bound = [Vec::new(), Vec::new()];
+        let mut bound = std::mem::take(&mut self.bound_textures);
+        bound.iter_mut().for_each(Vec::clear);
         let stages = [Some(&*vertex_info), pixel_info.as_deref()];
         for (stage, info) in stages.into_iter().enumerate() {
             for slot in info.map_or(&[][..], |info| &info.textures) {
@@ -2018,6 +2034,7 @@ impl Renderer {
             return self.skip("pipeline");
         };
         let sets = self.texture_sets(counts, &bound)?;
+        self.bound_textures = bound;
         if self.capturing() {
             let words = |first: usize, count: usize| -> Vec<String> {
                 registers[first..first + count]
@@ -2447,8 +2464,10 @@ impl Renderer {
     ) -> GpuResult<[vk::DescriptorSet; 2]> {
         let handles = bound.iter().flatten();
         let handles = handles.flat_map(|(view, sampler)| [view.as_raw(), sampler.as_raw()]);
-        let key: Vec<u64> = [counts.0 as u64].into_iter().chain(handles).collect();
-        if let Some(sets) = self.texture_sets.get(&key) {
+        self.set_key.clear();
+        self.set_key.push(counts.0 as u64);
+        self.set_key.extend(handles);
+        if let Some(sets) = self.texture_sets.get(&self.set_key) {
             return Ok(*sets);
         }
         let layouts = self.layouts[&counts].textures;
@@ -2494,7 +2513,8 @@ impl Renderer {
             .collect();
         // SAFETY: the sets were just allocated and the infos outlive the call.
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
-        self.texture_sets.insert(key, [sets[0], sets[1]]);
+        self.texture_sets
+            .insert(self.set_key.clone(), [sets[0], sets[1]]);
         Ok([sets[0], sets[1]])
     }
 
