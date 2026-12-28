@@ -827,13 +827,15 @@ impl Translator<'_> {
         let expected = cf.raw >> 42 & 1 != 0;
         let constant = cf.raw >> 34 & 0xFF;
         match cf.opcode {
-            CfOpcode::CondExec | CfOpcode::CondExecEnd => {
+            // The last two depend on a constant too, whatever their name: they are what the
+            // compiler makes of a clause that sets the predicate (Canary, `kCondExecPredClean`).
+            CfOpcode::CondExec
+            | CfOpcode::CondExecEnd
+            | CfOpcode::CondExecPredClean
+            | CfOpcode::CondExecPredCleanEnd => {
                 Some(format!("guest_bool({constant}u) == {expected}"))
             }
-            CfOpcode::CondExecPred
-            | CfOpcode::CondExecPredEnd
-            | CfOpcode::CondExecPredClean
-            | CfOpcode::CondExecPredCleanEnd => Some(format!("p0 == {expected}")),
+            CfOpcode::CondExecPred | CfOpcode::CondExecPredEnd => Some(format!("p0 == {expected}")),
             CfOpcode::CondJump | CfOpcode::CondCall => {
                 if cf.raw >> 13 & 1 != 0 {
                     None
@@ -1409,6 +1411,27 @@ mod tests {
             VertexMode::Point,
         ] {
             assert_compiles(ShaderStage::Vertex, &words, mode);
+        }
+    }
+
+    #[test]
+    fn conditional_clauses_test_a_constant_or_the_predicate() {
+        // One clause of the given kind for bool constant 130 being true, then the end.
+        for (opcode, condition) in [
+            (3, "if (guest_bool(130u) == true)"),
+            (4, "if (guest_bool(130u) == true)"),
+            (5, "if (p0 == true)"),
+            (6, "if (p0 == true)"),
+            (13, "if (guest_bool(130u) == true)"),
+            (14, "if (guest_bool(130u) == true)"),
+        ] {
+            let clause: u64 = 1 | 1 << 12 | 130 << 34 | 1 << 42 | opcode << 44;
+            let end: u64 = 2 << 44;
+            let packed = u128::from(clause) | u128::from(end) << 48;
+            let mut words: Vec<_> = (0..3).map(|word| (packed >> (32 * word)) as u32).collect();
+            words.extend([50 << 26 | 0xF << 16 | 1 << 15, 0, 0b111 << 29]);
+            let shader = assert_compiles(ShaderStage::Pixel, &words, VertexMode::Indexed);
+            assert!(shader.wgsl.contains(condition), "{opcode}: {}", shader.wgsl);
         }
     }
 

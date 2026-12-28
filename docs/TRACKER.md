@@ -1398,5 +1398,6 @@ Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou 
   - Uma thread que terminava lia como mutex a memória de um objeto que já era outra coisa (parada no festival).
   - `vmsum3fp`/`vmsum4fp` davam infinito, e não NaN, quando a soma não cabe em precisão simples; a busca de colisões do jogo depende do NaN. Causou duas quedas nas três execuções que chegaram à segunda corrida (a mensagem do commit `6badac839` diz "três de quatro": está errada).
   - Pessoas próximas viravam pontas: de buffers de vértices grandes só subia a parte que os índices do desenho alcançam, mas os ossos são lidos num índice que o shader calcula. Agora a parte só é recortada quando toda leitura usa o índice do vértice (`VertexFetch::by_vertex`).
+- Espelho verde na cabine do Forza (2026-12-28): os códigos de controle de fluxo 13 e 14 dos shaders testam uma constante booleana, não o predicado (o Canary documenta isso em `kCondExecPredClean`). Os prédios do espelho escolhiam por engano a saída em LogLuv. Conferido por imagem; vale para qualquer jogo que use esses códigos.
 
 **Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.
