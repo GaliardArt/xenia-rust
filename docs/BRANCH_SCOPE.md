@@ -18,10 +18,6 @@ O Content Manager não será uma seção obrigatoriamente acoplada ao Dashboard 
 - Automatizar a preparação dos arquivos para que o Core possa localizá-los e executá-los.
 - Fornecer ao Dashboard informações de biblioteca, instalação e progresso por meio de uma API/contrato público.
 
-## Fontes e direitos de conteúdo
-
-A integração com fontes externas deverá respeitar permissões, termos de uso, direitos autorais e legislação aplicável. O Content Manager poderá catalogar fontes e automatizar downloads de conteúdo autorizado ou disponibilizado legalmente; não deverá hospedar, redistribuir ou facilitar a obtenção não autorizada de jogos protegidos.
-
 ## Limites
 
 - Não implementar a interface principal do Dashboard: isso pertence à branch `dashboard`.
