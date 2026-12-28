@@ -7,6 +7,8 @@ target/release/xenia-rust run CAMINHO [opções]
 
 `CAMINHO` pode ser um XEX, um pacote STFS (XBLA / Games on Demand) ou uma imagem de disco (XISO). `run` liga o recompilador (`--jit`), o renderizador Vulkan (`--renderer`), o som (`--audio`, ALSA), a janela (X11/XWayland), o controle, um perfil local e a pasta de saves. Opções depois do caminho são repassadas ao `probe-title`. O programa só termina quando a janela é fechada ou o jogo para.
 
+**Versão mais rápida (opcional):** `scripts/build-guided.sh train` compila uma versão que registra o que executa; jogue alguns minutos com ela e feche a janela. Depois `scripts/build-guided.sh build` compila `target/release/xenia-rust` arrumado conforme esse uso. Cenas com milhares de objetos ficam ~6 % mais rápidas. Os registros ficam em `~/.cache/xenia-rust/profile` e continuam valendo depois de atualizar o código; um `cargo build --release` comum volta à versão sem eles. Precisa de `llvm-profdata` (pacote `llvm`).
+
 **Chaves retail** não ficam no repositório: uma chave de 32 dígitos hex por linha em `~/.config/xenia-rust/xex-keys.txt` (ou em `$XENIA_KEYS`).
 
 **Saves** ficam em `~/.local/share/xenia-rust/content` (ou em `--content-dir DIR`) e são gravados cerca de um segundo depois que o jogo termina de escrever.
