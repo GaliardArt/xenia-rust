@@ -52,6 +52,9 @@ const TABLE_SIZE: usize = 8 << 30;
 /// code be kept. Far from where the system puts things.
 const TABLE_ADDRESS: usize = 0x2000_0000_0000;
 const REGION_LIMIT: usize = 1200;
+/// Recompiled code addresses the state from here: every general register is then within the reach
+/// of a displacement of one byte, which saves three bytes of code per access.
+const STATE_ORIGIN: i32 = offset_of!(PpcState, gpr) as i32 + 128;
 const XER_CA: i64 = 1 << 29;
 /// The longest function, its return included, that is copied to where it is called.
 const LEAF_LIMIT: u32 = 24;
@@ -100,7 +103,14 @@ impl HostRange {
                 0,
             )
         };
-        (base != libc::MAP_FAILED).then(|| Self {
+        if base == libc::MAP_FAILED {
+            return None;
+        }
+        // Code and table are used all over; with pages of 4 KiB many accesses miss the TLB. The
+        // system may refuse.
+        // SAFETY: the mapping was just made.
+        unsafe { libc::madvise(base, size, libc::MADV_HUGEPAGE) };
+        Some(Self {
             base: NonNull::new(base.cast()).expect("mmap returned a non-null address"),
             size,
         })
@@ -288,7 +298,24 @@ impl Compiler {
     }
 
     /// Host code for the function in the workspace.
+    ///
+    /// Regions are written with the `tail` convention, the only one that officially has tail calls.
+    /// But that one makes every region save six host registers and restore them again. Only
+    /// `enter` needs them kept, so regions are compiled with the convention that keeps none.
     fn generate(&self, workspace: &mut Workspace) -> Option<Vec<u8>> {
+        let function = &mut workspace.context.func;
+        if cfg!(debug_assertions)
+            && let Err(errors) = cranelift_codegen::verify_function(function, &*self.isa)
+        {
+            panic!("{errors}");
+        }
+        let stencil = &mut function.stencil;
+        let signatures = stencil.dfg.signatures.values_mut();
+        for signature in signatures.chain([&mut stencil.signature]) {
+            if signature.call_conv == CallConv::Tail {
+                signature.call_conv = CallConv::Winch;
+            }
+        }
         let result = workspace
             .context
             .compile(&*self.isa, &mut ControlPlane::default());
@@ -411,16 +438,8 @@ impl Jit {
         flags.set("opt_level", "speed").ok()?;
         // Tail calls need them.
         flags.set("preserve_frame_pointers", "true").ok()?;
-        flags
-            .set(
-                "enable_verifier",
-                if cfg!(debug_assertions) {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
-            .ok()?;
+        // See `generate`.
+        flags.set("enable_verifier", "false").ok()?;
         let isa = cranelift_native::builder()
             .ok()?
             .finish(settings::Flags::new(flags))
@@ -613,7 +632,9 @@ impl Code {
         b.switch_to_block(block);
         let params = b.block_params(block).to_vec();
         let region = b.import_signature(region_signature());
-        let call = b.ins().call_indirect(region, params[6], &params[..6]);
+        let mut arguments = params[..6].to_vec();
+        arguments[0] = b.ins().iadd_imm(params[0], i64::from(STATE_ORIGIN));
+        let call = b.ins().call_indirect(region, params[6], &arguments);
         let result = b.inst_results(call)[0];
         b.ins().return_(&[result]);
         b.seal_all_blocks();
@@ -1236,7 +1257,7 @@ impl<'a> Translator<'a> {
             this.host,
             params[5],
             this.state,
-            offset_of!(PpcState, pc) as i32,
+            offset_of!(PpcState, pc) as i32 - STATE_ORIGIN,
         );
         this.b.ins().return_(&[params[4]]);
         this.b.switch_to_block(body);
@@ -1317,13 +1338,13 @@ impl<'a> Translator<'a> {
     }
 
     fn load_state(&mut self, ty: Type, offset: usize) -> Value {
-        self.b.ins().load(ty, self.host, self.state, offset as i32)
+        let offset = offset as i32 - STATE_ORIGIN;
+        self.b.ins().load(ty, self.host, self.state, offset)
     }
 
     fn store_state(&mut self, value: Value, offset: usize) {
-        self.b
-            .ins()
-            .store(self.host, value, self.state, offset as i32);
+        let offset = offset as i32 - STATE_ORIGIN;
+        self.b.ins().store(self.host, value, self.state, offset);
     }
 
     fn gpr_offset(register: usize) -> usize {
@@ -1523,13 +1544,29 @@ impl<'a> Translator<'a> {
                 value
             }
             Some(condition) => {
-                let mut value = self.condition_bit(condition, 3);
-                for bit in 0..3 {
-                    let part = self.condition_bit(condition, bit);
-                    let shifted = self.b.ins().ishl_imm(part, 3 - bit as i64);
-                    value = self.b.ins().bor(value, shifted);
+                // Exactly one of the first three holds, or for numbers that do not compare, the last.
+                let float = matches!(condition, Condition::Float { .. });
+                let less = self.condition_bit(condition, 0);
+                let greater = self.condition_bit(condition, 1);
+                let equal = if float {
+                    let equal = self.condition_bit(condition, 2);
+                    let one = self.b.ins().iconst(types::I32, 1);
+                    let two = self.b.ins().iconst(types::I32, 2);
+                    self.b.ins().select(equal, two, one)
+                } else {
+                    self.b.ins().iconst(types::I32, 2)
+                };
+                let four = self.b.ins().iconst(types::I32, 4);
+                let value = self.b.ins().select(greater, four, equal);
+                let eight = self.b.ins().iconst(types::I32, 8);
+                let value = self.b.ins().select(less, eight, value);
+                let value = self.b.ins().ireduce(types::I8, value);
+                if float {
+                    value
+                } else {
+                    let overflow = self.condition_bit(condition, 3);
+                    self.b.ins().bor(value, overflow)
                 }
-                value
             }
         }
     }
@@ -1937,16 +1974,16 @@ impl<'a> Translator<'a> {
             let page = self.b.ins().ushr_imm(address, 12);
             let slot = self.b.ins().iadd(self.pages, page);
             let flags = self.b.ins().load(types::I8, MemFlags::trusted(), slot, 0);
-            let (mask, wanted) = if write {
-                (PAGE_LOOSE_WRITE | PAGE_COMPILED, PAGE_LOOSE_WRITE)
+            let direct = if write {
+                // Writable is the bit below the sign, which says that the page has compiled code.
+                const { assert!(PAGE_COMPILED == 0x80 && PAGE_LOOSE_WRITE == 0x40) };
+                let least = i64::from(PAGE_LOOSE_WRITE);
+                self.b
+                    .ins()
+                    .icmp_imm(IntCC::SignedGreaterThanOrEqual, flags, least)
             } else {
-                (PAGE_LOOSE_READ, PAGE_LOOSE_READ)
+                self.b.ins().band_imm(flags, i64::from(PAGE_LOOSE_READ))
             };
-            let masked = self.b.ins().band_imm(flags, i64::from(mask));
-            let direct = self
-                .b
-                .ins()
-                .icmp_imm(IntCC::Equal, masked, i64::from(wanted));
             self.require(direct);
             if let Some((base, displacement)) = origin {
                 self.cache.checked.push((base, displacement, write));
@@ -3073,7 +3110,7 @@ impl<'a> Translator<'a> {
                         types::I32,
                         this.host,
                         source,
-                        Self::vr_offset(vd) as i32,
+                        Self::vr_offset(vd) as i32 - STATE_ORIGIN,
                     );
                     this.b.ins().store(this.guest, word, host, 0);
                 });

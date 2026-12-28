@@ -17,3 +17,9 @@ all = "warn"
 codegen-units = 1
 lto = "fat"
 debug = "line-tables-only"
+
+# Its debug assertions refuse tail calls between functions that keep no registers (see
+# `Compiler::generate`), which release builds make. Tests are to run the same code.
+[profile.dev.package.cranelift-codegen]
+debug-assertions = false
+opt-level = 1
