@@ -326,6 +326,35 @@ impl FlatMemory {
         done
     }
 
+    /// Appends the guest words from an aligned `address` on, in host order, as far as they lie in
+    /// readable pages; returns how many.
+    pub fn copy_words(&self, address: u32, count: usize, out: &mut Vec<u32>) -> usize {
+        debug_assert!(address & 3 == 0, "misaligned guest words");
+        out.reserve(count);
+        let mut done = 0;
+        while done < count {
+            let Some(at) = u32::try_from(done * 4)
+                .ok()
+                .and_then(|done| address.checked_add(done))
+            else {
+                break;
+            };
+            if self.arena.page_flags(at) & PAGE_LOOSE_READ == 0 {
+                break;
+            }
+            let length = ((PAGE_SIZE - at % PAGE_SIZE) as usize / 4).min(count - done);
+            // SAFETY: the page is mapped and the words stay inside it; guest races read torn data
+            // at worst.
+            let start = unsafe { self.arena.memory.base.as_ptr().add(at as usize) }.cast::<u32>();
+            out.extend((0..length).map(|index| {
+                // SAFETY: as above.
+                u32::from_be(unsafe { start.add(index).read_unaligned() })
+            }));
+            done += length;
+        }
+        done
+    }
+
     /// Hash of the `length` bytes from `address` on, or of as many as [`Self::copy_out`] would copy.
     pub fn content_hash(&self, address: u32, length: u32) -> u64 {
         let end = u64::from(address) + u64::from(length);

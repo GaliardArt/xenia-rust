@@ -25,6 +25,9 @@ const CPUS: usize = XENON_HARDWARE_THREADS as usize;
 const SPIN: Duration = Duration::from_micros(40);
 /// How long the kernel sleeps at most: idle hardware threads may have become due meanwhile.
 const REST: Duration = Duration::from_micros(100);
+/// How long an idle hardware thread is left alone after it found nothing to run, unless something
+/// is signaled: only deadlines, which count in milliseconds, can bring it work meanwhile.
+const LOOK_AGAIN: Duration = Duration::from_micros(50);
 
 /// A batch of recompiled code to run.
 struct Batch {
@@ -154,6 +157,8 @@ struct Cpu {
     quantum: Option<GuestQuantum>,
     /// Room for the registers of the next batch: they are large, and move by pointer.
     spare: Option<Box<PpcInterpreter>>,
+    /// When it last found nothing to run, and the count of signals before it looked.
+    idle: Option<(Instant, u64)>,
 }
 
 /// What a call of [`ParallelCpus::turn`] did.
@@ -198,6 +203,7 @@ impl ParallelCpus {
                 worker: Some(worker),
                 quantum: None,
                 spare: None,
+                idle: None,
             });
         }
         Ok(Self {
@@ -239,12 +245,24 @@ impl ParallelCpus {
                 _ => busy = true,
             }
         }
+        let now = Instant::now();
         for step in 0..CPUS {
             let index = (self.next + step) % CPUS;
-            if self.cpus[index].quantum.is_none()
-                && let Some((thread_id, executed)) =
-                    self.begin(runtime, index, interpreter, budget, &mut resolve_syscall)?
+            if self.cpus[index].quantum.is_some() {
+                continue;
+            }
+            let signals = runtime.scheduler.signals();
+            // With no other hardware thread at work, "nothing to run" must be the truth.
+            if busy
+                && self.cpus[index]
+                    .idle
+                    .is_some_and(|(since, seen)| seen == signals && now < since + LOOK_AGAIN)
             {
+                continue;
+            }
+            let begun = self.begin(runtime, index, interpreter, budget, &mut resolve_syscall)?;
+            self.cpus[index].idle = begun.is_none().then_some((now, signals));
+            if let Some((thread_id, executed)) = begun {
                 self.next = (index + 1) % CPUS;
                 self.quiet = None;
                 return Ok(Turn::Ran(thread_id, executed));
@@ -254,7 +272,7 @@ impl ParallelCpus {
             self.quiet = None;
             return Ok(Turn::Idle);
         }
-        if self.quiet.get_or_insert_with(Instant::now).elapsed() < SPIN {
+        if now.duration_since(*self.quiet.get_or_insert(now)) < SPIN {
             std::hint::spin_loop();
         } else {
             std::thread::park_timeout(REST);

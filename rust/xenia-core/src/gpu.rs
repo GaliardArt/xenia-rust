@@ -485,7 +485,7 @@ fn is_surface_less_guest_point(draw: &GpuDrawCommand, registers: &[u32]) -> bool
 /// EVENT_WRITE_SHD, NOP and decodable draws. Draws are captured with their
 /// guest state but remain pending; they are not retired or rendered here.
 struct PreparedIndirectSegment {
-    registers: Vec<(usize, u32)>,
+    registers: RegisterWrites,
     /// The packets themselves, for their room.
     words: Vec<u32>,
     physical: Vec<(u32, u32)>,
@@ -557,21 +557,134 @@ where
     Ok(prepared)
 }
 
-/// A register as the packets of a segment left it: its last write there, or its value before.
-fn effective(before: &[u32], writes: &[(usize, u32)], register: usize) -> u32 {
-    let written = writes.iter().rev().find(|(index, _)| *index == register);
-    written.map_or_else(
-        || before.get(register).copied().unwrap_or(0),
-        |(_, value)| *value,
-    )
+/// The register writes of a segment in order. Titles write thousands of shader constants a draw,
+/// nearly all of them in long runs.
+#[derive(Debug, Default)]
+struct RegisterWrites {
+    /// The first register and the length of each run.
+    runs: Vec<(usize, usize)>,
+    /// The values of all runs, one after another.
+    values: Vec<u32>,
 }
 
-fn with_writes(before: &[u32], writes: &[(usize, u32)]) -> Vec<u32> {
+impl RegisterWrites {
+    fn push(&mut self, register: usize, value: u32) {
+        self.push_run(register, &[value]);
+    }
+
+    fn push_run(&mut self, first: usize, values: &[u32]) {
+        self.values.extend_from_slice(values);
+        self.note_run(first, values.len());
+    }
+
+    /// Names the registers of the last `length` values.
+    fn note_run(&mut self, first: usize, length: usize) {
+        match self.runs.last_mut() {
+            _ if length == 0 => {}
+            Some((start, count)) if *start + *count == first => *count += length,
+            _ => self.runs.push((first, length)),
+        }
+    }
+
+    /// The last value written to a register.
+    fn last(&self, register: usize) -> Option<u32> {
+        let mut end = self.values.len();
+        for &(first, length) in self.runs.iter().rev() {
+            let start = end - length;
+            if (first..first + length).contains(&register) {
+                return Some(self.values[start + register - first]);
+            }
+            end = start;
+        }
+        None
+    }
+
+    fn apply(&self, registers: &mut [u32]) {
+        let mut start = 0;
+        for &(first, length) in &self.runs {
+            registers[first..first + length].copy_from_slice(&self.values[start..start + length]);
+            start += length;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.values.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    #[cfg(test)]
+    fn list(&self) -> Vec<(usize, u32)> {
+        let registers = self.runs.iter().flat_map(|(first, n)| *first..first + n);
+        registers.zip(self.values.iter().copied()).collect()
+    }
+}
+
+/// Where a command list is read from.
+trait ListReader {
+    fn word(&mut self, physical: u32) -> Option<u32>;
+
+    /// Appends `count` words; on failure returns the address of the first unreadable one.
+    fn words(&mut self, physical: u32, count: u32, out: &mut Vec<u32>) -> Result<(), u32> {
+        for index in 0..count {
+            let address = physical.wrapping_add(index * 4);
+            out.push(self.word(address).ok_or(address)?);
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnMut(u32) -> Option<u32>> ListReader for F {
+    fn word(&mut self, physical: u32) -> Option<u32> {
+        self(physical)
+    }
+}
+
+/// Reads a list from guest memory, many words at a time where it can.
+struct MemoryListReader<'a, 'b, 'c> {
+    memory: &'a std::cell::RefCell<&'b mut crate::physical_memory::GuestPhysicalMemory<'c>>,
+    /// The end and the size of the ring, for a packet of the ring itself: it may continue at the
+    /// ring's start.
+    ring: Option<(u32, u32)>,
+}
+
+impl ListReader for MemoryListReader<'_, '_, '_> {
+    fn word(&mut self, physical: u32) -> Option<u32> {
+        let address = match self.ring {
+            Some((end, size)) if physical >= end => physical - size,
+            _ => physical,
+        };
+        self.memory.borrow().read_u32_be(address).ok()
+    }
+
+    fn words(&mut self, physical: u32, count: u32, out: &mut Vec<u32>) -> Result<(), u32> {
+        let done = if self.ring.is_none() {
+            self.memory.borrow().read_words(physical, count, out)
+        } else {
+            0
+        };
+        for index in done..count {
+            let address = physical.wrapping_add(index * 4);
+            out.push(self.word(address).ok_or(address)?);
+        }
+        Ok(())
+    }
+}
+
+/// A register as the packets of a segment left it: its last write there, or its value before.
+fn effective(before: &[u32], writes: &RegisterWrites, register: usize) -> u32 {
+    writes
+        .last(register)
+        .unwrap_or_else(|| before.get(register).copied().unwrap_or(0))
+}
+
+fn with_writes(before: &[u32], writes: &RegisterWrites) -> Vec<u32> {
     let mut registers = before.to_vec();
     registers.resize(XENON_GPU_REGISTER_COUNT, 0);
-    for (register, value) in writes {
-        registers[*register] = *value;
-    }
+    writes.apply(&mut registers);
     registers
 }
 
@@ -588,10 +701,10 @@ fn prepare_indirect_list_with_bins<R>(
     active_vertex_shader: &SharedWords,
     active_pixel_shader: &SharedWords,
     mut bin_words: [Option<u32>; 4],
-    (mut words, mut registers): (Vec<u32>, Vec<(usize, u32)>),
+    (mut words, mut registers): (Vec<u32>, RegisterWrites),
 ) -> Result<PreparedIndirectSegment, IndirectDecodeFailure>
 where
-    R: FnMut(u32) -> Option<u32>,
+    R: ListReader,
 {
     // Canary's length field has 20 bits, which is also this decoder's bound (packets are read
     // one at a time, so a long buffer allocates nothing up front). A real title's per-frame
@@ -651,8 +764,9 @@ where
     while packet_cursor < remaining {
         let packet_offset = packet_cursor as usize;
         let header_address = segment_base + packet_cursor * 4;
-        let packet_header =
-            read_physical(header_address).ok_or(IndirectDecodeFailure::Physical(header_address))?;
+        let packet_header = read_physical
+            .word(header_address)
+            .ok_or(IndirectDecodeFailure::Physical(header_address))?;
         words.push(packet_header);
         let packet = GpuPm4Packet::from_header(packet_header, packet_offset);
         let available_payload = remaining - packet_cursor - 1;
@@ -663,11 +777,9 @@ where
                 words,
             });
         }
-        for payload_index in 0..packet.payload_dwords {
-            let address = header_address + (payload_index as u32 + 1) * 4;
-            let value = read_physical(address).ok_or(IndirectDecodeFailure::Physical(address))?;
-            words.push(value);
-        }
+        read_physical
+            .words(header_address + 4, packet.payload_dwords as u32, &mut words)
+            .map_err(IndirectDecodeFailure::Physical)?;
         let packet_end = packet_cursor as usize + packet.payload_dwords + 1;
         prepared.packets += 1;
         prepared.next_offset = cursor + packet_end as u32;
@@ -710,9 +822,15 @@ where
                         words,
                     });
                 }
+                let scratch = GPU_SCRATCH_REG0..GPU_SCRATCH_REG0 + GPU_SCRATCH_REG_COUNT;
+                if !repeated && (index + args.len() <= scratch.start || index >= scratch.end) {
+                    prepared.registers.push_run(index, args);
+                    packet_cursor = packet_end as u32;
+                    continue;
+                }
                 for (offset, value) in args.iter().copied().enumerate() {
                     let target = index + if repeated { 0 } else { offset };
-                    prepared.registers.push((target, value));
+                    prepared.registers.push(target, value);
                     if let Some(write) = scratch_writeback(
                         |index| effective(register_snapshot, &prepared.registers, index),
                         target,
@@ -762,7 +880,7 @@ where
                 };
                 let value =
                     (effective(register_snapshot, &prepared.registers, destination) & lhs) | rhs;
-                prepared.registers.push((destination, value));
+                prepared.registers.push(destination, value);
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x27,
@@ -808,12 +926,9 @@ where
                     });
                 }
                 let mut microcode = Vec::with_capacity(size as usize);
-                for dword in 0..size {
-                    let physical = address + dword * 4;
-                    let value =
-                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
-                    microcode.push(value);
-                }
+                read_physical
+                    .words(address, size, &mut microcode)
+                    .map_err(IndirectDecodeFailure::Physical)?;
                 let active = match stage {
                     GpuShaderStage::Vertex => &mut vertex_shader,
                     GpuShaderStage::Pixel => &mut pixel_shader,
@@ -849,15 +964,15 @@ where
                         });
                     }
                 };
-                for dword in 0..size {
-                    let register = (base_register + index + dword) as usize;
-                    let physical = address.wrapping_add(dword * 4);
-                    let value =
-                        read_physical(physical).ok_or(IndirectDecodeFailure::Physical(physical))?;
-                    if register < XENON_GPU_REGISTER_COUNT {
-                        prepared.registers.push((register, value));
-                    }
-                }
+                let first = (base_register + index) as usize;
+                let room = XENON_GPU_REGISTER_COUNT.saturating_sub(first);
+                let start = prepared.registers.values.len();
+                read_physical
+                    .words(address, size, &mut prepared.registers.values)
+                    .map_err(IndirectDecodeFailure::Physical)?;
+                let kept = room.min(size as usize);
+                prepared.registers.values.truncate(start + kept);
+                prepared.registers.note_run(first, kept);
             }
             GpuPm4PacketKind::Command {
                 opcode: 0x22 | 0x36,
@@ -908,7 +1023,8 @@ where
                         .map(|(_, word)| *word);
                     let guest_word = match pending {
                         Some(word) => word,
-                        None => read_physical(physical)
+                        None => read_physical
+                            .word(physical)
                             .ok_or(IndirectDecodeFailure::Physical(physical))?,
                     };
                     xenos_gpu_swap32(guest_word.swap_bytes(), location & 3)
@@ -930,7 +1046,7 @@ where
                         // subsequently confirms the barrier.
                         prepared.requires_coherence = true;
                         observed &= !0x8000_0000;
-                        prepared.registers.push((register, observed));
+                        prepared.registers.push(register, observed);
                     }
                     observed
                 };
@@ -970,7 +1086,8 @@ where
                         .find(|(address, _)| *address == physical)
                     {
                         Some((_, word)) => *word,
-                        None => read_physical(physical)
+                        None => read_physical
+                            .word(physical)
                             .ok_or(IndirectDecodeFailure::Physical(physical))?,
                     };
                     xenos_gpu_swap32(guest_word.swap_bytes(), poll & 3)
@@ -995,7 +1112,7 @@ where
                         if register >= XENON_GPU_REGISTER_COUNT {
                             return Err(unsupported(words));
                         }
-                        prepared.registers.push((register, data));
+                        prepared.registers.push(register, data);
                         if let Some(write) = scratch_writeback(
                             |index| effective(register_snapshot, &prepared.registers, index),
                             register,
@@ -1131,8 +1248,8 @@ where
                 first_index,
                 second_index,
             } => {
-                prepared.registers.push((first_index as usize, args[0]));
-                prepared.registers.push((second_index as usize, args[1]));
+                prepared.registers.push(first_index as usize, args[0]);
+                prepared.registers.push(second_index as usize, args[1]);
             }
             GpuPm4PacketKind::Command {
                 opcode: opcode @ (0x2D | 0x55 | 0x56),
@@ -1160,9 +1277,7 @@ where
                         words,
                     });
                 }
-                prepared
-                    .registers
-                    .extend((first..).zip(args[1..].iter().copied()));
+                prepared.registers.push_run(first, &args[1..]);
             }
             GpuPm4PacketKind::Command {
                 opcode: opcode @ (0x3D | 0x3E | 0x5A),
@@ -1699,7 +1814,7 @@ struct GpuCommandEngine {
     /// Scratch space for index buffers.
     index_bytes: Vec<u8>,
     /// Scratch space for the packets and register writes of a segment.
-    segment_room: (Vec<u32>, Vec<(usize, u32)>),
+    segment_room: (Vec<u32>, RegisterWrites),
 }
 
 impl GpuCommandEngine {
@@ -3508,12 +3623,9 @@ impl GuestGpuState {
                         // A packet of the ring itself may continue at the ring's start.
                         let ring_end = ring.physical_base + ring.size_bytes;
                         let in_ring = (ring.physical_base..ring_end).contains(&resume.base);
-                        let mut read_list = |address: u32| {
-                            read_physical(if in_ring && address >= ring_end {
-                                address - ring.size_bytes
-                            } else {
-                                address
-                            })
+                        let mut read_list = MemoryListReader {
+                            memory: context,
+                            ring: in_ring.then_some((ring_end, ring.size_bytes)),
                         };
                         let room = std::mem::take(&mut engine.segment_room);
                         let mut prepared = match prepare_indirect_list_with_bins(
@@ -3602,10 +3714,7 @@ impl GuestGpuState {
                                 registers.resize(XENON_GPU_REGISTER_COUNT, 0);
                             }
                             if !prepared.registers.is_empty() {
-                                let registers: &mut Vec<u32> = &mut registers;
-                                for (register, value) in prepared.registers.drain(..) {
-                                    registers[register] = value;
-                                }
+                                prepared.registers.apply(&mut registers);
                             }
                             if let Some(draw) = &mut prepared.pending_draw {
                                 draw.registers = registers.clone();
@@ -4403,7 +4512,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prepared.registers,
+            prepared.registers.list(),
             [(0x81, 0x8001_00F0), (0x82, 0x8001_00F0 | 0x4)]
         );
     }
@@ -4495,10 +4604,26 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(prepared.registers, [(0x101, 7)]);
+        assert_eq!(prepared.registers.list(), [(0x101, 7)]);
         assert_eq!(prepared.counter_writes, [(0, 0)]);
         assert_eq!(prepared.physical.len(), 1);
         assert_eq!(prepared.physical[0].0, 0x2040);
+    }
+
+    #[test]
+    fn register_writes_keep_their_order_across_runs() {
+        let mut writes = RegisterWrites::default();
+        writes.push_run(10, &[1, 2, 3]);
+        writes.push(13, 4);
+        writes.push_run(11, &[]);
+        writes.push_run(11, &[5, 6]);
+        writes.push(11, 7);
+        assert_eq!(writes.runs, [(10, 4), (11, 2), (11, 1)]);
+        let last = [10, 11, 12, 13, 14].map(|register| writes.last(register));
+        assert_eq!(last, [Some(1), Some(7), Some(6), Some(4), None]);
+        let mut registers = vec![0; 15];
+        writes.apply(&mut registers);
+        assert_eq!(registers[9..], [0, 1, 7, 6, 4, 0]);
     }
 
     #[test]
@@ -4560,7 +4685,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.nested, Some((0x0004_0000, 7)));
-        assert_eq!(prepared.registers, [(0xD02, 0x0001_0800)]);
+        assert_eq!(prepared.registers.list(), [(0xD02, 0x0001_0800)]);
         // The cursor sits just after the nested packet, where the parent resumes.
         assert_eq!(prepared.next_offset, 5);
     }
@@ -4631,7 +4756,7 @@ mod tests {
                 base,
                 rmw.len() as u32,
                 0,
-                &mut |address| rmw.get((address.checked_sub(base)? / 4) as usize).copied(),
+                &mut |address: u32| rmw.get((address.checked_sub(base)? / 4) as usize).copied(),
                 &[],
                 &SharedWords::default(),
                 &SharedWords::default(),
@@ -4640,7 +4765,7 @@ mod tests {
             )
         };
         // Default: every bin selected, so the packet runs.
-        assert_eq!(run([None; 4]).unwrap().registers, [(0x81, 0x4)]);
+        assert_eq!(run([None; 4]).unwrap().registers.list(), [(0x81, 0x4)]);
         // Mask and select that do not overlap: Canary skips the packet, with no effect.
         let disjoint = [Some(0xFFFF_FFFF), Some(0), Some(0), Some(0xFFFF_FFFF)];
         let skipped = run(disjoint).unwrap();
@@ -4648,7 +4773,7 @@ mod tests {
         assert_eq!(skipped.next_offset, 4, "the packet is consumed");
         // Overlap only in the high words still selects the bin.
         let high = [Some(0), Some(1), Some(0), Some(1)];
-        assert_eq!(run(high).unwrap().registers, [(0x81, 0x4)]);
+        assert_eq!(run(high).unwrap().registers.list(), [(0x81, 0x4)]);
         // The unwritten state is mask = select = 0x0000_0000_FFFF_FFFF, so a lone select of
         // the high half does not overlap it.
         let select_high_only = [None, None, Some(0), Some(0xFFFF_FFFF)];
@@ -5467,7 +5592,7 @@ mod tests {
 
         assert_eq!(reads, list.len());
         assert!(prepared.requires_coherence);
-        assert_eq!(prepared.registers, vec![(0x0A31, 0x0100_0000)]);
+        assert_eq!(prepared.registers.list(), vec![(0x0A31, 0x0100_0000)]);
         assert!(prepared.physical.is_empty());
     }
 

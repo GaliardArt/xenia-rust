@@ -2064,14 +2064,18 @@ impl Renderer {
                 registers[reg::RB_SURFACE_INFO],
             );
             self.capture_line(&line);
-            // The constants of full-screen passes, but for the many that are zero.
-            if mode == VertexMode::Rectangle {
-                let constants: Vec<_> = (0..256)
-                    .map(|index| (index, floats(reg::PIXEL_CONSTANTS + index * 4, 4)))
-                    .filter(|(_, value)| value.iter().any(|value| *value != 0.0))
-                    .map(|(index, value)| format!("c{index}={value:?}"))
+            // The constants the shaders use, by their own numbers.
+            for (name, first, info) in [
+                ("vc", reg::VERTEX_CONSTANTS, stages[0]),
+                ("pc", reg::PIXEL_CONSTANTS, stages[1]),
+            ] {
+                let constants: Vec<_> = info
+                    .map_or(&[][..], |info| &info.constants)
+                    .iter()
+                    .flat_map(|(start, count)| usize::from(*start)..usize::from(start + count))
+                    .map(|index| format!("c{index}={:?}", floats(first + index * 4, 4)))
                     .collect();
-                self.capture_line(&constants.join(" "));
+                self.capture_line(&format!("{name} {}", constants.join(" ")));
             }
         }
         let pass_depth = pass.depth;

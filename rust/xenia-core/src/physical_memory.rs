@@ -94,6 +94,20 @@ impl<'a> GuestPhysicalMemory<'a> {
         }
     }
 
+    /// Appends up to `count` words in host order, stopping at the first unmapped page; returns how
+    /// many: none if only [`Self::read_u32_be`] knows what may be read.
+    pub fn read_words(&self, physical: u32, count: u32, out: &mut Vec<u32>) -> u32 {
+        let (View::Flat(flat), Ok(address)) = (&self.view, gpu_physical_to_guest_address(physical))
+        else {
+            return 0;
+        };
+        if physical & 3 != 0 {
+            return 0;
+        }
+        let count = count.min((GPU_PHYSICAL_APERTURE_SIZE - physical) / 4);
+        flat.copy_words(address.0, count as usize, out) as u32
+    }
+
     /// Hash of the bytes [`Self::read_bytes`] would copy, without copying them.
     pub fn content_hash(&self, physical: u32, length: u32) -> u64 {
         let Ok(address) = gpu_physical_to_guest_address(physical) else {
@@ -216,6 +230,36 @@ mod tests {
         assert_eq!(
             memory.read_bytes(GuestAddress(0xA000_1000), 4).unwrap(),
             &[0x12, 0x34, 0x56, 0x78]
+        );
+    }
+
+    #[test]
+    fn many_words_at_once_are_those_read_one_by_one() {
+        let mut memory = GuestAddressSpace::new();
+        memory
+            .map(
+                GuestAddress(0xA000_1000),
+                0x3000,
+                MemoryPermissions::READ_WRITE,
+            )
+            .unwrap();
+        let written: Vec<(u32, u32)> = (0..0xC00_u32)
+            .map(|index| (0x1000 + index * 4, index.wrapping_mul(0x0102_0407)))
+            .collect();
+        GuestPhysicalMemory::new(&mut memory)
+            .write_u32_be_batch_atomic(&written)
+            .unwrap();
+        let physical = GuestPhysicalMemory::flat(memory.flat_memory());
+        for (address, count, there) in [(0x1000, 3, 3), (0x1FFC, 0x500, 0x500), (0x3FF8, 9, 2)] {
+            let mut words = vec![7];
+            assert_eq!(physical.read_words(address, count, &mut words), there);
+            let single = (0..there).map(|index| physical.read_u32_be(address + index * 4).unwrap());
+            assert_eq!(words[1..], single.collect::<Vec<_>>());
+        }
+        assert_eq!(physical.read_words(0x1002, 1, &mut Vec::new()), 0);
+        assert_eq!(
+            physical.read_words(GPU_PHYSICAL_APERTURE_SIZE, 1, &mut Vec::new()),
+            0
         );
     }
 

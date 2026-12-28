@@ -3175,6 +3175,10 @@ impl GuestScheduler {
         self.signals.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn signals(&self) -> u64 {
+        self.signals.load(Ordering::Relaxed)
+    }
+
     /// Whether some thread is only waiting for its time to come (see [`Self::park`]).
     fn has_parked_threads(&self) -> bool {
         let inner = self.inner.lock().expect("guest scheduler poisoned");
