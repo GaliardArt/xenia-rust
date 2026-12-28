@@ -2534,8 +2534,9 @@ fn trace_calls_enabled() -> bool {
 const PLAIN_BATCH_INSTRUCTIONS: usize = 128;
 /// How long a guest thread keeps its hardware thread before others get a chance.
 const QUANTUM_DURATION: Duration = Duration::from_millis(10);
-/// The same for recompiled code; between batches the quantum's time limit is checked.
-const RECOMPILED_BATCH_INSTRUCTIONS: usize = 50_000;
+/// The same for recompiled code, some 70 microseconds of it: as much as a turn has, because the
+/// guest thread stands still between batches until the kernel gets round to it.
+const RECOMPILED_BATCH_INSTRUCTIONS: usize = 200_000;
 
 /// The turn of one guest thread on a hardware thread.
 struct GuestQuantum {
