@@ -15,6 +15,7 @@ mod compiler;
 mod device;
 mod edram;
 mod geometry;
+mod recorder;
 pub mod texture;
 mod timings;
 pub mod translator;
@@ -23,9 +24,12 @@ use crate::shader::ShaderStage;
 use ash::vk;
 use ash::vk::Handle;
 use compiler::{Finished, ShaderFiles, Workers};
-use device::{Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole};
+use device::{
+    Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole, whole_barrier,
+};
 use edram::Edram;
 use geometry::{Geometry, KEPT_BYTES, Place};
+use recorder::{Attachments, Recorder, Step};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -634,11 +638,15 @@ impl Renderer {
     pub fn new() -> Result<Self, String> {
         let gpu = Gpu::new()?;
         let failed = |error: vk::Result| format!("renderer setup: {error}");
+        let recorder = Arc::new(Recorder::new(&gpu.device));
         let mut frames = Vec::new();
         for _ in 0..FRAMES {
             frames.push(
-                gpu.frame(frames.len() as u64 * device::UPLOAD_BYTES)
-                    .map_err(failed)?,
+                gpu.frame(
+                    frames.len() as u64 * device::UPLOAD_BYTES,
+                    Arc::clone(&recorder),
+                )
+                .map_err(failed)?,
             );
         }
         let timings = timings::Timings::from_environment(&gpu, FRAMES).map_err(failed)?;
@@ -768,7 +776,11 @@ impl Renderer {
     }
 
     fn draws(&self) -> vk::CommandBuffer {
-        self.frames[self.current].draws
+        self.frames[self.current].draws()
+    }
+
+    fn record(&self, step: Step) {
+        self.frames[self.current].record(step);
     }
 
     fn begin(&mut self) -> GpuResult<()> {
@@ -792,13 +804,15 @@ impl Renderer {
         let frame = &mut self.frames[self.current];
         // SAFETY: as above, the frame's objects are idle.
         unsafe {
-            device.reset_command_pool(frame.pool, vk::CommandPoolResetFlags::empty())?;
+            for pool in [frame.pool, frame.draw_pool] {
+                device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
+            }
             device
                 .reset_descriptor_pool(frame.descriptors, vk::DescriptorPoolResetFlags::empty())?;
             let once = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             device.begin_command_buffer(frame.uploads, &once)?;
-            device.begin_command_buffer(frame.draws, &once)?;
+            device.begin_command_buffer(frame.draws(), &once)?;
         }
         for image in std::mem::take(&mut frame.garbage) {
             if image.usage == RESOLVE_USAGE {
@@ -902,8 +916,8 @@ impl Renderer {
         // SAFETY: both command buffers are in the recording state and outside a pass.
         unsafe {
             device.end_command_buffer(frame.uploads)?;
-            device.end_command_buffer(frame.draws)?;
-            let buffers = [frame.uploads, frame.draws];
+            device.end_command_buffer(frame.draws())?;
+            let buffers = [frame.uploads, frame.draws()];
             let submit = vk::SubmitInfo::default().command_buffers(&buffers);
             device.queue_submit(self.gpu.queue, &[submit], frame.fence)?;
         }
@@ -914,22 +928,7 @@ impl Renderer {
     }
 
     fn barrier(&self, commands: vk::CommandBuffer) {
-        let barrier = [vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-        let all = vk::PipelineStageFlags::ALL_COMMANDS;
-        // SAFETY: recording command buffer, outside a pass.
-        unsafe {
-            self.gpu.device.cmd_pipeline_barrier(
-                commands,
-                all,
-                all,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
-        }
+        whole_barrier(&self.gpu.device, commands);
     }
 
     fn transition(
@@ -995,10 +994,7 @@ impl Renderer {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
-            let commands = self.draws();
-            // SAFETY: a rendering pass is active in this command buffer.
-            unsafe { self.gpu.device.cmd_end_rendering(commands) };
-            self.barrier(commands);
+            self.record(Step::End);
             self.mark(|| "other".to_owned());
         }
     }
@@ -1006,7 +1002,7 @@ impl Renderer {
     /// Names the GPU work recorded from here on, for `XENIA_RENDER_GPU_TIMES`.
     fn mark(&mut self, label: impl FnOnce() -> String) {
         if let Some(timings) = &mut self.timings {
-            let commands = self.frames[self.current].draws;
+            let commands = self.frames[self.current].draws();
             timings.mark(&self.gpu, self.current, commands, label());
         }
     }
@@ -1229,38 +1225,21 @@ impl Renderer {
                 views[slot] = self.gpu.view(image, identity)?;
             }
         }
-        let attachment = |view| {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::GENERAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
-        };
         let count = pass
             .colors
             .iter()
             .rposition(Option::is_some)
             .map_or(0, |last| last + 1);
-        let colors: Vec<_> = views[..count]
-            .iter()
-            .map(|view| attachment(*view))
-            .collect();
-        let depth = attachment(views[4]);
-        let mut info = vk::RenderingInfo::default()
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: pass.width,
-                    height: pass.height,
-                },
-            })
-            .layer_count(1)
-            .color_attachments(&colors);
-        if pass.depth.is_some() {
-            info = info.depth_attachment(&depth).stencil_attachment(&depth);
-        }
-        // SAFETY: attachments are live general-layout images at least as large as the area.
-        unsafe { self.gpu.device.cmd_begin_rendering(self.draws(), &info) };
+        let [first, second, third, fourth, depth] = views;
+        self.record(Step::Begin(Box::new(Attachments {
+            colors: [first, second, third, fourth],
+            color_count: count,
+            depth: pass.depth.map(|_| depth),
+            extent: vk::Extent2D {
+                width: pass.width,
+                height: pass.height,
+            },
+        })));
         self.mark(|| {
             let colors: Vec<_> = pass.colors.iter().flatten().collect();
             format!(
@@ -2117,49 +2096,31 @@ impl Renderer {
         };
         let bound = self.bound.replace((pipeline, state));
         if bound.is_none_or(|(_, known)| known != state) {
-            self.set_state(&state, (VIEWPORT, VIEWPORT));
+            self.record(Step::State(state, (VIEWPORT, VIEWPORT)));
         }
-        let commands = self.draws();
-        let frame = &self.frames[self.current];
-        let device = &self.gpu.device;
-        // SAFETY: a pass is active, and every bound object matches `layout` and stays alive
-        // until the frame's fence signals.
-        unsafe {
-            if bound.is_none_or(|(known, _)| known != pipeline) {
-                device.cmd_bind_pipeline(commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            }
-            device.cmd_bind_descriptor_sets(
-                commands,
-                vk::PipelineBindPoint::GRAPHICS,
-                layout,
-                0,
-                &[frame.system_set, sets[0], sets[1]],
-                &[
-                    system_offset as u32,
-                    constants[0] as u32,
-                    constants[1] as u32,
-                ],
-            );
-            match mode {
-                VertexMode::Indexed => {
-                    device.cmd_bind_index_buffer(
-                        commands,
-                        self.memory.buffer,
-                        index_base,
-                        if short {
-                            vk::IndexType::UINT16
-                        } else {
-                            vk::IndexType::UINT32
-                        },
-                    );
-                    device.cmd_draw_indexed(commands, list.count, 1, 0, 0, 0);
-                }
-                VertexMode::Rectangle => {
-                    device.cmd_draw(commands, list.count / 3 * 6, 1, 0, 0);
-                }
-                VertexMode::Point => device.cmd_draw(commands, list.count * 6, 1, 0, 0),
-            }
-        }
+        self.record(Step::Draw(recorder::Draw {
+            pipeline: bound
+                .is_none_or(|(known, _)| known != pipeline)
+                .then_some(pipeline),
+            layout,
+            sets: [self.frames[self.current].system_set, sets[0], sets[1]],
+            offsets: [
+                system_offset as u32,
+                constants[0] as u32,
+                constants[1] as u32,
+            ],
+            mode,
+            count: list.count,
+            indices: (
+                self.memory.buffer,
+                index_base,
+                if short {
+                    vk::IndexType::UINT16
+                } else {
+                    vk::IndexType::UINT32
+                },
+            ),
+        }));
         if let (Some(word), Some(key)) = (cleared.and_then(|clear| clear.depth), pass_depth) {
             self.edram.fill(key, rows, word);
         }
@@ -2618,80 +2579,6 @@ impl Renderer {
         };
         system[24..32].copy_from_slice(&registers[reg::BOOL_CONSTANTS..reg::BOOL_CONSTANTS + 8]);
         system[32..64].copy_from_slice(&registers[reg::LOOP_CONSTANTS..reg::LOOP_CONSTANTS + 32]);
-    }
-
-    fn set_state(&self, state: &DrawState, (width, height): (u32, u32)) {
-        let commands = self.draws();
-        let device = &self.gpu.device;
-        let (raster, depth) = (state.raster, state.depth);
-        // Rectangles and points have no back: they are never culled, and what differs by face is
-        // for them as for the front. The two host triangles of a rectangle may face either way.
-        let cull = if state.class == 2 && state.indexed {
-            vk::CullModeFlags::from_raw(raster & 3)
-        } else {
-            vk::CullModeFlags::NONE
-        };
-        let front_face = if raster & 4 != 0 {
-            vk::FrontFace::CLOCKWISE
-        } else {
-            vk::FrontFace::COUNTER_CLOCKWISE
-        };
-        let z_enable = depth & 2 != 0;
-        let biased = state.class == 2 && raster >> 11 & if state.indexed { 3 } else { 4 } != 0;
-        let [bias_scale, bias_offset] = state.bias.map(f32::from_bits);
-        let stencil = |face, shift: u32, reference: u32| {
-            let op = |at: u32| vk::StencilOp::from_raw((depth >> (at + shift) & 7) as i32);
-            // SAFETY: recording command buffer; Vulkan's enumerations match the console's.
-            unsafe {
-                device.cmd_set_stencil_op(
-                    commands,
-                    face,
-                    op(11),
-                    op(14),
-                    op(17),
-                    vk::CompareOp::from_raw((depth >> (8 + shift) & 7) as i32),
-                );
-                device.cmd_set_stencil_reference(commands, face, reference & 0xFF);
-                device.cmd_set_stencil_compare_mask(commands, face, reference >> 8 & 0xFF);
-                device.cmd_set_stencil_write_mask(commands, face, reference >> 16 & 0xFF);
-            }
-        };
-        let [front, back] = state.stencil;
-        if depth >> 7 & 1 != 0 && state.indexed {
-            stencil(vk::StencilFaceFlags::FRONT, 0, front);
-            stencil(vk::StencilFaceFlags::BACK, 12, back);
-        } else {
-            stencil(vk::StencilFaceFlags::FRONT_AND_BACK, 0, front);
-        }
-        // SAFETY: recording command buffer; all of this is dynamic state of every pipeline.
-        unsafe {
-            device.cmd_set_viewport(
-                commands,
-                0,
-                &[vk::Viewport {
-                    x: 0.0,
-                    y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
-                    min_depth: 0.0,
-                    max_depth: 1.0,
-                }],
-            );
-            device.cmd_set_scissor(commands, 0, &[state.scissor]);
-            device.cmd_set_cull_mode(commands, cull);
-            device.cmd_set_front_face(commands, front_face);
-            device.cmd_set_depth_test_enable(commands, z_enable);
-            device.cmd_set_depth_write_enable(commands, z_enable && depth & 4 != 0);
-            device.cmd_set_depth_compare_op(
-                commands,
-                vk::CompareOp::from_raw((depth >> 4 & 7) as i32),
-            );
-            device.cmd_set_stencil_test_enable(commands, depth & 1 != 0);
-            device.cmd_set_depth_bias_enable(commands, biased);
-            // Offsets are in depth units; the constant factor counts float ULPs near one.
-            device.cmd_set_depth_bias(commands, bias_offset * 8_388_608.0, 0.0, bias_scale / 16.0);
-            device.cmd_set_blend_constants(commands, &state.blend.map(f32::from_bits));
-        }
     }
 
     // ----- Frame capture ---------------------------------------------------------------------
@@ -3260,6 +3147,7 @@ impl Renderer {
                 pending: false,
             });
         }
+        let commands = frame.draws();
         let readback = frame.readback.as_mut().expect("created above");
         (readback.width, readback.height) = size;
         readback.swizzle = swizzle;
@@ -3276,7 +3164,7 @@ impl Renderer {
         // SAFETY: the buffer holds `size` texels and the image is in the general layout.
         unsafe {
             self.gpu.device.cmd_copy_image_to_buffer(
-                frame.draws,
+                commands,
                 staging.image,
                 vk::ImageLayout::GENERAL,
                 readback.buffer.buffer,
@@ -3292,6 +3180,8 @@ impl Renderer {
 impl Drop for Renderer {
     fn drop(&mut self) {
         self.workers.finish();
+        // Nothing may be recording any more.
+        self.draws();
         let device = &self.gpu.device;
         // SAFETY: the device is idle before anything is destroyed, each object once.
         unsafe {

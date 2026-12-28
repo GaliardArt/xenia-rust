@@ -1,10 +1,11 @@
 //! Vulkan 1.3 device, images and per-frame resources of the general renderer.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ash::{Device, Entry, Instance, vk};
 
 use super::blocks::{BLOCK_BYTES, Space};
+use super::recorder::{Recorder, Step};
 
 pub type GpuResult<T> = Result<T, vk::Result>;
 
@@ -401,21 +402,27 @@ impl Gpu {
     }
 
     /// `base`: where in the shared buffer this frame's uploads go.
-    pub fn frame(&self, base: u64) -> GpuResult<Frame> {
+    pub fn frame(&self, base: u64, recorder: Arc<Recorder>) -> GpuResult<Frame> {
         // SAFETY: plain creation of handles owned by the frame.
         unsafe {
-            let pool = self.device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(self.family)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                None,
-            )?;
-            let commands = self.device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(2),
-            )?;
+            // Two pools: the buffers are recorded by different threads.
+            let commands = || {
+                let pool = self.device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(self.family)
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )?;
+                let commands = self.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?;
+                GpuResult::Ok((pool, commands[0]))
+            };
+            let (pool, uploads) = commands()?;
+            let (draw_pool, draws) = commands()?;
             let sizes = [
                 size(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, 16),
                 size(vk::DescriptorType::STORAGE_BUFFER, 16),
@@ -430,8 +437,10 @@ impl Gpu {
             )?;
             Ok(Frame {
                 pool,
-                uploads: commands[0],
-                draws: commands[1],
+                draw_pool,
+                uploads,
+                draws,
+                recorder,
                 fence: self
                     .device
                     .create_fence(&vk::FenceCreateInfo::default(), None)?,
@@ -461,6 +470,7 @@ impl Gpu {
         // SAFETY: called with the device idle.
         unsafe {
             self.device.destroy_command_pool(frame.pool, None);
+            self.device.destroy_command_pool(frame.draw_pool, None);
             self.device.destroy_fence(frame.fence, None);
             self.device.destroy_descriptor_pool(frame.descriptors, None);
         }
@@ -505,9 +515,11 @@ pub struct Readback {
 
 pub struct Frame {
     pub pool: vk::CommandPool,
+    pub draw_pool: vk::CommandPool,
     /// Texture uploads, submitted ahead of `draws`.
     pub uploads: vk::CommandBuffer,
-    pub draws: vk::CommandBuffer,
+    draws: vk::CommandBuffer,
+    recorder: Arc<Recorder>,
     pub fence: vk::Fence,
     pub descriptors: vk::DescriptorPool,
     pub upload: Buffer,
@@ -525,6 +537,17 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The commands after `uploads`, once every step noted so far is recorded in them.
+    pub fn draws(&self) -> vk::CommandBuffer {
+        self.recorder.finish();
+        self.draws
+    }
+
+    /// Has a step of a pass recorded into [`Self::draws`], some time soon.
+    pub fn record(&self, step: Step) {
+        self.recorder.push(self.draws, step);
+    }
+
     /// Whether `bytes` more uploads and one more draw fit.
     pub fn has_room(&self, bytes: u64) -> bool {
         self.used + bytes + 4096 <= self.upload.size
@@ -550,6 +573,26 @@ impl Frame {
             target.copy_from_slice(&word.to_le_bytes());
         }
         offset
+    }
+}
+
+/// Everything before is done, and seen, before anything after begins.
+pub fn whole_barrier(device: &ash::Device, commands: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+    let all = vk::PipelineStageFlags::ALL_COMMANDS;
+    // SAFETY: recording command buffer, outside a pass.
+    unsafe {
+        device.cmd_pipeline_barrier(
+            commands,
+            all,
+            all,
+            vk::DependencyFlags::empty(),
+            &barrier,
+            &[],
+            &[],
+        );
     }
 }
 

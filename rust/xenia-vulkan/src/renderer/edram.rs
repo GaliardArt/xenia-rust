@@ -3,7 +3,7 @@
 //! half the size with four samples a pixel, to shrink it. Each surface is an image of its own
 //! here, so every tile has an owner, and what it holds moves when another surface needs it.
 
-use super::device::{Buffer, Frame, Gpu, GpuResult, Image, first_layer};
+use super::device::{Buffer, Frame, Gpu, GpuResult, Image, first_layer, whole_barrier};
 use super::{EDRAM_TILES, TargetKey, translator};
 use ash::vk;
 use xenia_core::fast_hash::FastMap;
@@ -305,7 +305,7 @@ impl Edram {
         ];
         let offset = frame.upload_words(&job, 256) as u32;
         let (width, height) = key.tile_pixels();
-        let commands = frame.draws;
+        let commands = frame.draws();
         // SAFETY: outside a pass; the set matches the layout and lives as long as the frame.
         unsafe {
             gpu.device
@@ -345,14 +345,14 @@ impl Edram {
         // SAFETY: the regions lie inside the general-layout image and the buffer.
         unsafe {
             gpu.device.cmd_copy_image_to_buffer(
-                frame.draws,
+                frame.draws(),
                 image.image,
                 vk::ImageLayout::GENERAL,
                 self.texels.buffer,
                 &copies,
             );
         }
-        barrier(gpu, frame.draws);
+        barrier(gpu, frame.draws());
         let depth = key.color.is_none();
         self.convert(gpu, frame, key, tiles, false, float_depth, depth);
     }
@@ -376,14 +376,14 @@ impl Edram {
         // SAFETY: the regions lie inside the general-layout image and the buffer.
         unsafe {
             gpu.device.cmd_copy_buffer_to_image(
-                frame.draws,
+                frame.draws(),
                 self.texels.buffer,
                 image.image,
                 vk::ImageLayout::GENERAL,
                 &copies,
             );
         }
-        barrier(gpu, frame.draws);
+        barrier(gpu, frame.draws());
     }
 
     /// Copies a rectangle of a depth surface to an 8_8_8_8 image as the raw words a title sees
@@ -438,14 +438,14 @@ impl Edram {
         // SAFETY: callers keep the rectangle inside both images; its rows are in the buffer.
         unsafe {
             gpu.device.cmd_copy_buffer_to_image(
-                frame.draws,
+                frame.draws(),
                 self.texels.buffer,
                 target.image,
                 vk::ImageLayout::GENERAL,
                 &copy,
             );
         }
-        barrier(gpu, frame.draws);
+        barrier(gpu, frame.draws());
     }
 
     pub fn destroy(&self, gpu: &Gpu) {
@@ -472,22 +472,7 @@ fn texel_bytes(key: TargetKey) -> u64 {
 }
 
 fn barrier(gpu: &Gpu, commands: vk::CommandBuffer) {
-    let barrier = [vk::MemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-    let all = vk::PipelineStageFlags::ALL_COMMANDS;
-    // SAFETY: recording command buffer, outside a pass.
-    unsafe {
-        gpu.device.cmd_pipeline_barrier(
-            commands,
-            all,
-            all,
-            vk::DependencyFlags::empty(),
-            &barrier,
-            &[],
-            &[],
-        );
-    }
+    whole_barrier(&gpu.device, commands);
 }
 
 /// Whether pixel rows `rows` consist of whole tiles.
