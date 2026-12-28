@@ -11,6 +11,7 @@
 
 pub mod backend;
 mod blocks;
+mod chain;
 mod compiler;
 mod depth_copy;
 mod device;
@@ -25,6 +26,7 @@ pub mod translator;
 use crate::shader::ShaderStage;
 use ash::vk;
 use ash::vk::Handle;
+use chain::Chain;
 use compiler::{Finished, ShaderFiles, Workers};
 use depth_copy::{DepthCopy, Rectangle};
 use device::{
@@ -308,9 +310,9 @@ pub struct Renderer {
     /// Per bank: the constants last uploaded in this frame.
     constants: [Constants; 2],
     /// Index lists by the content they were made from, as in [`Geometry`].
-    index_lists: FastMap<(u64, u64), IndexList>,
+    index_lists: Chain<(u64, u64), IndexList>,
     /// By address, kind and restart index.
-    index_sources: FastMap<(u32, u64, u64), KnownIndices>,
+    index_sources: Chain<(u32, u64, u64), KnownIndices>,
     /// Whether `index_bytes` holds the indices of the draw at hand.
     index_loaded: bool,
     /// Room for the shaders' `System` block.
@@ -750,8 +752,8 @@ impl Renderer {
             geometry: Geometry::new(KEPT_BASE),
             kept_copies: Vec::new(),
             constants: Default::default(),
-            index_lists: FastMap::default(),
-            index_sources: FastMap::default(),
+            index_lists: Chain::default(),
+            index_sources: Chain::default(),
             index_loaded: false,
             system: Vec::new(),
             index_bytes: Vec::new(),
@@ -2152,6 +2154,13 @@ impl Renderer {
             || read.hash(address, length),
             (!small).then_some(|| sample_hash(address, length, read)),
         );
+        // Its bytes are far from the processor: have them on their way. Index lists have the high
+        // bit set.
+        if let Some((address, length)) = self.geometry.upcoming()
+            && length <= 16384
+        {
+            read.expect(address as u32, length.min(512) as u32);
+        }
         if let Place::Present(offset) = place {
             return offset;
         }
@@ -2222,7 +2231,7 @@ impl Renderer {
                 format = width << 8 | u32::from(endian_mode);
                 let address = physical_address & !(width - 1);
                 let at = (address, u64::from(format) << 32 | count, restart);
-                if let Some(known) = self.index_sources.get(&at)
+                if let Some(known) = self.index_sources.get_mut(&at)
                     && known.checked == self.frame_number
                     && known.steady >= geometry::STEADY
                 {
@@ -2250,7 +2259,7 @@ impl Renderer {
             content_hash(content.as_flattened()),
             self.index_bytes.len() as u64 | 1 << 63,
         );
-        let list = if let Some(known) = self.index_lists.get(&key) {
+        let list = if let Some(known) = self.index_lists.get_mut(&key) {
             *known
         } else {
             let (class, list) = decode_indices(command, indices, registers, &self.index_bytes)
@@ -2264,20 +2273,21 @@ impl Renderer {
             if self.index_lists.len() > 200_000 {
                 self.index_lists.clear();
             }
-            self.index_lists.insert(key, known);
-            known
+            *self.index_lists.get_or_insert_with(key, || known)
         };
         if let Some(source) = source {
             if self.index_sources.len() > 200_000 {
                 self.index_sources.clear();
             }
             let frame = self.frame_number;
-            let known = self.index_sources.entry(source).or_insert(KnownIndices {
-                key,
-                list,
-                checked: frame,
-                steady: 0,
-            });
+            let known = self
+                .index_sources
+                .get_or_insert_with(source, || KnownIndices {
+                    key,
+                    list,
+                    checked: frame,
+                    steady: 0,
+                });
             if known.key != key {
                 (known.key, known.list, known.steady) = (key, list, 0);
             } else if known.checked != frame {

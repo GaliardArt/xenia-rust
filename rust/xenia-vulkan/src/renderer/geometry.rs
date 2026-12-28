@@ -3,7 +3,7 @@
 //! Most of what a title draws is the same in every frame. Such data stays in the GPU's memory;
 //! only what is new, or changes all the time, travels across the bus again.
 
-use xenia_core::fast_hash::FastMap;
+use super::chain::Chain;
 
 /// Room for data that stays.
 pub const KEPT_BYTES: u64 = 256 << 20;
@@ -12,6 +12,11 @@ pub const KEPT_BYTES: u64 = 256 << 20;
 const FULL: u64 = KEPT_BYTES / 8 * 7;
 /// After this many frames without a change, a range is mostly compared by samples.
 pub const STEADY: u32 = 8;
+/// Data nobody asked for in this many frames is forgotten. Its room on the GPU comes back when
+/// everything is.
+const STALE: u64 = 300;
+/// So many entries are not worth looking for stale ones.
+const FEW: usize = 8192;
 /// Every so many frames even a steady range is compared whole.
 const WHOLE_EVERY: u64 = 8;
 
@@ -42,19 +47,24 @@ pub struct Geometry {
     /// Where the room for data that stays begins; every place given out counts from the same
     /// origin as this.
     base: u64,
-    entries: FastMap<(u64, u64), Entry>,
+    entries: Chain<(u64, u64), Entry>,
     used: u64,
     /// Counts submissions: what is uploaded for one is gone in the next.
     submission: u64,
+    frame: u64,
+    /// Look for stale entries when there are this many.
+    sweep_at: usize,
 }
 
 impl Geometry {
     pub fn new(base: u64) -> Self {
         Self {
             base,
-            entries: FastMap::default(),
+            entries: Chain::default(),
             used: 0,
             submission: 0,
+            frame: 0,
+            sweep_at: FEW,
         }
     }
 
@@ -66,6 +76,12 @@ impl Geometry {
         if full {
             self.entries.clear();
             self.used = 0;
+        } else if self.entries.len() > self.sweep_at {
+            // Titles write much to ever new places. Left here, it would fill the table and then
+            // everything had to be uploaded again.
+            let frame = self.frame;
+            self.entries.retain(|entry| entry.checked + STALE > frame);
+            self.sweep_at = (self.entries.len() * 2).max(FEW);
         }
         full
     }
@@ -83,8 +99,9 @@ impl Geometry {
         hash: impl FnOnce() -> u64,
         samples: Option<impl FnOnce() -> u64>,
     ) -> Place {
+        self.frame = frame;
         let submission = self.submission;
-        let entry = self.entries.entry(key).or_default();
+        let entry = self.entries.get_or_insert_with(key, Entry::default);
         let known = entry.checked == frame && (samples.is_some() || entry.steady >= STEADY);
         if !known {
             let samples = samples.map_or(0, |samples| samples());
@@ -118,6 +135,12 @@ impl Geometry {
         let offset = self.base + start;
         entry.kept = Some(offset);
         Place::Keep(offset)
+    }
+
+    /// The range that will probably be asked for next, if it is one to be compared then.
+    pub fn upcoming(&self) -> Option<(u64, u64)> {
+        let (key, entry) = self.entries.upcoming()?;
+        (entry.steady < STEADY).then_some(*key)
     }
 
     pub fn uploaded(&mut self, key: (u64, u64), offset: u64) {
@@ -193,6 +216,22 @@ mod tests {
         }
         // Steady from the ninth frame on.
         assert_eq!(whole, 8 * 2 + 4);
+    }
+
+    #[test]
+    fn data_that_does_not_come_back_is_forgotten() {
+        let mut geometry = Geometry::new(BASE);
+        for frame in 1..=900 {
+            geometry.begin();
+            for at in 0..200 {
+                let key = (frame << 16 | at, 64);
+                geometry.find(key, frame, 64, || 7, None::<fn() -> u64>);
+            }
+            let place = find(&mut geometry, frame, 7);
+            assert_eq!(place == Place::Passing, frame == 1);
+        }
+        // Those of 300 frames, and as many until the next look.
+        assert!(geometry.entries.len() <= 2 * 300 * 201);
     }
 
     #[test]
