@@ -36,6 +36,7 @@ Outros jogos ainda não foram verificados com o renderizador novo.
 
 ## Se algo der errado
 
+- A primeira abertura de um jogo, e a primeira depois de atualizar o emulador, é mais pesada: o código do jogo é traduzido e guardado em `~/.cache/xenia-rust/code` (algumas centenas de MB por jogo, no máximo 1 GB). A pasta pode ser apagada; ela é refeita.
 - `XENIA_ONE_CPU=1` faz as seis threads de hardware do jogo se revezarem numa só do computador, como antes. É mais lento; serve para saber se um defeito vem da execução em paralelo.
 - `XENIA_RENDER_STATS=1` e `XENIA_RENDER_GPU_TIMES=1` mostram, a cada 60 quadros, quanto foi desenhado e onde a placa de vídeo gastou o tempo.
 - `XENIA_STALLS=1` mostra o que segurou o emulador por mais de 8 ms (disco, shaders, espera pela placa) e, a cada 5 segundos, os totais, incluindo as falhas de som.

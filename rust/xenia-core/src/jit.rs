@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::offset_of;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -33,17 +34,23 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
 
 use crate::cpu::{PPC_MSR_PR, PpcError, PpcInterpreter, PpcState, Reservation};
-use crate::fast_hash::FastSet;
+use crate::fast_hash::{FastSet, content_hash};
 use crate::guest_arena::{
     FlatMemory, GuestArena, PAGE_COMPILED, PAGE_LOOSE_READ, PAGE_LOOSE_WRITE,
 };
 use crate::memory::GuestMemoryAccess;
 
 mod lanes;
+mod saved;
+
+use saved::Saved;
 
 const CODE_SIZE: usize = 512 << 20;
 /// Host entry per guest word: 2^30 entries of 8 bytes, committed on demand.
 const TABLE_SIZE: usize = 8 << 30;
+/// Recompiled code contains the address of the table. Being the same in every run, it lets the
+/// code be kept. Far from where the system puts things.
+const TABLE_ADDRESS: usize = 0x2000_0000_0000;
 const REGION_LIMIT: usize = 1200;
 const XER_CA: i64 = 1 << 29;
 /// The longest function, its return included, that is copied to where it is called.
@@ -77,10 +84,15 @@ struct HostRange {
 
 impl HostRange {
     fn new(size: usize, protection: i32) -> Option<Self> {
+        Self::at(std::ptr::null_mut(), size, protection)
+    }
+
+    /// At `wanted` if nothing is there, else anywhere.
+    fn at(wanted: *mut libc::c_void, size: usize, protection: i32) -> Option<Self> {
         // SAFETY: a fresh anonymous mapping; the result is checked.
         let base = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                wanted,
                 size,
                 protection,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
@@ -172,6 +184,9 @@ struct Code {
     compiler: Compiler,
     workspace: Workspace,
     background: Option<Background>,
+    /// Regions of earlier runs, and how many of them were used.
+    saved: Option<Arc<Saved>>,
+    taken: u64,
     code: HostRange,
     used: usize,
     table: Arc<HostRange>,
@@ -213,18 +228,63 @@ impl Workspace {
 
 struct Compiled {
     host_code: Vec<u8>,
-    region: Region,
+    /// Address and instruction: the region's own ones, then those of copied functions.
+    code: Vec<(u32, u32)>,
+    /// How many are the region's own.
+    own: usize,
+    /// See [`Region::entries`].
+    entries: Vec<u32>,
+}
+
+impl Compiled {
+    /// Whether the guest still has the instructions this was made from.
+    fn is_current(&self, fetch: impl Fn(u32) -> Option<u32>) -> bool {
+        let mut code = self.code.iter();
+        code.all(|(pc, instruction)| fetch(*pc) == Some(*instruction))
+    }
 }
 
 impl Compiler {
-    fn compile(&self, entry: u32, workspace: &mut Workspace) -> Option<Compiled> {
-        let region = Region::scan(entry, |pc| self.memory.fetch(pc))?;
+    /// Names everything but the guest's instructions that host code depends on.
+    fn key(&self) -> Option<u64> {
+        let program = std::fs::read("/proc/self/exe").ok()?;
+        let processor: Vec<String> = self
+            .isa
+            .isa_flags()
+            .iter()
+            .map(|flag| flag.to_string())
+            .collect();
+        let parts = [
+            content_hash(&program),
+            content_hash(processor.join(" ").as_bytes()),
+            self.has_fma.into(),
+            self.table as u64,
+        ];
+        Some(content_hash(parts.map(u64::to_le_bytes).as_flattened()))
+    }
+
+    /// `table`: the entry table, for what is compiled already.
+    fn compile(
+        &self,
+        entry: u32,
+        table: &HostRange,
+        workspace: &mut Workspace,
+    ) -> Option<Compiled> {
+        let known = |pc| !table.entry(pc).is_null();
+        let region = Region::scan(entry, |pc| self.memory.fetch(pc), known)?;
         workspace.context.func =
             Function::with_name_signature(UserFuncName::default(), region_signature());
         let builder = FunctionBuilder::new(&mut workspace.context.func, &mut workspace.builder);
         Translator::new(builder, &region, self.table, self.has_fma).translate();
         let host_code = self.generate(workspace)?;
-        Some(Compiled { host_code, region })
+        let own = region.code.len();
+        let copied = region.leaves.into_values().flatten();
+        Some(Compiled {
+            host_code,
+            code: region.code.into_iter().chain(copied).collect(),
+            own,
+            entries: region.entries,
+        })
     }
 
     /// Host code for the function in the workspace.
@@ -267,13 +327,14 @@ struct Background {
 }
 
 impl Background {
-    fn start(compiler: &Compiler, table: &Arc<HostRange>) -> Self {
+    fn start(compiler: &Compiler, table: &Arc<HostRange>, saved: Option<Arc<Saved>>) -> Self {
         let (jobs, queue) = mpsc::channel::<(u64, u32)>();
         let (results, finished) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
         let threads = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
         for index in 0..threads.clamp(1, 6) {
             let (compiler, table) = (compiler.clone(), Arc::clone(table));
+            let saved = saved.clone();
             let (queue, results) = (Arc::clone(&queue), results.clone());
             let work = move || {
                 let mut workspace = Workspace::new();
@@ -284,8 +345,11 @@ impl Background {
                     let started = Instant::now();
                     let covered = !table.entry(entry).is_null();
                     let compiled = (!covered)
-                        .then(|| compiler.compile(entry, &mut workspace))
+                        .then(|| compiler.compile(entry, &table, &mut workspace))
                         .flatten();
+                    if let (Some(saved), Some(compiled)) = (&saved, &compiled) {
+                        saved.add(entry, compiled);
+                    }
                     let finished = Finished {
                         generation,
                         entry,
@@ -372,7 +436,7 @@ impl Jit {
             return None;
         }
         let read_write = libc::PROT_READ | libc::PROT_WRITE;
-        let table = Arc::new(HostRange::new(TABLE_SIZE, read_write)?);
+        let table = Arc::new(HostRange::at(TABLE_ADDRESS as _, TABLE_SIZE, read_write)?);
         let mut code = Code {
             compiler: Compiler {
                 memory: FlatMemory::new(arena),
@@ -382,6 +446,8 @@ impl Jit {
             },
             workspace: Workspace::new(),
             background: None,
+            saved: None,
+            taken: 0,
             code: HostRange::new(CODE_SIZE, read_write | libc::PROT_EXEC)?,
             used: 0,
             table,
@@ -406,11 +472,16 @@ impl Jit {
         })
     }
 
-    /// Compiles on other threads, and only code that runs repeatedly.
-    pub fn in_background(self) -> Self {
+    /// Compiles on other threads, and only code that runs repeatedly. With `files`, a path
+    /// without extension, what is compiled is kept there for the next run.
+    pub fn in_background(self, files: Option<&Path>) -> Self {
         {
             let mut code = self.code();
-            code.background = Some(Background::start(&code.compiler, &code.table));
+            code.saved = files
+                .and_then(|path| Saved::open(path, code.compiler.key()?))
+                .map(Arc::new);
+            let saved = code.saved.clone();
+            code.background = Some(Background::start(&code.compiler, &code.table, saved));
         }
         self
     }
@@ -454,6 +525,14 @@ impl Jit {
         if pc & 3 != 0 || code.rejected.contains(&pc) {
             return None;
         }
+        if let Some(saved) = &code.saved {
+            let memory = &code.compiler.memory;
+            if let Some(compiled) = saved.find(pc, |pc| memory.fetch(pc)) {
+                code.taken += 1;
+                code.install(pc, &compiled)?;
+                return Some(self.entry(pc));
+            }
+        }
         let inside = code.inside.contains(&pc);
         if let Some(background) = &mut code.background {
             let factor = if inside { VISITS_INSIDE } else { 1 };
@@ -462,7 +541,7 @@ impl Jit {
         }
         let code = &mut *code;
         let started = Instant::now();
-        let compiled = code.compiler.compile(pc, &mut code.workspace);
+        let compiled = code.compiler.compile(pc, &code.table, &mut code.workspace);
         code.compile_time += started.elapsed();
         if compiled
             .and_then(|compiled| code.install(pc, &compiled))
@@ -582,10 +661,11 @@ impl Code {
     fn report(&self, event: &str) {
         if stats_wanted() {
             eprintln!(
-                "jit: {event}: {} regions, {} instructions ({} distinct), {} bytes, {:.1} s compiling, {} flushes, {} interpreted, {} cold",
+                "jit: {event}: {} regions, {} instructions ({} distinct), {} from earlier runs, {} bytes, {:.1} s compiling, {} flushes, {} interpreted, {} cold",
                 self.regions,
                 self.instructions,
                 self.inside.len(),
+                self.taken,
                 self.used,
                 self.compile_time.as_secs_f32(),
                 self.flushes,
@@ -651,8 +731,7 @@ impl Code {
             }
             // The guest may have changed the code meanwhile.
             let memory = &self.compiler.memory;
-            let mut code = compiled.region.code.iter();
-            if code.all(|(pc, instruction)| memory.fetch(*pc) == Some(*instruction))
+            if compiled.is_current(|pc| memory.fetch(pc))
                 && self.install(finished.entry, &compiled).is_none()
             {
                 self.rejected.insert(finished.entry);
@@ -661,19 +740,17 @@ impl Code {
     }
 
     fn install(&mut self, entry: u32, compiled: &Compiled) -> Option<()> {
-        let region = &compiled.region;
         let address = self.emit(&compiled.host_code)?;
         write_map(address, compiled.host_code.len(), entry);
-        for page in region
+        for page in compiled
             .code
-            .keys()
-            .chain(region.leaves.values().flatten().map(|(pc, _)| pc))
-            .map(|pc| pc & !0xFFF)
+            .iter()
+            .map(|(pc, _)| pc & !0xFFF)
             .collect::<BTreeSet<_>>()
         {
             self.compiler.memory.arena().mark_compiled(page);
         }
-        for pc in &region.entries {
+        for pc in &compiled.entries {
             if *pc != entry && !self.table.entry(*pc).is_null() {
                 continue;
             }
@@ -688,8 +765,9 @@ impl Code {
             }
         }
         self.regions += 1;
-        self.instructions += region.code.len() as u64;
-        self.inside.extend(region.code.keys());
+        self.instructions += compiled.own as u64;
+        let own = &compiled.code[..compiled.own];
+        self.inside.extend(own.iter().map(|(pc, _)| pc));
         if self.regions % 1000 == 0 {
             self.report("progress");
         }
@@ -833,7 +911,13 @@ impl Region {
         }
     }
 
-    fn scan(entry: u32, fetch: impl Fn(u32) -> Option<u32>) -> Option<Self> {
+    /// Follows the code from `entry` on. It ends where code is `known`: what can be entered assumes
+    /// nothing about registers, so going there costs a jump only, and nothing is compiled twice.
+    fn scan(
+        entry: u32,
+        fetch: impl Fn(u32) -> Option<u32>,
+        known: impl Fn(u32) -> bool,
+    ) -> Option<Self> {
         let mut region = Self {
             code: BTreeMap::new(),
             leaves: BTreeMap::new(),
@@ -847,6 +931,9 @@ impl Region {
         while let Some(start) = pending.pop_front() {
             let mut pc = start;
             while !region.code.contains_key(&pc) && region.code.len() < REGION_LIMIT {
+                if pc != entry && known(pc) {
+                    break;
+                }
                 let Some(instruction) = fetch(pc) else { break };
                 region.code.insert(pc, instruction);
                 let next = pc.wrapping_add(4);
@@ -1538,6 +1625,18 @@ impl<'a> Translator<'a> {
                 self.inherited.insert(target, self.cache.clone());
             }
         } else {
+            // A loop may go through several regions, none of which sees it.
+            if target <= self.pc {
+                let budget = self.b.use_var(self.budget);
+                let on = self.b.create_block();
+                let stop = self.b.create_block();
+                self.b.set_cold_block(stop);
+                let enough = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, budget, 0);
+                self.b.ins().brif(enough, on, &[], stop, &[]);
+                self.b.switch_to_block(stop);
+                self.leave_at(target, budget);
+                self.b.switch_to_block(on);
+            }
             let pc = self.b.ins().iconst(types::I32, i64::from(target));
             let slot = self
                 .b
@@ -3848,10 +3947,39 @@ mod tests {
         }
         // Calls are not left out of the region for a function that is no such leaf.
         let words = |pc: u32| code.get(((pc - CODE) / 4) as usize).copied();
-        let region = Region::scan(CODE, words).unwrap();
+        let region = Region::scan(CODE, words, |_| false).unwrap();
         assert_eq!(region.leaves[&(CODE + 8)].len(), 4);
         assert!(!region.entries.contains(&(CODE + 12)));
         assert!(leaf(CODE + 12, words).is_none());
+    }
+
+    /// A loop longer than a region: no region sees it whole, and it must still give way.
+    #[test]
+    fn a_loop_through_several_regions_ends_with_the_budget() {
+        let (mut memory, jit, mut cpu) = machine(&[]);
+        let more = MemoryPermissions::READ_WRITE_EXECUTE;
+        memory
+            .map(GuestAddress(CODE + 0x1000), 0x1000, more)
+            .unwrap();
+        let length = REGION_LIMIT as u32 + 100;
+        for index in 0..length {
+            // addi r3,r3,1, and in the end a branch to the start
+            let back = 0x4800_0000 | ((length - 1) * 4).wrapping_neg() & 0x03FF_FFFC;
+            let word = if index + 1 == length {
+                back
+            } else {
+                0x3863_0001
+            };
+            memory
+                .write_u32_be(GuestAddress(CODE + index * 4), word)
+                .unwrap();
+        }
+        let (done, error) = jit.execute(&mut cpu, &mut memory, 100_000, 0);
+        assert!(error.is_none());
+        assert!((100_000..110_000).contains(&done));
+        assert_eq!(cpu.state.gpr[3] as usize, done - done / length as usize);
+        // The second region ends where the first begins.
+        assert_eq!(jit.code().instructions, u64::from(length));
     }
 
     /// Rounding through an integer, which takes a short cut.

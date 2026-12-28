@@ -19,6 +19,15 @@ use xenia_core::{
     parse_xbox_pe32, parse_xex2_header, parse_xex2_security_info,
 };
 
+/// `$XDG_CACHE_HOME`, or its default in the home directory.
+fn cache_directory() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+}
+
 fn ash_api_major(version: u32) -> u32 {
     version >> 22
 }
@@ -597,6 +606,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             if jit {
                 runtime.enable_jit();
+                let title = image.execution_info.map_or(0, |info| info.title_id);
+                if let Some(cache) = cache_directory().filter(|_| content_dir.is_some()) {
+                    let name = format!("xenia-rust/code/{title:08X}");
+                    runtime.keep_recompiled_code(cache.join(name));
+                }
             } else {
                 // Tracing every write needs the interpreter.
                 runtime

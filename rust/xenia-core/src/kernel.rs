@@ -5790,6 +5790,8 @@ pub struct KernelRuntime {
     /// The recompiler, once enabled; created for the address space of the running title.
     jit: Arc<Mutex<Option<Arc<crate::jit::Jit>>>>,
     jit_enabled: Arc<AtomicBool>,
+    /// Where recompiled code is kept for the next run, without an extension.
+    code_files: Arc<Mutex<Option<std::path::PathBuf>>>,
     deterministic_interrupts: Arc<AtomicBool>,
     /// Last half-frame (1/120 s) of the kernel clock for which a display
     /// interrupt was raised.
@@ -6242,6 +6244,7 @@ impl KernelRuntime {
             spin_clock: Arc::default(),
             jit: Arc::new(Mutex::new(None)),
             jit_enabled: Arc::new(AtomicBool::new(false)),
+            code_files: Arc::default(),
             deterministic_interrupts: virtual_enabled,
             display_interrupt_half_frame: Arc::new(AtomicU64::new(0)),
             display_interrupts_enabled: Arc::new(AtomicBool::new(false)),
@@ -6607,6 +6610,12 @@ impl KernelRuntime {
     pub fn enable_jit(&self) {
         crate::cpu::POLL_CLOCK_TICKS.store(crate::cpu::POLL_CLOCK_HOST, Ordering::Relaxed);
         self.jit_enabled.store(true, Ordering::Release);
+    }
+
+    /// Keeps the recompiled code of the title started next in files named by `path`, which has no
+    /// extension, and uses what an earlier run left there.
+    pub fn keep_recompiled_code(&self, path: std::path::PathBuf) {
+        *self.code_files.lock().expect("code path poisoned") = Some(path);
     }
 
     /// Runs the GPU's command processor on its own host thread, beside the threads of a process.
@@ -16761,8 +16770,9 @@ impl KernelRuntime {
             .as_ref()
             .is_some_and(|jit| Arc::ptr_eq(jit.arena(), flat.arena()))
         {
+            let files = self.code_files.lock().ok()?.take();
             *slot = crate::jit::Jit::new(Arc::clone(flat.arena()))
-                .map(|jit| Arc::new(jit.in_background()));
+                .map(|jit| Arc::new(jit.in_background(files.as_deref())));
         }
         slot.clone()
     }
