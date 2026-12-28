@@ -20,9 +20,13 @@ use crate::jit::Jit;
 use crate::memory::GuestMemoryAccess;
 
 const CPUS: usize = XENON_HARDWARE_THREADS as usize;
-/// How long a thread that waits for another looks at the shared state before it sleeps. Most
-/// batches end in a system call after a few microseconds, and waking a thread takes as long.
+/// How long a hardware thread that waits for the kernel looks at the shared state before it
+/// sleeps. Most batches end in a system call after a few microseconds, and waking a thread takes
+/// as long.
 const SPIN: Duration = Duration::from_micros(40);
+/// The same for the kernel, which six others keep awake: longer costs a quarter of a core and
+/// gains nothing.
+const KERNEL_SPIN: Duration = Duration::from_micros(5);
 /// How long the kernel sleeps at most: idle hardware threads may have become due meanwhile.
 const REST: Duration = Duration::from_micros(100);
 /// How long an idle hardware thread is left alone after it found nothing to run, unless something
@@ -272,7 +276,7 @@ impl ParallelCpus {
             self.quiet = None;
             return Ok(Turn::Idle);
         }
-        if now.duration_since(*self.quiet.get_or_insert(now)) < SPIN {
+        if now.duration_since(*self.quiet.get_or_insert(now)) < KERNEL_SPIN {
             std::hint::spin_loop();
         } else {
             std::thread::park_timeout(REST);
