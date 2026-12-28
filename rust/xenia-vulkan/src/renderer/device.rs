@@ -55,6 +55,8 @@ pub struct Image {
     pub levels: u32,
     pub usage: vk::ImageUsageFlags,
     views: Vec<(vk::ComponentMapping, vk::ImageView)>,
+    /// Of the depth alone.
+    depth_view: Option<vk::ImageView>,
 }
 
 pub struct Buffer {
@@ -308,6 +310,7 @@ impl Gpu {
                 levels: request.levels,
                 usage: request.usage,
                 views: Vec::new(),
+                depth_view: None,
             })
         }
     }
@@ -337,10 +340,30 @@ impl Gpu {
         Ok(view)
     }
 
+    /// To sample the depth of a depth and stencil image.
+    pub fn depth_view(&self, image: &mut Image) -> GpuResult<vk::ImageView> {
+        if let Some(view) = image.depth_view {
+            return Ok(view);
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.image)
+            .view_type(image.kind)
+            .format(image.format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                ..whole(image.format)
+            });
+        // SAFETY: the image is alive and the range covers it.
+        let view = unsafe { self.device.create_image_view(&info, None)? };
+        image.depth_view = Some(view);
+        Ok(view)
+    }
+
     pub fn destroy_image(&self, image: Image) {
         // SAFETY: callers only pass images no submitted work uses any more.
         unsafe {
-            for (_, view) in image.views {
+            let views = image.views.into_iter().map(|(_, view)| view);
+            for view in views.chain(image.depth_view) {
                 self.device.destroy_image_view(view, None);
             }
             self.device.destroy_image(image.image, None);
@@ -428,6 +451,7 @@ impl Gpu {
                 size(vk::DescriptorType::STORAGE_BUFFER, 16),
                 size(vk::DescriptorType::SAMPLED_IMAGE, DESCRIPTOR_IMAGES),
                 size(vk::DescriptorType::SAMPLER, DESCRIPTOR_IMAGES),
+                size(vk::DescriptorType::STORAGE_IMAGE, 1024),
             ];
             let descriptors = self.device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()

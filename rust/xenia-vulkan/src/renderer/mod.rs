@@ -12,6 +12,7 @@
 pub mod backend;
 mod blocks;
 mod compiler;
+mod depth_copy;
 mod device;
 mod edram;
 mod geometry;
@@ -24,6 +25,7 @@ use crate::shader::ShaderStage;
 use ash::vk;
 use ash::vk::Handle;
 use compiler::{Finished, ShaderFiles, Workers};
+use depth_copy::{DepthCopy, Rectangle};
 use device::{
     Buffer, Frame, Gpu, GpuResult, Image, ImageRequest, Readback, first_layer, whole, whole_barrier,
 };
@@ -46,6 +48,16 @@ const RESOLVE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
         | vk::ImageUsageFlags::TRANSFER_DST.as_raw()
         | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
 );
+
+/// Depth is written to its float copies by a shader.
+fn resolve_usage(format: vk::Format) -> vk::ImageUsageFlags {
+    if format == vk::Format::R32_SFLOAT {
+        RESOLVE_USAGE | vk::ImageUsageFlags::STORAGE
+    } else {
+        RESOLVE_USAGE
+    }
+}
+
 /// Where in `Renderer::memory` the data that stays begins: behind the uploads of the frames.
 const KEPT_BASE: u64 = FRAMES as u64 * device::UPLOAD_BYTES;
 const EDRAM_TILES: u32 = 2048;
@@ -325,7 +337,7 @@ pub struct Renderer {
     /// different sizes to the same place in every frame.
     spare: Vec<Image>,
     /// Holds depth texels on their way to a color image.
-    depth_buffer: Buffer,
+    depth_copy: DepthCopy,
     capture: Option<Capture>,
     /// The latest guest frame to have left the GPU, until a swap hands it over.
     finished: Option<GuestSwapFrame>,
@@ -702,16 +714,10 @@ impl Renderer {
                     | vk::BufferUsageFlags::TRANSFER_DST,
             )
             .map_err(failed)?;
-        let depth_buffer = gpu
-            .buffer(
-                32 << 20,
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                false,
-            )
-            .map_err(failed)?;
+        let depth_copy = DepthCopy::new(&gpu)?;
         let edram = Edram::new(&gpu)?;
         let mut renderer = Self {
-            depth_buffer,
+            depth_copy,
             gpu,
             frames,
             current: 0,
@@ -815,7 +821,7 @@ impl Renderer {
             device.begin_command_buffer(frame.draws(), &once)?;
         }
         for image in std::mem::take(&mut frame.garbage) {
-            if image.usage == RESOLVE_USAGE {
+            if image.usage == resolve_usage(image.format) {
                 self.spare.push(image);
             } else {
                 self.gpu.destroy_image(image);
@@ -1736,7 +1742,7 @@ impl Renderer {
             depth: 1,
             kind: vk::ImageViewType::TYPE_2D,
             levels: 1,
-            usage: RESOLVE_USAGE,
+            usage: resolve_usage(format),
         })?;
         self.clear_new(image.image, format);
         Ok(image)
@@ -2829,7 +2835,19 @@ impl Renderer {
             return Ok(());
         }
         if depth {
-            self.copy_depth(target.image, resolved.image.image, origin, to, extent);
+            let target = self.targets.get_mut(&key).expect("the source of the copy");
+            let from = self.gpu.depth_view(target)?;
+            let resolved = self.resolved.get_mut(&address).expect("inserted above");
+            let color = self.gpu.view(&mut resolved.image, mapping(IDENTITY))?;
+            let rectangle = Rectangle {
+                origin,
+                position: to,
+                extent,
+            };
+            let frame = &mut self.frames[self.current];
+            self.depth_copy
+                .record(&self.gpu, frame, from, color, &rectangle)?;
+            let (target, resolved) = (&self.targets[&key], &self.resolved[&address]);
             if let Some(raw) = &resolved.raw {
                 let float = self.float_depths.get(&key).copied().unwrap_or(false);
                 let frame = &mut self.frames[self.current];
@@ -2841,60 +2859,6 @@ impl Renderer {
             self.blit(target, &resolved.image, origin, to, extent);
         }
         Ok(())
-    }
-
-    /// Depth to a 32-bit float color image, through the frame's buffer.
-    fn copy_depth(
-        &self,
-        from: vk::Image,
-        to: vk::Image,
-        origin: (u32, u32),
-        position: (u32, u32),
-        extent: (u32, u32),
-    ) {
-        let region = |aspect, (x, y): (u32, u32)| {
-            [vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: first_layer(aspect),
-                image_offset: vk::Offset3D {
-                    x: x as i32,
-                    y: y as i32,
-                    z: 0,
-                },
-                image_extent: vk::Extent3D {
-                    width: extent.0,
-                    height: extent.1,
-                    depth: 1,
-                },
-            }]
-        };
-        let general = vk::ImageLayout::GENERAL;
-        let commands = self.draws();
-        let buffer = &self.depth_buffer;
-        if u64::from(extent.0) * u64::from(extent.1) * 4 > buffer.size {
-            return;
-        }
-        // SAFETY: the rectangle lies inside both images and its texels fit the buffer.
-        unsafe {
-            self.gpu.device.cmd_copy_image_to_buffer(
-                commands,
-                from,
-                general,
-                buffer.buffer,
-                &region(vk::ImageAspectFlags::DEPTH, origin),
-            );
-            self.barrier(commands);
-            self.gpu.device.cmd_copy_buffer_to_image(
-                commands,
-                buffer.buffer,
-                to,
-                general,
-                &region(vk::ImageAspectFlags::COLOR, position),
-            );
-        }
-        self.barrier(commands);
     }
 
     fn resolve_clear(
@@ -3239,7 +3203,7 @@ impl Drop for Renderer {
         for frame in self.frames.drain(..) {
             self.gpu.destroy_frame(frame);
         }
-        self.gpu.destroy_buffer(&self.depth_buffer);
+        self.depth_copy.destroy(&self.gpu);
         self.gpu.destroy_buffer(&self.memory);
         self.edram.destroy(&self.gpu);
         if let Some(timings) = &self.timings {
