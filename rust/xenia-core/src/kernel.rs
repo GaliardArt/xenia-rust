@@ -292,6 +292,24 @@ struct KernelInner {
     expired_timer_dpcs: VecDeque<(u32, u32, u32)>,
 }
 
+impl KernelInner {
+    fn object(&self, handle: Handle) -> Result<Arc<Mutex<DispatcherObject>>, KernelError> {
+        let index = (handle & 0xFFFF)
+            .checked_sub(1)
+            .ok_or(KernelError::InvalidHandle)? as usize;
+        let generation = (handle >> 16) as u16;
+        let entry = self
+            .slots
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(KernelError::InvalidHandle)?;
+        if entry.generation != generation {
+            return Err(KernelError::InvalidHandle);
+        }
+        Ok(Arc::clone(&entry.object))
+    }
+}
+
 /// Thread-safe object table and wait dispatcher. Handles include a generation
 /// counter so a closed handle cannot accidentally resolve to a later object.
 #[derive(Clone, Default)]
@@ -345,20 +363,8 @@ impl ObjectTable {
     }
 
     fn object(&self, handle: Handle) -> Result<Arc<Mutex<DispatcherObject>>, KernelError> {
-        let index = (handle & 0xFFFF)
-            .checked_sub(1)
-            .ok_or(KernelError::InvalidHandle)? as usize;
-        let generation = (handle >> 16) as u16;
         let inner = self.inner.0.lock().expect("kernel object table poisoned");
-        let entry = inner
-            .slots
-            .get(index)
-            .and_then(Option::as_ref)
-            .ok_or(KernelError::InvalidHandle)?;
-        if entry.generation != generation {
-            return Err(KernelError::InvalidHandle);
-        }
-        Ok(Arc::clone(&entry.object))
+        inner.object(handle)
     }
 
     pub fn create_event(
@@ -880,6 +886,28 @@ impl ObjectTable {
         timeout: Option<Duration>,
     ) -> Result<WaitResult, KernelError> {
         self.wait_one_interruptible(handle, thread, timeout, || false)
+    }
+
+    /// Takes the signal of an event, a semaphore or a mutant if a wait would end at once with
+    /// nothing else to tell. Answers false, and changes nothing, in every other case.
+    fn take_signal(&self, handle: Handle, thread: ThreadId) -> bool {
+        // Waits in the kernel hold the table from the look at an object until they take its signal.
+        let table = self.inner.0.lock().expect("kernel object table poisoned");
+        let Ok(object) = table.object(handle) else {
+            return false;
+        };
+        let mut object = object.lock().expect("dispatcher object poisoned");
+        let plain = matches!(
+            *object,
+            DispatcherObject::Event { .. }
+                | DispatcherObject::Semaphore { .. }
+                | DispatcherObject::Mutant { .. }
+        );
+        if !plain || !object.is_signaled(thread) || object.is_abandoned() {
+            return false;
+        }
+        object.consume_signal(thread);
+        true
     }
 
     pub fn wait_one_interruptible<F>(
