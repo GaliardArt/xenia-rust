@@ -2,7 +2,9 @@
 //!
 //! A *region* is the code reachable from one address through direct branches, up to a size
 //! limit. Calls and returns leave the region with a tail call through a table that maps every
-//! guest address to its host entry, so guest call chains never return to the dispatcher.
+//! guest address to its host entry, so guest call chains never return to the dispatcher. Short
+//! functions without a branch, such as those that save registers at the start of most others,
+//! become part of the region that calls them.
 //!
 //! Registers live in [`PpcState`]; inside a basic block they are SSA values and only the changed
 //! ones are written back. Everything unusual (system calls, MMIO, reservations, rare vector
@@ -44,6 +46,9 @@ const CODE_SIZE: usize = 512 << 20;
 const TABLE_SIZE: usize = 8 << 30;
 const REGION_LIMIT: usize = 1200;
 const XER_CA: i64 = 1 << 29;
+/// The longest function, its return included, that is copied to where it is called.
+const LEAF_LIMIT: u32 = 24;
+const RETURN: u32 = 0x4E80_0020;
 /// With background compilation, code is interpreted until it has been called, or branched to,
 /// this often. Most start-up code runs a few times only, and compiling a region takes as long as
 /// interpreting it some hundred times.
@@ -662,6 +667,7 @@ impl Code {
         for page in region
             .code
             .keys()
+            .chain(region.leaves.values().flatten().map(|(pc, _)| pc))
             .map(|pc| pc & !0xFFF)
             .collect::<BTreeSet<_>>()
         {
@@ -762,9 +768,49 @@ fn flow(pc: u32, instruction: u32) -> Flow {
     }
 }
 
+/// The function at `start` if it is short and runs straight to its return, which leads back to
+/// the caller.
+fn leaf(start: u32, fetch: impl Fn(u32) -> Option<u32>) -> Option<Vec<(u32, u32)>> {
+    let mut code = Vec::new();
+    for index in 0..LEAF_LIMIT {
+        let pc = start.wrapping_add(index * 4);
+        let instruction = fetch(pc)?;
+        code.push((pc, instruction));
+        if instruction == RETURN {
+            return Some(code);
+        }
+        let sets_link = instruction & 0xFC1F_FFFE == 0x7C08_03A6;
+        if sets_link || flow(pc, instruction) != Flow::Next {
+            return None;
+        }
+    }
+    None
+}
+
+/// The condition register fields an instruction reads, and those it replaces entirely, as bit
+/// masks. Replacing may go unmentioned; reading may not.
+fn condition_fields(instruction: u32) -> (u8, u8) {
+    let compared = 1 << ((instruction >> 23) & 7);
+    let extended = (instruction >> 1) & 0x3FF;
+    let tested = if (instruction >> 21) & 0x10 == 0 {
+        1 << ((instruction >> 18) & 7)
+    } else {
+        0
+    };
+    match (instruction >> 26, extended) {
+        (10 | 11, _) | (31 | 63, 0 | 32) => (0, compared),
+        (13 | 28 | 29, _) => (0, 1),
+        (16, _) | (19, 16 | 528) => (tested, 0),
+        (17 | 19, _) | (31, 19 | 512) => (0xFF, 0),
+        _ => (0, 0),
+    }
+}
+
 struct Region {
     /// Instructions by address.
     code: BTreeMap<u32, u32>,
+    /// Functions copied into the region, by the address of the call.
+    leaves: BTreeMap<u32, Vec<(u32, u32)>>,
     leaders: BTreeSet<u32>,
     /// Targets of backward branches.
     loops: BTreeSet<u32>,
@@ -773,16 +819,29 @@ struct Region {
     entries: Vec<u32>,
     /// Leaders that only one place in the region leads to.
     single_way: BTreeSet<u32>,
+    /// By leader, the condition register fields that may be read before they are replaced.
+    conditions: BTreeMap<u32, u8>,
 }
 
 impl Region {
+    /// As [`flow`], but calls of copied functions end no block.
+    fn flow(&self, pc: u32, instruction: u32) -> Flow {
+        if self.leaves.contains_key(&pc) {
+            Flow::Next
+        } else {
+            flow(pc, instruction)
+        }
+    }
+
     fn scan(entry: u32, fetch: impl Fn(u32) -> Option<u32>) -> Option<Self> {
         let mut region = Self {
             code: BTreeMap::new(),
+            leaves: BTreeMap::new(),
             leaders: BTreeSet::from([entry]),
             loops: BTreeSet::new(),
             entries: vec![entry],
             single_way: BTreeSet::new(),
+            conditions: BTreeMap::new(),
         };
         let mut pending = std::collections::VecDeque::from([entry]);
         while let Some(start) = pending.pop_front() {
@@ -791,7 +850,13 @@ impl Region {
                 let Some(instruction) = fetch(pc) else { break };
                 region.code.insert(pc, instruction);
                 let next = pc.wrapping_add(4);
-                let flow = flow(pc, instruction);
+                let mut flow = flow(pc, instruction);
+                if let Flow::Call(target, false) = flow
+                    && let Some(leaf) = leaf(target, &fetch)
+                {
+                    region.leaves.insert(pc, leaf);
+                    flow = Flow::Next;
+                }
                 if let Flow::Branch(target, _) = flow {
                     region.leaders.insert(target);
                     if target <= pc {
@@ -836,7 +901,7 @@ impl Region {
             *ways.entry(*pc).or_default() += 2;
         }
         for (pc, instruction) in &region.code {
-            let (target, falls_through) = match flow(*pc, *instruction) {
+            let (target, falls_through) = match region.flow(*pc, *instruction) {
                 Flow::Next => (None, true),
                 Flow::Branch(target, conditional) | Flow::Call(target, conditional) => {
                     (Some(target), conditional)
@@ -863,7 +928,63 @@ impl Region {
             .difference(&region.single_way)
             .copied()
             .collect();
+        region.find_conditions();
         Some(region)
+    }
+
+    /// The instructions of the basic block at `leader`, with those of copied functions, and the
+    /// address after it.
+    fn block(&self, leader: u32) -> (Vec<(u32, u32)>, u32) {
+        let mut block = Vec::new();
+        let mut next = leader;
+        while let Some(instruction) = self.code.get(&next) {
+            let pc = next;
+            block.push((pc, *instruction));
+            block.extend(self.leaves.get(&pc).into_iter().flatten());
+            next = pc.wrapping_add(4);
+            if self.flow(pc, *instruction) != Flow::Next || self.leaders.contains(&next) {
+                break;
+            }
+        }
+        (block, next)
+    }
+
+    /// The condition register fields that may be read after a block that ends with `last`,
+    /// before they are replaced. Outside the region anything may be.
+    fn conditions_after(&self, (pc, instruction): (u32, u32), next: u32) -> u8 {
+        let at = |pc: u32| self.conditions.get(&pc).copied().unwrap_or(0xFF);
+        match self.flow(pc, instruction) {
+            Flow::Next => at(next),
+            Flow::Branch(target, false) => at(target),
+            Flow::Branch(target, true) => at(target) | at(next),
+            Flow::Call(..) | Flow::Indirect(_) | Flow::Leave => 0xFF,
+        }
+    }
+
+    fn find_conditions(&mut self) {
+        // By block: the last instruction, the address after it, the fields read and replaced.
+        let mut blocks = Vec::new();
+        for leader in &self.leaders {
+            let (block, next) = self.block(*leader);
+            let (mut read, mut replaced) = (0, 0);
+            for (_, instruction) in &block {
+                let (reads, replaces) = condition_fields(*instruction);
+                read |= reads & !replaced;
+                replaced |= replaces;
+            }
+            // The last one of the region's own code: a copied function may follow it.
+            let last = next.wrapping_sub(4);
+            blocks.push((*leader, (last, self.code[&last]), next, read, replaced));
+            self.conditions.insert(*leader, read);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (leader, last, next, read, replaced) in blocks.iter().rev() {
+                let before = read | self.conditions_after(*last, *next) & !replaced;
+                changed |= self.conditions.insert(*leader, before) != Some(before);
+            }
+        }
     }
 }
 
@@ -951,8 +1072,13 @@ struct Translator<'a> {
     /// Base and displacement of the address the next memory access uses.
     origin: Option<(Value, i64)>,
     pc: u32,
+    /// What was converted to the 64-bit integers in these floating-point registers.
+    rounded: HashMap<Value, Value>,
     /// Instructions of the block after the current one.
     rest: i64,
+    /// Condition register fields that matter after the current block. The others need not be
+    /// written back at its end.
+    conditions_after: u8,
     host: MemFlags,
     guest: MemFlags,
 }
@@ -1003,7 +1129,9 @@ impl<'a> Translator<'a> {
             inherited: BTreeMap::new(),
             origin: None,
             pc: 0,
+            rounded: HashMap::new(),
             rest: 0,
+            conditions_after: 0xFF,
             host,
             guest,
         };
@@ -1042,21 +1170,14 @@ impl<'a> Translator<'a> {
     fn translate(mut self) {
         let leaders: Vec<u32> = self.region.leaders.iter().copied().collect();
         for leader in leaders {
-            let block = self.blocks[&leader];
-            self.b.switch_to_block(block);
+            self.b.switch_to_block(self.blocks[&leader]);
             self.cache = self.inherited.remove(&leader).unwrap_or_default();
-            let mut count = 0;
-            let mut pc = leader;
-            // Length of the block, for the instruction budget.
-            while let Some(instruction) = self.region.code.get(&pc) {
-                count += 1;
-                pc = pc.wrapping_add(4);
-                if flow(pc.wrapping_sub(4), *instruction) != Flow::Next
-                    || self.region.leaders.contains(&pc)
-                {
-                    break;
-                }
-            }
+            let region = self.region;
+            let (block, next) = region.block(leader);
+            let last = next.wrapping_sub(4);
+            self.conditions_after = region.conditions_after((last, region.code[&last]), next);
+            // For the instruction budget.
+            let count = block.len() as i64;
             let budget = self.b.use_var(self.budget);
             if self.region.loops.contains(&leader) {
                 let body = self.b.create_block();
@@ -1070,17 +1191,26 @@ impl<'a> Translator<'a> {
             }
             let left = self.b.ins().iadd_imm(budget, -count);
             self.b.def_var(self.budget, left);
-            let mut pc = leader;
             let mut ended = false;
-            for index in 0..count {
+            let mut in_leaf = false;
+            for (rest, (pc, instruction)) in (0..count).rev().zip(block) {
                 self.pc = pc;
-                self.rest = count - index - 1;
-                ended = self.instruction(self.region.code[&pc]);
-                pc = pc.wrapping_add(4);
+                self.rest = rest;
+                if in_leaf && instruction == RETURN {
+                    in_leaf = false;
+                } else if !in_leaf && region.leaves.contains_key(&pc) {
+                    in_leaf = true;
+                    let link = i64::from(pc.wrapping_add(4));
+                    let link = self.b.ins().iconst(types::I64, link);
+                    self.set_lr(link);
+                } else {
+                    ended = self.instruction(instruction);
+                }
             }
             if !ended {
+                self.cache.cr_dirty &= self.conditions_after;
                 self.flush();
-                self.go(pc);
+                self.go(next);
             }
         }
         self.b.seal_all_blocks();
@@ -1538,6 +1668,7 @@ impl<'a> Translator<'a> {
             let link = self.b.ins().iconst(types::I64, i64::from(next));
             self.set_lr(link);
         }
+        self.cache.cr_dirty &= self.conditions_after;
         self.flush();
         if let Some(condition) = condition {
             let taken = self.b.create_block();
@@ -2701,11 +2832,29 @@ impl<'a> Translator<'a> {
                 if word {
                     integer = self.b.ins().sextend(types::I64, integer);
                 }
-                self.cast(types::F64, integer)
+                let value = self.cast(types::F64, integer);
+                if !word {
+                    self.rounded.insert(value, rounded);
+                }
+                value
             }
             846 => {
                 let integer = self.cast(types::I64, b);
-                self.b.ins().fcvt_from_sint(types::F64, integer)
+                let converted = self.b.ins().fcvt_from_sint(types::F64, integer);
+                // Rounding by way of an integer, as mathematical functions do: the detour gives
+                // what went into it, without a fraction or the sign of zero, unless it was too
+                // large. The select is a branch, so nothing waits for the conversions.
+                if let Some(rounded) = self.rounded.get(&b).copied() {
+                    let whole = self.b.ins().trunc(rounded);
+                    let none = self.b.ins().f64const(0.0);
+                    let whole = self.b.ins().fadd(whole, none);
+                    let size = self.b.ins().fabs(rounded);
+                    let limit = self.b.ins().f64const(9_223_372_036_854_775_808.0);
+                    let fits = self.b.ins().fcmp(FloatCC::LessThan, size, limit);
+                    self.b.ins().select(fits, whole, converted)
+                } else {
+                    converted
+                }
             }
             _ => return self.interpret(),
         };
@@ -3655,6 +3804,104 @@ mod tests {
         }
         assert_eq!(done, steps);
         assert_eq!(cpu.state, reference.state);
+    }
+
+    /// A function that is copied to its callers: faults inside it, code after it, and changes to
+    /// it must be the same as if it were called.
+    #[test]
+    fn short_functions_match_the_interpreter() {
+        let code = [
+            0x3880_0005, // li r4,5
+            0x7C89_03A6, // mtctr r4
+            0x4800_0019, // loop: bl add
+            0x7CE8_02A6, // mflr r7
+            0x7C63_3A14, // add r3,r3,r7
+            0x4200_FFF4, // bdnz loop
+            0x4400_0002, // sc
+            0x6000_0000, // nop
+            0x3863_0003, // add: addi r3,r3,3
+            0x9065_0000, // stw r3,0(r5)
+            0x80C5_0000, // lwz r6,0(r5)
+            0x4E80_0020, // blr
+        ];
+        for data in [DATA, 0x3000_0000] {
+            let (mut memory, jit, mut cpu) = machine(&code);
+            cpu.state.gpr[5] = u64::from(data);
+            for addend in [3_u32, 7] {
+                memory
+                    .write_u32_be(GuestAddress(CODE + 0x20), 0x3863_0000 | addend)
+                    .unwrap();
+                cpu.state.pc = CODE;
+                let mut reference = cpu.clone();
+                let (done, error) = jit.execute(&mut cpu, &mut memory, 100_000, 0);
+                let mut steps = 0;
+                let expected = loop {
+                    match reference.step(&mut memory) {
+                        Ok(_) => steps += 1,
+                        Err(error) => break error,
+                    }
+                };
+                assert_eq!(format!("{error:?}"), format!("{:?}", Some(expected)));
+                assert_eq!(done, steps);
+                assert_eq!(cpu.state, reference.state);
+            }
+        }
+        // Calls are not left out of the region for a function that is no such leaf.
+        let words = |pc: u32| code.get(((pc - CODE) / 4) as usize).copied();
+        let region = Region::scan(CODE, words).unwrap();
+        assert_eq!(region.leaves[&(CODE + 8)].len(), 4);
+        assert!(!region.entries.contains(&(CODE + 12)));
+        assert!(leaf(CODE + 12, words).is_none());
+    }
+
+    /// Rounding through an integer, which takes a short cut.
+    #[test]
+    fn rounding_matches_the_interpreter() {
+        let x = |xo: u32| 63 << 26 | 1 << 21 | 2 << 11 | xo << 1;
+        let numbers = [
+            0.0,
+            -0.0,
+            0.4,
+            -0.4,
+            0.5,
+            -0.5,
+            1.5,
+            2.5,
+            -2.5,
+            1e15,
+            4503599627370497.5,
+            -1e18,
+            9223372036854774784.0,
+            9223372036854775808.0,
+            -9223372036854775808.0,
+            1e19,
+            -1e19,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            5e-324,
+        ];
+        for convert in [814, 815, 14, 15] {
+            // fctid[z] or fctiw[z] f1,f2; fcfid f3,f1; sc
+            let back = 63 << 26 | 3 << 21 | 1 << 11 | 846 << 1;
+            let (mut memory, jit, start) = machine(&[x(convert), back, 0x4400_0002]);
+            for number in numbers {
+                let mut cpu = start.clone();
+                cpu.state.fpr[2] = number;
+                let mut reference = cpu.clone();
+                jit.execute(&mut cpu, &mut memory, 100, 0);
+                while reference.step(&mut memory).is_ok() {}
+                for register in [1, 3] {
+                    let bits = |cpu: &PpcInterpreter| cpu.state.fpr[register].to_bits();
+                    assert_eq!(
+                        bits(&cpu),
+                        bits(&reference),
+                        "{convert} {number:e} f{register}"
+                    );
+                }
+            }
+        }
     }
 
     /// Random programs with branches, loops and memory accesses, against the interpreter: what
