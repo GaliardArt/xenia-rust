@@ -4479,11 +4479,13 @@ fn abandon_guest_mutants_for_thread(
         .collect::<Vec<_>>();
     let mut owned_mutants = Vec::new();
     for (handle, binding) in candidates {
-        let header = processes.read_dispatcher_header(binding.process_id, binding.address)?;
-        if header.object_type != GuestObjectType::Mutant as u8 {
+        // The object says what it is: titles free the memory of theirs without a word, and what
+        // lies there now may look like anything.
+        if objects.mutant_state(handle).map(|(owner, _)| owner) != Ok(Some(thread_id)) {
             continue;
         }
-        if objects.mutant_state(handle)?.0 == Some(thread_id) {
+        let header = processes.read_dispatcher_header(binding.process_id, binding.address);
+        if header.is_ok_and(|header| header.object_type == GuestObjectType::Mutant as u8) {
             let bytes = processes.read_guest_bytes(
                 binding.process_id,
                 binding.address,
@@ -23434,6 +23436,47 @@ mod tests {
                 .unwrap(),
             original_blocks
         );
+    }
+
+    /// The end of a Forza Horizon film, after which the title frees and reuses what it no longer
+    /// needs while its decoder threads end.
+    #[test]
+    fn a_thread_ends_whatever_lies_where_an_object_was() {
+        let kernel = KernelRuntime::new().unwrap();
+        let process = kernel
+            .create_process(0xCAFE, 0x8200_0000, 0x8200_1000)
+            .unwrap();
+        let access = MemoryPermissions::READ_WRITE;
+        for (address, size) in [
+            (0x8000, GUEST_KTHREAD_SIZE),
+            (0xA000, 0x100),
+            (0xC000, 0x100),
+            (0x30000, 0x4000),
+        ] {
+            kernel
+                .processes
+                .map_memory(process, GuestAddress(address), size, access)
+                .unwrap();
+        }
+        let thread = GuestThread::new(906, 0x30000, 0x4000, 0x8200_1000, 0, 8, 0x3F).unwrap();
+        kernel
+            .create_thread_at(process, GuestAddress(0x8000), thread)
+            .unwrap();
+        for address in [0xA000, 0xC000] {
+            kernel
+                .create_event(process, GuestAddress(address), false, false)
+                .unwrap();
+        }
+        let mutant = [GuestObjectType::Mutant as u8, 0, 0, 0];
+        kernel
+            .processes
+            .write_guest_bytes(process, GuestAddress(0xA000), &mutant)
+            .unwrap();
+        kernel
+            .processes
+            .unmap_memory(process, GuestAddress(0xC000))
+            .unwrap();
+        assert_eq!(kernel.terminate_thread(906, 0), Ok(()));
     }
 
     #[test]
