@@ -1069,7 +1069,7 @@ O usuário forneceu o fonte do Canary (`xenia-rust-canary_experimental.zip`), ex
 
 ### M7 — Canary compilado e executado no Linux (2026-12-18)
 
-**Antes:** "BLOQUEADO — sem Canary utilizável no Linux". **Agora:** o Canary (`canary_experimental` @ `c9e339cc6`) foi clonado com todos os submódulos, compilado com Clang 23.1.6 em Release (4 min, 0 falhas) e executa na RX 580 (RADV) via Vulkan. Fora do repositório: `~/Documentos/xenia-canary-build/` (não versionado). Receita no arquivo de memória do agente; flags de build: `XENIA_BUILD_MISC=ON` (alvo `xenia-gpu-vulkan-trace-dump`) e `XENIA_ENABLE_GPU_TRACE=ON` (sem isso a captura de trace é compilada fora em Release).
+**Antes:** "BLOQUEADO — sem Canary utilizável no Linux". **Agora:** o Canary (`canary_experimental` @ `c9e339cc6`) foi clonado com todos os submódulos, compilado com Clang 23.1.6 em Release (4 min, 0 falhas) e executa na RX 580 (RADV) via Vulkan. Ficava fora do repositório, em `~/Documentos/xenia-canary-build/` (apagado depois, a pedido do usuário). Receita no arquivo de memória do agente; flags de build: `XENIA_BUILD_MISC=ON` (alvo `xenia-gpu-vulkan-trace-dump`) e `XENIA_ENABLE_GPU_TRACE=ON` (sem isso a captura de trace é compilada fora em Release).
 
 **Medido (execução real, não derivação do fonte):**
 - `triangle.xex` do XSDK **não produz frame no Canary**: o título escreve direto nos registradores de display da GPU (1921–1930), o Canary responde `Unknown GPU register`, lê o 1928 em laço (202 leituras) e chama `XamLoaderTerminateTitle`. Nenhum comando PM4 chega a ser submetido. Portanto o triangle **não serve** de referência de imagem do Canary; sua verdade continua sendo o hash do frame autêntico do próprio XSDK.
@@ -1394,5 +1394,9 @@ Medido, disco frio: quarto a ~50 quadros por segundo (antes ~38). Cidade: 30 ou 
 - Conversão de texturas por trechos em vez de texel a texel: de ~3,5 para ~0,16 ms por textura de vídeo; filme do Forza de ~21 para 25 a 30.
 - Retângulos e pontos não têm verso no Xenos: usam sempre o estêncil e o deslocamento da frente. Tirou os triângulos cinzas da cabine no Forza; RoboBlitz e o apartamento do GTA IV conferidos por imagem.
 - RoboBlitz conferido de novo: da abertura ao robô controlável, 30 quadros por segundo.
+- Forza Horizon chega ao mundo aberto (2026-12-28): duas corridas, mapa e festival, a 30 quadros por segundo com 3.300 a 3.800 desenhos por quadro. Três defeitos no caminho:
+  - Uma thread que terminava lia como mutex a memória de um objeto que já era outra coisa (parada no festival).
+  - `vmsum3fp`/`vmsum4fp` davam infinito, e não NaN, quando a soma não cabe em precisão simples; a busca de colisões do jogo depende do NaN. Causou duas quedas nas três execuções que chegaram à segunda corrida (a mensagem do commit `6badac839` diz "três de quatro": está errada).
+  - Pessoas próximas viravam pontas: de buffers de vértices grandes só subia a parte que os índices do desenho alcançam, mas os ossos são lidos num índice que o shader calcula. Agora a parte só é recortada quando toda leitura usa o índice do vértice (`VertexFetch::by_vertex`).
 
 **Limpeza (2026-12-27).** Removidos por não terem mais uso: `pixel_alu.rs`, `scripts/canary_xtr_draws.py`, `scripts/canary_xtr_state.py`, `scripts/compare_anarch_frame.py` e `tools/probe_canary_executable.py`. As menções acima a eles são históricas; estão no git.

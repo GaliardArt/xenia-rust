@@ -29,7 +29,7 @@ Um controle de Xbox 360 em `/dev/input/js0` funciona direto. No teclado, com a j
 
 - **RoboBlitz** (XBLA, pacote STFS): menus, abertura e jogo com imagem, som e controle, a 30 quadros por segundo num Ryzen 5 5600GT com RX 580.
 - **Grand Theft Auto IV** (disco, ISO): logotipos, abertura, a primeira missão, o apartamento e a rua em volta (andar, câmera, entrar no carro). Na mesma máquina, 60 quadros por segundo no apartamento e 30 ou mais na rua (34 a 50 em média), com quedas curtas a 20 nas vistas mais cheias. Na primeira vez que algo aparece, pode surgir com um instante de atraso: os shaders são compilados em segundo plano e ficam guardados em `~/.cache/xenia-rust/shaders`. O resto do jogo não foi testado.
-- **Forza Horizon** (disco, ISO): filme de abertura e a primeira corrida, com painel, mapa e rádio, a 30 quadros por segundo na estrada; o filme e as cargas ficam entre 20 e 30. Menus e mundo aberto ainda não foram testados.
+- **Forza Horizon** (disco, ISO): filme de abertura, menus, as duas primeiras corridas e o começo do mundo aberto (festival), a 30 quadros por segundo dirigindo; o filme e as cargas ficam entre 15 e 30. O resto do mapa e os eventos seguintes ainda não foram testados.
 - `triangle.xex` (XSDK): quadro idêntico ao de referência, sha256 `d3bcf5ae…a4f30`.
 
 Outros jogos ainda não foram verificados com o renderizador novo.

@@ -1912,8 +1912,8 @@ impl Renderer {
             let at = reg::FETCH_CONSTANTS + usize::from(fetch.constant) * 2;
             let (address, info) = (registers[at] & 0x1FFF_FFFC, registers[at + 1]);
             let size = (info >> 2 & 0xFF_FFFF) * 4;
-            // Large buffers: only the vertices the indices reach.
-            let (start, end) = if size > 65536 && fetch.stride != 0 {
+            // Large buffers: only the vertices the indices reach, unless the shader looks elsewhere.
+            let (start, end) = if size > 65536 && fetch.stride != 0 && fetch.by_vertex {
                 let vertex = |index: u32| {
                     (i64::from(index) + i64::from(index_offset)).max(0) as u64
                         * u64::from(fetch.stride)

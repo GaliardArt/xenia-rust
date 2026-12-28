@@ -51,6 +51,9 @@ pub struct VertexFetch {
     pub stride: u32,
     /// End of the furthest element read, relative to the vertex.
     pub extent: u32,
+    /// Only ever read at the index of the vertex, not at one the shader works out (bones,
+    /// instances): the draw's indices then tell which part of the buffer is needed.
+    pub by_vertex: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +206,10 @@ struct Translator<'a> {
     registers: usize,
     /// Stride and constant of the last full vertex fetch, reused by mini fetches.
     last_fetch: (u32, u32),
+    /// The last full vertex fetch was at the index of the vertex.
+    last_by_vertex: bool,
+    /// Something was written over the index of the vertex, `r[0].x`.
+    index_overwritten: bool,
     temporaries: usize,
     constants: BTreeSet<u8>,
     /// Some constant is chosen by a register: all of them have to be there.
@@ -485,6 +492,12 @@ impl Translator<'_> {
         }
     }
 
+    /// Notes a write to a component of a register, for [`VertexFetch::by_vertex`].
+    fn note_write(&mut self, target: &str, component: usize) {
+        self.index_overwritten |=
+            component == 0 && (target == "r[0]" || target.starts_with("r[clamp"));
+    }
+
     fn write(&mut self, target: &str, mask: u8, vector: Option<&str>, scalar: &str) {
         for (component, name) in XYZW.iter().enumerate() {
             if mask & (1 << component) != 0 {
@@ -492,6 +505,7 @@ impl Translator<'_> {
                     Some(vector) => format!("{vector}.{name}"),
                     None => scalar.to_owned(),
                 };
+                self.note_write(target, component);
                 let _ = writeln!(self.body, "{target}.{name} = {value};");
             }
         }
@@ -556,6 +570,7 @@ impl Translator<'_> {
                 5 => "1.0".to_owned(),
                 _ => continue,
             };
+            self.note_write(&destination, component);
             let _ = writeln!(self.body, "{destination}.{name} = {value};");
         }
     }
@@ -567,6 +582,7 @@ impl Translator<'_> {
             self.last_fetch = (words[2] & 0xFF, constant.min(95));
             let source = self.register(((words[0] >> 5) & 0x3F) as u8, words[0] >> 11 & 1 != 0);
             let component = XYZW[(words[0] >> 30) as usize];
+            self.last_by_vertex = source == "r[0]" && component == 'x' && !self.index_overwritten;
             let rounding = if words[1] >> 15 & 1 != 0 {
                 " + 0.5"
             } else {
@@ -593,6 +609,7 @@ impl Translator<'_> {
         };
         let extent = offset.max(0) as u32 + count;
         let stride = self.last_fetch.0;
+        let by_vertex = self.last_by_vertex;
         match self
             .vertex_fetches
             .iter_mut()
@@ -601,11 +618,13 @@ impl Translator<'_> {
             Some(fetch) => {
                 fetch.stride = fetch.stride.max(stride);
                 fetch.extent = fetch.extent.max(extent);
+                fetch.by_vertex &= by_vertex;
             }
             None => self.vertex_fetches.push(VertexFetch {
                 constant: constant as u8,
                 stride,
                 extent,
+                by_vertex,
             }),
         }
         let _ = writeln!(self.body, "{}", vertex_base(constant, &offset.to_string()));
@@ -962,6 +981,8 @@ pub fn translate(
         // Interpolators and the vertex index are loaded into the first registers.
         registers: 16,
         last_fetch: (0, 0),
+        last_by_vertex: false,
+        index_overwritten: false,
         temporaries: 0,
         constants: BTreeSet::new(),
         any_constant: false,
@@ -985,6 +1006,17 @@ pub fn translate(
         translator.state_machine(&flow.instructions);
     } else {
         translator.structured(&flow.instructions);
+    }
+    // Where code runs more than once, a later write may come before an earlier fetch.
+    let repeats = jumps
+        || flow
+            .instructions
+            .iter()
+            .any(|cf| cf.opcode == CfOpcode::LoopStart);
+    if repeats && translator.index_overwritten {
+        for fetch in &mut translator.vertex_fetches {
+            fetch.by_vertex = false;
+        }
     }
     let constants = translator.place_constants();
     let mut wgsl = PRELUDE.to_owned();
@@ -1378,6 +1410,36 @@ mod tests {
         ] {
             assert_compiles(ShaderStage::Vertex, &words, mode);
         }
+    }
+
+    #[test]
+    fn fetches_at_a_computed_index_are_told_apart() {
+        // Two full fetches in one clause: constant 95 at r0.x into r1 (or r0), then constant 0.
+        let program = |first_destination: u32, second_source: u32| {
+            let exec_end: u64 = 1 | 2 << 12 | 0b0101 << 16 | 2 << 44;
+            let mut words = vec![exec_end as u32, (exec_end >> 32) as u32, 0];
+            let fetch = |constant: u32, source: u32, destination: u32| {
+                [
+                    source << 5 | destination << 12 | (constant / 3) << 20 | (constant % 3) << 25,
+                    0o3210 | 57 << 16,
+                    3,
+                ]
+            };
+            words.extend(fetch(95, 0, first_destination));
+            words.extend(fetch(0, second_source, 2));
+            words
+        };
+        let by_vertex = |words: &[u32]| {
+            assert_compiles(ShaderStage::Vertex, words, VertexMode::Indexed)
+                .vertex_fetches
+                .iter()
+                .map(|fetch| (fetch.constant, fetch.by_vertex))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by_vertex(&program(1, 0)), [(95, true), (0, true)]);
+        // The index comes from what was fetched, in another register or over the vertex's.
+        assert_eq!(by_vertex(&program(1, 1)), [(95, true), (0, false)]);
+        assert_eq!(by_vertex(&program(0, 0)), [(95, true), (0, false)]);
     }
 
     #[test]
