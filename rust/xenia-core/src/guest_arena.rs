@@ -468,7 +468,8 @@ impl FlatMemory {
     }
 
     /// Replaces the aligned big-endian word of 4 or 8 bytes at `address` by `new` if it still
-    /// holds `expected`. `None` if the page does not allow plain writes.
+    /// holds `expected`. `None` where there is no ordinary memory. By the rules of recompiled code,
+    /// whose own exchanges it must exclude; on a page with such code it notes the write.
     pub fn compare_exchange(
         &self,
         address: u32,
@@ -478,8 +479,11 @@ impl FlatMemory {
     ) -> Option<bool> {
         use std::sync::atomic::{AtomicU32, AtomicU64};
         assert!(address as usize % width == 0, "misaligned guest word");
-        if !self.allowed(address, width, PAGE_READ | PAGE_WRITE, PAGE_COMPILED) {
+        if !self.allowed(address, width, PAGE_LOOSE_READ | PAGE_LOOSE_WRITE, 0) {
             return None;
+        }
+        if self.arena.page_flags(address) & PAGE_COMPILED != 0 {
+            self.arena.code_dirty.store(true, Ordering::Release);
         }
         // SAFETY: aligned, inside the arena's mapping, and the page is readable and writable.
         unsafe {

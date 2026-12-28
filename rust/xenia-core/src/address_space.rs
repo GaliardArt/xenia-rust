@@ -1674,4 +1674,24 @@ mod tests {
         assert!(space.read_u32_be(GuestAddress(0xC000_2000)).is_err());
         assert_eq!(flat.read::<4>(0xC000_2000), None);
     }
+
+    /// Also where a region covers the page only partly, and next to recompiled code: elsewhere
+    /// two threads could both see the old value.
+    #[test]
+    fn exchanges_are_one_step_on_every_page_of_memory() {
+        let mut space = GuestAddressSpace::new();
+        let start = GuestAddress(0x1000_0000);
+        space
+            .map(start, 0x1800, MemoryPermissions::READ_WRITE)
+            .unwrap();
+        let flat = space.flat_memory();
+        flat.arena().mark_compiled(start.0);
+        for address in [start.0 + 8, start.0 + 0x1008] {
+            assert_eq!(flat.compare_exchange(address, 4, 0, 5), Some(true));
+            assert_eq!(flat.compare_exchange(address, 4, 0, 6), Some(false));
+            assert_eq!(space.read_u32_be(GuestAddress(address)), Ok(5));
+        }
+        assert!(flat.arena().take_code_dirty());
+        assert_eq!(flat.compare_exchange(0x3000_0000, 4, 0, 5), None);
+    }
 }
